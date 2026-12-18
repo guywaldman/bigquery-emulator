@@ -5,6 +5,31 @@ use axum::{
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+#[tokio::test]
+async fn query_jobs_reject_final_null_array_elements() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    for sql in [
+        "SELECT [1,NULL]",
+        "DECLARE x ARRAY<INT64> DEFAULT [1,NULL]; SELECT x",
+    ] {
+        let (_, job) = call(
+            &app,
+            "POST",
+            "/bigquery/v2/projects/p/jobs",
+            json!({"configuration":{"query":{"query":sql}}}),
+        )
+        .await;
+        assert_eq!(
+            job["status"]["errorResult"]["message"], "Array cannot have a null element",
+            "{job}"
+        );
+    }
+}
+
 async fn call(app: &axum::Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
     let response = app
         .clone()

@@ -64,6 +64,7 @@ struct Job {
 struct App {
     engine: bq_engine::Engine,
     exports: bq_export::Destinations,
+    googlesql_results: bool,
     jobs: Arc<Mutex<HashMap<String, Arc<Job>>>>,
     query_cache: Arc<Mutex<HashMap<[u8; 32], std::sync::Weak<Job>>>>,
     uploads: Arc<Mutex<HashMap<String, jobs::Upload>>>,
@@ -157,9 +158,23 @@ fn put_job(
 
 /// Builds the BigQuery REST API router.
 pub fn router(engine: bq_engine::Engine, exports: bq_export::Destinations) -> Router {
+    router_with_results(engine, exports, false)
+}
+
+/// Builds a router for testing general GoogleSQL result semantics.
+pub fn googlesql_router(engine: bq_engine::Engine, exports: bq_export::Destinations) -> Router {
+    router_with_results(engine, exports, true)
+}
+
+fn router_with_results(
+    engine: bq_engine::Engine,
+    exports: bq_export::Destinations,
+    googlesql_results: bool,
+) -> Router {
     let app = App {
         engine,
         exports,
+        googlesql_results,
         jobs: Default::default(),
         query_cache: Default::default(),
         uploads: Default::default(),
@@ -912,3 +927,4 @@ mod request_logging_tests {
         assert!(!body.contains("sensitive test payload"));
     }
 }
+mod result_arrays;

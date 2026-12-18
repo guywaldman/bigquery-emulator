@@ -377,6 +377,45 @@ async fn string_agg_preserves_binary_values() {
 }
 
 #[tokio::test]
+async fn final_arrays_reject_null_elements() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(
+        &app,
+        "SELECT ARRAY_AGG(x RESPECT NULLS) FROM UNNEST([1,NULL]) x",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["message"], "Array cannot have a null element");
+    let (status, body) = query(
+        &app,
+        "SELECT ARRAY_LENGTH(ARRAY_AGG(x RESPECT NULLS)) AS n FROM UNNEST([1,NULL]) x",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"][0]["f"][0]["v"], "2");
+    let (status, body) = query(&app, "DECLARE x ARRAY<INT64> DEFAULT [1,NULL]; SELECT x").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = query(
+        &app,
+        "DECLARE x ARRAY<INT64> DEFAULT [1,NULL]; SELECT ARRAY_LENGTH(x) AS n",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"][0]["f"][0]["v"], "2");
+    let generic = bq_rest::googlesql_router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(&generic, "SELECT [1,NULL] AS a").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"][0]["f"][0]["v"], json!([{"v":"1"},{"v":null}]));
+}
+
+#[tokio::test]
 async fn aggregate_result_types() {
     let dir = tempfile::tempdir().unwrap();
     let app = bq_rest::router(

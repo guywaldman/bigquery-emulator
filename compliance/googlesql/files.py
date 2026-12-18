@@ -26,6 +26,7 @@ from expected_values import (
 parser = argparse.ArgumentParser()
 parser.add_argument("checkout", type=pathlib.Path)
 parser.add_argument("--output-dir", type=pathlib.Path, required=True)
+parser.add_argument("--server-binary", type=pathlib.Path)
 options = parser.parse_args()
 root = options.checkout
 revision = subprocess.check_output(
@@ -209,7 +210,7 @@ server_env.pop("BQ_EMULATOR_TOKEN", None)
 server_env.pop("STORAGE_EMULATOR_HOST", None)
 p = subprocess.Popen(
     [
-        str(pathlib.Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug/bigquery-emulator"),
+        str(options.server_binary or pathlib.Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug/bigquery-emulator"),
         "--port",
         "0",
         "--grpc-port",

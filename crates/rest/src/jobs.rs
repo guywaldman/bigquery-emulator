@@ -232,7 +232,15 @@ async fn query_complete(
         {
             cached
         } else {
-            execute_session_query(&a.engine, &a.exports, &p, &v, dry_run, false)?
+            execute_session_query(
+                &a.engine,
+                &a.exports,
+                &p,
+                &v,
+                dry_run,
+                false,
+                a.googlesql_results,
+            )?
         };
         if cache_id.is_some() && stats["query"]["cacheHit"].is_null() {
             stats["query"]["cacheHit"] = json!(false);
@@ -639,6 +647,7 @@ fn execute_session_query(
     q: &Value,
     dry_run: bool,
     write_destination: bool,
+    googlesql_results: bool,
 ) -> bq_engine::Result<(Value, Value, Vec<arrow_array::RecordBatch>)> {
     if q.get("__sessionId").is_some() {
         return Err(bq_engine::Error::Invalid(
@@ -676,7 +685,15 @@ fn execute_session_query(
     } else if let Some(id) = &id {
         engine.validate_session(project, id)?;
     } else {
-        return execute_query(engine, exports, project, q, dry_run, write_destination);
+        return execute_query(
+            engine,
+            exports,
+            project,
+            q,
+            dry_run,
+            write_destination,
+            googlesql_results,
+        );
     }
     let mut config = q.clone();
     if let Some(id) = &id {
@@ -689,6 +706,7 @@ fn execute_session_query(
         &config,
         dry_run,
         write_destination,
+        googlesql_results,
     );
     if result.is_err() && create {
         engine.delete_session(project, id.as_deref().unwrap())?;
@@ -708,6 +726,7 @@ fn execute_query(
     q: &Value,
     dry_run: bool,
     write_destination: bool,
+    googlesql_results: bool,
 ) -> bq_engine::Result<(Value, Value, Vec<arrow_array::RecordBatch>)> {
     let sql = q["query"]
         .as_str()
@@ -744,6 +763,9 @@ fn execute_query(
         let mut batches = Vec::new();
         let mut bytes = 0usize;
         engine.stream(project, sql, q, |batch| {
+            if !googlesql_results {
+                crate::result_arrays::validate(&batch)?;
+            }
             bytes = bytes.saturating_add(batch.get_array_memory_size());
             if bytes > 64 * 1024 * 1024 {
                 return Err(bq_engine::Error::Invalid("Response too large".into()));
@@ -763,6 +785,9 @@ fn execute_query(
         ));
     }
     let mut result = engine.query(project, sql, q)?;
+    if !googlesql_results {
+        crate::result_arrays::validate_rows(&result.schema, &result.rows)?;
+    }
     let script_jobs = std::mem::take(&mut result.script_jobs);
     if write_destination && let Some(dest) = q.get("destinationTable") {
         let dp = dest["projectId"].as_str().unwrap_or(project);
@@ -921,6 +946,7 @@ pub(super) async fn execute_job(
     let engine = a.engine.with_cancellation(control.clone());
     let registry_engine = a.engine.clone();
     let exports = a.exports.clone();
+    let googlesql_results = a.googlesql_results;
     let project = p.clone();
     let result = run(move || {
         if let Some(extract) = config.get("extract") {
@@ -995,6 +1021,7 @@ pub(super) async fn execute_job(
                     &config["query"],
                     dry_run,
                     true,
+                    googlesql_results,
                 )?;
                 if cache_id.is_some() {
                     stats["query"]["cacheHit"] = json!(false);

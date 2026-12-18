@@ -16,6 +16,15 @@ python3 compliance/googlesql/functions.py /tmp/googlesql --output /tmp/functions
 python3 compliance/googlesql/files.py /tmp/googlesql --output-dir /tmp/googlesql-results
 ```
 
+The default file run uses BigQuery REST result rules, including rejection of NULL array elements. To measure general GoogleSQL results separately, build the local adapter and run the same file runner:
+
+```sh
+cargo build -p bq-rest --example googlesql_compliance --features collation,geo,bq-engine/bundled
+python3 compliance/googlesql/files.py /tmp/googlesql --output-dir /tmp/googlesql-engine-results --server-binary target/debug/examples/googlesql_compliance
+```
+
+The adapter uses the same REST routes and fixture setup, but allows NULL array elements in final results. Ambiguous array parameter setups remain in the denominator and are reported separately.
+
 Both function runs use the same extracted cases; `--legacy-bytes` reproduces the original baseline's literal encoding. The default encodes non-ASCII bytes as escapes. The extractor supports a subset of C++ scalar test cases; it does not represent the entire upstream suite. Some upstream test names are internal driver names rather than SQL function names. Results include each extracted case and its outcome.
 
 `functions.py --upstream-aliases` optionally maps `lpad_string`, `lpad_bytes`, `rpad_string`, and `rpad_bytes` to the SQL `LPAD` and `RPAD` overloads. Case IDs, arguments, and expected results remain unchanged. These testlib names dispatch to the corresponding UTF-8 and bytes implementations in `googlesql/public/functions/string_test.cc` (the `PaddingTest`), while `googlesql/public/builtin_function.proto` defines the SQL overloads. Keep this report separate from the unchanged legacy baseline.
