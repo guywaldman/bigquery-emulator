@@ -5,6 +5,7 @@ use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions, wr
 use bq_api::google::cloud::bigquery::storage::v1 as api;
 use bq_engine::Engine;
 use futures_core::Stream;
+use prost::Message;
 use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor};
 use std::{
     collections::HashMap,
@@ -50,10 +51,12 @@ type Result<T> = std::result::Result<Response<T>, Status>;
 type StreamOf<T> = Pin<Box<dyn Stream<Item = std::result::Result<T, Status>> + Send>>;
 fn status(e: bq_engine::Error) -> Status {
     match e {
-        bq_engine::Error::Invalid(s) => Status::invalid_argument(s),
+        bq_engine::Error::Invalid(s) | bq_engine::Error::InvalidQuery(s) => {
+            Status::invalid_argument(s)
+        }
         bq_engine::Error::NotFound(s) => Status::not_found(s),
         bq_engine::Error::Conflict(s) => Status::already_exists(s),
-        bq_engine::Error::Internal(s) => Status::internal(s),
+        bq_engine::Error::Internal(_) => Status::internal("Internal error"),
     }
 }
 fn table(name: &str) -> std::result::Result<(&str, &str, &str), Status> {
@@ -77,7 +80,7 @@ fn ipc_schema(batch: &arrow_array::RecordBatch) -> std::result::Result<Vec<u8>, 
         generator.schema_to_bytes_with_dictionary_tracker(&batch.schema(), &mut tracker, &options),
         &options,
     )
-    .map_err(|e| Status::internal(e.to_string()))?;
+    .map_err(|_| Status::internal("Internal error"))?;
     Ok(bytes)
 }
 fn ipc_batch(batch: &arrow_array::RecordBatch) -> std::result::Result<Vec<u8>, Status> {
@@ -87,11 +90,11 @@ fn ipc_batch(batch: &arrow_array::RecordBatch) -> std::result::Result<Vec<u8>, S
     let mut bytes = Vec::new();
     let (dicts, encoded) = generator
         .encode(batch, &mut tracker, &options, &mut Default::default())
-        .map_err(|e| Status::internal(e.to_string()))?;
+        .map_err(|_| Status::internal("Internal error"))?;
     if !dicts.is_empty() {
         return Err(Status::unimplemented("dictionary encoded Arrow columns"));
     }
-    write_message(&mut bytes, encoded, &options).map_err(|e| Status::internal(e.to_string()))?;
+    write_message(&mut bytes, encoded, &options).map_err(|_| Status::internal("Internal error"))?;
     Ok(bytes)
 }
 fn projection(
@@ -172,17 +175,24 @@ impl api::big_query_read_server::BigQueryRead for Storage {
             return Err(Status::unimplemented("historical snapshots"));
         }
         let (p, d, t) = table(&session.table)?;
+        let anonymous = self.engine.anonymous(p, d, t).map_err(status)?;
         let engine = self.engine.clone();
         let (project, dataset, table_name) = (p.to_owned(), d.to_owned(), t.to_owned());
-        let resource = tokio::task::spawn_blocking(move || {
-            engine
-                .get_table(&project, &dataset, &table_name)
-                .map_err(status)
-        })
-        .await
-        .map_err(|e| Status::internal(e.to_string()))??;
+        let resource = if let Some(result) = &anonymous {
+            serde_json::json!({"schema": result.schema})
+        } else {
+            tokio::task::spawn_blocking(move || {
+                engine
+                    .get_table(&project, &dataset, &table_name)
+                    .map_err(status)
+            })
+            .await
+            .map_err(|_| Status::internal("Internal error"))??
+        };
         let mut sql = bq_engine::table_sql(p, d, t).map_err(status)?;
         let mut sampled = false;
+        let mut anonymous_sample = None;
+        let mut anonymous_projection = None;
         if let Some(o) = &session.read_options {
             if o.response_compression_codec.unwrap_or_default() != 0
                 || o.output_format_serialization_options.is_some()
@@ -199,6 +209,27 @@ impl api::big_query_read_server::BigQueryRead for Storage {
                     .map(String::as_str)
                     .collect::<Vec<_>>();
                 let columns = projection(fields, &paths, "")?;
+                if anonymous.is_some() {
+                    if paths.iter().any(|path| path.contains('.')) {
+                        return Err(Status::unimplemented(
+                            "nested selected fields for query results",
+                        ));
+                    }
+                    anonymous_projection = Some(
+                        fields
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, field)| {
+                                field["name"]
+                                    .as_str()
+                                    .filter(|name| {
+                                        paths.iter().any(|path| path.eq_ignore_ascii_case(name))
+                                    })
+                                    .map(|_| i)
+                            })
+                            .collect::<Vec<_>>(),
+                    );
+                }
                 sql = sql.replacen("SELECT *", &format!("SELECT {columns}"), 1);
             }
             if let Some(percent) = o.sample_percentage {
@@ -206,14 +237,20 @@ impl api::big_query_read_server::BigQueryRead for Storage {
                     return Err(Status::invalid_argument("invalid sampling percentage"));
                 }
                 sampled = percent < 100.0;
+                if sampled && anonymous.is_some() {
+                    anonymous_sample = Some(percent);
+                }
                 sql.push_str(&format!(" TABLESAMPLE SYSTEM ({percent} PERCENT)"));
             }
             if !o.row_restriction.is_empty() {
+                if anonymous.is_some() {
+                    return Err(Status::unimplemented("row restrictions on query results"));
+                }
                 if o.row_restriction.contains(';') {
                     return Err(Status::invalid_argument("invalid row restriction"));
                 }
                 let (restriction, params) = bq_sql::translate(p, None, &o.row_restriction)
-                    .map_err(Status::invalid_argument)?;
+                    .map_err(|_| Status::invalid_argument("invalid row restriction"))?;
                 if !params.is_empty() {
                     return Err(Status::invalid_argument(
                         "parameters are not allowed in row restrictions",
@@ -237,59 +274,134 @@ impl api::big_query_read_server::BigQueryRead for Storage {
         let engine = self.engine.clone();
         let project = p.to_owned();
         let query = sql.clone();
-        let (schema, avro_schema, snapshot) = tokio::task::spawn_blocking(move || {
-            let mut schema = None;
-            #[allow(unused_mut)]
-            let mut avro_schema = None;
-            let mut batches = Vec::new();
-            let mut bytes = 0usize;
-            let mut rows = 0usize;
-            let mut exceeded = false;
-            let result = engine.stream_native(&project, &query, &serde_json::json!({}), |batch| {
-                if schema.is_none() {
-                    #[cfg(feature = "avro")]
-                    if avro_format {
-                        avro_schema = Some(
-                            serde_json::to_string(&bq_export::avro::schema(&batch.schema())?)
-                                .map_err(|e| bq_engine::Error::Internal(e.to_string()))?,
-                        );
-                    }
-                    let schema_batch = if avro_format {
-                        batch.clone()
-                    } else {
-                        bq_engine::external_arrow_batch(&batch)?
-                    };
-                    schema = Some(
-                        ipc_schema(&schema_batch)
-                            .map_err(|e| bq_engine::Error::Internal(e.to_string()))?,
+        let is_anonymous = anonymous.is_some();
+        let (schema, avro_schema, snapshot) = if let Some(result) = anonymous {
+            tokio::task::spawn_blocking(move || {
+                let mut batches = if let Some(indices) = anonymous_projection {
+                    result
+                        .batches
+                        .iter()
+                        .map(|batch| {
+                            batch
+                                .project(&indices)
+                                .map_err(|_| Status::internal("Internal error"))
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?
+                } else {
+                    result.batches.clone()
+                };
+                if let Some(percent) = anonymous_sample {
+                    use rand::Rng;
+                    let mut rng = rand::rng();
+                    batches = batches
+                        .iter()
+                        .map(|batch| {
+                            let mask = arrow_array::BooleanArray::from_iter(
+                                (0..batch.num_rows())
+                                    .map(|_| rng.random::<f64>() * 100.0 < percent),
+                            );
+                            arrow_select::filter::filter_record_batch(batch, &mask)
+                                .map_err(|_| Status::internal("Internal error"))
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                }
+                let rows = batches.iter().map(|batch| batch.num_rows()).sum();
+                let first = batches
+                    .first()
+                    .ok_or_else(|| Status::internal("Internal error"))?;
+                #[allow(unused_mut)]
+                let mut avro_schema = None;
+                #[cfg(feature = "avro")]
+                if avro_format {
+                    avro_schema = Some(
+                        serde_json::to_string(
+                            &bq_export::avro::schema(&first.schema()).map_err(status)?,
+                        )
+                        .map_err(|_| Status::internal("Internal error"))?,
                     );
                 }
-                bytes = bytes.saturating_add(batch.get_array_memory_size());
-                if bytes > MAX_SNAPSHOT_BYTES {
-                    exceeded = true;
-                    return Err(bq_engine::Error::Internal("snapshot limit exceeded".into()));
-                }
-                rows = rows.saturating_add(batch.num_rows());
-                batches.push(batch);
-                Ok(())
-            });
-            if !exceeded {
-                result.map_err(status)?;
-            }
-            Ok::<_, Status>((
-                schema.unwrap_or_default(),
-                avro_schema,
-                (!exceeded).then(|| {
-                    Arc::new(Snapshot {
-                        batches,
+                let schema_batch = if avro_format {
+                    first.clone()
+                } else {
+                    bq_engine::external_arrow_batch(first).map_err(status)?
+                };
+                let schema = ipc_schema(&schema_batch)?;
+                let bytes = batches
+                    .iter()
+                    .map(|batch| batch.get_array_memory_size())
+                    .sum();
+                Ok::<_, Status>((
+                    schema,
+                    avro_schema,
+                    Some(Arc::new(Snapshot {
                         rows,
+                        batches,
                         bytes,
-                    })
-                }),
-            ))
-        })
-        .await
-        .map_err(|e| Status::internal(e.to_string()))??;
+                    })),
+                ))
+            })
+            .await
+            .map_err(|_| Status::internal("Internal error"))??
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let mut schema = None;
+                #[allow(unused_mut)]
+                let mut avro_schema = None;
+                let mut batches = Vec::new();
+                let mut bytes = 0usize;
+                let mut rows = 0usize;
+                let mut exceeded = false;
+                let result =
+                    engine.stream_native(&project, &query, &serde_json::json!({}), |batch| {
+                        if schema.is_none() {
+                            #[cfg(feature = "avro")]
+                            if avro_format {
+                                avro_schema = Some(
+                                    serde_json::to_string(&bq_export::avro::schema(
+                                        &batch.schema(),
+                                    )?)
+                                    .map_err(|e| bq_engine::Error::Internal(e.to_string()))?,
+                                );
+                            }
+                            let schema_batch = if avro_format {
+                                batch.clone()
+                            } else {
+                                bq_engine::external_arrow_batch(&batch)?
+                            };
+                            schema = Some(
+                                ipc_schema(&schema_batch)
+                                    .map_err(|e| bq_engine::Error::Internal(e.to_string()))?,
+                            );
+                        }
+                        bytes = bytes.saturating_add(batch.get_array_memory_size());
+                        if bytes > MAX_SNAPSHOT_BYTES {
+                            exceeded = true;
+                            return Err(bq_engine::Error::Internal(
+                                "snapshot limit exceeded".into(),
+                            ));
+                        }
+                        rows = rows.saturating_add(batch.num_rows());
+                        batches.push(batch);
+                        Ok(())
+                    });
+                if !exceeded {
+                    result.map_err(status)?;
+                }
+                Ok::<_, Status>((
+                    schema.unwrap_or_default(),
+                    avro_schema,
+                    (!exceeded).then(|| {
+                        Arc::new(Snapshot {
+                            batches,
+                            rows,
+                            bytes,
+                        })
+                    }),
+                ))
+            })
+            .await
+            .map_err(|_| Status::internal("Internal error"))??
+        };
         let created = Instant::now();
         let mut sessions = self
             .sessions
@@ -303,6 +415,13 @@ impl api::big_query_read_server::BigQueryRead for Storage {
             .filter(|v| unique.insert(Arc::as_ptr(v) as usize))
             .map(|v| v.bytes)
             .sum::<usize>();
+        if is_anonymous
+            && snapshot
+                .as_ref()
+                .is_some_and(|v| occupied.saturating_add(v.bytes) > MAX_SNAPSHOT_BYTES)
+        {
+            return Err(Status::resource_exhausted("snapshot budget exceeded"));
+        }
         let snapshot = snapshot.filter(|v| occupied.saturating_add(v.bytes) <= MAX_SNAPSHOT_BYTES);
         if sampled && snapshot.is_none() {
             return Err(Status::resource_exhausted("sample exceeds snapshot budget"));
@@ -519,13 +638,14 @@ fn descriptor(schema: api::ProtoSchema) -> std::result::Result<MessageDescriptor
     let pool = DescriptorPool::from_file_descriptor_set(prost_types::FileDescriptorSet {
         file: vec![file],
     })
-    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+    .map_err(|_| Status::invalid_argument("invalid input data"))?;
     pool.get_message_by_name(&name)
         .ok_or_else(|| Status::invalid_argument("message descriptor not found"))
 }
 fn decode_proto(
     data: api::append_rows_request::ProtoData,
     schema: &mut Option<MessageDescriptor>,
+    row_errors: &mut Vec<api::RowError>,
 ) -> std::result::Result<Vec<serde_json::Value>, Status> {
     if let Some(writer) = data.writer_schema {
         *schema = Some(descriptor(writer)?);
@@ -533,21 +653,31 @@ fn decode_proto(
     let schema = schema
         .as_ref()
         .ok_or_else(|| Status::invalid_argument("missing writer schema"))?;
-    data.rows
-        .ok_or_else(|| Status::invalid_argument("missing rows"))?
-        .serialized_rows
-        .into_iter()
-        .map(|row| {
-            let message = DynamicMessage::decode(schema.clone(), row.as_slice())
-                .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            message
-                .serialize_with_options(
-                    serde_json::value::Serializer,
-                    &prost_reflect::SerializeOptions::new().use_proto_field_name(true),
-                )
-                .map_err(|e| Status::invalid_argument(e.to_string()))
-        })
-        .collect()
+    let rows = data
+        .rows
+        .ok_or_else(|| Status::invalid_argument("missing rows"))?;
+    let mut decoded = Vec::with_capacity(rows.serialized_rows.len());
+    for (index, row) in rows.serialized_rows.into_iter().enumerate() {
+        match DynamicMessage::decode(schema.clone(), row.as_slice()) {
+            Ok(message) => decoded.push(
+                message
+                    .serialize_with_options(
+                        serde_json::value::Serializer,
+                        &prost_reflect::SerializeOptions::new().use_proto_field_name(true),
+                    )
+                    .map_err(|_| Status::invalid_argument("invalid row"))?,
+            ),
+            Err(_) => row_errors.push(api::RowError {
+                index: index as i64,
+                code: 1,
+                message: "invalid serialized row".into(),
+            }),
+        }
+    }
+    if !row_errors.is_empty() {
+        return Err(Status::invalid_argument("invalid serialized rows"));
+    }
+    Ok(decoded)
 }
 fn decode_arrow(
     data: api::append_rows_request::ArrowData,
@@ -566,9 +696,9 @@ fn decode_arrow(
     );
     bytes.extend([255, 255, 255, 255, 0, 0, 0, 0]);
     let reader = arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)
-        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        .map_err(|_| Status::invalid_argument("invalid input data"))?;
     reader
-        .map(|batch| batch.map_err(|e| Status::invalid_argument(e.to_string())))
+        .map(|batch| batch.map_err(|_| Status::invalid_argument("invalid Arrow data")))
         .collect()
 }
 fn append(
@@ -577,27 +707,98 @@ fn append(
     request: api::AppendRowsRequest,
     schema: &mut Option<MessageDescriptor>,
     arrow_schema: &mut Option<Vec<u8>>,
+    row_errors: &mut Vec<api::RowError>,
 ) -> std::result::Result<Option<i64>, Status> {
     let offset = request.offset;
     let rows = match request.rows {
-        Some(api::append_rows_request::Rows::ProtoRows(data)) => decode_proto(data, schema)?,
+        Some(api::append_rows_request::Rows::ProtoRows(data)) => {
+            decode_proto(data, schema, row_errors)?
+        }
         Some(api::append_rows_request::Rows::ArrowRows(data)) => {
             let batches = decode_arrow(data, arrow_schema)?;
             let mut writer = bq_engine::json_rows_writer();
             for batch in batches {
                 writer
                     .write(&batch)
-                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                    .map_err(|_| Status::invalid_argument("invalid input data"))?;
             }
             writer
                 .finish()
-                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                .map_err(|_| Status::invalid_argument("invalid input data"))?;
             serde_json::from_slice(&writer.into_inner())
-                .map_err(|e| Status::invalid_argument(e.to_string()))?
+                .map_err(|_| Status::invalid_argument("invalid input data"))?
         }
         None => return Err(Status::invalid_argument("missing rows")),
     };
+    let target = write::get(&storage.writes, &storage.engine, stream)?;
+    let fields = &target
+        .table_schema
+        .ok_or_else(|| Status::internal("Internal error"))?
+        .fields;
+    for (index, row) in rows.iter().enumerate() {
+        if let Err(message) = validate_record(row, fields) {
+            row_errors.push(api::RowError {
+                index: index as i64,
+                code: 1,
+                message,
+            });
+        }
+    }
+    if !row_errors.is_empty() {
+        return Err(Status::invalid_argument("invalid rows"));
+    }
     write::append(&storage.writes, &storage.engine, stream, offset, rows)
+}
+fn validate_record(
+    row: &serde_json::Value,
+    fields: &[api::TableFieldSchema],
+) -> std::result::Result<(), String> {
+    use api::table_field_schema::{Mode, Type};
+    let object = row.as_object().ok_or("expected record")?;
+    for name in object.keys() {
+        if !fields.iter().any(|field| field.name == *name) {
+            return Err(format!("unknown field: {name}"));
+        }
+    }
+    for field in fields {
+        let value = object.get(&field.name).unwrap_or(&serde_json::Value::Null);
+        if value.is_null() {
+            if field.mode == Mode::Required as i32 {
+                return Err(format!("missing required field: {}", field.name));
+            }
+            continue;
+        }
+        let values: &[serde_json::Value] = if field.mode == Mode::Repeated as i32 {
+            value
+                .as_array()
+                .ok_or_else(|| format!("expected array: {}", field.name))?
+        } else {
+            std::slice::from_ref(value)
+        };
+        for value in values {
+            let valid = match Type::try_from(field.r#type).unwrap_or(Type::Unspecified) {
+                Type::Struct => validate_record(value, &field.fields).is_ok(),
+                Type::String | Type::Bytes | Type::Json => value.is_string(),
+                Type::Int64 => {
+                    value.as_i64().is_some()
+                        || value.as_str().is_some_and(|s| s.parse::<i64>().is_ok())
+                }
+                Type::Double => {
+                    value.is_number() || value.as_str().is_some_and(|s| s.parse::<f64>().is_ok())
+                }
+                Type::Bool => value.is_boolean(),
+                Type::Numeric | Type::Bignumeric => value.is_number() || value.is_string(),
+                Type::Timestamp | Type::Date | Type::Time | Type::Datetime => {
+                    value.is_number() || value.is_string()
+                }
+                _ => true,
+            };
+            if !valid {
+                return Err(format!("invalid field: {}", field.name));
+            }
+        }
+    }
+    Ok(())
 }
 #[tonic::async_trait]
 impl api::big_query_write_server::BigQueryWrite for Storage {
@@ -615,7 +816,7 @@ impl api::big_query_write_server::BigQueryWrite for Storage {
             write::create(&storage.writes, &storage.engine, req.parent, info, id)
         })
         .await
-        .map_err(|e| Status::internal(e.to_string()))??;
+        .map_err(|_| Status::internal("Internal error"))??;
         Ok(Response::new(result))
     }
     type AppendRowsStream = StreamOf<api::AppendRowsResponse>;
@@ -661,24 +862,26 @@ impl api::big_query_write_server::BigQueryWrite for Storage {
                 let target_stream = stream.clone();
                 let storage = storage.clone();
                 let worker = tokio::task::spawn_blocking(move || {
+                    let mut row_errors = Vec::new();
                     let result = append(
                         &storage,
                         &target_stream,
                         request,
                         &mut schema,
                         &mut arrow_schema,
+                        &mut row_errors,
                     );
-                    (result, schema, arrow_schema)
+                    (result, schema, arrow_schema, row_errors)
                 })
                 .await;
-                let result = match worker {
-                    Ok((result, updated_schema, updated_arrow_schema)) => {
+                let (result, row_errors) = match worker {
+                    Ok((result, updated_schema, updated_arrow_schema, row_errors)) => {
                         schema = updated_schema;
                         arrow_schema = updated_arrow_schema;
-                        result
+                        (result, row_errors)
                     }
-                    Err(e) => {
-                        let _ = tx.send(Err(Status::internal(e.to_string()))).await;
+                    Err(_) => {
+                        let _ = tx.send(Err(Status::internal("Internal error"))).await;
                         break;
                     }
                 };
@@ -695,10 +898,13 @@ impl api::big_query_write_server::BigQueryWrite for Storage {
                             bq_api::google::rpc::Status {
                                 code: e.code() as i32,
                                 message: e.message().to_string(),
-                                details: vec![],
+                                details: bq_api::google::rpc::Status::decode(e.details())
+                                    .map(|s| s.details)
+                                    .unwrap_or_default(),
                             },
                         )),
                         write_stream: stream.clone(),
+                        row_errors,
                         ..Default::default()
                     },
                 };
@@ -719,7 +925,7 @@ impl api::big_query_write_server::BigQueryWrite for Storage {
             write::get(&storage.writes, &storage.engine, &name)
         })
         .await
-        .map_err(|e| Status::internal(e.to_string()))??;
+        .map_err(|_| Status::internal("Internal error"))??;
         Ok(Response::new(stream))
     }
     async fn finalize_write_stream(
@@ -746,7 +952,7 @@ impl api::big_query_write_server::BigQueryWrite for Storage {
             )
         })
         .await
-        .map_err(|e| Status::internal(e.to_string()))??;
+        .map_err(|_| Status::internal("Internal error"))??;
         Ok(Response::new(result))
     }
     async fn flush_rows(
@@ -762,7 +968,7 @@ impl api::big_query_write_server::BigQueryWrite for Storage {
             write::flush(&storage.writes, &storage.engine, &req.write_stream, offset)
         })
         .await
-        .map_err(|e| Status::internal(e.to_string()))??;
+        .map_err(|_| Status::internal("Internal error"))??;
         Ok(Response::new(result))
     }
 }
@@ -840,7 +1046,8 @@ mod tests {
                     writer_schema: Some(schema),
                     rows: None
                 },
-                &mut saved
+                &mut saved,
+                &mut Vec::new()
             )
             .unwrap_err()
             .code(),
@@ -854,7 +1061,8 @@ mod tests {
                         serialized_rows: vec![vec![0xff]]
                     })
                 },
-                &mut saved
+                &mut saved,
+                &mut Vec::new()
             )
             .unwrap_err()
             .code(),

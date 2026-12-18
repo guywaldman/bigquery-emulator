@@ -3,11 +3,13 @@ mod external_arrow;
 pub use external_arrow::external_arrow_batch;
 mod catalog;
 mod ddl;
+mod diagnostics;
 #[cfg(feature = "geo")]
 mod geo;
 mod jobs;
 mod lex;
 mod numeric_functions;
+mod result_names;
 mod rows;
 mod struct_eq;
 pub use jobs::schema_from_arrow;
@@ -20,13 +22,14 @@ use serde_json::{Value, json};
 use std::{
     fmt,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 pub enum Error {
     Invalid(String),
+    InvalidQuery(String),
     NotFound(String),
     Conflict(String),
     Internal(String),
@@ -34,22 +37,33 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Invalid(s) | Self::NotFound(s) | Self::Conflict(s) | Self::Internal(s) => {
-                f.write_str(s)
-            }
+            Self::Invalid(s)
+            | Self::InvalidQuery(s)
+            | Self::NotFound(s)
+            | Self::Conflict(s)
+            | Self::Internal(s) => f.write_str(s),
         }
     }
 }
 impl std::error::Error for Error {}
 impl From<duckdb::Error> for Error {
-    fn from(e: duckdb::Error) -> Self {
-        Self::Invalid(e.to_string())
+    fn from(_e: duckdb::Error) -> Self {
+        Self::Invalid("Invalid value or operation".into())
     }
 }
+type AnonymousResults = std::collections::HashMap<(String, String, String), Weak<AnonymousResult>>;
+
 /// Shared DuckDB-backed catalog and query engine.
 #[derive(Clone)]
 pub struct Engine {
     db: Arc<Mutex<Connection>>,
+    anonymous_results: Arc<Mutex<AnonymousResults>>,
+}
+/// Immutable result batches shared by REST pages and Storage Read sessions.
+pub struct AnonymousResult {
+    pub schema: Value,
+    pub batches: Vec<arrow_array::RecordBatch>,
+    pub total_rows: usize,
 }
 pub struct QueryResult {
     pub schema: Value,
@@ -90,7 +104,41 @@ impl Engine {
         db.execute_batch("SET search_path='bq_internal,main'")?;
         Ok(Self {
             db: Arc::new(Mutex::new(db)),
+            anonymous_results: Arc::default(),
         })
+    }
+    /// The job owns its snapshot. Eviction releases it without a second cache policy.
+    pub fn register_anonymous(
+        &self,
+        project: &str,
+        dataset: &str,
+        table: &str,
+        result: &Arc<AnonymousResult>,
+    ) -> Result<()> {
+        let mut results = self
+            .anonymous_results
+            .lock()
+            .map_err(|_| Error::Internal("result registry unavailable".into()))?;
+        results.retain(|_, result| result.strong_count() > 0);
+        results.insert(
+            (project.into(), dataset.into(), table.into()),
+            Arc::downgrade(result),
+        );
+        Ok(())
+    }
+    pub fn anonymous(
+        &self,
+        project: &str,
+        dataset: &str,
+        table: &str,
+    ) -> Result<Option<Arc<AnonymousResult>>> {
+        let results = self
+            .anonymous_results
+            .lock()
+            .map_err(|_| Error::Internal("result registry unavailable".into()))?;
+        Ok(results
+            .get(&(project.into(), dataset.into(), table.into()))
+            .and_then(Weak::upgrade))
     }
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.db.lock().map_err(|e| Error::Internal(e.to_string()))
@@ -159,6 +207,11 @@ impl Engine {
                     .map(
                         |((n, field), has_bignumeric)| -> Result<duckdb::types::Value> {
                             let mut value = std::borrow::Cow::Borrowed(&row[*n]);
+                            if field["mode"] == "REQUIRED" && value.is_null() {
+                                return Err(Error::Invalid(format!(
+                                    "Required field {n} cannot be null"
+                                )));
+                            }
                             if *has_bignumeric && !value.is_null() {
                                 rows::normalize_bignumeric(value.to_mut(), field)?;
                             }
@@ -198,10 +251,14 @@ impl Engine {
                         },
                     )
                     .collect::<Result<_>>()?;
-                appender.append_row(duckdb::appender_params_from_iter(vals.iter()))?;
+                appender
+                    .append_row(duckdb::appender_params_from_iter(vals.iter()))
+                    .map_err(|_| Error::Invalid("Invalid row value".into()))?;
             }
         }
-        appender.flush()?;
+        appender
+            .flush()
+            .map_err(|_| Error::Invalid("Invalid row value".into()))?;
         Ok(())
     }
     /// Streams Arrow batches, preserving the schema of empty result sets.
@@ -241,6 +298,8 @@ impl Engine {
         if !internal && ddl::execute(self, default_project, default, sql, config)? {
             return Ok(());
         }
+        let location = config["location"].as_str().unwrap_or("US").to_owned();
+        let original_sql = sql.to_owned();
         let (sql, values) = if internal {
             (sql.to_owned(), Vec::new())
         } else {
@@ -271,13 +330,25 @@ impl Engine {
             let mut stmt = match db.prepare(&prepared_sql) {
                 Err(error) if !internal && error.to_string().contains("(STRUCT(") => {
                     prepared_sql = lex::struct_subscripts(&db, &prepared_sql).ok_or(error)?;
-                    db.prepare(&prepared_sql)?
+                    db.prepare(&prepared_sql).map_err(|e| {
+                        diagnostics::query(
+                            e,
+                            Some(&original_sql),
+                            default_project,
+                            default,
+                            &location,
+                        )
+                    })?
                 }
-                result => result?,
+                result => result.map_err(|e| {
+                    diagnostics::query(e, Some(&original_sql), default_project, default, &location)
+                })?,
             };
             if !internal && let Some(ordered) = lex::bignumeric_order(&prepared_sql, &stmt) {
                 drop(stmt);
-                stmt = db.prepare(&ordered)?;
+                stmt = db.prepare(&ordered).map_err(|e| {
+                    diagnostics::query(e, Some(&original_sql), default_project, default, &location)
+                })?;
             }
             let json_columns: Vec<bool> = (0..stmt.column_count())
                 .map(|index| {
@@ -286,17 +357,31 @@ impl Engine {
                         .is_some_and(|alias| alias.eq_ignore_ascii_case("JSON"))
                 })
                 .collect();
-            let batches = stmt.stream_arrow(duckdb::params_from_iter(values.iter()))?;
+            let batches = stmt
+                .stream_arrow(duckdb::params_from_iter(values.iter()))
+                .map_err(|e| {
+                    diagnostics::query(e, Some(&original_sql), default_project, default, &location)
+                })?;
             let original_schema = batches.get_schema();
-            let schema = if json_columns.iter().any(|json| *json)
+            let schema = if (!internal || json_columns.iter().any(|json| *json))
                 && json_columns.len() == original_schema.fields().len()
             {
+                let names = if internal {
+                    original_schema
+                        .fields()
+                        .iter()
+                        .map(|f| f.name().clone())
+                        .collect()
+                } else {
+                    result_names::names(&original_schema, &original_sql)
+                };
                 let fields: Vec<_> = original_schema
                     .fields()
                     .iter()
                     .zip(&json_columns)
-                    .map(|(field, json)| {
-                        let mut field = field.as_ref().clone();
+                    .zip(names)
+                    .map(|((field, json), name)| {
+                        let mut field = field.as_ref().clone().with_name(name);
                         if *json {
                             let mut metadata = field.metadata().clone();
                             metadata.insert("bq.logical_type", "JSON");
@@ -316,7 +401,9 @@ impl Engine {
             let mut any = false;
             for batch in batches {
                 any = true;
-                let batch = batch?;
+                let batch = batch.map_err(|e| {
+                    diagnostics::query(e, Some(&original_sql), default_project, default, &location)
+                })?;
                 let batch = if batch.schema() != schema {
                     arrow_array::RecordBatch::try_new(schema.clone(), batch.columns().to_vec())
                         .map_err(|e| Error::Internal(e.to_string()))?
@@ -360,15 +447,7 @@ impl Engine {
             if schema.is_none() {
                 schema = Some(schema_from_arrow(&batch.schema()));
             }
-            let mut writer = json_rows_writer();
-            let encoded_batch = json_batch(&batch)?;
-            writer
-                .write_batches(&[&encoded_batch])
-                .map_err(|e| Error::Internal(e.to_string()))?;
-            writer
-                .finish()
-                .map_err(|e| Error::Internal(e.to_string()))?;
-            let encoded = writer.into_inner();
+            let encoded = encode_json_rows(&batch)?;
             bytes = bytes.saturating_add(encoded.len());
             if bytes > 10 * 1024 * 1024 {
                 return Err(Error::Invalid(
@@ -457,7 +536,7 @@ fn bind_sql(
             .map(|entry| types::parameter_sql_type(&entry["parameterType"], 0))
             .transpose()
     })
-    .map_err(|e| Error::Invalid(e.into()))?;
+    .map_err(|e| Error::InvalidQuery(e.into()))?;
     let values = params
         .iter()
         .map(|parameter| {
@@ -529,7 +608,19 @@ pub fn json_rows_writer() -> arrow_json::ArrayWriter<Vec<u8>> {
         .build(Vec::new())
 }
 
-fn json_batch(batch: &arrow_array::RecordBatch) -> Result<arrow_array::RecordBatch> {
+pub fn encode_json_rows(batch: &arrow_array::RecordBatch) -> Result<Vec<u8>> {
+    let mut writer = json_rows_writer();
+    let batch = json_batch(batch)?;
+    writer
+        .write_batches(&[&batch])
+        .map_err(|e| Error::Internal(e.to_string()))?;
+    writer
+        .finish()
+        .map_err(|e| Error::Internal(e.to_string()))?;
+    Ok(writer.into_inner())
+}
+
+pub fn json_batch(batch: &arrow_array::RecordBatch) -> Result<arrow_array::RecordBatch> {
     use arrow_array::{
         BinaryArray, IntervalMonthDayNanoArray, LargeBinaryArray, TimestampMicrosecondArray,
         TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,

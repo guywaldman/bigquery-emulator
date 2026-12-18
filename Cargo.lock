@@ -710,14 +710,16 @@ name = "bq-rest"
 version = "0.1.0"
 dependencies = [
  "apache-avro",
- "arrow-json",
+ "arrow-array",
  "axum 0.8.9",
  "bq-api",
  "bq-engine",
  "bq-export",
+ "bq-sql",
  "chrono",
  "csv",
  "flate2",
+ "num-bigint 0.4.8",
  "parquet",
  "serde",
  "serde_json",
@@ -737,6 +739,7 @@ version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
+ "arrow-select",
  "bq-api",
  "bq-engine",
  "bq-export",
@@ -745,6 +748,7 @@ dependencies = [
  "prost",
  "prost-reflect",
  "prost-types",
+ "rand 0.9.5",
  "serde_json",
  "tokio",
  "tokio-stream",

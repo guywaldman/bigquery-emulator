@@ -21,11 +21,12 @@ impl Destinations {
         {
             return Err(Error::Invalid("invalid source URI".into()));
         }
+        let missing = || Error::NotFound(format!("Not found: URI {uri}"));
         if let Some(endpoint) = &self.endpoint {
             #[cfg(feature = "gcs")]
             {
-                let mut url =
-                    reqwest::Url::parse(endpoint).map_err(|e| Error::Invalid(e.to_string()))?;
+                let mut url = reqwest::Url::parse(endpoint)
+                    .map_err(|_| Error::Invalid("Invalid storage endpoint".into()))?;
                 url.path_segments_mut()
                     .map_err(|_| Error::Invalid("invalid GCS endpoint".into()))?
                     .extend(["storage", "v1", "b", bucket, "o", object]);
@@ -34,11 +35,11 @@ impl Destinations {
                     .query(&[("alt", "media")])
                     .send()
                     .map_err(|e| Error::Internal(e.to_string()))?;
+                if response.status() == reqwest::StatusCode::NOT_FOUND {
+                    return Err(missing());
+                }
                 if !response.status().is_success() {
-                    return Err(Error::NotFound(format!(
-                        "source object: {}",
-                        response.status()
-                    )));
+                    return Err(Error::Internal("Storage read failed".into()));
                 }
                 return Ok(Box::new(response));
             }
@@ -48,19 +49,14 @@ impl Destinations {
                 return Err(Error::Invalid("GCS support is disabled".into()));
             }
         }
-        let root = self
-            .root
-            .canonicalize()
-            .map_err(|e| Error::NotFound(e.to_string()))?;
+        let root = self.root.canonicalize().map_err(|_| missing())?;
         let source = root
             .join(Path::new(path))
             .canonicalize()
-            .map_err(|e| Error::NotFound(e.to_string()))?;
+            .map_err(|_| missing())?;
         if !source.starts_with(root) {
-            return Err(Error::Invalid("source escapes root".into()));
+            return Err(Error::Invalid("Invalid source URI".into()));
         }
-        Ok(Box::new(
-            File::open(source).map_err(|e| Error::NotFound(e.to_string()))?,
-        ))
+        Ok(Box::new(File::open(source).map_err(|_| missing())?))
     }
 }

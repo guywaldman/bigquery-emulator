@@ -13,6 +13,7 @@ struct ApiError {
     status: StatusCode,
     reason: &'static str,
     message: String,
+    location: Option<&'static str>,
 }
 
 impl ApiError {
@@ -21,14 +22,20 @@ impl ApiError {
             status,
             reason,
             message: message.into(),
+            location: None,
         }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let body = json!({"error": {"code": self.status.as_u16(), "message": self.message,
-            "errors": [{"message": self.message, "domain": "global", "reason": self.reason}]}});
+        let mut detail =
+            json!({"message": self.message, "domain": "global", "reason": self.reason});
+        if let Some(location) = self.location {
+            detail["location"] = json!(location);
+            detail["locationType"] = json!("parameter");
+        }
+        let body = json!({"error": {"code": self.status.as_u16(), "message": self.message, "errors": [detail]}});
         (self.status, Json(body)).into_response()
     }
 }
@@ -46,6 +53,7 @@ use std::sync::{Arc, Mutex};
 struct Job {
     resource: Value,
     result: Value,
+    anonymous: Option<Arc<bq_engine::AnonymousResult>>,
     size: usize,
     sequence: u64,
 }
@@ -54,7 +62,7 @@ struct Job {
 struct App {
     engine: bq_engine::Engine,
     exports: bq_export::Destinations,
-    jobs: Arc<Mutex<HashMap<String, Job>>>,
+    jobs: Arc<Mutex<HashMap<String, Arc<Job>>>>,
     uploads: Arc<Mutex<HashMap<String, jobs::Upload>>>,
 }
 
@@ -73,19 +81,23 @@ fn value_size(value: &Value) -> usize {
     }
 }
 fn put_job(
-    jobs: &mut HashMap<String, Job>,
+    jobs: &mut HashMap<String, Arc<Job>>,
     key: String,
     resource: Value,
     result: Value,
+    batches: Vec<arrow_array::RecordBatch>,
 ) -> Result<(), ApiError> {
     const MAX_BYTES: usize = 64 * 1024 * 1024;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let size = value_size(&resource).saturating_add(value_size(&result));
+    let size = batches.iter().fold(
+        value_size(&resource).saturating_add(value_size(&result)),
+        |n, b| n.saturating_add(b.get_array_memory_size()),
+    );
     if size > MAX_BYTES {
         return Err(ApiError::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
+            StatusCode::FORBIDDEN,
             "responseTooLarge",
-            "job result exceeds cache limit",
+            "Response too large",
         ));
     }
     let previous = jobs.remove(&key);
@@ -119,14 +131,22 @@ fn put_job(
             ));
         }
     }
+    let anonymous = (!batches.is_empty()).then(|| {
+        Arc::new(bq_engine::AnonymousResult {
+            schema: result["schema"].clone(),
+            total_rows: batches.iter().map(|b| b.num_rows()).sum(),
+            batches,
+        })
+    });
     jobs.insert(
         key,
-        Job {
+        Arc::new(Job {
             resource,
             result,
+            anonymous,
             size,
             sequence,
-        },
+        }),
     );
     Ok(())
 }
@@ -216,7 +236,33 @@ pub fn router(engine: bq_engine::Engine, exports: bq_export::Destinations) -> Ro
             axum::routing::put(jobs::upload_chunk),
         )
         .layer(axum::extract::DefaultBodyLimit::max(65 * 1024 * 1024))
+        .layer(axum::middleware::from_fn(normalize_rejection))
         .with_state(app)
+}
+
+async fn normalize_rejection(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let response = next.run(request).await;
+    let status = response.status();
+    let plain = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/plain"));
+    if plain
+        && matches!(
+            status,
+            StatusCode::BAD_REQUEST
+                | StatusCode::UNPROCESSABLE_ENTITY
+                | StatusCode::UNSUPPORTED_MEDIA_TYPE
+        )
+    {
+        ApiError::new(StatusCode::BAD_REQUEST, "invalid", "Invalid request").into_response()
+    } else {
+        response
+    }
 }
 
 fn origin(uri: &axum::http::Uri, headers: &axum::http::HeaderMap) -> Result<String, ApiError> {
@@ -281,13 +327,30 @@ fn route_path(id: &str) -> String {
 
 impl From<bq_engine::Error> for ApiError {
     fn from(e: bq_engine::Error) -> Self {
+        if matches!(&e, bq_engine::Error::Invalid(message) if message == "Response too large") {
+            return Self::new(
+                StatusCode::FORBIDDEN,
+                "responseTooLarge",
+                "Response too large",
+            );
+        }
         let (status, reason) = match &e {
             bq_engine::Error::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid"),
+            bq_engine::Error::InvalidQuery(_) => (StatusCode::BAD_REQUEST, "invalidQuery"),
             bq_engine::Error::NotFound(_) => (StatusCode::NOT_FOUND, "notFound"),
             bq_engine::Error::Conflict(_) => (StatusCode::CONFLICT, "duplicate"),
             bq_engine::Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internalError"),
         };
-        Self::new(status, reason, e.to_string())
+        let message = if matches!(e, bq_engine::Error::Internal(_)) {
+            "Internal error".to_owned()
+        } else {
+            e.to_string()
+        };
+        let mut error = Self::new(status, reason, message);
+        if reason == "invalidQuery" {
+            error.location = Some("query");
+        }
+        error
     }
 }
 async fn run<T: Send + 'static>(
@@ -295,11 +358,11 @@ async fn run<T: Send + 'static>(
 ) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(f)
         .await
-        .map_err(|e| {
+        .map_err(|_| {
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internalError",
-                e.to_string(),
+                "Internal error",
             )
         })?
         .map_err(Into::into)
@@ -383,7 +446,10 @@ async fn insert(
             Err(bq_engine::Error::Invalid(_)) => {
                 for (index, row) in rows.iter().enumerate() {
                     if let Err(e) = a.engine.insert(&p, &d, &t, std::slice::from_ref(row)) {
-                        errors.push(invalid(index, &e.to_string()));
+                        match e {
+                            bq_engine::Error::Invalid(message) => errors.push(invalid(index, &message)),
+                            other => return Err(other),
+                        }
                     }
                 }
             }
@@ -453,13 +519,19 @@ fn cell_scalar(v: &Value, field: &Value) -> Value {
     }
 }
 fn result_json(r: bq_engine::QueryResult) -> Value {
-    let fields = r.schema["fields"].as_array().cloned().unwrap_or_default();
-    let rows = r.rows.iter().map(|row| json!({"f":fields.iter().map(|f|json!({"v":cell(&row[f["name"].as_str().unwrap_or("")],f)})).collect::<Vec<_>>()})).collect::<Vec<_>>();
+    let rows = encode_rows(&r.rows, &r.schema);
     let mut value = json!({"schema":r.schema,"rows":rows,"totalRows":r.total_rows.to_string(),"jobComplete":true});
     if let Some(count) = r.dml_affected_rows {
         value["numDmlAffectedRows"] = json!(count.to_string());
     }
     value
+}
+fn encode_rows(rows: &[Value], schema: &Value) -> Vec<Value> {
+    let fields = schema["fields"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    rows.iter().map(|row| json!({"f":fields.iter().map(|f|json!({"v":cell(&row[f["name"].as_str().unwrap_or("")],f)})).collect::<Vec<_>>()})).collect()
 }
 fn timestamp_micros(value: &str) -> Option<String> {
     if value.contains('T') {
@@ -538,6 +610,14 @@ async fn table_data(
     Path((p, d, t)): Path<(String, String, String)>,
     Query(q): Query<Params>,
 ) -> Result<Json<Value>, ApiError> {
+    if let Some(snapshot) = a.engine.anonymous(&p, &d, &t)? {
+        let mut result = jobs::snapshot_page(&snapshot, &q, 1000)?;
+        if q.use_int64_timestamp {
+            use_int64_timestamps(&mut result);
+        }
+        result["kind"] = json!("bigquery#tableDataList");
+        return Ok(Json(result));
+    }
     let offset = q
         .page_token
         .as_deref()
@@ -599,11 +679,12 @@ mod tests {
                 i.to_string(),
                 json!({"status":{"state":"RUNNING"}}),
                 Value::Null,
+                vec![],
             )
             .unwrap();
         }
         assert_eq!(
-            put_job(&mut jobs, "new".into(), json!({}), Value::Null)
+            put_job(&mut jobs, "new".into(), json!({}), Value::Null, vec![])
                 .unwrap_err()
                 .status,
             StatusCode::SERVICE_UNAVAILABLE
@@ -614,9 +695,10 @@ mod tests {
             "0".into(),
             json!({"status":{"state":"DONE"}}),
             Value::Null,
+            vec![],
         )
         .unwrap();
-        put_job(&mut jobs, "new".into(), json!({}), Value::Null).unwrap();
+        put_job(&mut jobs, "new".into(), json!({}), Value::Null, vec![]).unwrap();
         assert!(!jobs.contains_key("0"));
         assert!(jobs.contains_key("new"));
         assert_eq!(
@@ -624,11 +706,12 @@ mod tests {
                 &mut jobs,
                 "large".into(),
                 json!("x".repeat(64 * 1024 * 1024)),
-                Value::Null
+                Value::Null,
+                vec![]
             )
             .unwrap_err()
             .status,
-            StatusCode::PAYLOAD_TOO_LARGE
+            StatusCode::FORBIDDEN
         );
     }
 }

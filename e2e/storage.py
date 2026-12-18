@@ -9,7 +9,7 @@ import uuid
 
 import grpc
 from google.api_core.client_options import ClientOptions
-from google.api_core.exceptions import FailedPrecondition, NotFound
+from google.api_core.exceptions import NotFound
 from google.auth.credentials import AnonymousCredentials
 from google.cloud import bigquery, bigquery_storage_v1
 from google.cloud.bigquery_storage_v1.types import protobuf, storage, stream
@@ -42,6 +42,51 @@ try:
     pool = descriptor_pool.DescriptorPool()
     pool.Add(descriptor_pb2.FileDescriptorProto(name="row.proto", syntax="proto2", message_type=[desc]))
     row = message_factory.GetMessageClass(pool.FindMessageTypeByName("Row"))
+    malformed = storage.AppendRowsRequest(
+        write_stream=default.name,
+        proto_rows=storage.AppendRowsRequest.ProtoData(
+            writer_schema=protobuf.ProtoSchema(proto_descriptor=desc),
+            rows=protobuf.ProtoRows(serialized_rows=[row(name="valid").SerializeToString(), b"\xff"]),
+        ),
+    )
+    failure = next(iter(write.append_rows(iter([malformed]))))
+    assert failure.error.code == 3
+    assert [(error.index, error.code) for error in failure.row_errors] == [(1, 1)]
+    validation_table = f"{project}.{dataset_id}.validation"
+    bq.create_table(bigquery.Table(validation_table, schema=[
+        bigquery.SchemaField("name", "STRING", mode="REQUIRED"),
+        bigquery.SchemaField("nested", "RECORD", fields=[bigquery.SchemaField("count", "INTEGER", mode="REQUIRED")]),
+    ]))
+    validation_parent = f"projects/{project}/datasets/{dataset_id}/tables/validation"
+    validation_desc = descriptor_pb2.DescriptorProto(name="Validation")
+    validation_desc.field.add(name="name", number=1, label=1, type=9)
+    nested = validation_desc.nested_type.add(name="Nested")
+    nested.field.add(name="count", number=1, label=1, type=3)
+    validation_desc.field.add(name="nested", number=2, label=1, type=11, type_name="Nested")
+    validation_pool = descriptor_pool.DescriptorPool()
+    validation_pool.Add(descriptor_pb2.FileDescriptorProto(name="validation.proto", syntax="proto2", message_type=[validation_desc]))
+    validation_row = message_factory.GetMessageClass(validation_pool.FindMessageTypeByName("Validation"))
+    for kind in (stream.WriteStream.Type.PENDING, stream.WriteStream.Type.COMMITTED, stream.WriteStream.Type.BUFFERED):
+        pending = write.create_write_stream(parent=validation_parent, write_stream=stream.WriteStream(type_=kind))
+        bad = storage.AppendRowsRequest(write_stream=pending.name, offset=0, proto_rows={
+            "writer_schema": {"proto_descriptor": validation_desc},
+            "rows": {"serialized_rows": [validation_row(name="ok").SerializeToString(), validation_row(nested={}).SerializeToString(), validation_row(name="bad", nested={}).SerializeToString()]},
+        })
+        result = next(iter(write.append_rows(iter([bad]))))
+        assert result.error.code == 3 and [e.index for e in result.row_errors] == [1, 2]
+        arrow = pa.record_batch([pa.array([123])], names=["name"])
+        bad_arrow = storage.AppendRowsRequest(write_stream=pending.name, offset=0, arrow_rows={
+            "writer_schema": {"serialized_schema": arrow.schema.serialize().to_pybytes()},
+            "rows": {"serialized_record_batch": arrow.serialize().to_pybytes()},
+        })
+        result = next(iter(write.append_rows(iter([bad_arrow]))))
+        assert result.error.code == 3 and [e.index for e in result.row_errors] == [0]
+        good = storage.AppendRowsRequest(write_stream=pending.name, offset=0, proto_rows={
+            "writer_schema": {"proto_descriptor": validation_desc},
+            "rows": {"serialized_rows": [validation_row(name="ok").SerializeToString()]},
+        })
+        assert next(iter(write.append_rows(iter([good])))).append_result.offset == 0
+        assert write.finalize_write_stream(name=pending.name).row_count == 1
     streams = [write.create_write_stream(parent=parent, write_stream=stream.WriteStream(type=kind)) for kind in (stream.WriteStream.Type.COMMITTED, stream.WriteStream.Type.PENDING, stream.WriteStream.Type.BUFFERED, stream.WriteStream.Type.PENDING)]
     for i, target in enumerate(streams):
         assert len(target.table_schema.fields) == 2
@@ -49,7 +94,12 @@ try:
         request = storage.AppendRowsRequest(write_stream=target.name, offset=0, proto_rows=data)
         responses = iter(write.append_rows(iter([request, request])))
         assert responses.__next__().append_result.offset == 0
-        assert responses.__next__().error.code == 6
+        failure = responses.__next__()
+        assert failure.error.code == 6
+        assert len(failure.error.details) == 1
+        detail = storage.StorageError()
+        assert failure.error.details[0].Unpack(detail._pb)
+        assert detail.code == 8 and detail.entity == target.name
         assert write.get_write_stream(name=target.name).name == target.name
     def visible():
         return sorted(r.name for r in bq.query(f"SELECT name FROM `{table_id}`").result())
@@ -58,11 +108,11 @@ try:
     assert visible() == ["row0", "row2"]
     assert write.finalize_write_stream(name=streams[1].name).row_count == 1
     commit_request = storage.BatchCommitWriteStreamsRequest(parent=parent, write_streams=[streams[1].name, streams[3].name])
-    try:
-        write.batch_commit_write_streams(request=commit_request)
-        raise AssertionError("commit unexpectedly succeeded")
-    except FailedPrecondition:
-        pass
+    failed_commit = write.batch_commit_write_streams(request=commit_request)
+    assert not failed_commit.commit_time
+    assert len(failed_commit.stream_errors) == 1
+    assert failed_commit.stream_errors[0].code == 5
+    assert failed_commit.stream_errors[0].entity == streams[3].name
     assert visible() == ["row0", "row2"]
     assert write.finalize_write_stream(name=streams[3].name).row_count == 1
     committed = write.batch_commit_write_streams(request=commit_request).commit_time

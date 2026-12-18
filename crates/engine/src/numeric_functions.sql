@@ -50,3 +50,5 @@ CREATE OR REPLACE MACRO bq_internal.big_max_distinct
 CREATE OR REPLACE MACRO bq_internal.big_avg_distinct
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(bq_big_average(CAST(main.sum(DISTINCT CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM)) AS VARCHAR), CAST(main.count(DISTINCT n) AS BIGINT))),
     (n) AS main.avg(DISTINCT n);
+CREATE OR REPLACE MACRO bq_internal.rand() AS main.random();
+CREATE OR REPLACE MACRO bq_internal.generate_uuid() AS CAST(main.uuid() AS VARCHAR);

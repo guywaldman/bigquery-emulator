@@ -201,3 +201,27 @@ fn flat_type_wire_values() {
         1
     );
 }
+#[test]
+fn query_result_names_preserve_distinct_values() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let result = engine
+        .query(
+            "p",
+            "SELECT 1 AS a, 2 AS a, 3 AS a_1, 4, 5 + 6",
+            &serde_json::json!({}),
+        )
+        .unwrap();
+    let fields = result.schema["fields"].as_array().unwrap();
+    assert_eq!(
+        fields
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["a", "a_2", "a_1", "f3_", "f4_"]
+    );
+    assert_eq!(result.rows[0]["a"], 1);
+    assert_eq!(result.rows[0]["a_2"], 2);
+    assert_eq!(result.rows[0]["a_1"], 3);
+    assert_eq!(result.rows[0]["f3_"], 4);
+    assert_eq!(result.rows[0]["f4_"], 11);
+}

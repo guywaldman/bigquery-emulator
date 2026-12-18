@@ -307,14 +307,20 @@ async fn explicit_stream_visibility_and_offsets() {
                 api::append_rows_response::AppendResult { offset: Some(0) }
             ))
         ));
+        let api::append_rows_response::Response::Error(error) =
+            response.message().await.unwrap().unwrap().response.unwrap()
+        else {
+            panic!("expected error")
+        };
+        assert_eq!(error.code, 6);
+        assert_eq!(error.details.len(), 1);
         assert_eq!(
-            response.message().await.unwrap().unwrap().response.unwrap(),
-            api::append_rows_response::Response::Error(bq_api::google::rpc::Status {
-                code: 6,
-                message: "offset already written".into(),
-                details: vec![]
-            })
+            error.details[0].type_url,
+            "type.googleapis.com/google.cloud.bigquery.storage.v1.StorageError"
         );
+        let detail = api::StorageError::decode(error.details[0].value.as_slice()).unwrap();
+        assert_eq!(detail.code, 8);
+        assert_eq!(detail.entity, streams[i]);
     }
     assert_eq!(
         engine.read_table("p", "d", "t", 0, 10).unwrap().total_rows,

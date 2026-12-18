@@ -1,0 +1,147 @@
+use crate::Error;
+
+pub(crate) fn query(
+    error: duckdb::Error,
+    sql: Option<&str>,
+    project: &str,
+    default: Option<&str>,
+    region: &str,
+) -> Error {
+    let text = error.to_string();
+    let name = |prefix: &str, suffix: &str| {
+        let value = text.strip_prefix(prefix)?.split_once(suffix)?.0;
+        if value.is_empty() || !value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        Some(value)
+    };
+    let missing_table = name("Catalog Error: Table with name ", " does not exist").or_else(|| {
+        let qualified = text
+            .strip_prefix("Catalog Error: Table with name \"")?
+            .split_once("\" does not exist because schema \"")?
+            .0;
+        let (schema, table) = qualified.rsplit_once('.')?;
+        if !schema.starts_with("bq_")
+            || table.is_empty()
+            || !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return None;
+        }
+        Some(table)
+    });
+    if let Some(table) = missing_table.and_then(|name| sql.and_then(|sql| source_table(sql, name)))
+    {
+        let parts: Vec<_> = table.split('.').collect();
+        let qualified = match parts.as_slice() {
+            [project, dataset, table] => format!("{project}:{dataset}.{table}"),
+            [dataset, table] => format!("{project}:{dataset}.{table}"),
+            [table] if default.is_some() => format!("{project}:{}.{table}", default.unwrap()),
+            [table] => {
+                return Error::InvalidQuery(format!(
+                    "Table \"{table}\" must be qualified with a dataset (e.g. dataset.table)."
+                ));
+            }
+            _ => table,
+        };
+        return Error::NotFound(format!(
+            "Not found: Table {qualified} was not found in location {region}"
+        ));
+    }
+    let column_at = |column| Some((column, location(sql?, column)?));
+    let message = if let Some((column, at)) =
+        name("Binder Error: Referenced column \"", "\"").and_then(column_at)
+    {
+        format!("Unrecognized name: {column}{at}")
+    } else if let Some((column, at)) =
+        name("Binder Error: Ambiguous reference to column name \"", "\"").and_then(column_at)
+    {
+        format!("Column name {column} is ambiguous{at}")
+    } else if let Some((column, at)) = name(
+        "Binder Error: column \"",
+        "\" must appear in the GROUP BY clause",
+    )
+    .and_then(column_at)
+    {
+        format!(
+            "SELECT list expression references column {column} which is neither grouped nor aggregated{at}"
+        )
+    } else if let Some(function) = name(
+        "Catalog Error: Scalar Function with name ",
+        " does not exist",
+    )
+    .filter(|name| sql.is_some_and(|sql| location(sql, name).is_some()))
+    {
+        format!("Function not found: {function}")
+    } else if text.starts_with("Parser Error:") {
+        "Syntax error in query".into()
+    } else if text.starts_with("Invalid Input Error: division by zero") {
+        "Division by zero".into()
+    } else if text.starts_with("Invalid Input Error: JSON is not comparable") {
+        "JSON values are not comparable".into()
+    } else if text.starts_with("Invalid Input Error: array index out of bounds") {
+        "Array index out of bounds".into()
+    } else if text.starts_with("Invalid Input Error: invalid or overflowing BIGNUMERIC") {
+        "Invalid or overflowing BIGNUMERIC value".into()
+    } else if let Some(function) = name("Binder Error: Macro ", "(").and_then(|name| {
+        sql.and_then(|sql| {
+            crate::lex::tokens(sql, true)
+                .into_iter()
+                .find(|token| !token.quoted && token.text.eq_ignore_ascii_case(name))
+        })
+    }) {
+        format!("No matching signature for function {}", function.text)
+    } else if text.starts_with("Binder Error: Could not choose a best candidate function")
+        || text.starts_with("Binder Error: No function matches")
+    {
+        "No matching signature for function or operator".into()
+    } else if text.starts_with("Conversion Error:") || text.starts_with("Out of Range Error:") {
+        "Invalid value or type in query".into()
+    } else {
+        "Invalid query".into()
+    };
+    Error::InvalidQuery(message)
+}
+
+fn location(sql: &str, name: &str) -> Option<String> {
+    let pos = crate::lex::tokens(sql, true)
+        .into_iter()
+        .find(|token| !token.quoted && token.text.eq_ignore_ascii_case(name))?
+        .start;
+    let prefix = &sql[..pos];
+    let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
+    let column = prefix.rsplit('\n').next()?.chars().count() + 1;
+    Some(format!(" at [{line}:{column}]"))
+}
+
+fn source_table(sql: &str, name: &str) -> Option<String> {
+    let tokens = crate::lex::tokens(sql, true);
+    for (i, token) in tokens.iter().enumerate() {
+        if token.quoted
+            || !matches!(
+                token.text.to_ascii_uppercase().as_str(),
+                "FROM" | "JOIN" | "UPDATE" | "INTO"
+            )
+        {
+            continue;
+        }
+        let first = tokens.get(i + 1)?;
+        let mut parts = vec![first.text.as_str()];
+        let mut index = i + 2;
+        while tokens.get(index).is_some_and(|t| t.text == ".") {
+            parts.push(tokens.get(index + 1)?.text.as_str());
+            index += 2;
+        }
+        let table = parts.join(".");
+        if table
+            .split('.')
+            .next_back()
+            .is_some_and(|part| part.eq_ignore_ascii_case(name))
+            && table
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            return Some(table);
+        }
+    }
+    None
+}

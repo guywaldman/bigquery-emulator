@@ -29,7 +29,7 @@ impl Engine {
                 |r| r.get(0),
             )?;
             if exists != 0 {
-                return Err(Error::Conflict("dataset already exists".into()));
+                return Err(Error::Conflict(format!("Already Exists: Dataset {p}:{d}")));
             }
             db.execute(
                 "INSERT INTO bq_datasets VALUES (?, ?, ?)",
@@ -46,7 +46,7 @@ impl Engine {
         let mut rows = stmt.query(params![p, d])?;
         let row = rows
             .next()?
-            .ok_or_else(|| Error::NotFound("dataset not found".into()))?;
+            .ok_or_else(|| Error::NotFound(format!("Not found: Dataset {p}:{d}")))?;
         let resource: String = row.get(0)?;
         serde_json::from_str(&resource).map_err(|e| Error::Internal(e.to_string()))
     }
@@ -121,7 +121,9 @@ impl Engine {
             |r| r.get(0),
         )?;
         if count != 0 {
-            return Err(Error::Conflict("routine already exists".into()));
+            return Err(Error::Conflict(format!(
+                "Already Exists: Routine {p}:{d}.{name}"
+            )));
         }
         transaction(&db, || {
             db.execute_batch(&sql)?;
@@ -140,7 +142,7 @@ impl Engine {
         let mut rows = stmt.query(params![p, d, name])?;
         let row = rows
             .next()?
-            .ok_or_else(|| Error::NotFound("routine not found".into()))?;
+            .ok_or_else(|| Error::NotFound(format!("Not found: Routine {p}:{d}.{name}")))?;
         let mut value: Value = serde_json::from_str(&row.get::<_, String>(0)?)
             .map_err(|e| Error::Internal(e.to_string()))?;
         value.as_object_mut().unwrap().remove("__iam");
@@ -218,7 +220,7 @@ impl Engine {
                 .as_str()
                 .ok_or_else(|| Error::Invalid("missing view query".into()))?;
             let (query, _) =
-                bq_sql::translate(p, Some(d), query).map_err(|e| Error::Invalid(e.into()))?;
+                bq_sql::translate(p, Some(d), query).map_err(|e| Error::InvalidQuery(e.into()))?;
             format!("CREATE VIEW {} AS {}", tbl(p, d, &t), query)
         } else {
             let fields = v
@@ -251,10 +253,20 @@ impl Engine {
             |r| r.get(0),
         )?;
         if exists != 0 {
-            return Err(Error::Conflict("table already exists".into()));
+            return Err(Error::Conflict(format!(
+                "Already Exists: Table {p}:{d}.{t}"
+            )));
         }
         transaction(&db, || {
-            db.execute_batch(&sql)?;
+            db.execute_batch(&sql).map_err(|e| {
+                crate::diagnostics::query(
+                    e,
+                    v.pointer("/view/query").and_then(Value::as_str),
+                    p,
+                    Some(d),
+                    "US",
+                )
+            })?;
             set_resource(&db, p, d, &t, view, &v)?;
             Ok(())
         })?;
@@ -262,7 +274,7 @@ impl Engine {
     }
     pub fn get_table(&self, p: &str, d: &str, t: &str) -> Result<Value> {
         let db = self.lock()?;
-        let kind: String = db.query_row("SELECT table_type FROM information_schema.tables WHERE table_schema=? AND table_name=?", params![ns(p,d),t], |r| r.get(0)).map_err(|_| Error::NotFound("table not found".into()))?;
+        let kind: String = db.query_row("SELECT table_type FROM information_schema.tables WHERE table_schema=? AND table_name=?", params![ns(p,d),t], |r| r.get(0)).map_err(|_| Error::NotFound(format!("Not found: Table {p}:{d}.{t}")))?;
         let columns: Vec<(String, String, String)> = {
             let mut stmt = db.prepare("SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema=? AND table_name=? ORDER BY ordinal_position")?;
             let rows = stmt.query_map(params![ns(p, d), t], |r| {
@@ -271,7 +283,7 @@ impl Engine {
             rows.collect::<std::result::Result<_, _>>()?
         };
         if columns.is_empty() {
-            return Err(Error::NotFound("table not found".into()));
+            return Err(Error::NotFound(format!("Not found: Table {p}:{d}.{t}")));
         }
         let mut resource = table_resource(&db, p, d, t, kind == "VIEW")?.unwrap_or_else(|| {
             json!({"kind":"bigquery#table","id":format!("{p}:{d}.{t}"),"selfLink":format!("https://www.googleapis.com/bigquery/v2/projects/{p}/datasets/{d}/tables/{t}"),"type":if kind == "VIEW" {"VIEW"} else {"TABLE"},"tableReference":{"projectId":p,"datasetId":d,"tableId":t}})
@@ -374,13 +386,17 @@ impl Engine {
                     let query = updated["view"]["query"]
                         .as_str()
                         .ok_or_else(|| Error::Invalid("missing view query".into()))?;
+                    let original_query = query;
                     let (query, _) = bq_sql::translate(p, Some(d), query)
-                        .map_err(|e| Error::Invalid(e.into()))?;
+                        .map_err(|e| Error::InvalidQuery(e.into()))?;
                     db.execute_batch(&format!(
                         "CREATE OR REPLACE VIEW {} AS {}",
                         tbl(p, d, t),
                         query
-                    ))?;
+                    ))
+                    .map_err(|e| {
+                        crate::diagnostics::query(e, Some(original_query), p, Some(d), "US")
+                    })?;
                 }
             } else if updated["schema"] != current["schema"] {
                 let old = current["schema"]["fields"]

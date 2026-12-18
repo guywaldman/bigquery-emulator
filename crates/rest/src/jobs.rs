@@ -10,14 +10,16 @@ pub(super) async fn query(
     let use_int64 = v["formatOptions"]["useInt64Timestamp"]
         .as_bool()
         .unwrap_or(false);
-    let jobs = a.jobs;
+    let jobs = a.jobs.clone();
+    let engine = a.engine.clone();
     let dry_run = v["dryRun"].as_bool().unwrap_or(false);
-    let (out, query_config, project, mut stats) = run(move || {
-        let (mut out, stats) = execute_query(&a.engine, &a.exports, &p, &v, dry_run, false)?;
+    let (out, batches, query_config, project, mut stats) = run(move || {
+        let (mut out, stats, batches) =
+            execute_query(&a.engine, &a.exports, &p, &v, dry_run, false)?;
         if dry_run {
             out["totalBytesProcessed"] = json!("0");
         }
-        Ok((out, v, p, stats))
+        Ok((out, batches, v, p, stats))
     })
     .await?;
     let id = new_job_id();
@@ -27,16 +29,24 @@ pub(super) async fn query(
         json!({"kind":"bigquery#job", "jobReference":reference, "status":{"state":"DONE"}});
     resource["configuration"]["query"] = query_config;
     resource["statistics"] = stats;
+    if !batches.is_empty() {
+        resource["configuration"]["query"]["destinationTable"] =
+            anonymous_destination(&project, &id);
+    }
     let key = format!("{project}:{id}");
-    let mut jobs = jobs.lock().unwrap();
-    put_job(&mut jobs, key.clone(), resource, out)?;
+    let job = {
+        let mut jobs = jobs.lock().unwrap();
+        put_job(&mut jobs, key.clone(), resource, out, batches)?;
+        register_anonymous(&engine, &jobs[&key])?;
+        jobs[&key].clone()
+    };
     let mut out = paged_result(
-        &jobs[&key].result,
+        &job,
         &Params {
             max_results: limit,
             ..Default::default()
         },
-    );
+    )?;
     if use_int64 {
         use_int64_timestamps(&mut out);
     }
@@ -66,6 +76,22 @@ fn new_job_id() -> String {
             .as_nanos()
     )
 }
+fn anonymous_destination(project: &str, id: &str) -> Value {
+    json!({"projectId":project,"datasetId":format!("_anon_{id}"),"tableId":"result"})
+}
+
+fn register_anonymous(engine: &bq_engine::Engine, job: &Job) -> Result<(), ApiError> {
+    if let Some(snapshot) = &job.anonymous {
+        let dest = &job.resource["configuration"]["query"]["destinationTable"];
+        engine.register_anonymous(
+            dest["projectId"].as_str().unwrap(),
+            dest["datasetId"].as_str().unwrap(),
+            dest["tableId"].as_str().unwrap(),
+            snapshot,
+        )?;
+    }
+    Ok(())
+}
 fn missing_job() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "notFound", "Job not found")
 }
@@ -81,7 +107,21 @@ pub(super) async fn get_job(
             .clone(),
     ))
 }
-fn paged_result(value: &Value, q: &Params) -> Value {
+pub(super) fn paged_result(job: &Job, q: &Params) -> Result<Value, ApiError> {
+    if let Some(snapshot) = &job.anonymous {
+        return snapshot_page(snapshot, q, 100);
+    }
+    if q.page_token
+        .as_ref()
+        .is_some_and(|s| s.parse::<usize>().is_err())
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "Invalid page token",
+        ));
+    }
+    let value = &job.result;
     let mut result = Value::Object(
         value
             .as_object()
@@ -98,15 +138,112 @@ fn paged_result(value: &Value, q: &Params) -> Value {
             result["pageToken"] = json!(next);
         }
     }
-    result
+    Ok(result)
+}
+pub(super) fn snapshot_page(
+    snapshot: &bq_engine::AnonymousResult,
+    q: &Params,
+    default_limit: usize,
+) -> Result<Value, ApiError> {
+    let token = q
+        .page_token
+        .as_deref()
+        .map(|s| {
+            s.parse::<usize>().map_err(|_| {
+                ApiError::new(StatusCode::BAD_REQUEST, "invalid", "Invalid page token")
+            })
+        })
+        .transpose()?;
+    let total = snapshot.total_rows;
+    let start = token
+        .or_else(|| q.start_index.and_then(|n| usize::try_from(n).ok()))
+        .unwrap_or(0)
+        .min(total);
+    let end = start
+        .saturating_add(q.max_results.unwrap_or(default_limit).min(10000))
+        .min(total);
+    let mut schema = snapshot.schema.clone();
+    let mut indices = Vec::new();
+    if let Some(selected) = &q.selected_fields {
+        let mut names = selected
+            .split(',')
+            .map(str::trim)
+            .collect::<std::collections::HashSet<_>>();
+        let mut index = 0;
+        if let Some(fields) = schema["fields"].as_array_mut() {
+            fields.retain(|field| {
+                let keep = field["name"]
+                    .as_str()
+                    .is_some_and(|name| names.remove(name));
+                if keep {
+                    indices.push(index);
+                }
+                index += 1;
+                keep
+            });
+        }
+        if !names.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "unknown selected field",
+            ));
+        }
+    }
+    let mut rows = Vec::new();
+    let mut offset = 0;
+    for batch in &snapshot.batches {
+        let batch_end = offset + batch.num_rows();
+        if start < batch_end && end > offset {
+            let slice = batch.slice(
+                start.saturating_sub(offset),
+                end.min(batch_end) - start.max(offset),
+            );
+            let slice = if q.selected_fields.is_some() {
+                slice.project(&indices).map_err(|_| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internalError",
+                        "Internal error",
+                    )
+                })?
+            } else {
+                slice
+            };
+            let encoded = bq_engine::encode_json_rows(&slice)?;
+            let batch_rows: Vec<Value> = serde_json::from_slice(&encoded).map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internalError",
+                    "Internal error",
+                )
+            })?;
+            rows.extend(encode_rows(&batch_rows, &schema));
+        }
+        offset = batch_end;
+        if offset >= end {
+            break;
+        }
+    }
+    let mut result =
+        json!({"schema":schema,"totalRows":total.to_string(),"jobComplete":true,"rows":rows});
+    if end < total {
+        result["pageToken"] = json!(end.to_string());
+    }
+    Ok(result)
 }
 pub(super) async fn query_results(
     State(a): State<App>,
     Path((p, id)): Path<(String, String)>,
     Query(q): Query<Params>,
 ) -> Result<Json<Value>, ApiError> {
-    let jobs = a.jobs.lock().unwrap();
-    let v = jobs.get(&format!("{p}:{id}")).ok_or_else(missing_job)?;
+    let v = a
+        .jobs
+        .lock()
+        .unwrap()
+        .get(&format!("{p}:{id}"))
+        .cloned()
+        .ok_or_else(missing_job)?;
     if v.result.is_null() {
         let mut result = json!({"jobComplete":v.resource["status"]["state"] == "DONE", "jobReference":v.resource["jobReference"]});
         if let Some(errors) = v.resource["status"].get("errors") {
@@ -114,7 +251,7 @@ pub(super) async fn query_results(
         }
         return Ok(Json(result));
     }
-    let mut result = paged_result(&v.result, &q);
+    let mut result = paged_result(&v, &q)?;
     if q.use_int64_timestamp {
         use_int64_timestamps(&mut result);
     }
@@ -140,7 +277,7 @@ fn validate_dry_run(
     config: &Value,
 ) -> bq_engine::Result<()> {
     let trimmed = sql.trim_start();
-    let first = trimmed.split_whitespace().next().unwrap_or("");
+    let first = bq_sql::first_keyword(trimmed);
     if !(first.eq_ignore_ascii_case("SELECT") || first.eq_ignore_ascii_case("WITH"))
         || trimmed.contains(';')
     {
@@ -153,13 +290,7 @@ fn validate_dry_run(
 }
 
 fn statement_type(sql: &str) -> &'static str {
-    match sql
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase()
-        .as_str()
-    {
+    match bq_sql::first_keyword(sql).to_ascii_uppercase().as_str() {
         "SELECT" | "WITH" => "SELECT",
         "INSERT" => "INSERT",
         "UPDATE" => "UPDATE",
@@ -179,7 +310,7 @@ fn execute_query(
     q: &Value,
     dry_run: bool,
     write_destination: bool,
-) -> bq_engine::Result<(Value, Value)> {
+) -> bq_engine::Result<(Value, Value, Vec<arrow_array::RecordBatch>)> {
     let sql = q["query"]
         .as_str()
         .ok_or_else(|| bq_engine::Error::Invalid("query required".into()))?;
@@ -189,6 +320,7 @@ fn execute_query(
         return Ok((
             json!({"jobComplete":true}),
             json!({"query":{"totalBytesProcessed":"0","statementType":statement_type}}),
+            vec![],
         ));
     }
     if statement_type == "EXPORT_DATA" {
@@ -196,6 +328,29 @@ fn execute_query(
         return Ok((
             json!({"jobComplete":true}),
             json!({"query":{"statementType":statement_type}}),
+            vec![],
+        ));
+    }
+    if statement_type == "SELECT" && !(write_destination && q.get("destinationTable").is_some()) {
+        let mut batches = Vec::new();
+        let mut bytes = 0usize;
+        engine.stream(project, sql, q, |batch| {
+            bytes = bytes.saturating_add(batch.get_array_memory_size());
+            if bytes > 64 * 1024 * 1024 {
+                return Err(bq_engine::Error::Invalid("Response too large".into()));
+            }
+            batches.push(batch);
+            Ok(())
+        })?;
+        let schema = batches
+            .first()
+            .map(|b| bq_engine::schema_from_arrow(&b.schema()))
+            .unwrap_or_else(|| json!({"fields":[]}));
+        let total: usize = batches.iter().map(|b| b.num_rows()).sum();
+        return Ok((
+            json!({"schema":schema,"totalRows":total.to_string(),"jobComplete":true}),
+            json!({"query":{"totalBytesProcessed":"0","statementType":statement_type}}),
+            batches,
         ));
     }
     let result = engine.query(project, sql, q)?;
@@ -213,7 +368,7 @@ fn execute_query(
     if let Some(count) = result.dml_affected_rows {
         stats["query"]["numDmlAffectedRows"] = json!(count.to_string());
     }
-    Ok((result_json(result), stats))
+    Ok((result_json(result), stats, vec![]))
 }
 
 pub(super) async fn execute_job(
@@ -259,10 +414,12 @@ pub(super) async fn execute_job(
             key.clone(),
             json!({"jobReference":{"projectId":p,"jobId":id},"status":{"state":"RUNNING"}}),
             Value::Null,
+            vec![],
         )?;
     }
     let config = v["configuration"].clone();
     let engine = a.engine.clone();
+    let registry_engine = a.engine.clone();
     let exports = a.exports.clone();
     let project = p.clone();
     let result = run(move || {
@@ -271,10 +428,11 @@ pub(super) async fn execute_job(
             Ok((
                 json!({"jobComplete":true}),
                 json!({"extract":{"destinationUriFileCounts":[count.to_string()]}}),
+                vec![],
             ))
         } else if let Some(load_config) = config.get("load") {
             let stats = crate::load::load(&engine, &exports, &project, load_config, upload)?;
-            Ok((json!({"jobComplete":true}), json!({"load":stats})))
+            Ok((json!({"jobComplete":true}), json!({"load":stats}), vec![]))
         } else if let Some(copy) = config.get("copy") {
             let sources: Vec<&Value> = if let Some(source) = copy.get("sourceTable") {
                 vec![source]
@@ -308,7 +466,7 @@ pub(super) async fn execute_job(
                 })
                 .collect::<bq_engine::Result<Vec<_>>>()?;
             engine.copy_job_tables(&sources, (dp, dd, dt), copy)?;
-            Ok((json!({"jobComplete":true}), json!({"copy":{}})))
+            Ok((json!({"jobComplete":true}), json!({"copy":{}}), vec![]))
         } else {
             execute_query(
                 &engine,
@@ -321,17 +479,22 @@ pub(super) async fn execute_job(
         }
     })
     .await;
-    let (result, mut statistics, error) = match result {
-        Ok((value, stats)) => (value, stats, None),
-        Err(error) => (
-            json!({"jobComplete":true}),
-            json!({}),
-            Some(json!({"reason":error.reason,"message":error.message})),
-        ),
+    let (result, mut statistics, batches, error) = match result {
+        Ok((value, stats, batches)) => (value, stats, batches, None),
+        Err(error) => {
+            let mut detail = json!({"reason":error.reason,"message":error.message});
+            if let Some(location) = error.location {
+                detail["location"] = json!(location);
+            }
+            (json!({"jobComplete":true}), json!({}), vec![], Some(detail))
+        }
     };
     let mut job = v;
     job["kind"] = json!("bigquery#job");
     job["jobReference"] = json!({"projectId":p,"jobId":id});
+    if !batches.is_empty() {
+        job["configuration"]["query"]["destinationTable"] = anonymous_destination(&p, &id);
+    }
     job["status"] = json!({"state":"DONE"});
     if let Some(error) = error {
         job["status"]["errorResult"] = error.clone();
@@ -341,10 +504,12 @@ pub(super) async fn execute_job(
     job["statistics"] = statistics;
 
     let mut jobs = a.jobs.lock().unwrap();
-    if let Err(error) = put_job(&mut jobs, key.clone(), job.clone(), result) {
+    if let Err(error) = put_job(&mut jobs, key.clone(), job.clone(), result, batches) {
         job["status"]["errorResult"] = json!({"reason":error.reason,"message":error.message});
         job["status"]["errors"] = json!([job["status"]["errorResult"].clone()]);
-        put_job(&mut jobs, key, job.clone(), Value::Null)?;
+        put_job(&mut jobs, key, job.clone(), Value::Null, vec![])?;
+    } else {
+        register_anonymous(&registry_engine, &jobs[&key])?;
     }
     Ok(Json(job))
 }
@@ -502,8 +667,8 @@ pub(super) async fn upload_start(
             if body.len() > 1024 * 1024 {
                 return Err(invalid_upload("upload metadata exceeds 1 MiB"));
             }
-            let job: Value =
-                serde_json::from_slice(&body).map_err(|e| invalid_upload(&e.to_string()))?;
+            let job: Value = serde_json::from_slice(&body)
+                .map_err(|_| invalid_upload("Invalid JSON in upload metadata"))?;
             if !job.is_object() || !job["configuration"]["load"].is_object() {
                 return Err(invalid_upload("load job configuration required"));
             }
@@ -586,7 +751,7 @@ pub(super) async fn upload_start(
                 .ok_or_else(|| invalid_upload("invalid multipart body"))?
                 + sep;
             let job: Value = serde_json::from_slice(&body[sep..end])
-                .map_err(|e| invalid_upload(&e.to_string()))?;
+                .map_err(|_| invalid_upload("Invalid JSON in upload metadata"))?;
             let second = end + delimiter.len();
             if !body[second..].starts_with(b"\r\n") {
                 return Err(invalid_upload("missing multipart media"));
@@ -751,11 +916,11 @@ pub(super) async fn upload_chunk(
         finalizer.finish(outcome)
     })
     .await
-    .map_err(|e| {
+    .map_err(|_| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internalError",
-            e.to_string(),
+            "Internal error",
         )
     })?;
     result

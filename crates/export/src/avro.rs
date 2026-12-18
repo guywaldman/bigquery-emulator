@@ -28,9 +28,9 @@ pub(crate) fn avro_type(data_type: &arrow_schema::DataType, counter: &mut usize)
             json!({"type":"array","items":["null",avro_type(field.data_type(),counter)?]})
         }
         _ => {
-            return Err(Error::Invalid(format!(
-                "unsupported Avro type: {data_type}"
-            )));
+            return Err(Error::Invalid(
+                "Field type not supported for Avro export".into(),
+            ));
         }
     })
 }
@@ -43,7 +43,7 @@ pub(crate) fn avro_value(
     if value.is_null() {
         return Ok(Avro::Union(0, Box::new(Avro::Null)));
     }
-    let invalid = || Error::Invalid(format!("invalid value for {data_type}"));
+    let invalid = || Error::Invalid("Invalid Avro field value".into());
     let inner = match data_type {
         DataType::Boolean => Avro::Boolean(value.as_bool().ok_or_else(invalid)?),
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
@@ -93,7 +93,7 @@ pub fn schema(schema: &arrow_schema::Schema) -> Result<apache_avro::Schema> {
     apache_avro::Schema::parse_str(
         &json!({"type":"record","name":"row","fields":fields}).to_string(),
     )
-    .map_err(|e| Error::Invalid(e.to_string()))
+    .map_err(|_| Error::Invalid("Invalid Avro schema".into()))
 }
 pub(crate) fn for_each_row(
     batch: &RecordBatch,
@@ -122,8 +122,8 @@ pub(crate) fn for_each_row(
     Ok(())
 }
 pub fn encode(batch: &RecordBatch, schema: &str) -> Result<Vec<u8>> {
-    let schema =
-        apache_avro::Schema::parse_str(schema).map_err(|e| Error::Invalid(e.to_string()))?;
+    let schema = apache_avro::Schema::parse_str(schema)
+        .map_err(|_| Error::Invalid("Invalid Avro schema".into()))?;
     let mut out = Vec::new();
     for_each_row(batch, |row| {
         out.extend(
@@ -147,7 +147,7 @@ fn decimal_value(value: &str, scale: i8) -> Result<apache_avro::types::Value> {
     let digits = format!("{whole}{fraction}{}", "0".repeat(scale - fraction.len()));
     let n = digits
         .parse::<num_bigint::BigInt>()
-        .map_err(|e| Error::Invalid(e.to_string()))?;
+        .map_err(|_| Error::Invalid("Invalid decimal value".into()))?;
     let n = if negative { -n } else { n };
     Ok(apache_avro::types::Value::Decimal(
         n.to_signed_bytes_be().into(),

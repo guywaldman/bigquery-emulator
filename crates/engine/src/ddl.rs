@@ -290,11 +290,22 @@ pub(super) fn execute(
         return Ok(true);
     }
     if exists && !replace {
-        return Err(Error::Conflict("table already exists".into()));
+        return Err(Error::Conflict(format!(
+            "Already Exists: Table {p}:{d}.{t}"
+        )));
     }
     let native = crate::wildcard::expand(&db, native)?;
     transaction(&db, || {
-        db.execute(&native, duckdb::params_from_iter(values.iter()))?;
+        db.execute(&native, duckdb::params_from_iter(values.iter()))
+            .map_err(|e| {
+                crate::diagnostics::query(
+                    e,
+                    Some(sql),
+                    project,
+                    default,
+                    config["location"].as_str().unwrap_or("US"),
+                )
+            })?;
         let mut stmt = db.prepare("SELECT column_name, data_type FROM information_schema.columns WHERE table_schema=? AND table_name=?")?;
         let columns = stmt
             .query_map(duckdb::params![ns(p, d), t], |r| {

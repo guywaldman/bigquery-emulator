@@ -64,7 +64,7 @@ pub(super) fn load(
             .by_ref()
             .take(MAX_INPUT + 1)
             .read_to_end(&mut data)
-            .map_err(|e| Error::Invalid(e.to_string()))?;
+            .map_err(|_| Error::Invalid("Error while reading source data".into()))?;
         total = total
             .checked_add(data.len() as u64)
             .ok_or_else(|| Error::Invalid("input too large".into()))?;
@@ -78,7 +78,9 @@ pub(super) fn load(
                 flate2::read::GzDecoder::new(data.as_slice())
                     .take(MAX_INPUT + 1)
                     .read_to_end(&mut decoded)
-                    .map_err(|e| Error::Invalid(e.to_string()))?;
+                    .map_err(|_| {
+                        Error::Invalid("Error while reading data: Invalid gzip stream".into())
+                    })?;
                 if decoded.len() as u64 > MAX_INPUT {
                     return Err(Error::Invalid("decompressed input exceeds 64 MiB".into()));
                 }
@@ -94,12 +96,18 @@ pub(super) fn load(
             return Err(Error::Invalid("decoded load input exceeds 64 MiB".into()));
         }
         if format.eq_ignore_ascii_case("NEWLINE_DELIMITED_JSON") {
-            for line in data
+            for (index, line) in data
                 .split(|b| *b == b'\n')
-                .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
+                .enumerate()
+                .filter(|(_, line)| !line.iter().all(u8::is_ascii_whitespace))
             {
-                let value: Value =
-                    serde_json::from_slice(line).map_err(|e| Error::Invalid(e.to_string()))?;
+                let value: Value = serde_json::from_slice(line).map_err(|e| {
+                    Error::Invalid(format!(
+                        "Error while reading JSON data, row {}, column {}: Invalid JSON",
+                        index + 1,
+                        e.column()
+                    ))
+                })?;
                 if !value.is_object() {
                     return Err(Error::Invalid("JSON rows must be objects".into()));
                 }
@@ -128,7 +136,7 @@ pub(super) fn load(
                 builder
                     .has_headers(false)
                     .delimiter(delimiter.as_bytes()[0])
-                    .flexible(jagged || ignore_extra);
+                    .flexible(true);
                 if quote.is_empty() {
                     builder.quoting(false);
                 } else {
@@ -159,35 +167,104 @@ pub(super) fn load(
                 } else {
                     vec![config["nullMarker"].as_str().unwrap_or("")]
                 };
-                let fields = schema["fields"].as_array().cloned();
-                let mut header = Vec::new();
-                for (index, record) in reader.records().enumerate() {
-                    let record = record.map_err(|e| Error::Invalid(e.to_string()))?;
-                    if index < skip {
-                        if index + 1 == skip {
-                            header = record.iter().map(str::to_owned).collect();
+                let auto = config["autodetect"].as_bool().unwrap_or(false);
+                let by_name = match config["sourceColumnMatch"].as_str() {
+                    None | Some("SOURCE_COLUMN_MATCH_UNSPECIFIED") => auto,
+                    Some("POSITION") => false,
+                    Some("NAME") => true,
+                    Some(_) => return Err(Error::Invalid("Invalid sourceColumnMatch".into())),
+                };
+                let mut records = reader.records().map(|row| {
+                    row.map_err(|e| {
+                        let line = e.position().map_or(1, |pos| pos.line());
+                        Error::Invalid(format!(
+                            "Error while reading CSV data, row {line}: invalid record"
+                        ))
+                    })
+                });
+                let mut header = None;
+                for row in records.by_ref().take(skip) {
+                    header = Some(row?);
+                }
+                let detect = auto && config["skipLeadingRows"].is_null();
+                let mut sample = records
+                    .by_ref()
+                    .take(if detect { 501 } else { 1 })
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter();
+                let width = sample
+                    .as_slice()
+                    .iter()
+                    .map(csv::StringRecord::len)
+                    .max()
+                    .unwrap_or(0);
+                if detect
+                    && let Some((first, rest)) = sample.as_slice().split_first()
+                    && first.len() == width
+                    && first
+                        .iter()
+                        .all(|v| !v.is_empty() && csv_type(v) == "STRING")
+                    && rest.iter().any(|r| {
+                        r.iter()
+                            .any(|v| !markers.contains(&v) && csv_type(v) != "STRING")
+                    })
+                {
+                    header = sample.next();
+                }
+                let fields = schema["fields"].as_array();
+                let explicit_name = config["sourceColumnMatch"] == "NAME";
+                if explicit_name && header.as_ref().is_none_or(|h| h.len() != width) {
+                    return Err(Error::Invalid(
+                        "CSV header required for sourceColumnMatch NAME".into(),
+                    ));
+                }
+                let mut names: Vec<String> = if let Some(header) =
+                    header.filter(|h| h.len() == width && (by_name || fields.is_none()))
+                {
+                    header
+                        .iter()
+                        .map(|name| name.trim().replace(' ', "_"))
+                        .collect()
+                } else if let Some(fields) = fields {
+                    fields
+                        .iter()
+                        .map(|f| f["name"].as_str().unwrap_or("").to_owned())
+                        .collect()
+                } else {
+                    (1..=width).map(|i| format!("field_{i}")).collect()
+                };
+                if by_name && let Some(fields) = fields {
+                    for name in &mut names {
+                        if let Some(field) = fields
+                            .iter()
+                            .filter_map(|f| f["name"].as_str())
+                            .find(|f| f.eq_ignore_ascii_case(name))
+                        {
+                            *name = field.to_owned();
+                        } else if ignore_extra {
+                            name.clear();
+                        } else {
+                            return Err(Error::Invalid(format!(
+                                "Unknown column in CSV header: {name}"
+                            )));
                         }
-                        continue;
                     }
-                    let names = fields
-                        .as_ref()
-                        .map(|f| {
-                            f.iter()
-                                .map(|f| f["name"].as_str().unwrap_or("").to_owned())
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_else(|| {
-                            if header.len() == record.len() {
-                                header.clone()
-                            } else {
-                                (0..record.len())
-                                    .map(|i| format!("field_{}", i + 1))
-                                    .collect()
-                            }
-                        });
-                    if csv_order.is_none() {
-                        csv_order = Some(names.clone());
-                    }
+                }
+                if names
+                    .iter()
+                    .filter(|name| !name.is_empty())
+                    .map(|name| name.to_ascii_lowercase())
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    != names.iter().filter(|name| !name.is_empty()).count()
+                {
+                    return Err(Error::Invalid("Duplicate CSV column name".into()));
+                }
+                if csv_order.is_none() && !names.is_empty() {
+                    csv_order = Some(names.clone());
+                }
+                for record in sample.map(Ok).chain(records) {
+                    let record = record?;
                     if (record.len() < names.len() && !jagged)
                         || (record.len() > names.len() && !ignore_extra)
                     {
@@ -200,7 +277,8 @@ pub(super) fn load(
                     }
                     rows.push(Value::Object(
                         names
-                            .into_iter()
+                            .iter()
+                            .cloned()
                             .zip(
                                 record
                                     .iter()
@@ -213,6 +291,7 @@ pub(super) fn load(
                                     })
                                     .chain(std::iter::repeat(Value::Null)),
                             )
+                            .filter(|(name, _)| !name.is_empty())
                             .collect(),
                     ));
                 }
@@ -223,14 +302,15 @@ pub(super) fn load(
             #[cfg(feature = "avro")]
             {
                 let reader = apache_avro::Reader::new(data.as_slice())
-                    .map_err(|e| Error::Invalid(e.to_string()))?;
+                    .map_err(|_| Error::Invalid("Invalid Avro data".into()))?;
                 if schema.is_null() {
                     schema = avro_schema(reader.writer_schema())?;
                 }
+                let writer_schema = serde_json::to_value(reader.writer_schema())
+                    .map_err(|_| Error::Invalid("Invalid Avro schema".into()))?;
                 for value in reader {
-                    let value = value.map_err(|e| Error::Invalid(e.to_string()))?;
-                    let row: Value = apache_avro::from_value(&value)
-                        .map_err(|e| Error::Invalid(e.to_string()))?;
+                    let value = value.map_err(|_| Error::Invalid("Invalid Avro data".into()))?;
+                    let row = avro_json(&value, &writer_schema)?;
                     if !row.is_object() {
                         return Err(Error::Invalid("Avro rows must be records".into()));
                     }
@@ -249,20 +329,25 @@ pub(super) fn load(
                     parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
                         axum::body::Bytes::from(data),
                     )
-                    .map_err(|e| Error::Invalid(e.to_string()))?;
+                    .map_err(|_| Error::Invalid("Invalid Parquet data".into()))?;
                 if schema.is_null() {
                     schema = bq_engine::schema_from_arrow(builder.schema());
                 }
-                let reader = builder.build().map_err(|e| Error::Invalid(e.to_string()))?;
+                let reader = builder
+                    .build()
+                    .map_err(|_| Error::Invalid("Invalid Parquet data".into()))?;
                 for batch in reader {
-                    let batch = batch.map_err(|e| Error::Invalid(e.to_string()))?;
-                    let mut writer = arrow_json::ArrayWriter::new(Vec::new());
+                    let batch = batch.map_err(|_| Error::Invalid("Invalid Parquet data".into()))?;
+                    let mut writer = bq_engine::json_rows_writer();
                     writer
                         .write(&batch)
-                        .map_err(|e| Error::Invalid(e.to_string()))?;
-                    writer.finish().map_err(|e| Error::Invalid(e.to_string()))?;
-                    let mut batch_rows: Vec<Value> = serde_json::from_slice(&writer.into_inner())
-                        .map_err(|e| Error::Invalid(e.to_string()))?;
+                        .map_err(|_| Error::Invalid("Invalid Parquet data".into()))?;
+                    writer
+                        .finish()
+                        .map_err(|_| Error::Invalid("Invalid Parquet data".into()))?;
+                    let mut batch_rows: Vec<Value> =
+                        serde_json::from_slice(&writer.into_inner())
+                            .map_err(|_| Error::Invalid("Invalid Parquet data".into()))?;
                     if rows.len().saturating_add(batch_rows.len()) > 100_000 {
                         return Err(Error::Invalid("load exceeds 100000 rows".into()));
                     }
@@ -302,6 +387,20 @@ pub(super) fn load(
         json!({"inputFiles": if has_upload{1}else{config["sourceUris"].as_array().map_or(0,Vec::len)}, "inputFileBytes":total.to_string(), "outputRows":rows.len().to_string()}),
     )
 }
+fn csv_type(s: &str) -> &'static str {
+    if s.parse::<i64>().is_ok() {
+        "INTEGER"
+    } else if s.parse::<f64>().is_ok() {
+        "FLOAT"
+    } else if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false") {
+        "BOOLEAN"
+    } else if chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok() {
+        "DATE"
+    } else {
+        "STRING"
+    }
+}
+
 fn infer_schema(rows: &[Value], csv: bool) -> Result<Value> {
     let mut names = std::collections::BTreeSet::new();
     for row in rows {
@@ -316,17 +415,30 @@ fn infer_schema(rows: &[Value], csv: bool) -> Result<Value> {
     let fields = names
         .into_iter()
         .map(|name| {
+            if csv {
+                let mut typ = None;
+                for value in rows.iter().take(500).filter_map(|row| row[&name].as_str()) {
+                    let next = csv_type(value);
+                    typ = Some(match typ {
+                        None => next,
+                        Some(prev) if prev == next => prev,
+                        Some("INTEGER" | "FLOAT") if matches!(next, "INTEGER" | "FLOAT") => "FLOAT",
+                        _ => "STRING",
+                    });
+                }
+                return Ok(json!({"name":name,"type":typ.unwrap_or("STRING"),"mode":"NULLABLE"}));
+            }
             let sample = rows
                 .iter()
                 .map(|row| &row[&name])
                 .find(|value| !value.is_null())
                 .unwrap_or(&Value::Null);
-            infer_field(&name, sample, csv)
+            infer_field(&name, sample)
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(json!({"fields":fields}))
 }
-fn infer_field(name: &str, sample: &Value, csv: bool) -> Result<Value> {
+fn infer_field(name: &str, sample: &Value) -> Result<Value> {
     let (sample, repeated) = if let Some(values) = sample.as_array() {
         (
             values.iter().find(|v| !v.is_null()).unwrap_or(&Value::Null),
@@ -339,7 +451,7 @@ fn infer_field(name: &str, sample: &Value, csv: bool) -> Result<Value> {
     let typ = if let Some(object) = sample.as_object() {
         let fields = object
             .iter()
-            .map(|(name, value)| infer_field(name, value, csv))
+            .map(|(name, value)| infer_field(name, value))
             .collect::<Result<Vec<_>>>()?;
         field["fields"] = json!(fields);
         "RECORD"
@@ -349,16 +461,6 @@ fn infer_field(name: &str, sample: &Value, csv: bool) -> Result<Value> {
         "INTEGER"
     } else if sample.is_number() {
         "FLOAT"
-    } else if csv && sample.as_str().is_some_and(|s| s.parse::<i64>().is_ok()) {
-        "INTEGER"
-    } else if csv && sample.as_str().is_some_and(|s| s.parse::<f64>().is_ok()) {
-        "FLOAT"
-    } else if csv
-        && sample
-            .as_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false"))
-    {
-        "BOOLEAN"
     } else {
         "STRING"
     };
@@ -368,7 +470,8 @@ fn infer_field(name: &str, sample: &Value, csv: bool) -> Result<Value> {
 
 #[cfg(feature = "avro")]
 fn avro_schema(schema: &apache_avro::Schema) -> Result<Value> {
-    let schema = serde_json::to_value(schema).map_err(|e| Error::Invalid(e.to_string()))?;
+    let schema =
+        serde_json::to_value(schema).map_err(|_| Error::Invalid("Invalid Avro schema".into()))?;
     let fields = schema["fields"]
         .as_array()
         .ok_or_else(|| Error::Invalid("Avro root must be a record".into()))?;
@@ -401,14 +504,28 @@ fn avro_field(field: &Value) -> Result<Value> {
         .as_str()
         .or_else(|| schema["type"].as_str())
         .unwrap_or("");
-    let typ = match name_type {
-        "boolean" => "BOOLEAN",
-        "int" | "long" => "INTEGER",
-        "float" | "double" => "FLOAT",
-        "string" | "enum" => "STRING",
-        "bytes" | "fixed" => "BYTES",
-        "record" => "RECORD",
-        _ => return Err(Error::Invalid(format!("unsupported Avro type {name_type}"))),
+    let typ = if schema["logicalType"] == "decimal" {
+        if schema["scale"].as_u64().unwrap_or(0) <= 9
+            && schema["precision"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_sub(schema["scale"].as_u64().unwrap_or(0))
+                <= 29
+        {
+            "NUMERIC"
+        } else {
+            "BIGNUMERIC"
+        }
+    } else {
+        match name_type {
+            "boolean" => "BOOLEAN",
+            "int" | "long" => "INTEGER",
+            "float" | "double" => "FLOAT",
+            "string" | "enum" => "STRING",
+            "bytes" | "fixed" => "BYTES",
+            "record" => "RECORD",
+            _ => return Err(Error::Invalid("Unsupported Avro type".into())),
+        }
     };
     let mut result =
         json!({"name":name,"type":typ,"mode":if repeated {"REPEATED"} else {"NULLABLE"}});
@@ -423,6 +540,63 @@ fn avro_field(field: &Value) -> Result<Value> {
         );
     }
     Ok(result)
+}
+
+#[cfg(feature = "avro")]
+fn avro_json(value: &apache_avro::types::Value, schema: &Value) -> Result<Value> {
+    use apache_avro::types::Value as A;
+    let invalid = || Error::Invalid("Invalid Avro data".into());
+    match value {
+        A::Union(index, value) => avro_json(
+            value,
+            schema
+                .as_array()
+                .and_then(|s| s.get(*index as usize))
+                .ok_or_else(invalid)?,
+        ),
+        A::Record(fields) => {
+            let schemas = schema["fields"].as_array().ok_or_else(invalid)?;
+            let mut row = serde_json::Map::new();
+            for (name, value) in fields {
+                let field = schemas
+                    .iter()
+                    .find(|f| f["name"] == *name)
+                    .ok_or_else(invalid)?;
+                row.insert(name.clone(), avro_json(value, &field["type"])?);
+            }
+            Ok(Value::Object(row))
+        }
+        A::Array(values) => Ok(Value::Array(
+            values
+                .iter()
+                .map(|v| avro_json(v, &schema["items"]))
+                .collect::<Result<_>>()?,
+        )),
+        A::Decimal(decimal) => {
+            let scale = schema["scale"].as_u64().unwrap_or(0);
+            if scale > 38 {
+                return Err(invalid());
+            }
+            let number: num_bigint::BigInt = decimal.clone().into();
+            let text = number.to_string();
+            let (sign, digits) = text
+                .strip_prefix('-')
+                .map_or(("", text.as_str()), |s| ("-", s));
+            let scale = scale as usize;
+            let padded = format!(
+                "{}{}",
+                "0".repeat((scale + 1).saturating_sub(digits.len())),
+                digits
+            );
+            let split = padded.len() - scale;
+            Ok(Value::String(if scale == 0 {
+                format!("{sign}{padded}")
+            } else {
+                format!("{sign}{}.{}", &padded[..split], &padded[split..])
+            }))
+        }
+        _ => apache_avro::from_value(value).map_err(|_| invalid()),
+    }
 }
 
 #[cfg(feature = "csv")]
@@ -588,6 +762,44 @@ mod tests {
             assert!(avro_field(&value).is_err(), "{value}");
         }
     }
+    #[cfg(all(feature = "avro", feature = "parquet"))]
+    #[test]
+    fn decimal_export_load_roundtrip_and_invalid_files() {
+        let engine = Engine::open(None).unwrap();
+        engine
+            .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+            .unwrap();
+        engine.create_table("p", "d", json!({"tableReference":{"tableId":"src"},"schema":{"fields":[{"name":"n","type":"NUMERIC"},{"name":"b","type":"BIGNUMERIC"}]}})).unwrap();
+        engine.insert("p", "d", "src", &[json!({"n":"12345678901234567890.123456789","b":"123456789012345678901234567890.12345678901234567890123456789012345678"})]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sources = bq_export::Destinations::new(dir.path().to_owned(), None);
+        for format in ["AVRO", "PARQUET"] {
+            let path = format!("gs://bucket/{format}");
+            sources.extract(&engine, "p", &json!({"sourceTable":{"datasetId":"d","tableId":"src"},"destinationUris":[path],"destinationFormat":format})).unwrap();
+            let table = format.to_ascii_lowercase();
+            let config = json!({"destinationTable":{"datasetId":"d","tableId":table},"sourceFormat":format,"sourceUris":[path]});
+            load(&engine, &sources, "p", &config, None).unwrap();
+            let fields = engine.get_table("p", "d", &table).unwrap()["schema"]["fields"].clone();
+            assert_eq!(fields[0]["type"], "NUMERIC");
+            assert_eq!(fields[1]["type"], "BIGNUMERIC");
+            let query = format!("SELECT n, b FROM d.{table}");
+            let source = engine
+                .query("p", "SELECT n, b FROM d.src", &json!({}))
+                .unwrap();
+            let result = engine.query("p", &query, &json!({})).unwrap();
+            assert_eq!(result.rows, source.rows);
+            let error = load(&engine, &sources, "p", &config, Some(b"invalid".to_vec()))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error,
+                format!(
+                    "Invalid {} data",
+                    if format == "AVRO" { "Avro" } else { "Parquet" }
+                )
+            );
+        }
+    }
     #[cfg(feature = "csv")]
     #[test]
     fn csv_without_quotes_or_matching_header_autodetects_columns() {
@@ -609,5 +821,77 @@ mod tests {
         let table = engine.get_table("p", "d", "t").unwrap();
         assert_eq!(table["schema"]["fields"][0]["name"], "field_1");
         assert_eq!(table["schema"]["fields"][1]["name"], "field_2");
+    }
+
+    #[cfg(feature = "csv")]
+    #[test]
+    fn csv_header_detection_and_column_matching() {
+        let engine = Engine::open(None).unwrap();
+        engine
+            .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sources = bq_export::Destinations::new(dir.path().to_owned(), None);
+        let run = |name: &str, options: Value, data: &[u8]| {
+            let mut config = json!({"destinationTable":{"datasetId":"d","tableId":name}});
+            config
+                .as_object_mut()
+                .unwrap()
+                .extend(options.as_object().unwrap().clone());
+            load(&engine, &sources, "p", &config, Some(data.to_vec()))
+        };
+        let data = b"name,amount\nalice,1\nbob,2.5\n";
+        run("detected", json!({"autodetect":true}), data).unwrap();
+        let fields = engine.get_table("p", "d", "detected").unwrap()["schema"]["fields"].clone();
+        assert_eq!(fields[0]["name"], "name");
+        assert_eq!(fields[1]["type"], "FLOAT");
+        run("zero", json!({"autodetect":true,"skipLeadingRows":0}), data).unwrap();
+        let table = engine.get_table("p", "d", "zero").unwrap();
+        assert_eq!(table["schema"]["fields"][0]["name"], "field_1");
+        assert_eq!(
+            engine
+                .read_table("p", "d", "zero", 0, 10)
+                .unwrap()
+                .total_rows,
+            3
+        );
+        run("strings", json!({"autodetect":true}), b"a,b\nx,y\n").unwrap();
+        let table = engine.get_table("p", "d", "strings").unwrap();
+        assert_eq!(table["schema"]["fields"][0]["name"], "field_1");
+        assert_eq!(
+            engine
+                .read_table("p", "d", "strings", 0, 10)
+                .unwrap()
+                .total_rows,
+            2
+        );
+
+        let schema = json!({"fields":[{"name":"a","type":"STRING"},{"name":"b","type":"STRING"}]});
+        for (name, mode, expected) in [("by_name", "NAME", "A"), ("by_position", "POSITION", "B")] {
+            run(
+                name,
+                json!({"schema":schema,"skipLeadingRows":1,"sourceColumnMatch":mode}),
+                b"b,a\nB,A\n",
+            )
+            .unwrap();
+            let rows = engine.read_table("p", "d", name, 0, 10).unwrap().rows;
+            assert_eq!(rows[0]["a"], expected);
+        }
+        assert!(
+            run(
+                "duplicate",
+                json!({"schema":schema,"skipLeadingRows":1,"sourceColumnMatch":"NAME"}),
+                b"a,A\nx,y\n"
+            )
+            .is_err()
+        );
+        assert!(
+            run(
+                "no_header",
+                json!({"schema":schema,"skipLeadingRows":0,"sourceColumnMatch":"NAME"}),
+                b"a,b\nx,y\n"
+            )
+            .is_err()
+        );
     }
 }

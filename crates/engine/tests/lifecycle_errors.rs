@@ -404,3 +404,125 @@ fn geography_invalid_nested_values_are_atomic() {
     .unwrap();
     assert_eq!(e.table_row_count("p", "d", "t").unwrap(), 1);
 }
+
+#[test]
+fn query_errors_are_safe_and_identify_missing_columns() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.create_table("p", "d", json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"field_1","type":"INTEGER"}]}})).unwrap();
+    let sql = "SELECT grp, COUNT(*) FROM d.t GROUP BY grp";
+    let message = e.query("p", sql, &json!({})).err().unwrap().to_string();
+    assert_eq!(message, "Unrecognized name: grp at [1:8]");
+    let view = json!({"tableReference":{"tableId":"v"},"view":{"query":sql}});
+    let message = e.create_table("p", "d", view).err().unwrap().to_string();
+    assert_eq!(message, "Unrecognized name: grp at [1:8]");
+    let message = e
+        .query("p", "SELECT no_such_function(1)", &json!({}))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        !message.contains("DuckDB")
+            && !message.contains("Catalog Error")
+            && !message.contains("SELECT")
+    );
+}
+
+#[test]
+fn query_error_categories() {
+    use bq_engine::Error;
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.create_table("p", "d", json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"x","type":"INTEGER"}]}})).unwrap();
+    assert!(
+        matches!(e.query("p", "SELECT * FROM d.missing", &json!({})), Err(Error::NotFound(message)) if message == "Not found: Table p:d.missing was not found in location US")
+    );
+    for (query, expected) in [
+        (
+            "SELECT x FROM d.t a JOIN d.t b ON a.x=b.x",
+            "Column name x is ambiguous at [1:8]",
+        ),
+        (
+            "SELECT x, COUNT(*) FROM d.t",
+            "SELECT list expression references column x which is neither grouped nor aggregated at [1:8]",
+        ),
+        (
+            "SELECT ABS('bad')",
+            "No matching signature for function or operator",
+        ),
+        ("SELECT FROM", "Syntax error in query"),
+        (
+            "SELECT no_such_function(1)",
+            "Function not found: no_such_function",
+        ),
+        ("SELECT [1][OFFSET(3)]", "Array index out of bounds"),
+        (
+            "SELECT CAST('999999999999999999999999999999999999999999999999999999999999999999999999999999' AS BIGNUMERIC)",
+            "Invalid or overflowing BIGNUMERIC value",
+        ),
+        ("SELECT 1/0", "Division by zero"),
+        (
+            "SELECT JSON '1' = JSON '1'",
+            "JSON values are not comparable",
+        ),
+    ] {
+        assert!(
+            matches!(e.query("p", query, &json!({})), Err(Error::InvalidQuery(message)) if message == expected),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn resource_error_messages_and_query_translation() {
+    use bq_engine::Error;
+    let e = Engine::open(None).unwrap();
+    assert!(
+        matches!(e.get_dataset("p", "d"), Err(Error::NotFound(s)) if s == "Not found: Dataset p:d")
+    );
+    let dataset = json!({"datasetReference":{"datasetId":"d"}});
+    e.create_dataset("p", dataset.clone()).unwrap();
+    assert!(
+        matches!(e.create_dataset("p", dataset), Err(Error::Conflict(s)) if s == "Already Exists: Dataset p:d")
+    );
+    assert!(
+        matches!(e.get_table("p", "d", "t"), Err(Error::NotFound(s)) if s == "Not found: Table p:d.t")
+    );
+    let table = json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"x","type":"INTEGER"}]}});
+    e.create_table("p", "d", table.clone()).unwrap();
+    assert!(
+        matches!(e.create_table("p", "d", table), Err(Error::Conflict(s)) if s == "Already Exists: Table p:d.t")
+    );
+    assert!(
+        matches!(e.get_routine("p", "d", "r"), Err(Error::NotFound(s)) if s == "Not found: Routine p:d.r")
+    );
+    let routine = json!({"routineReference":{"routineId":"r"},"routineType":"SCALAR_FUNCTION","definitionBody":"1"});
+    e.create_routine("p", "d", routine.clone()).unwrap();
+    assert!(
+        matches!(e.create_routine("p", "d", routine), Err(Error::Conflict(s)) if s == "Already Exists: Routine p:d.r")
+    );
+    assert!(
+        matches!(e.query("p", "SELECT * FROM test.missing", &json!({})), Err(Error::NotFound(s)) if s == "Not found: Table p:test.missing was not found in location US")
+    );
+    assert!(
+        matches!(e.query("p", "SELECT * FROM missing", &json!({})), Err(Error::InvalidQuery(s)) if s == "Table \"missing\" must be qualified with a dataset (e.g. dataset.table).")
+    );
+    assert!(matches!(
+        e.query("p", "SELECT 'unterminated", &json!({})),
+        Err(Error::InvalidQuery(_))
+    ));
+}
+
+#[test]
+fn invalid_function_signature_reports_user_function() {
+    let engine = Engine::open(None).unwrap();
+    let error = engine
+        .query("p", "SELECT RAND(3)", &json!({}))
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, bq_engine::Error::InvalidQuery(message) if message == "No matching signature for function RAND")
+    );
+}

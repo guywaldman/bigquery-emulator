@@ -110,6 +110,9 @@ pub(super) async fn table(
 ) -> Result<Json<Value>, ApiError> {
     Ok(Json(
         run(move || {
+            if let Some(snapshot) = a.engine.anonymous(&p, &d, &t)? {
+                return Ok(json!({"kind":"bigquery#table", "id":format!("{p}:{d}.{t}"), "type":"TABLE", "tableReference":{"projectId":p,"datasetId":d,"tableId":t}, "schema":snapshot.schema, "numRows":snapshot.total_rows.to_string()}));
+            }
             let mut table = a.engine.get_table(&p, &d, &t)?;
             if table["type"] == "TABLE" {
                 table["numRows"] = json!(a.engine.table_row_count(&p, &d, &t)?.to_string());

@@ -315,7 +315,18 @@ pub fn translate_typed(
                     }
                     "INT64" => out.push_str("BIGINT"),
                     "FLOAT64" => out.push_str("DOUBLE"),
-                    "TIMESTAMP" => out.push_str("TIMESTAMPTZ"),
+                    "TIMESTAMP"
+                        if (create_table && prior != "AS")
+                            || (prior == "AS"
+                                && chars[i..].iter().find(|c| !c.is_whitespace())
+                                    == Some(&')'))
+                            || matches!(
+                                chars[i..].iter().find(|c| !c.is_whitespace()),
+                                Some('\'' | '"')
+                            ) =>
+                    {
+                        out.push_str("TIMESTAMPTZ")
+                    }
                     "SAFE_CAST" => out.push_str("TRY_CAST"),
                     "COUNTIF" => out.push_str("COUNT_IF"),
                     "GENERATE_ARRAY" => out.push_str("GENERATE_SERIES"),
@@ -910,7 +921,15 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
             if chars.get(open) == Some(&'(')
                 && matches!(
                     upper.as_str(),
-                    "ABS"
+                    "CURRENT_DATE"
+                        | "CURRENT_TIME"
+                        | "CURRENT_DATETIME"
+                        | "CURRENT_TIMESTAMP"
+                        | "DATE"
+                        | "TIME"
+                        | "DATETIME"
+                        | "TIMESTAMP"
+                        | "ABS"
                         | "SIGN"
                         | "ROUND"
                         | "TRUNC"
@@ -992,6 +1011,24 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                     .map(|s| rewrite_functions(s, depth + 1))
                     .collect::<Result<_, _>>()?;
                 let value = match (upper.as_str(), args.as_slice()) {
+                    ("CURRENT_DATE", []) => "CAST(make_timestamp(epoch_us(now())) AS DATE)".into(),
+                    ("CURRENT_TIME", []) => "CAST(make_timestamp(epoch_us(now())) AS TIME)".into(),
+                    ("CURRENT_DATETIME", []) => "make_timestamp(epoch_us(now()))".into(),
+                    ("CURRENT_TIMESTAMP", []) => "now()".into(),
+                    ("DATE", [value]) => format!("CAST({value} AS DATE)"),
+                    ("TIME", [value]) => format!("CAST({value} AS TIME)"),
+                    ("DATETIME", [value]) => format!("CAST({value} AS DATETIME)"),
+                    ("TIMESTAMP", [value]) => format!("CAST({value} AS TIMESTAMPTZ)"),
+                    ("DATE", [year, month, day]) => format!("make_date({year}, {month}, {day})"),
+                    ("TIME", [hour, minute, second]) => {
+                        format!("make_time({hour}, {minute}, {second})")
+                    }
+                    ("DATETIME", [date, time]) => {
+                        format!("(CAST({date} AS DATE) + CAST({time} AS TIME))")
+                    }
+                    ("DATETIME", [year, month, day, hour, minute, second]) => format!(
+                        "make_timestamp({year}, {month}, {day}, {hour}, {minute}, {second})"
+                    ),
                     ("ABS" | "SIGN", [value]) => {
                         format!("bq_internal.`big_{}`({value})", upper.to_ascii_lowercase())
                     }

@@ -13,15 +13,17 @@ bq-engine = { path = "../engine" }
 bq-sql = { path = "../sql" }
 arrow-array = "60"
 arrow-ipc = "60"
+arrow-select = "60"
 bq-export = { path = "../export", default-features = false, features = ["avro"], optional = true }
 futures-core = "0.3"
+prost = "0.13"
 prost-reflect = { version = "0.14", features = ["serde"] }
 prost-types = "0.13"
+rand = "0.9"
 serde_json = "1"
 tokio = { version = "1", features = ["net", "sync"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic = "0.12"
 
 [dev-dependencies]
-prost = "0.13"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

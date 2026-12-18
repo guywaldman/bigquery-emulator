@@ -303,3 +303,29 @@ fn many_named_parameters_and_long_literal() {
     );
     eprintln!("1 MB literal: {:?}", start.elapsed());
 }
+
+#[test]
+fn rand_is_volatile_per_row_and_preserves_the_input() {
+    let db = bq_engine::Engine::open(None).unwrap();
+    let result = db
+        .query(
+            "p",
+            "SELECT x, RAND() AS r FROM UNNEST(GENERATE_ARRAY(1, 128)) x ORDER BY RAND()",
+            &json!({}),
+        )
+        .unwrap();
+    let mut keys = Vec::new();
+    for row in &result.rows {
+        assert!((0.0..1.0).contains(&row["r"].as_f64().unwrap()));
+        keys.push(row["x"].as_i64().unwrap());
+    }
+    assert!(
+        result
+            .rows
+            .windows(2)
+            .any(|pair| pair[0]["r"] != pair[1]["r"])
+    );
+    assert!(!keys.is_sorted());
+    keys.sort_unstable();
+    assert_eq!(keys, (1..=128).collect::<Vec<_>>());
+}

@@ -7,8 +7,8 @@ edition = "2024"
 default = ["csv", "json", "avro", "parquet", "gzip", "gcs"]
 csv = ["bq-export/csv", "dep:csv"]
 json = ["bq-export/json"]
-avro = ["bq-export/avro", "dep:apache-avro"]
-parquet = ["bq-export/parquet", "dep:parquet", "dep:arrow-json"]
+avro = ["bq-export/avro", "dep:apache-avro", "dep:num-bigint"]
+parquet = ["bq-export/parquet", "dep:parquet"]
 gzip = ["bq-export/gzip", "dep:flate2"]
 gcs = ["bq-export/gcs"]
 
@@ -17,15 +17,17 @@ axum = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 bq-api = { path = "../api", default-features = false, features = ["rest"] }
 bq-engine = { path = "../engine" }
+bq-sql = { path = "../sql" }
 bq-export = { path = "../export", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+arrow-array = "60"
 sha2 = "0.11"
 csv = { version = "1", optional = true }
 flate2 = { version = "1", optional = true }
 apache-avro = { version = "0.21", features = ["snappy"], optional = true }
 parquet = { version = "60", default-features = false, features = ["arrow", "snap", "flate2-zlib-rs", "zstd"], optional = true }
-arrow-json = { version = "60", optional = true }
+num-bigint = { version = "0.4", optional = true }
 tokio = { version = "1", features = ["rt"] }
 
 [dev-dependencies]

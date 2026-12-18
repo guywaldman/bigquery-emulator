@@ -168,14 +168,29 @@ pub(crate) fn append(
         .get_mut(name)
         .ok_or_else(|| Status::not_found("write stream not found"))?;
     if s.finalized {
-        return Err(Status::failed_precondition("write stream finalized"));
+        return Err(storage_error(
+            tonic::Code::FailedPrecondition,
+            "write stream finalized",
+            name,
+            6,
+        ));
     }
     if let Some(offset) = offset {
         if offset < s.offset {
-            return Err(Status::already_exists("offset already written"));
+            return Err(storage_error(
+                tonic::Code::AlreadyExists,
+                "offset already written",
+                name,
+                8,
+            ));
         }
         if offset > s.offset {
-            return Err(Status::out_of_range("offset beyond end of stream"));
+            return Err(storage_error(
+                tonic::Code::OutOfRange,
+                "offset beyond end of stream",
+                name,
+                9,
+            ));
         }
     }
     let first = s.offset;
@@ -224,22 +239,33 @@ pub(crate) fn commit(
     }
     let mut state = writes.lock().map_err(|_| Status::internal("write lock"))?;
     let mut unique = HashSet::new();
+    let mut errors = Vec::new();
     for name in names {
         if !unique.insert(name) {
             return Err(Status::invalid_argument("duplicate stream"));
         }
-        let s = state
-            .streams
-            .get(name)
-            .ok_or_else(|| Status::not_found("write stream not found"))?;
-        if name.rsplit_once("/streams/").map(|v| v.0) != Some(parent)
-            || s.info.r#type != api::write_stream::Type::Pending as i32
-            || !s.finalized
-        {
-            return Err(Status::failed_precondition(
-                "streams must be finalized, pending, and uncommitted for this table",
-            ));
-        }
+        let (code, message) = match state.streams.get(name) {
+            None => (3, "write stream not found"),
+            Some(_) if name.rsplit_once("/streams/").map(|v| v.0) != Some(parent) => {
+                (5, "stream belongs to another table")
+            }
+            Some(s) if s.info.r#type != api::write_stream::Type::Pending as i32 => {
+                (4, "stream is not pending")
+            }
+            Some(s) if !s.finalized => (5, "stream is not finalized"),
+            Some(_) => continue,
+        };
+        errors.push(api::StorageError {
+            code,
+            entity: name.clone(),
+            error_message: message.into(),
+        });
+    }
+    if !errors.is_empty() {
+        return Ok(api::BatchCommitWriteStreamsResponse {
+            commit_time: None,
+            stream_errors: errors,
+        });
     }
     if names.iter().all(|name| state.streams[name].committed) {
         let time = state.streams[&names[0]].info.commit_time;
@@ -252,12 +278,16 @@ pub(crate) fn commit(
                 stream_errors: Vec::new(),
             });
         }
-        return Err(Status::failed_precondition(
-            "streams were committed separately",
-        ));
+        return Ok(commit_errors(names));
     }
     if names.iter().any(|name| state.streams[name].committed) {
-        return Err(Status::failed_precondition("streams are already committed"));
+        return Ok(commit_errors(
+            &names
+                .iter()
+                .filter(|name| state.streams[*name].committed)
+                .cloned()
+                .collect::<Vec<_>>(),
+        ));
     }
     engine
         .insert_iter(
@@ -282,6 +312,19 @@ pub(crate) fn commit(
         commit_time: Some(time),
         stream_errors: Vec::new(),
     })
+}
+fn commit_errors(names: &[String]) -> api::BatchCommitWriteStreamsResponse {
+    api::BatchCommitWriteStreamsResponse {
+        commit_time: None,
+        stream_errors: names
+            .iter()
+            .map(|name| api::StorageError {
+                code: 2,
+                entity: name.clone(),
+                error_message: "stream already committed".into(),
+            })
+            .collect(),
+    }
 }
 pub(crate) fn flush(
     writes: &Writes,
@@ -315,6 +358,24 @@ pub(crate) fn flush(
         state.buffered_bytes -= bytes;
     }
     Ok(api::FlushRowsResponse { offset })
+}
+
+fn storage_error(code: tonic::Code, message: &str, entity: &str, error_code: i32) -> Status {
+    use prost::Message;
+    let error = api::StorageError {
+        code: error_code,
+        entity: entity.into(),
+        error_message: message.into(),
+    };
+    let details = bq_api::google::rpc::Status {
+        code: code as i32,
+        message: message.into(),
+        details: vec![prost_types::Any {
+            type_url: "type.googleapis.com/google.cloud.bigquery.storage.v1.StorageError".into(),
+            value: error.encode_to_vec(),
+        }],
+    };
+    Status::with_details(code, message.to_owned(), details.encode_to_vec().into())
 }
 
 #[cfg(test)]
@@ -360,9 +421,10 @@ mod tests {
         );
         assert_eq!(
             commit(&writes, &engine, parent, std::slice::from_ref(&stream))
-                .unwrap_err()
-                .code(),
-            Code::FailedPrecondition
+                .unwrap()
+                .stream_errors[0]
+                .code,
+            5
         );
         assert_eq!(
             flush(&writes, &engine, &stream, 0).unwrap_err().code(),
@@ -474,9 +536,10 @@ mod tests {
         );
         assert_eq!(
             commit(&writes, &engine, parent, &streams)
-                .unwrap_err()
-                .code(),
-            Code::FailedPrecondition
+                .unwrap()
+                .stream_errors[0]
+                .code,
+            2
         );
         assert_eq!(
             engine.read_table("p", "d", "t", 0, 10).unwrap().total_rows,
@@ -596,9 +659,10 @@ mod tests {
         );
         assert_eq!(
             commit(&writes, &engine, parent, &["missing".into()])
-                .unwrap_err()
-                .code(),
-            Code::NotFound
+                .unwrap()
+                .stream_errors[0]
+                .code,
+            3
         );
         assert_eq!(
             flush(&writes, &engine, "missing", 0).unwrap_err().code(),

@@ -29,7 +29,7 @@ Parameters include `BIGNUMERIC`, `INTERVAL` and ranges of `DATE`, `DATETIME` or 
 
 Discovery lists the full upstream API. Dataset undelete, models and row access policies are unsupported. IAM permission checks return requested permissions for existing tables and routines without evaluating policies. Service account lookup returns a synthetic address under `emulator.invalid`. Adding a repeated field inside an existing record is unsupported.
 
-Jobs execute synchronously. Job history and stream state are in memory. Cancellation of running jobs is unsupported. For Storage reads of query results, specify a destination table. JSON query results are limited to 10 MiB before REST encoding. Loads are limited to 64 MiB and 100,000 rows.
+Jobs run synchronously and cannot be cancelled. The in-memory job cache holds up to 1,024 jobs or 64 MiB. SELECT results without a destination are available through REST and Storage Read until their job is deleted or evicted. These temporary tables support top-level field selection and sampling. Row restrictions require a physical table. Queries with explicit destinations have a 10 MiB JSON limit. Loads are limited to 64 MiB and 100,000 rows.
 
 ## Indexes and geography
 
@@ -81,6 +81,8 @@ python3 e2e/run.py
 ```
 
 The SDK suite starts isolated servers and runs [Python](e2e/python.py), [Go](e2e/go/e2e_test.go) and [Rust](e2e/rust/src/main.rs) clients. It requires uv, Go and Cargo. With Terraform on PATH, use `python3 e2e/run.py --terraform` to also test create, update, no-change plans and destroy against a token-protected endpoint.
+
+With the `bq` CLI installed, run `python3 e2e/cli.py` after building to check CSV autodetection, views, query errors and randomized queries.
 
 The suite includes interrupted uploads, stream retries, crash recovery and a short concurrent workload. Use `python3 e2e/run.py --heavy` for 500,000 rows with eight workers. To tune the workload against a running local server, run `python3 e2e/stress.py --help`.
 

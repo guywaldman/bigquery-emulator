@@ -89,7 +89,12 @@ pub(crate) fn arrow_field(field: &arrow_schema::Field) -> Value {
             DataType::Time32(_) | DataType::Time64(_) => "TIME",
             DataType::Timestamp(_, Some(_)) => "TIMESTAMP",
             DataType::Timestamp(_, None) => "DATETIME",
-            DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => "NUMERIC",
+            DataType::Decimal128(precision, scale) | DataType::Decimal256(precision, scale)
+                if *scale <= 9 && i16::from(*precision) - i16::from(*scale) <= 29 =>
+            {
+                "NUMERIC"
+            }
+            DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => "BIGNUMERIC",
             DataType::Interval(arrow_schema::IntervalUnit::MonthDayNano) => "INTERVAL",
             DataType::Binary | DataType::LargeBinary => "BYTES",
             DataType::Struct(_) => "RECORD",

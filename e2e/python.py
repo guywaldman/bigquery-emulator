@@ -1,7 +1,10 @@
 # /// script
-# dependencies = ["google-cloud-bigquery", "google-cloud-bigquery-storage", "google-auth", "protobuf", "pyarrow"]
+# dependencies = ["google-cloud-bigquery", "google-cloud-bigquery-storage", "google-auth", "protobuf", "pyarrow", "fastavro"]
 # ///
 import os
+import io
+import json
+import fastavro
 import datetime
 import decimal
 import pathlib
@@ -32,6 +35,40 @@ try:
     assert not bq.insert_rows_json(table, [{"name": "Ada", "count": 1}])
     result = list(bq.query(f"SELECT name, count FROM `{table_id}`").result())
     assert [(r.name, r.count) for r in result] == [("Ada", 1)]
+    snapshot_job = bq.query(f"SELECT name, count + n AS count FROM `{table_id}` CROSS JOIN UNNEST([0, 1, 2]) AS n ORDER BY count")
+    expected_snapshot = [(r.name, r.count) for r in snapshot_job.result()]
+    assert expected_snapshot == [("Ada", 1), ("Ada", 2), ("Ada", 3)]
+    destination = snapshot_job.destination
+    assert destination is not None
+    assert not bq.insert_rows_json(table, [{"name": "after", "count": 10}])
+    destination_name = f"projects/{destination.project}/datasets/{destination.dataset_id}/tables/{destination.table_id}"
+    for fmt in (stream.DataFormat.ARROW, stream.DataFormat.AVRO):
+        snapshot_session = read.create_read_session(parent=f"projects/{project}", read_session=stream.ReadSession(table=destination_name, data_format=fmt), max_stream_count=1)
+        if fmt == stream.DataFormat.ARROW:
+            rows = read.read_rows(snapshot_session.streams[0].name, offset=1).rows(snapshot_session).to_arrow().to_pylist()
+        else:
+            schema = json.loads(snapshot_session.avro_schema.schema)
+            rows = []
+            for response in read.read_rows(snapshot_session.streams[0].name, offset=1):
+                buf = io.BytesIO(response.avro_rows.serialized_binary_rows)
+                rows.extend(fastavro.schemaless_reader(buf, schema) for _ in range(response.row_count))
+        assert [(r["name"], r["count"]) for r in rows] == expected_snapshot[1:]
+    for percent in (0.0, 50.0, 100.0):
+        sampled = read.create_read_session(
+            parent=f"projects/{project}",
+            read_session=stream.ReadSession(table=destination_name, data_format=stream.DataFormat.ARROW,
+                read_options=stream.ReadSession.TableReadOptions(sample_percentage=percent)),
+            max_stream_count=1,
+        )
+        def read_sample():
+            return [(r["name"], r["count"]) for r in read.read_rows(sampled.streams[0].name).rows(sampled).to_arrow().to_pylist()]
+        sample = read_sample()
+        assert sample == read_sample() and all(r in expected_snapshot for r in sample)
+        if percent == 0.0:
+            assert sample == []
+        elif percent == 100.0:
+            assert sample == expected_snapshot
+    bq.query(f"DELETE FROM `{table_id}` WHERE name = 'after'").result()
     other = bq.create_dataset(f"{project}.{dataset_id}_other")
     try:
         bq.create_dataset(other.reference, exists_ok=True)

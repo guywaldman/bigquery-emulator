@@ -27,6 +27,159 @@ async fn call(app: &axum::Router, method: &str, path: &str, body: Value) -> (Sta
 }
 
 #[tokio::test]
+async fn malformed_json_has_api_error_envelope() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from("{"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 10000).await.unwrap()).unwrap();
+    assert_eq!(body["error"]["errors"][0]["reason"], "invalid");
+}
+
+#[tokio::test]
+async fn query_errors_have_consistent_reason_in_jobs_and_query_requests() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let (status, response) = call(
+        &app,
+        "POST",
+        "/bigquery/v2/projects/p/queries",
+        json!({"query":"SELECT missing_column"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response["error"]["errors"][0]["reason"], "invalidQuery");
+    let (_, job) = call(
+        &app,
+        "POST",
+        "/bigquery/v2/projects/p/jobs",
+        json!({"configuration":{"query":{"query":"SELECT missing_column"}}}),
+    )
+    .await;
+    assert_eq!(job["status"]["errorResult"]["reason"], "invalidQuery");
+    assert_eq!(job["status"]["errors"][0], job["status"]["errorResult"]);
+}
+
+#[tokio::test]
+async fn large_query_results_are_paged() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let (status, first) = call(
+        &app,
+        "POST",
+        "/bigquery/v2/projects/p/queries",
+        json!({"query":"SELECT x FROM UNNEST(GENERATE_ARRAY(1, 1000000)) x ORDER BY RAND()", "maxResults": 2}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["totalRows"], "1000000");
+    assert_eq!(first["rows"].as_array().unwrap().len(), 2);
+    let id = first["jobReference"]["jobId"].as_str().unwrap();
+    let token = first["pageToken"].as_str().unwrap();
+    let (status, second) = call(
+        &app,
+        "GET",
+        &format!("/bigquery/v2/projects/p/queries/{id}?maxResults=2&pageToken={token}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["rows"].as_array().unwrap().len(), 2);
+    assert_ne!(first["rows"][0], second["rows"][0]);
+    let (_, first_again) = call(
+        &app,
+        "GET",
+        &format!("/bigquery/v2/projects/p/queries/{id}?maxResults=2&startIndex=0"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(first["rows"], first_again["rows"]);
+    let last_path = format!("/bigquery/v2/projects/p/queries/{id}?maxResults=2&startIndex=999998");
+    let (_, last) = call(&app, "GET", &last_path, Value::Null).await;
+    let (_, last_again) = call(&app, "GET", &last_path, Value::Null).await;
+    assert_eq!(last["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(last["rows"], last_again["rows"]);
+    assert!(last.get("pageToken").is_none());
+    let (status, _) = call(
+        &app,
+        "GET",
+        &format!("/bigquery/v2/projects/p/queries/{id}?pageToken=invalid"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn anonymous_destination_tracks_job_lifetime() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let (_, job) = call(
+        &app,
+        "POST",
+        "/bigquery/v2/projects/p/jobs",
+        json!({"configuration":{"query":{"query":"SELECT 1 AS x, 2 AS y UNION ALL SELECT 3, 4"}}}),
+    )
+    .await;
+    let dest = &job["configuration"]["query"]["destinationTable"];
+    let dataset = dest["datasetId"].as_str().unwrap();
+    let table = dest["tableId"].as_str().unwrap();
+    let path = format!("/bigquery/v2/projects/p/datasets/{dataset}/tables/{table}");
+    let (status, meta) = call(&app, "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(meta["numRows"], "2");
+    let (status, page) = call(
+        &app,
+        "GET",
+        &format!("{path}/data?maxResults=1&selectedFields=y"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["rows"][0]["f"][0]["v"], "2");
+    assert!(page["pageToken"].is_string());
+    let id = job["jobReference"]["jobId"].as_str().unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "DELETE",
+            &format!("/bigquery/v2/projects/p/jobs/{id}/delete"),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(&app, "GET", &path, Value::Null).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
 async fn dry_run_and_failed_load_preserve_table() {
     let root = tempfile::tempdir().unwrap();
     let app = bq_rest::router(
