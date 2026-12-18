@@ -2106,6 +2106,15 @@ fn rewrite_functions_mode(
                         | "EXTRACT_FLOAT64"
                         | "EXTRACT_POINT_INT64"
                         | "EXTRACT_POINT_FLOAT64"
+                        | "INIT"
+                        | "MERGE"
+                        | "MERGE_PARTIAL"
+                        | "INIT_INT64"
+                        | "INIT_FLOAT64"
+                        | "MERGE_INT64"
+                        | "MERGE_FLOAT64"
+                        | "MERGE_POINT_INT64"
+                        | "MERGE_POINT_FLOAT64"
                         | "ANY_VALUE"
                         | "PERCENTILE_CONT"
                         | "PERCENTILE_DISC"
@@ -2242,19 +2251,33 @@ fn rewrite_functions_mode(
                 if safe {
                     out.truncate(out.len() - 5);
                 }
-                let namespace = match upper.as_str() {
-                    "EXTRACT" => Some("HLL_COUNT"),
-                    "EXTRACT_INT64"
-                    | "EXTRACT_FLOAT64"
-                    | "EXTRACT_POINT_INT64"
-                    | "EXTRACT_POINT_FLOAT64" => Some("KLL_QUANTILES"),
-                    _ => None,
-                };
-                let qualified =
-                    namespace.is_some_and(|name| take_function_namespace(&mut out, name));
+                let hll = matches!(
+                    upper.as_str(),
+                    "EXTRACT" | "INIT" | "MERGE" | "MERGE_PARTIAL"
+                ) && take_function_namespace(&mut out, "HLL_COUNT");
+                let kll =
+                    !hll && matches!(
+                        upper.as_str(),
+                        "EXTRACT_INT64"
+                            | "EXTRACT_FLOAT64"
+                            | "EXTRACT_POINT_INT64"
+                            | "EXTRACT_POINT_FLOAT64"
+                            | "INIT_INT64"
+                            | "INIT_FLOAT64"
+                            | "MERGE_INT64"
+                            | "MERGE_FLOAT64"
+                            | "MERGE_POINT_INT64"
+                            | "MERGE_POINT_FLOAT64"
+                            | "MERGE_PARTIAL"
+                    ) && take_function_namespace(&mut out, "KLL_QUANTILES");
                 let value = match (upper.as_str(), args.as_slice()) {
-                    ("EXTRACT", [arg]) if qualified => {
+                    ("EXTRACT", [arg]) if hll => {
                         format!("coalesce(bq_hll_extract({arg}), CAST(0 AS BIGINT))")
+                    }
+                    ("INIT", [arg]) if hll => format!("bq_hll_init({arg}, 15)"),
+                    ("INIT", [arg, precision]) if hll => format!("bq_hll_init({arg}, {precision})"),
+                    (name @ ("MERGE" | "MERGE_PARTIAL"), [arg]) if hll => {
+                        format!("bq_hll_{}({arg})", name.to_ascii_lowercase())
                     }
                     (
                         name @ ("EXTRACT_INT64"
@@ -2262,8 +2285,47 @@ fn rewrite_functions_mode(
                         | "EXTRACT_POINT_INT64"
                         | "EXTRACT_POINT_FLOAT64"),
                         [sketch, arg],
-                    ) if qualified => {
-                        format!("bq_kll_{}({sketch}, {arg})", name.to_ascii_lowercase())
+                    ) if kll => format!("bq_kll_{}({sketch}, {arg})", name.to_ascii_lowercase()),
+                    (name @ ("INIT_INT64" | "INIT_FLOAT64"), [value]) if kll => {
+                        format!("bq_kll_{}({value})", name.to_ascii_lowercase())
+                    }
+                    (name @ ("INIT_INT64" | "INIT_FLOAT64"), [value, precision]) if kll => {
+                        if let Some((label, weight)) = precision.split_once("=>") {
+                            if !label.trim().eq_ignore_ascii_case("weight") {
+                                return Err("invalid KLL named argument");
+                            }
+                            format!(
+                                "bq_kll_{}({value}, 1000, {})",
+                                name.to_ascii_lowercase(),
+                                weight.trim()
+                            )
+                        } else {
+                            format!("bq_kll_{}({value}, {precision})", name.to_ascii_lowercase())
+                        }
+                    }
+                    (name @ ("INIT_INT64" | "INIT_FLOAT64"), [value, precision, weight]) if kll => {
+                        let (label, weight) =
+                            weight.split_once("=>").ok_or("KLL weight must be named")?;
+                        if !label.trim().eq_ignore_ascii_case("weight") || precision.contains("=>")
+                        {
+                            return Err("invalid KLL named argument");
+                        }
+                        format!(
+                            "bq_kll_{}({value}, {precision}, {})",
+                            name.to_ascii_lowercase(),
+                            weight.trim()
+                        )
+                    }
+                    ("MERGE_PARTIAL", [sketch]) if kll => format!("bq_kll_merge_partial({sketch})"),
+                    (
+                        name @ ("MERGE_INT64"
+                        | "MERGE_FLOAT64"
+                        | "MERGE_POINT_INT64"
+                        | "MERGE_POINT_FLOAT64"),
+                        [sketch, arg],
+                    ) if kll => {
+                        let extract = name.replacen("MERGE", "extract", 1).to_ascii_lowercase();
+                        format!("bq_kll_{extract}(bq_kll_merge_partial({sketch}), {arg})")
                     }
                     ("CURRENT_DATE", []) => "CAST(make_timestamp(epoch_us(now())) AS DATE)".into(),
                     ("CURRENT_TIME", []) => "CAST(make_timestamp(epoch_us(now())) AS TIME)".into(),

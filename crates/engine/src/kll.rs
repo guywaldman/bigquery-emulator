@@ -12,15 +12,61 @@ use duckdb::{
 use std::{error::Error, sync::Arc};
 use zetasketch::kll::{KllSketch, KllValue};
 
-fn decode(bytes: &[u8], floating: bool) -> Result<KllSketch, Box<dyn Error>> {
+enum Sketch {
+    Native(KllSketch),
+    Local(crate::kll_local::LocalSketch),
+}
+
+impl Sketch {
+    fn point(&self, phi: f64) -> Result<KllValue, Box<dyn Error>> {
+        match self {
+            Self::Native(s) => s.point(phi).map_err(|_| "invalid KLL quantile".into()),
+            Self::Local(s) => {
+                let value = s.point(phi)?;
+                Ok(if s.floating() {
+                    KllValue::Float64(crate::kll_local::key_float(value))
+                } else {
+                    KllValue::Int64(value)
+                })
+            }
+        }
+    }
+    fn quantiles(&self, count: usize) -> Result<Vec<KllValue>, Box<dyn Error>> {
+        match self {
+            Self::Native(s) => s
+                .quantiles(count)
+                .map_err(|_| "invalid KLL quantile count".into()),
+            Self::Local(s) => Ok(s
+                .quantiles(count)?
+                .into_iter()
+                .map(|value| {
+                    if s.floating() {
+                        KllValue::Float64(crate::kll_local::key_float(value))
+                    } else {
+                        KllValue::Int64(value)
+                    }
+                })
+                .collect()),
+        }
+    }
+}
+
+fn decode(bytes: &[u8], floating: bool) -> Result<Sketch, Box<dyn Error>> {
     if bytes.len() > 2 * 1024 * 1024 {
         return Err("KLL sketch exceeds size limit".into());
+    }
+    if bytes.starts_with(crate::kll_local::TAG) {
+        let sketch = crate::kll_local::LocalSketch::decode(bytes)?;
+        if sketch.floating() != floating {
+            return Err("KLL sketch type does not match function".into());
+        }
+        return Ok(Sketch::Local(sketch));
     }
     let sketch = KllSketch::from_bytes(bytes).map_err(|_| "invalid KLL sketch")?;
     if matches!(sketch.min(), KllValue::Float64(_)) != floating {
         return Err("KLL sketch type does not match function".into());
     }
-    Ok(sketch)
+    Ok(Sketch::Native(sketch))
 }
 
 macro_rules! point {
@@ -46,10 +92,15 @@ macro_rules! point {
                     .downcast_ref::<Float64Array>()
                     .unwrap();
                 let mut values = Vec::with_capacity(input.num_rows());
+                let mut bytes = 0usize;
                 for i in 0..input.num_rows() {
                     if sketches.is_null(i) || phis.is_null(i) {
                         values.push(None);
                         continue;
+                    }
+                    bytes = bytes.saturating_add(sketches.value(i).len());
+                    if bytes > 256 * 1024 * 1024 {
+                        return Err("KLL extraction exceeds work limit".into());
                     }
                     let sketch = decode(sketches.value(i), $floating)?;
                     let KllValue::$variant(value) = sketch

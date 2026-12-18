@@ -59,4 +59,15 @@ fn literal_array_paths_follow_struct_types_and_nulls() {
             .rows,
         vec![json!({"v":7})]
     );
+    let siblings = engine
+        .query(
+            "p",
+            "SELECT FLATTEN([STRUCT(1 AS x)].x) AS a, FLATTEN([STRUCT(2 AS y)].y) AS b",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(siblings.rows, vec![json!({"a":[1],"b":[2]})]);
+    let ambiguous =
+        "SELECT FLATTEN([STRUCT(STRUCT(1 AS a) AS x), STRUCT((SELECT STRUCT(2 AS b)) AS x)].x.a)";
+    assert!(engine.query("p", ambiguous, &json!({})).is_err());
 }

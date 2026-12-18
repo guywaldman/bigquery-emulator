@@ -9,6 +9,7 @@ use alloc::{
 enum Kind {
     Null,
     Int,
+    UInt,
     Numeric,
     Big,
     Float,
@@ -60,7 +61,13 @@ fn kind(value: &str) -> Option<Kind> {
             (" AS NUMERIC)", Kind::Numeric),
             (" AS DECIMAL)", Kind::Numeric),
             (" AS INT64)", Kind::Int),
+            (" AS UINT32)", Kind::UInt),
+            (" AS UINT64)", Kind::UInt),
+            (" AS BOOL)", Kind::Bool),
+            (" AS BOOLEAN)", Kind::Bool),
             (" AS FLOAT64)", Kind::Float),
+            (" AS DOUBLE)", Kind::Float),
+            (" AS FLOAT)", Kind::Float),
         ] {
             if upper.ends_with(suffix) {
                 return Some(k);
@@ -91,9 +98,12 @@ fn promote(values: &mut [String]) -> Result<(), &'static str> {
         return Ok(());
     }
     if kinds.contains(&Kind::String)
-        && kinds
-            .iter()
-            .any(|k| matches!(k, Kind::Int | Kind::Numeric | Kind::Big | Kind::Float))
+        && kinds.iter().any(|k| {
+            matches!(
+                k,
+                Kind::Int | Kind::UInt | Kind::Numeric | Kind::Big | Kind::Float
+            )
+        })
     {
         return Err("incompatible literal types");
     }
@@ -229,6 +239,10 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
         && !sql.contains('"')
         && !sql
             .as_bytes()
+            .windows(6)
+            .any(|w| w.eq_ignore_ascii_case(b"UINT64"))
+        && !sql
+            .as_bytes()
             .windows(10)
             .any(|w| w.eq_ignore_ascii_case(b"BIGNUMERIC") || w.eq_ignore_ascii_case(b"BIGDECIMAL"))
         && !sql
@@ -361,11 +375,15 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                 }) {
                     let end = super::lexer::parenthesis_end(&chars, i)?;
                     let body = &chars[i + 1..end - 1];
-                    if body.windows(7).any(|w| {
+                    if (body.windows(7).any(|w| {
                         w.iter()
                             .zip("NUMERIC".chars())
                             .all(|(a, b)| a.eq_ignore_ascii_case(&b))
-                    }) && body.windows(5).any(|w| {
+                    }) || body.windows(6).any(|w| {
+                        w.iter()
+                            .zip("UINT64".chars())
+                            .all(|(a, b)| a.eq_ignore_ascii_case(&b))
+                    })) && body.windows(5).any(|w| {
                         w.iter()
                             .zip("UNION".chars())
                             .all(|(a, b)| a.eq_ignore_ascii_case(&b))
@@ -474,6 +492,19 @@ fn simple_union(sql: &mut String, unions: &[core::ops::Range<usize>]) -> Result<
     for column in 0..rows[0].len() {
         let mut values: Vec<String> = rows.iter().map(|row| row[column].0.clone()).collect();
         promote(&mut values)?;
+        if values
+            .iter()
+            .any(|v| v.trim().to_ascii_uppercase().ends_with(" AS UINT64)"))
+            && values.iter().all(|v| {
+                matches!(kind(v), Some(Kind::Null | Kind::UInt)) || v.trim().parse::<u64>().is_ok()
+            })
+        {
+            for value in &mut values {
+                if value.trim().parse::<u64>().is_ok() {
+                    *value = format!("CAST({value} AS UINT64)");
+                }
+            }
+        }
         for (row, value) in rows.iter_mut().zip(values) {
             row[column].0 = value;
         }

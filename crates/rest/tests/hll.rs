@@ -37,3 +37,21 @@ async fn extract_bigquery_sketch_and_null() {
             .all(|f| f["type"] == "INTEGER")
     );
 }
+
+#[tokio::test]
+async fn hll_streaming_aggregates_return_typed_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let request = axum::http::Request::builder().method("POST").uri("/bigquery/v2/projects/p/queries").header("content-type", "application/json").body(axum::body::Body::from(serde_json::json!({"query":"SELECT HLL_COUNT.EXTRACT(HLL_COUNT.INIT(x)) AS n FROM UNNEST([1,2,2]) x", "useLegacySql":false}).to_string())).unwrap();
+    let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
+    assert_eq!(body["rows"][0]["f"][0]["v"], "2");
+}

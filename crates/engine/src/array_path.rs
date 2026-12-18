@@ -42,7 +42,12 @@ pub(super) fn rewrite(
     {
         return Ok(None);
     }
-    if sql.contains("__bq_array_path") {
+    if sql.len() > 1_000_000
+        || sql
+            .as_bytes()
+            .windows(15)
+            .any(|word| word.eq_ignore_ascii_case(b"__bq_array_path"))
+    {
         return Ok(None);
     }
     let bytes = sql.as_bytes();
@@ -56,7 +61,13 @@ pub(super) fn rewrite(
     }) {
         return Ok(None);
     }
+    if let Some(cancel) = cancel {
+        cancel.check()?;
+    }
     let tokens = lex::tokens(sql, false);
+    if let Some(cancel) = cancel {
+        cancel.check()?;
+    }
     if tokens
         .iter()
         .enumerate()

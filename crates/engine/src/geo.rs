@@ -107,8 +107,8 @@ pub(crate) fn normalize_batch(
 
 #[cfg(feature = "geo")]
 pub(crate) fn result_batch(
-    source_db: &Connection,
-    conversion_db: &mut Option<Connection>,
+    source_db: &crate::connection::EngineConnection,
+    conversion_db: &mut Option<crate::connection::EngineConnection>,
     cancellation: Option<&crate::QueryCancellation>,
     batch: arrow_array::RecordBatch,
 ) -> Result<arrow_array::RecordBatch> {
@@ -134,8 +134,8 @@ pub(crate) fn result_batch(
             }
     }
     fn convert(
-        source_db: &Connection,
-        conversion_db: &mut Option<Connection>,
+        source_db: &crate::connection::EngineConnection,
+        conversion_db: &mut Option<crate::connection::EngineConnection>,
         cancellation: Option<&crate::QueryCancellation>,
         field: &FieldRef,
         array: &ArrayRef,

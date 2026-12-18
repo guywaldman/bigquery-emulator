@@ -69,3 +69,43 @@ fn malformed_sketch_mutations_do_not_panic() {
         }
     }
 }
+
+#[test]
+fn local_kll_weighted_merge_and_type_checks() {
+    let engine = Engine::open(None).unwrap();
+    let sql = "WITH s AS (SELECT KLL_QUANTILES.INIT_INT64(t.x, 1000, weight => t.w) AS sketch FROM UNNEST([STRUCT(1 AS x, 3 AS w), STRUCT(9 AS x, 1 AS w)]) t) SELECT KLL_QUANTILES.EXTRACT_INT64(sketch, 2) AS q, KLL_QUANTILES.EXTRACT_POINT_INT64(sketch, 1.0) AS max FROM s";
+    let result = engine.query("p", sql, &json!({})).unwrap();
+    assert_eq!(result.rows, vec![json!({"q":[1,1,9],"max":9})]);
+    let result = engine.query("p", "WITH s AS (SELECT KLL_QUANTILES.INIT_INT64(x) AS sketch FROM UNNEST([1,2,3]) x UNION ALL SELECT KLL_QUANTILES.INIT_INT64(x) AS sketch FROM UNNEST([4,5,6]) x) SELECT KLL_QUANTILES.MERGE_INT64(sketch, 2) AS q FROM s", &json!({})).unwrap();
+    assert_eq!(result.rows, vec![json!({"q":[1,3,6]})]);
+    let weighted = engine.query("p", "SELECT KLL_QUANTILES.EXTRACT_POINT_INT64(KLL_QUANTILES.INIT_INT64(7, weight => 3), 0.5) AS v", &json!({})).unwrap();
+    assert_eq!(weighted.rows, vec![json!({"v":7})]);
+    let float = engine.query("p", "SELECT IS_NAN(KLL_QUANTILES.EXTRACT_POINT_FLOAT64(KLL_QUANTILES.INIT_FLOAT64(CAST('NaN' AS FLOAT64)), 0.0)) AS v", &json!({})).unwrap();
+    assert_eq!(float.rows, vec![json!({"v":true})]);
+    for sql in [
+        "SELECT KLL_QUANTILES.INIT_INT64(1, 1000, 3)",
+        "SELECT KLL_QUANTILES.INIT_INT64(1, wrong => 3)",
+        "SELECT KLL_QUANTILES.INIT_INT64(1, weight => 0)",
+        "SELECT KLL_QUANTILES.MERGE_PARTIAL(FROM_BASE64('CHEQCiAEigcYCBoQChoBASIBCioMEgoBAQEBAQEBAQEB'))",
+    ] {
+        assert!(engine.query("p", sql, &json!({})).is_err(), "{sql}");
+    }
+    assert!(
+        engine
+            .query(
+                "p",
+                "SELECT KLL_QUANTILES.INIT_INT64(1, 100000)",
+                &json!({})
+            )
+            .is_err()
+    );
+    assert!(
+        engine
+            .query(
+                "p",
+                "SELECT KLL_QUANTILES.EXTRACT_FLOAT64(KLL_QUANTILES.INIT_INT64(1), 2)",
+                &json!({})
+            )
+            .is_err()
+    );
+}

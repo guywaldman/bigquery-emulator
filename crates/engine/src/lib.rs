@@ -1,5 +1,7 @@
+mod aggregate;
 mod array_path;
 mod bignumeric;
+mod connection;
 mod external_arrow;
 pub use external_arrow::{external_arrow_batch, external_arrow_batch_with_precision};
 pub use temporal::{format_pico_timestamp, parse_pico_timestamp};
@@ -21,6 +23,7 @@ mod jobs;
 mod json_flatten;
 mod json_mutation;
 mod kll;
+mod kll_local;
 mod lex;
 mod nested_order;
 mod numeric_functions;
@@ -94,7 +97,7 @@ enum QueryMode {
 /// Shared DuckDB-backed catalog and query engine.
 #[derive(Clone)]
 pub struct Engine {
-    db: Arc<Mutex<Connection>>,
+    db: Arc<Mutex<connection::EngineConnection>>,
     anonymous_results: Arc<Mutex<AnonymousResults>>,
     history: Arc<Mutex<history::History>>,
     table_creations: Arc<[Mutex<()>; 64]>,
@@ -156,7 +159,7 @@ impl Drop for InterruptRegistration<'_> {
     }
 }
 struct Session {
-    connection: Arc<Mutex<Connection>>,
+    connection: Arc<Mutex<connection::EngineConnection>>,
     last_used: std::time::Instant,
 }
 /// Immutable result batches shared by REST pages and Storage Read sessions.
@@ -375,11 +378,11 @@ pub fn cacheable_query(sql: &str) -> bool {
 }
 impl Engine {
     pub fn open(path: Option<&Path>) -> Result<Self> {
-        let db = match path {
-            Some(p) => Connection::open(p),
-            None => Connection::open_in_memory(),
-        }
-        .map_err(|_| Error::Initialization("unable to open database"))?;
+        let db = connection::EngineConnection::open(path)?;
+        db.register_aggregates(|raw| unsafe {
+            hll::install_aggregates(raw)?;
+            kll_local::install(raw)
+        })?;
         // Builds with ICU inherit the host time zone. Minimal builds already use UTC.
         if db.query_row(
             "SELECT EXISTS(SELECT 1 FROM duckdb_settings() WHERE name = 'TimeZone')",
@@ -458,7 +461,7 @@ impl Engine {
             .get(&(project.into(), dataset.into(), table.into()))
             .and_then(Weak::upgrade))
     }
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, connection::EngineConnection>> {
         self.db.lock().map_err(|e| Error::Internal(e.to_string()))
     }
     pub fn insert(&self, p: &str, d: &str, t: &str, rows: &[Value]) -> Result<()> {
@@ -986,7 +989,7 @@ impl Engine {
         Ok(())
     }
 
-    fn session(&self, project: &str, id: &str) -> Result<Arc<Mutex<Connection>>> {
+    fn session(&self, project: &str, id: &str) -> Result<Arc<Mutex<connection::EngineConnection>>> {
         let mut sessions = self
             .sessions
             .lock()
