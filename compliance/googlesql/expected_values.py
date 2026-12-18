@@ -434,6 +434,16 @@ def value_matches(actual, expected, typ, field):
             return a == b.astimezone(datetime.timezone.utc)
         except (ValueError, OverflowError, OSError):
             raise Unsupported("timestamp representation")
+    if typ.kind in {"TIME", "DATETIME"}:
+        def normalize_civil(value):
+            value = str(value).replace("T", " ")
+            head, dot, fraction = value.partition(".")
+            if dot and (not fraction or not fraction.isdigit()):
+                raise Unsupported("civil time representation")
+            fraction = fraction.rstrip("0")
+            return head + ("." + fraction if fraction else "")
+
+        return normalize_civil(actual) == normalize_civil(expected)
     return str(actual) == expected
 
 

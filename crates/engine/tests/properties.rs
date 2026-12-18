@@ -2,6 +2,19 @@ use bq_engine::Engine;
 use proptest::prelude::*;
 use serde_json::json;
 
+#[test]
+fn interval_division_retains_interval_type() {
+    let engine = Engine::open(None).unwrap();
+    let result = engine
+        .query(
+            "p",
+            "SELECT INTERVAL 1 DAY / 1 = INTERVAL 1 DAY AS equal",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(result.rows[0]["equal"], true);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
 

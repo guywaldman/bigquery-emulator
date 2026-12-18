@@ -29,6 +29,37 @@ fn soundex_initcap_and_edit_distance() {
 }
 
 #[test]
+fn formatted_byte_casts() {
+    let engine = Engine::open(None).unwrap();
+    for (sql, expected) in [
+        (
+            "SELECT CAST(b'abc' AS STRING FORMAT 'base32') AS v",
+            json!("MFRGG==="),
+        ),
+        (
+            "SELECT CAST('MFRGG===' AS BYTES FORMAT 'base32') AS v",
+            json!("YWJj"),
+        ),
+        (
+            "SELECT CAST(b'abc' AS STRING FORMAT 'base8') AS v",
+            json!("30261143"),
+        ),
+        (
+            "SELECT SAFE_CAST('invalid' AS BYTES FORMAT 'base32') AS v",
+            json!(null),
+        ),
+        ("SELECT JSON_EXTRACT('{\"a\": 1}', '$.a') AS v", json!("1")),
+        (
+            "SELECT SPLIT_SUBSTR('##a##b', '##', -2, 2) AS v",
+            json!("a##b"),
+        ),
+    ] {
+        let result = engine.query("p", sql, &json!({})).unwrap();
+        assert_eq!(result.rows[0]["v"], expected, "{sql}");
+    }
+}
+
+#[test]
 fn unary_concat_preserves_bytes_and_coerces_other_values() {
     let engine = Engine::open(None).unwrap();
     let literal = engine

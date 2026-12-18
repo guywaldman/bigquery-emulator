@@ -491,6 +491,8 @@ struct Params {
     filter: Option<String>,
     all: Option<String>,
     delete_contents: Option<bool>,
+    #[serde(default, alias = "autodetect_schema", deserialize_with = "query_bool")]
+    autodetect_schema: bool,
     #[serde(
         default,
         rename = "formatOptions.useInt64Timestamp",

@@ -1,5 +1,5 @@
 use crate::{Engine, Error, Result, transaction};
-use duckdb::params;
+use duckdb::{OptionalExt, params};
 use googlesql::{ident, ns, tbl};
 use serde_json::{Value, json};
 
@@ -7,6 +7,34 @@ fn validate_dataset_id(d: &str) -> Result<()> {
     if d.is_empty() || d.len() > 1024 || !d.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
     {
         return Err(Error::Invalid("Invalid dataset ID".into()));
+    }
+    Ok(())
+}
+
+pub fn validate_external_config(external: &Value) -> Result<()> {
+    if !external["sourceUris"].as_array().is_some_and(|uris| {
+        !uris.is_empty()
+            && uris.iter().all(|uri| {
+                uri.as_str().is_some_and(|value| {
+                    let Some((bucket, object)) = value
+                        .strip_prefix("gs://")
+                        .and_then(|value| value.split_once('/'))
+                    else {
+                        return false;
+                    };
+                    !bucket.is_empty()
+                        && !object.is_empty()
+                        && !value.contains('\\')
+                        && !object
+                            .split('/')
+                            .any(|part| part.is_empty() || part == "." || part == "..")
+                })
+            })
+    }) {
+        return Err(Error::Invalid("external source required".into()));
+    }
+    if external["sourceFormat"].as_str().is_none_or(str::is_empty) {
+        return Err(Error::Invalid("external source format required".into()));
     }
     Ok(())
 }
@@ -249,8 +277,17 @@ impl Engine {
             .to_owned();
         let _creation_guard = self.table_creation_lock(p, d, &t)?;
         let view = v.get("view").filter(|v| !v.is_null()).is_some();
+        let external = !v["externalDataConfiguration"].is_null();
+        if external {
+            validate_external_config(&v["externalDataConfiguration"])?;
+        }
+        if view && external {
+            return Err(Error::Invalid(
+                "view cannot have external data configuration".into(),
+            ));
+        }
         let empty = !view
-            && v["externalDataConfiguration"].is_null()
+            && !external
             && (v["schema"].is_null()
                 || v["schema"]["fields"].as_array().is_some_and(Vec::is_empty));
         if empty {
@@ -263,7 +300,16 @@ impl Engine {
             let (query, _) = googlesql::translate(p, Some(d), query)
                 .map_err(|e| Error::InvalidQuery(e.into()))?;
             format!("CREATE VIEW {} AS {}", tbl(p, d, &t), query)
-        } else if empty {
+        } else if empty || external {
+            if external {
+                let fields = v["schema"]["fields"]
+                    .as_array()
+                    .filter(|fields| !fields.is_empty())
+                    .ok_or_else(|| Error::Invalid("external table schema required".into()))?;
+                for field in fields {
+                    column_definition(field)?;
+                }
+            }
             String::new()
         } else {
             let fields = v
@@ -284,7 +330,13 @@ impl Engine {
         v["selfLink"] = json!(format!(
             "https://www.googleapis.com/bigquery/v2/projects/{p}/datasets/{d}/tables/{t}"
         ));
-        v["type"] = json!(if view { "VIEW" } else { "TABLE" });
+        v["type"] = json!(if view {
+            "VIEW"
+        } else if external {
+            "EXTERNAL"
+        } else {
+            "TABLE"
+        });
         if v["location"].is_null() {
             v["location"] = self.get_dataset(p, d)?["location"].clone();
         }
@@ -303,7 +355,7 @@ impl Engine {
             )));
         }
         transaction(&db, || {
-            if empty {
+            if empty || external {
                 db.execute(
                     "INSERT INTO bq_empty_tables VALUES (?,?,?,?)",
                     params![p, d, t, v.to_string()],
@@ -406,8 +458,13 @@ impl Engine {
     }
     pub fn table_row_count(&self, p: &str, d: &str, t: &str) -> Result<u64> {
         let db = self.lock()?;
-        let empty: i64 = db.query_row("SELECT count(*) FROM bq_empty_tables e JOIN bq_datasets d ON e.project=d.project AND e.dataset=d.name WHERE e.project=? AND e.dataset=? AND (e.name=? OR (coalesce(json_extract_string(d.resource,'$.isCaseInsensitive')='true',false) AND lower(e.name)=lower(?)))", params![p,d,t,t], |row| row.get(0))?;
-        if empty != 0 {
+        let metadata: Option<String> = db.query_row("SELECT json_extract_string(e.resource,'$.type') FROM bq_empty_tables e JOIN bq_datasets d ON e.project=d.project AND e.dataset=d.name WHERE e.project=? AND e.dataset=? AND (e.name=? OR (coalesce(json_extract_string(d.resource,'$.isCaseInsensitive')='true',false) AND lower(e.name)=lower(?)))", params![p,d,t,t], |row| row.get(0)).optional()?;
+        if metadata.as_deref() == Some("EXTERNAL") {
+            return Err(Error::Invalid(
+                "External table reads are not supported".into(),
+            ));
+        }
+        if metadata.is_some() {
             return Ok(0);
         }
         let count: i64 = db.query_row(
@@ -434,6 +491,13 @@ impl Engine {
         let t = t.as_str();
         let mut updated = if replace { json!({}) } else { current.clone() };
         merge(&mut updated, patch)?;
+        if current["type"] == "EXTERNAL" {
+            validate_external_config(&updated["externalDataConfiguration"])?;
+        } else if !updated["externalDataConfiguration"].is_null() {
+            return Err(Error::Invalid(
+                "cannot convert a managed table to an external table".into(),
+            ));
+        }
         fn remove_empty_policy_tags(fields: &mut [Value]) {
             for field in fields {
                 if field["policyTags"]["names"]
@@ -443,7 +507,7 @@ impl Engine {
                 {
                     object.remove("policyTags");
                 }
-                if let Some(children) = field["fields"].as_array_mut() {
+                if let Some(children) = field.get_mut("fields").and_then(Value::as_array_mut) {
                     remove_empty_policy_tags(children);
                 }
             }
@@ -476,7 +540,12 @@ impl Engine {
                 let fields = updated["schema"]["fields"]
                     .as_array()
                     .ok_or_else(|| Error::Invalid("missing schema".into()))?;
-                if fields.is_empty() {
+                if fields.is_empty() || current["type"] == "EXTERNAL" {
+                    if current["type"] == "EXTERNAL" {
+                        for field in fields {
+                            column_definition(field)?;
+                        }
+                    }
                     db.execute("UPDATE bq_empty_tables SET resource=? WHERE project=? AND dataset=? AND name=?", params![updated.to_string(),p,d,t])?;
                 } else {
                     let columns = fields
@@ -578,10 +647,14 @@ impl Engine {
         })?;
         let mut tables = rows.map(|row| { let (t,kind)=row?; Ok(json!({"kind":"bigquery#table","id":format!("{p}:{d}.{t}"),"type":if kind == "VIEW" {"VIEW"} else {"TABLE"},"tableReference":{"projectId":p,"datasetId":d,"tableId":t}})) }).collect::<Result<Vec<_>>>()?;
         let mut empty =
-            db.prepare("SELECT name FROM bq_empty_tables WHERE project=? AND dataset=?")?;
-        for name in empty.query_map(params![p, d], |row| row.get::<_, String>(0))? {
-            let name = name?;
-            tables.push(json!({"kind":"bigquery#table","id":format!("{p}:{d}.{name}"),"type":"TABLE","tableReference":{"projectId":p,"datasetId":d,"tableId":name}}));
+            db.prepare("SELECT name, resource FROM bq_empty_tables WHERE project=? AND dataset=?")?;
+        for row in empty.query_map(params![p, d], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (name, resource) = row?;
+            let resource: Value =
+                serde_json::from_str(&resource).map_err(|e| Error::Internal(e.to_string()))?;
+            tables.push(json!({"kind":"bigquery#table","id":format!("{p}:{d}.{name}"),"type":resource["type"],"tableReference":{"projectId":p,"datasetId":d,"tableId":name}}));
         }
         tables.sort_by(|a, b| {
             a["tableReference"]["tableId"]

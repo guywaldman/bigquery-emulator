@@ -63,41 +63,7 @@ pub(super) fn load(
     if schema.is_null()
         && let Some(uri) = config["referenceFileSchemaUri"].as_str()
     {
-        let mut reference = Vec::new();
-        sources
-            .open_source(uri)?
-            .take(MAX_INPUT + 1)
-            .read_to_end(&mut reference)
-            .map_err(|_| Error::Invalid("Error while reading reference schema".into()))?;
-        if reference.len() as u64 > MAX_INPUT {
-            return Err(Error::Invalid("reference input exceeds 64 MiB".into()));
-        }
-        if format.eq_ignore_ascii_case("AVRO") {
-            #[cfg(feature = "avro")]
-            {
-                let reader = apache_avro::Reader::new(reference.as_slice())
-                    .map_err(|_| Error::Invalid("Invalid Avro reference schema".into()))?;
-                schema = avro_schema(reader.writer_schema())?;
-            }
-            #[cfg(not(feature = "avro"))]
-            return Err(Error::Invalid("Avro support is disabled".into()));
-        } else if format.eq_ignore_ascii_case("PARQUET") {
-            #[cfg(feature = "parquet")]
-            {
-                let reader =
-                    parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-                        axum::body::Bytes::from(reference),
-                    )
-                    .map_err(|_| Error::Invalid("Invalid Parquet reference schema".into()))?;
-                schema = bq_engine::schema_from_arrow(reader.schema());
-            }
-            #[cfg(not(feature = "parquet"))]
-            return Err(Error::Invalid("Parquet support is disabled".into()));
-        } else {
-            return Err(Error::Invalid(
-                "Reference schema requires Avro or Parquet".into(),
-            ));
-        }
+        schema = reference_schema(sources, uri, format)?;
     }
     for uri in uris {
         let mut input: Box<dyn Read + Send> = if let Some(uri) = uri {
@@ -629,6 +595,47 @@ fn infer_field(name: &str, sample: &Value) -> Result<Value> {
     };
     field["type"] = json!(typ);
     Ok(field)
+}
+
+pub(super) fn reference_schema(
+    sources: &bq_export::Destinations,
+    uri: &str,
+    format: &str,
+) -> Result<Value> {
+    let mut reference = Vec::new();
+    sources
+        .open_source(uri)?
+        .take(MAX_INPUT + 1)
+        .read_to_end(&mut reference)
+        .map_err(|_| Error::Invalid("Error while reading reference schema".into()))?;
+    if reference.len() as u64 > MAX_INPUT {
+        return Err(Error::Invalid("reference input exceeds 64 MiB".into()));
+    }
+    if format.eq_ignore_ascii_case("AVRO") {
+        #[cfg(feature = "avro")]
+        {
+            let reader = apache_avro::Reader::new(reference.as_slice())
+                .map_err(|_| Error::Invalid("Invalid Avro reference schema".into()))?;
+            avro_schema(reader.writer_schema())
+        }
+        #[cfg(not(feature = "avro"))]
+        Err(Error::Invalid("Avro support is disabled".into()))
+    } else if format.eq_ignore_ascii_case("PARQUET") {
+        #[cfg(feature = "parquet")]
+        {
+            let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                axum::body::Bytes::from(reference),
+            )
+            .map_err(|_| Error::Invalid("Invalid Parquet reference schema".into()))?;
+            Ok(bq_engine::schema_from_arrow(reader.schema()))
+        }
+        #[cfg(not(feature = "parquet"))]
+        Err(Error::Invalid("Parquet support is disabled".into()))
+    } else {
+        Err(Error::Invalid(
+            "Reference schema requires Avro or Parquet".into(),
+        ))
+    }
 }
 
 #[cfg(feature = "avro")]

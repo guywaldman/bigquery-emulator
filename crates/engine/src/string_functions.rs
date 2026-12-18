@@ -528,6 +528,59 @@ macro_rules! collated_affix_impl {
 collated_affix_impl!(CollatedStartsWith, true);
 collated_affix_impl!(CollatedEndsWith, false);
 
+struct CollatedStrpos;
+impl VArrowScalar for CollatedStrpos {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8; 3],
+            DataType::Int64,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let columns: Vec<_> = input
+            .columns()
+            .iter()
+            .map(|column| column.as_any().downcast_ref::<StringArray>().unwrap())
+            .collect();
+        let mut output = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if columns.iter().any(|column| column.is_null(i)) {
+                output.push(None);
+                continue;
+            }
+            let (value, pattern, spec) = (
+                columns[0].value(i),
+                columns[1].value(i),
+                columns[2].value(i),
+            );
+            let position = if pattern.is_empty() {
+                1
+            } else if spec.is_empty() || spec == "binary" {
+                value
+                    .find(pattern)
+                    .map_or(0, |index| value[..index].chars().count() as i64 + 1)
+            } else {
+                crate::collation::find(value, pattern, spec, crate::collation::Direction::First)?
+                    .map_or(0, |(index, _)| {
+                        value
+                            .chars()
+                            .scan(0, |n, c| {
+                                let previous = *n;
+                                *n += c.len_utf16();
+                                Some(previous)
+                            })
+                            .take_while(|n| *n < index)
+                            .count() as i64
+                            + 1
+                    })
+            };
+            output.push(Some(position));
+        }
+        Ok(Arc::new(Int64Array::from(output)))
+    }
+}
+
 struct CollatedReplace;
 impl VArrowScalar for CollatedReplace {
     type State = ();
@@ -1514,6 +1567,34 @@ impl VArrowScalar for StringToBytes {
                 "utf8" | "utf-8" => value.as_bytes().to_vec(),
                 "ascii" if value.is_ascii() => value.as_bytes().to_vec(),
                 "ascii" => return Err("Invalid ASCII input".into()),
+                "base32" => {
+                    let text = value.trim_end_matches('=');
+                    if value.len() % 8 != 0 || value.len() - text.len() != (8 - text.len() % 8) % 8
+                    {
+                        return Err("Invalid base32 input".into());
+                    }
+                    let mut decoded = Vec::with_capacity(text.len() * 5 / 8);
+                    let mut accumulator = 0u32;
+                    let mut bits = 0;
+                    for c in text.bytes() {
+                        let digit = match c {
+                            b'A'..=b'Z' => c - b'A',
+                            b'2'..=b'7' => c - b'2' + 26,
+                            _ => return Err("Invalid base32 input".into()),
+                        };
+                        accumulator = (accumulator << 5) | u32::from(digit);
+                        bits += 5;
+                        if bits >= 8 {
+                            bits -= 8;
+                            decoded.push((accumulator >> bits) as u8);
+                            accumulator &= (1 << bits) - 1;
+                        }
+                    }
+                    if bits >= 5 || accumulator != 0 {
+                        return Err("Invalid base32 input".into());
+                    }
+                    decoded
+                }
                 "base64" | "base64m" => {
                     let text = if format == "base64m" {
                         value
@@ -1569,6 +1650,209 @@ impl VArrowScalar for StringToBytes {
         Ok(Arc::new(BinaryArray::from_iter(
             output.iter().map(|v| v.as_deref()),
         )))
+    }
+}
+
+struct BytesToString;
+impl VArrowScalar for BytesToString {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Binary, DataType::Utf8],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        use base64::Engine;
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+        let formats = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let mut output = Vec::with_capacity(values.len());
+        for i in 0..values.len() {
+            if values.is_null(i) || formats.is_null(i) {
+                output.push(None);
+                continue;
+            }
+            let value = values.value(i);
+            let format = formats.value(i).to_ascii_lowercase();
+            let length = match format.as_str() {
+                "base2" => value.len().saturating_mul(8),
+                "base8" => value.len().saturating_mul(8).div_ceil(3),
+                "base16" | "hex" => value.len().saturating_mul(2),
+                "base32" => value.len().div_ceil(5).saturating_mul(8),
+                "base64" | "base64m" => {
+                    let n = value.len().div_ceil(3).saturating_mul(4);
+                    n.saturating_add(if format == "base64m" {
+                        n.saturating_sub(1) / 76
+                    } else {
+                        0
+                    })
+                }
+                _ => value.len(),
+            };
+            if length > 10 * 1024 * 1024 {
+                return Err("Encoded result too large".into());
+            }
+            let result = match format.as_str() {
+                "utf8" | "utf-8" => std::str::from_utf8(value)?.to_owned(),
+                "ascii" if value.is_ascii() => std::str::from_utf8(value)?.to_owned(),
+                "ascii" => return Err("Invalid ASCII input".into()),
+                "base32" => {
+                    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+                    let mut result = String::with_capacity(length);
+                    let mut accumulator = 0u32;
+                    let mut bits = 0;
+                    for byte in value {
+                        accumulator = (accumulator << 8) | u32::from(*byte);
+                        bits += 8;
+                        while bits >= 5 {
+                            bits -= 5;
+                            result.push(alphabet[((accumulator >> bits) & 31) as usize] as char);
+                        }
+                        accumulator &= (1 << bits) - 1;
+                    }
+                    if bits != 0 {
+                        result.push(alphabet[(accumulator << (5 - bits)) as usize] as char);
+                    }
+                    while !result.len().is_multiple_of(8) {
+                        result.push('=');
+                    }
+                    result
+                }
+                format @ ("base64" | "base64m") => {
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(value);
+                    if format == "base64m" {
+                        encoded
+                            .as_bytes()
+                            .chunks(76)
+                            .map(std::str::from_utf8)
+                            .collect::<Result<Vec<_>, _>>()?
+                            .join("\n")
+                    } else {
+                        encoded
+                    }
+                }
+                format @ ("base2" | "base8" | "base16" | "hex") => {
+                    let bits = match format {
+                        "base2" => 1,
+                        "base8" => 3,
+                        _ => 4,
+                    };
+                    let n = value.len() * 8;
+                    let padding = (bits - n % bits) % bits;
+                    let alphabet = b"0123456789abcdef";
+                    let mut result = String::with_capacity((n + padding) / bits);
+                    for pos in (0..n + padding).step_by(bits) {
+                        let mut digit = 0;
+                        for offset in 0..bits {
+                            let bit = pos + offset;
+                            digit <<= 1;
+                            if bit >= padding {
+                                let index = bit - padding;
+                                digit |= (value[index / 8] >> (7 - index % 8)) & 1;
+                            }
+                        }
+                        result.push(alphabet[digit as usize] as char);
+                    }
+                    result
+                }
+                _ => return Err("Unsupported byte format".into()),
+            };
+            output.push(Some(result));
+        }
+        Ok(Arc::new(StringArray::from(output)))
+    }
+}
+
+struct SplitSubstr;
+impl VArrowScalar for SplitSubstr {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![
+                DataType::Utf8,
+                DataType::Utf8,
+                DataType::Int64,
+                DataType::Int64,
+            ],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let text = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let delimiters = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let starts = input
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let counts = input
+            .column(3)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let mut output = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if text.is_null(i) || delimiters.is_null(i) || starts.is_null(i) || counts.is_null(i) {
+                output.push(None);
+                continue;
+            }
+            let (value, delimiter, start, count) = (
+                text.value(i),
+                delimiters.value(i),
+                starts.value(i),
+                counts.value(i),
+            );
+            if delimiter.is_empty() || count < 0 {
+                return Err("Invalid SPLIT_SUBSTR delimiter or count".into());
+            }
+            if value.is_empty() || count == 0 {
+                output.push(Some(""));
+                continue;
+            }
+            let total = value.match_indices(delimiter).count() + 1;
+            let index = if start < 0 {
+                total.saturating_sub(usize::try_from(start.unsigned_abs()).unwrap_or(usize::MAX))
+            } else {
+                usize::try_from(start)
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(1)
+            };
+            if index >= total {
+                output.push(Some(""));
+                continue;
+            }
+            let begin = if index == 0 {
+                0
+            } else {
+                value.match_indices(delimiter).nth(index - 1).unwrap().0 + delimiter.len()
+            };
+            let end = value[begin..]
+                .match_indices(delimiter)
+                .nth(
+                    usize::try_from(count)
+                        .unwrap_or(usize::MAX)
+                        .saturating_sub(1),
+                )
+                .map_or(value.len(), |(index, _)| begin + index);
+            output.push(Some(&value[begin..end]));
+        }
+        Ok(Arc::new(StringArray::from(output)))
     }
 }
 
@@ -1977,6 +2261,8 @@ impl VArrowScalar for ScalarTranslate {
 
 pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<StringToBytes>("bq_string_to_bytes")?;
+    db.register_scalar_function::<BytesToString>("bq_bytes_to_string")?;
+    db.register_scalar_function::<SplitSubstr>("bq_split_substr")?;
     db.register_scalar_function::<JsonPretty>("bq_json_pretty")?;
     db.register_scalar_function::<FromProtoPrimitive>("bq_from_proto_primitive")?;
     db.register_scalar_function::<BitCastInt64>("bq_bit_cast_int64")?;
@@ -1997,6 +2283,7 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<Rtrim>("bq_rtrim")?;
     db.register_scalar_function::<CollatedStartsWith>("bq_collated_starts_with")?;
     db.register_scalar_function::<CollatedEndsWith>("bq_collated_ends_with")?;
+    db.register_scalar_function::<CollatedStrpos>("bq_collated_strpos")?;
     db.register_scalar_function::<CollatedReplace>("bq_collated_replace")?;
     db.register_scalar_function::<StartsWith>("bq_starts_with")?;
     db.register_scalar_function::<EndsWith>("bq_ends_with")?;

@@ -100,9 +100,59 @@ pub(super) async fn tables(
 pub(super) async fn create_table(
     State(a): State<App>,
     Path((p, d)): Path<(String, String)>,
-    Json(v): Json<Value>,
+    Json(mut v): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(run(move || a.engine.create_table(&p, &d, v)).await?))
+    Ok(Json(
+        run(move || {
+            external_schema(&a.exports, &mut v, false)?;
+            a.engine.create_table(&p, &d, v)
+        })
+        .await?,
+    ))
+}
+
+fn external_schema(
+    exports: &bq_export::Destinations,
+    table: &mut Value,
+    autodetect: bool,
+) -> bq_engine::Result<()> {
+    let external = &table["externalDataConfiguration"];
+    if external.is_null() {
+        return Ok(());
+    }
+    bq_engine::validate_external_config(external)?;
+    if !autodetect
+        && external["schema"]["fields"]
+            .as_array()
+            .is_some_and(|fields| !fields.is_empty())
+    {
+        table["schema"] = external["schema"].clone();
+        return Ok(());
+    }
+    if !autodetect
+        && table["schema"]["fields"]
+            .as_array()
+            .is_some_and(|fields| !fields.is_empty())
+    {
+        return Ok(());
+    }
+    let uri = external["referenceFileSchemaUri"]
+        .as_str()
+        .or_else(|| {
+            let uris = external["sourceUris"].as_array()?;
+            if uris.len() != 1 {
+                return None;
+            }
+            uris[0].as_str().filter(|uri| !uri.contains('*'))
+        })
+        .ok_or_else(|| {
+            bq_engine::Error::Invalid("reference schema URI required for autodetection".into())
+        })?;
+    let format = external["sourceFormat"]
+        .as_str()
+        .ok_or_else(|| bq_engine::Error::Invalid("external source format required".into()))?;
+    table["schema"] = super::load::reference_schema(exports, uri, format)?;
+    Ok(())
 }
 pub(super) async fn table(
     State(a): State<App>,
@@ -157,11 +207,30 @@ pub(super) async fn update_dataset(
 pub(super) async fn update_table(
     State(a): State<App>,
     Path((p, d, t)): Path<(String, String, String)>,
+    Query(q): Query<Params>,
     method: axum::http::Method,
-    Json(v): Json<Value>,
+    Json(mut v): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     Ok(Json(
         run(move || {
+            if method == axum::http::Method::PATCH && v["externalDataConfiguration"].is_object() {
+                let current = a.engine.get_table(&p, &d, &t)?;
+                if let (Some(existing), Some(patch)) = (
+                    current["externalDataConfiguration"].as_object(),
+                    v["externalDataConfiguration"].as_object(),
+                ) {
+                    let mut merged = existing.clone();
+                    for (key, value) in patch {
+                        if value.is_null() {
+                            merged.remove(key);
+                        } else {
+                            merged.insert(key.clone(), value.clone());
+                        }
+                    }
+                    v["externalDataConfiguration"] = Value::Object(merged);
+                }
+            }
+            external_schema(&a.exports, &mut v, q.autodetect_schema)?;
             a.engine
                 .update_table(&p, &d, &t, v, method == axum::http::Method::PUT)
         })
@@ -328,6 +397,7 @@ pub(super) async fn table_post(
         return update_table(
             State(a),
             Path((p, d, name)),
+            Query(Params::default()),
             axum::http::Method::PATCH,
             Json(parse_body(&body)?),
         )

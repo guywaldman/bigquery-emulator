@@ -3,6 +3,7 @@ mod external_arrow;
 pub use external_arrow::{external_arrow_batch, external_arrow_batch_with_precision};
 pub use temporal::{format_pico_timestamp, parse_pico_timestamp};
 mod catalog;
+pub use catalog::validate_external_config;
 mod collation;
 mod ddl;
 mod diagnostics;
@@ -1144,6 +1145,11 @@ impl Engine {
         limit: usize,
     ) -> Result<QueryResult> {
         let metadata = self.get_table(p, d, t)?;
+        if metadata["type"] == "EXTERNAL" {
+            return Err(Error::Invalid(
+                "External table reads are not supported".into(),
+            ));
+        }
         if metadata["schema"]["fields"]
             .as_array()
             .is_some_and(Vec::is_empty)

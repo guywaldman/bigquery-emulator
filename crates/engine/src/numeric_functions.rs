@@ -9,6 +9,28 @@ use duckdb::{
 use num_bigint::{BigInt, Sign};
 use std::{error::Error, sync::Arc};
 
+struct ArithmeticError;
+impl VArrowScalar for ArithmeticError {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8],
+            DataType::Float64,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let message = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        if message.is_empty() {
+            return Ok(Arc::new(Float64Array::from(Vec::<f64>::new())));
+        }
+        Err(message.value(0).to_owned().into())
+    }
+}
+
 struct Round;
 impl VArrowScalar for Round {
     type State = ();
@@ -214,6 +236,7 @@ reciprocal_trig_impl!(ScalarCsch, sinh, "CSCH");
 reciprocal_trig_impl!(ScalarCoth, tanh, "COTH");
 
 pub fn install(db: &Connection) -> duckdb::Result<()> {
+    db.register_scalar_function::<ArithmeticError>("bq_arithmetic_error")?;
     db.register_scalar_function::<RoundFloat>("bq_round_float")?;
     db.register_scalar_function::<ScalarSec>("bq_scalar_sec")?;
     db.register_scalar_function::<ScalarCsc>("bq_scalar_csc")?;

@@ -429,3 +429,38 @@ fn concurrent_sql_and_schema_less_creation_cannot_shadow() {
         );
     }
 }
+
+#[test]
+fn external_metadata_is_persistent_and_reads_fail_closed() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset(
+            "p",
+            serde_json::json!({"datasetReference":{"datasetId":"d"}}),
+        )
+        .unwrap();
+    let table = serde_json::json!({"tableReference":{"tableId":"external"},"externalDataConfiguration":{"sourceFormat":"AVRO","sourceUris":["gs://b/input"]},"schema":{"fields":[{"name":"x","type":"STRING"}]}});
+    engine.create_table("p", "d", table).unwrap();
+    assert_eq!(
+        engine.get_table("p", "d", "external").unwrap()["type"],
+        "EXTERNAL"
+    );
+    assert_eq!(engine.list_tables("p", "d").unwrap()[0]["type"], "EXTERNAL");
+    assert!(engine.read_table("p", "d", "external", 0, 10).is_err());
+    assert!(
+        engine
+            .query("p", "SELECT * FROM `p.d.external`", &serde_json::json!({}))
+            .is_err()
+    );
+    assert!(engine.table_row_count("p", "d", "external").is_err());
+    engine.update_table("p", "d", "external", serde_json::json!({"schema":{"fields":[{"name":"x","type":"STRING"},{"name":"y","type":"INTEGER"}]}}), false).unwrap();
+    assert_eq!(
+        engine.get_table("p", "d", "external").unwrap()["schema"]["fields"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(engine.read_table("p", "d", "external", 0, 10).is_err());
+    engine.delete_table("p", "d", "external").unwrap();
+}

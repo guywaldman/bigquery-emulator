@@ -10,6 +10,7 @@ mod functions;
 mod lexer;
 mod literals;
 mod pipe;
+mod quantified;
 mod recursive_sets;
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -71,6 +72,7 @@ pub fn translate_typed(
                 .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
         });
     let sql = pipe::rewrite(sql)?;
+    let sql = quantified::rewrite(&sql)?;
     let sql = recursive_sets::rewrite(&sql)?;
     let sql = coercion::rewrite(&sql)?;
     let (sql, numbered_parameters) = literals::type_numbers(&sql)?;
@@ -1310,6 +1312,27 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
             if matches!(upper.as_str(), "CAST" | "SAFE_CAST") && chars.get(open) == Some(&'(') {
                 let (args, end) = function_args(&chars, open)?;
                 if let [arg] = args.as_slice()
+                    && let Some((cast, format)) = clause(arg, "FORMAT")
+                    && let Some((value, typ)) = clause(cast, "AS")
+                    && matches!(typ.trim().to_ascii_uppercase().as_str(), "BYTES" | "STRING")
+                {
+                    let value = rewrite_functions(value, depth + 1)?;
+                    let format = rewrite_functions(format, depth + 1)?;
+                    let function = if typ.trim().eq_ignore_ascii_case("BYTES") {
+                        "bq_string_to_bytes"
+                    } else {
+                        "bq_bytes_to_string"
+                    };
+                    let expression = format!("{function}({value}, {format})");
+                    out.push_str(&if upper == "SAFE_CAST" {
+                        format!("TRY({expression})")
+                    } else {
+                        expression
+                    });
+                    i = end;
+                    continue;
+                }
+                if let [arg] = args.as_slice()
                     && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
                     && typ.eq_ignore_ascii_case("TIMESTAMP(12)")
                     && let Some((value, keyword)) =
@@ -1577,6 +1600,8 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         | "ARRAY_INCLUDES"
                         | "ARRAY_INCLUDES_ANY"
                         | "ARRAY_INCLUDES_ALL"
+                        | "ARRAY_FILTER"
+                        | "ARRAY_TRANSFORM"
                         | "ARRAY_REDUCE"
                         | "ARRAY_FIND"
                         | "ARRAY_FIND_ALL"
@@ -1645,6 +1670,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         | "ASCII"
                         | "FROM_PROTO"
                         | "STRING_TO_BYTES"
+                        | "SPLIT_SUBSTR"
                         | "BIT_CAST_TO_INT64"
                         | "SEC"
                         | "CSC"
@@ -1939,6 +1965,12 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     ("STRING_TO_BYTES", [value, encoding]) => {
                         format!("bq_string_to_bytes({value}, {encoding})")
                     }
+                    ("SPLIT_SUBSTR", [value, delimiter, start]) => format!(
+                        "bq_split_substr({value}, {delimiter}, {start}, 9223372036854775807)"
+                    ),
+                    ("SPLIT_SUBSTR", [value, delimiter, start, count]) => {
+                        format!("bq_split_substr({value}, {delimiter}, {start}, {count})")
+                    }
                     ("BIT_CAST_TO_INT64", [value]) => format!("bq_bit_cast_int64({value})"),
                     (name @ ("SEC" | "CSC" | "SECH" | "CSCH" | "COTH"), [value]) => format!(
                         "bq_scalar_{}(CAST({value} AS DOUBLE))",
@@ -2104,7 +2136,13 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                             format!("bq_{}({value}, {pattern})", function.to_ascii_lowercase())
                         }
                     }
-                    ("STRPOS", [value, pattern]) => format!("bq_instr({value}, {pattern}, 1, 1)"),
+                    ("STRPOS", [value, pattern]) => {
+                        if let Some(collated) = functions::collated_affix("STRPOS", &args) {
+                            collated?
+                        } else {
+                            format!("bq_instr({value}, {pattern}, 1, 1)")
+                        }
+                    }
                     ("LEFT", [value, length]) => format!("bq_substr({value}, 1, {length})"),
                     ("RIGHT", [value, length]) => {
                         format!("bq_substr({value}, -({length}), {length})")
@@ -2218,6 +2256,30 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         }
                     }
                     ("ARRAY_ZIP", _) => array_zip::render(&args, safe)?,
+                    ("ARRAY_FILTER", [_, _]) => array_search::render("ARRAY_FIND_ALL", &args)?,
+                    ("ARRAY_TRANSFORM", [array, lambda]) => {
+                        let (variable, expression) = lambda
+                            .split_once("->")
+                            .ok_or("expected array transform lambda")?;
+                        let variable = variable.trim();
+                        if variable.is_empty()
+                            || !variable
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                            || !variable
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        {
+                            return Err("unsupported array transform lambda");
+                        }
+                        let expression = if expression.trim().eq_ignore_ascii_case("NULL") {
+                            "CAST(NULL AS BIGINT)"
+                        } else {
+                            expression
+                        };
+                        format!("list_transform({array}, lambda {variable}: {expression})")
+                    }
                     ("IFERROR", [value, fallback]) => format!(
                         "(SELECT CASE WHEN __bq_try_result IS NULL THEN {fallback} ELSE __bq_try_result.value END FROM (SELECT TRY(struct_pack(value := {value})) AS __bq_try_result))"
                     ),

@@ -89,7 +89,7 @@ CREATE OR REPLACE MACRO bq_internal."~"(a BIGINT) AS main."~"(a),
 CREATE OR REPLACE MACRO bq_internal.checked_float(lhs, rhs, result, safe) AS
     CASE WHEN isfinite(TRY_CAST(lhs AS DOUBLE)) AND isfinite(TRY_CAST(rhs AS DOUBLE))
               AND NOT isfinite(TRY_CAST(result AS DOUBLE))
-         THEN CASE WHEN safe THEN NULL ELSE error('floating point overflow') END
+         THEN CASE WHEN safe THEN NULL ELSE cast_to_type(bq_arithmetic_error('floating point overflow'), result) END
          ELSE result END;
 CREATE OR REPLACE MACRO bq_internal."/"
     (a STRUCT(__bq_bignumeric VARCHAR), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(a.__bq_bignumeric,b.__bq_bignumeric,'divide'),
@@ -97,10 +97,10 @@ CREATE OR REPLACE MACRO bq_internal."/"
     (a BIGINT, b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(CAST(a AS VARCHAR),b.__bq_bignumeric,'divide'),
     (a DECIMAL(38,9), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(CAST(a AS VARCHAR),b.__bq_bignumeric,'divide'),
     (a STRUCT(__bq_bignumeric VARCHAR), b DECIMAL(38,9)) AS bq_big_arithmetic(a.__bq_bignumeric,CAST(b AS VARCHAR),'divide'),
-    (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CASE WHEN b = 0 THEN error('division by zero') WHEN NOT isfinite(main."/"(CAST(a.__bq_bignumeric AS DOUBLE), b)) AND isfinite(CAST(a.__bq_bignumeric AS DOUBLE)) AND isfinite(b) THEN error('floating point overflow') ELSE main."/"(CAST(a.__bq_bignumeric AS DOUBLE), b) END,
-    (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS CASE WHEN CAST(b.__bq_bignumeric AS DOUBLE) = 0 THEN error('division by zero') WHEN NOT isfinite(main."/"(a, CAST(b.__bq_bignumeric AS DOUBLE))) AND isfinite(a) AND isfinite(CAST(b.__bq_bignumeric AS DOUBLE)) THEN error('floating point overflow') ELSE main."/"(a, CAST(b.__bq_bignumeric AS DOUBLE)) END,
+    (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CASE WHEN b = 0 THEN bq_arithmetic_error('division by zero') WHEN NOT isfinite(main."/"(CAST(a.__bq_bignumeric AS DOUBLE), b)) AND isfinite(CAST(a.__bq_bignumeric AS DOUBLE)) AND isfinite(b) THEN bq_arithmetic_error('floating point overflow') ELSE main."/"(CAST(a.__bq_bignumeric AS DOUBLE), b) END,
+    (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS CASE WHEN CAST(b.__bq_bignumeric AS DOUBLE) = 0 THEN bq_arithmetic_error('division by zero') WHEN NOT isfinite(main."/"(a, CAST(b.__bq_bignumeric AS DOUBLE))) AND isfinite(a) AND isfinite(CAST(b.__bq_bignumeric AS DOUBLE)) THEN bq_arithmetic_error('floating point overflow') ELSE main."/"(a, CAST(b.__bq_bignumeric AS DOUBLE)) END,
     (a, b) AS list_extract(list_transform([struct_pack(x := a, y := b)], lambda v:
-        CASE WHEN v.x IS NULL OR v.y IS NULL THEN NULL WHEN v.y = 0 THEN error('division by zero')
+        CASE WHEN v.x IS NULL OR v.y IS NULL THEN NULL WHEN v.y = 0 THEN cast_to_type(bq_arithmetic_error('division by zero'), main."/"(v.x, v.y))
              ELSE bq_internal.checked_float(v.x, v.y, main."/"(v.x, v.y), false) END), 1);
 CREATE OR REPLACE MACRO bq_internal.shift_bits(a, b) AS
     main."&"(main."<<"(CAST(a AS HUGEINT) + CASE WHEN a < 0 THEN 18446744073709551616::HUGEINT ELSE 0 END, b), 18446744073709551615::HUGEINT);

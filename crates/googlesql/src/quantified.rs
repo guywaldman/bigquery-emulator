@@ -1,0 +1,161 @@
+use crate::lexer::{function_args, skip_comment, skip_quoted};
+use alloc::{borrow::Cow, format, string::String, vec::Vec};
+
+pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
+    let bytes = sql.as_bytes();
+    if !bytes.windows(3).enumerate().any(|(index, word)| {
+        if !word.eq_ignore_ascii_case(b"ANY")
+            && !word.eq_ignore_ascii_case(b"ALL")
+            && !word.eq_ignore_ascii_case(b"SOM")
+        {
+            return false;
+        }
+        let before = bytes[..index].trim_ascii_end();
+        before
+            .last()
+            .is_some_and(|c| matches!(c, b'=' | b'<' | b'>'))
+            || before
+                .get(before.len().saturating_sub(4)..)
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b"LIKE"))
+    }) {
+        return Ok(Cow::Borrowed(sql));
+    }
+    if ["__bq_left", "__bq_value", "__bq_test", "__bq_quant"]
+        .iter()
+        .any(|name| {
+            bytes
+                .windows(name.len())
+                .any(|word| word.eq_ignore_ascii_case(name.as_bytes()))
+        })
+    {
+        return Err("reserved identifier in quantified comparison");
+    }
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = String::new();
+    let mut changed = false;
+    let mut i = 0;
+    while i < chars.len() {
+        if matches!(chars[i], '\'' | '"' | '`') {
+            let end = skip_quoted(&chars, i).ok_or("unterminated quote")?;
+            out.extend(chars[i..end].iter());
+            i = end;
+            continue;
+        }
+        if let Some(end) = skip_comment(&chars, i)? {
+            out.extend(chars[i..end].iter());
+            i = end;
+            continue;
+        }
+        if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
+            let start = i;
+            i += 1;
+            while chars
+                .get(i)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+            {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let any = word.eq_ignore_ascii_case("ANY") || word.eq_ignore_ascii_case("SOME");
+            if !any && !word.eq_ignore_ascii_case("ALL") {
+                out.push_str(&word);
+                continue;
+            }
+            let left = out.trim_end();
+            let (prefix, op) = if left
+                .get(left.len().saturating_sub(8)..)
+                .is_some_and(|s| s.eq_ignore_ascii_case("NOT LIKE"))
+            {
+                (&left[..left.len() - 8], "NOT LIKE")
+            } else if left
+                .get(left.len().saturating_sub(4)..)
+                .is_some_and(|s| s.eq_ignore_ascii_case("LIKE"))
+            {
+                (&left[..left.len() - 4], "LIKE")
+            } else if let Some(op) = ["<=", ">=", "!=", "<>", "=", "<", ">"]
+                .iter()
+                .find(|op| left.ends_with(**op))
+            {
+                (&left[..left.len() - op.len()], *op)
+            } else {
+                out.push_str(&word);
+                continue;
+            };
+            let prefix = prefix.trim_end();
+            let Some(lhs_start) = crate::simple_operand_start(prefix) else {
+                out.push_str(&word);
+                continue;
+            };
+            let lhs = &prefix[lhs_start..];
+            let mut at = i;
+            while chars.get(at).is_some_and(|c| c.is_whitespace()) {
+                at += 1;
+            }
+            let unnest = chars
+                .get(at..at + 6)
+                .is_some_and(|w| w.iter().collect::<String>().eq_ignore_ascii_case("UNNEST"));
+            if unnest {
+                at += 6;
+                while chars.get(at).is_some_and(|c| c.is_whitespace()) {
+                    at += 1;
+                }
+            }
+            if chars.get(at) != Some(&'(') {
+                out.push_str(&word);
+                continue;
+            }
+            let (args, end) = function_args(&chars, at)?;
+            if args.is_empty() || (unnest && args.len() != 1) {
+                out.push_str(&word);
+                continue;
+            }
+            let contents: String = chars[at + 1..end - 1].iter().collect();
+            let source = if unnest {
+                format!("UNNEST({contents}) AS __bq_quant(__bq_value)")
+            } else if crate::first_keyword(&contents).eq_ignore_ascii_case("SELECT")
+                || crate::first_keyword(&contents).eq_ignore_ascii_case("WITH")
+            {
+                format!("({contents}) AS __bq_quant(__bq_value)")
+            } else {
+                format!("UNNEST([{contents}]) AS __bq_quant(__bq_value)")
+            };
+            let (decisive, value, default) = if any {
+                ("TRUE", "TRUE", "FALSE")
+            } else {
+                ("FALSE", "FALSE", "TRUE")
+            };
+            let comparison = if op.contains("LIKE") {
+                format!("__bq_left {op} __bq_value ESCAPE chr(92)")
+            } else {
+                let nan_result = if matches!(op, "!=" | "<>") {
+                    "TRUE"
+                } else {
+                    "FALSE"
+                };
+                let array_guard = if matches!(op, "<" | ">" | "<=" | ">=") {
+                    "WHEN starts_with(typeof(__bq_left), 'ARRAY<') OR starts_with(typeof(__bq_value), 'ARRAY<') THEN error('unsupported quantified array ordering') "
+                } else {
+                    ""
+                };
+                format!(
+                    "CASE {array_guard}WHEN __bq_left IS NULL OR __bq_value IS NULL THEN NULL WHEN (typeof(__bq_left) = 'FLOAT64' AND isnan(TRY_CAST(__bq_left AS DOUBLE))) OR (typeof(__bq_value) = 'FLOAT64' AND isnan(TRY_CAST(__bq_value AS DOUBLE))) THEN {nan_result} ELSE __bq_left {op} __bq_value END"
+                )
+            };
+            let replacement = format!(
+                "(SELECT CASE WHEN countif(__bq_test IS {decisive}) > 0 THEN {value} WHEN countif(__bq_test IS NULL) > 0 THEN NULL ELSE {default} END FROM (SELECT {comparison} AS __bq_test FROM (SELECT {lhs} AS __bq_left, __bq_value FROM {source})))"
+            );
+            out.truncate(lhs_start);
+            out.push_str(&replacement);
+            i = end;
+            changed = true;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    if changed {
+        Ok(Cow::Owned(out))
+    } else {
+        Ok(Cow::Borrowed(sql))
+    }
+}
