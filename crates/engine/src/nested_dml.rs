@@ -21,7 +21,16 @@ pub(super) fn rewrite(
     let Some(((p, d, t), n)) = lex::table_reference(&tokens, 1, project, default) else {
         return Ok(None);
     };
-    if !is(n, "SET") || !is(n + 1, "(") {
+    let n = if is(n, "SET") {
+        n
+    } else if is(n, "AS") && is(n + 2, "SET") {
+        n + 2
+    } else if is(n + 1, "SET") {
+        n + 1
+    } else {
+        return Ok(None);
+    };
+    if !is(n + 1, "(") {
         return Ok(None);
     }
     let update = is(n + 2, "UPDATE");
@@ -65,6 +74,59 @@ pub(super) fn rewrite(
         .as_str()
         .ok_or_else(|| Error::InvalidQuery("Unknown array field".into()))?;
     if insert {
+        let query_start = if is(n + 4, "SELECT") {
+            Some((n + 4, false))
+        } else if is(n + 4, "(") && is(n + 5, "SELECT") {
+            Some((n + 5, true))
+        } else {
+            None
+        };
+        if let Some((start, parenthesized)) = query_start {
+            let mut depth = if parenthesized { 2usize } else { 1usize };
+            let mut close = None;
+            for (i, token) in tokens.iter().enumerate().skip(start) {
+                if token.quoted {
+                    continue;
+                }
+                match token.text.as_str() {
+                    "(" => depth += 1,
+                    ")" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(i);
+                            break;
+                        }
+                    }
+                    _ if depth == 1 && token.text.eq_ignore_ascii_case("ASSERT_ROWS_MODIFIED") => {
+                        return Ok(None);
+                    }
+                    _ => {}
+                }
+            }
+            let Some(close) = close else {
+                return Ok(None);
+            };
+            if parenthesized && (close == 0 || !is(close - 1, ")")) {
+                return Ok(None);
+            }
+            if tokens.get(close + 1).is_some_and(|t| {
+                !t.quoted && (t.text == "," || t.text.eq_ignore_ascii_case("THEN"))
+            }) {
+                return Ok(None);
+            }
+            let end = if parenthesized {
+                tokens[close - 1].start
+            } else {
+                tokens[close].start
+            };
+            let query = &sql[tokens[start].start..end];
+            let field = format!("`{}`", name.replace('`', "\\`"));
+            return Ok(Some(format!(
+                "{} {field} = CASE WHEN {field} IS NULL THEN ERROR('Cannot execute nested INSERT on NULL array') ELSE ARRAY_CONCAT({field}, ARRAY({query})) END {}",
+                &sql[..tokens[n].end],
+                &sql[tokens[close].end..]
+            )));
+        }
         if !is(n + 4, "VALUES") {
             return Ok(None);
         }
@@ -79,10 +141,7 @@ pub(super) fn rewrite(
             i += 1;
             while let Some(token) = tokens.get(i) {
                 if !token.quoted {
-                    if token.text.eq_ignore_ascii_case("SELECT")
-                        || token.text == "?"
-                        || (depth == 1 && token.text == ",")
-                    {
+                    if depth == 1 && token.text == "," {
                         return Ok(None);
                     }
                     if token.text == "(" {

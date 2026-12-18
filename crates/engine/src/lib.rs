@@ -38,6 +38,7 @@ mod regex_extract;
 mod result_names;
 mod rows;
 mod script;
+mod stddev;
 mod string_agg_bytes;
 mod string_functions;
 mod struct_eq;
@@ -395,6 +396,7 @@ impl Engine {
             count_having::install(raw)?;
             hll::install_aggregates(raw)?;
             string_agg_bytes::install(raw)?;
+            stddev::install(raw)?;
             kll_local::install(raw)
         })?;
         // Builds with ICU inherit the host time zone. Minimal builds already use UTC.

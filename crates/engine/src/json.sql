@@ -79,6 +79,7 @@ CREATE OR REPLACE MACRO bq_internal.json_uint32(v, safe := false) AS
          WHEN v IS NULL THEN NULL
          WHEN json_type(v) NOT IN ('BIGINT', 'UBIGINT', 'DOUBLE') THEN CASE WHEN NOT safe THEN error('JSON input is not an integer') END
          WHEN json_type(v) = 'DOUBLE' AND trunc(TRY_CAST(v AS DOUBLE)) <> TRY_CAST(v AS DOUBLE) THEN CASE WHEN NOT safe THEN error('JSON number has a fractional part') END
+         WHEN json_type(v) = 'DOUBLE' AND TRY_CAST(v AS DOUBLE) = 0 THEN 0::UINTEGER
          WHEN TRY_CAST(json_extract_string(v, '$') AS UINTEGER) IS NULL THEN CASE WHEN NOT safe THEN error('JSON number is out of UINT32 range') END
          ELSE TRY_CAST(json_extract_string(v, '$') AS UINTEGER) END;
 CREATE OR REPLACE MACRO bq_internal.json_uint64(v, safe := false) AS
@@ -86,6 +87,7 @@ CREATE OR REPLACE MACRO bq_internal.json_uint64(v, safe := false) AS
          WHEN v IS NULL THEN NULL
          WHEN json_type(v) NOT IN ('BIGINT', 'UBIGINT', 'DOUBLE') THEN CASE WHEN NOT safe THEN error('JSON input is not an integer') END
          WHEN json_type(v) = 'DOUBLE' AND trunc(TRY_CAST(v AS DOUBLE)) <> TRY_CAST(v AS DOUBLE) THEN CASE WHEN NOT safe THEN error('JSON number has a fractional part') END
+         WHEN json_type(v) = 'DOUBLE' AND TRY_CAST(v AS DOUBLE) = 0 THEN 0::UBIGINT
          WHEN TRY_CAST(json_extract_string(v, '$') AS UBIGINT) IS NULL THEN CASE WHEN NOT safe THEN error('JSON number is out of UINT64 range') END
          ELSE TRY_CAST(json_extract_string(v, '$') AS UBIGINT) END;
 CREATE OR REPLACE MACRO bq_internal.json_float(v, mode := 'round', safe := false) AS

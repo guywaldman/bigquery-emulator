@@ -722,6 +722,8 @@ fn rewrite_inner(sql: String, depth: usize) -> Result<String, &'static str> {
             value.contains("lambda bq_values")
                 && [
                     "STDDEV_SAMP(",
+                    "STDDEV_SAMP_CHECKED",
+                    "STDDEV_POP_CHECKED",
                     "CORR(",
                     "APPROX_COUNT_DISTINCT(",
                     "VARIANCE_POP",

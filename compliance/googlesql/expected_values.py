@@ -82,6 +82,20 @@ def verified_error(expected, status, response):
     ):
         return False
     message = error.get("message", "")
+    if re.fullmatch(r"ERROR:\s*generic::out_of_range:\s*int64 overflow\s*", expected, re.I):
+        match = re.fullmatch(r"INT64 cast out of range: ([+-]?\d+)", message)
+        if match:
+            value = int(match[1])
+            return value < -(1 << 63) or value > (1 << 63) - 1
+        return False
+    empty_array = re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*(ARRAY_FIRST cannot get the first element of an empty array|ARRAY_LAST cannot get the last element of an empty array)\s*",
+        expected,
+    )
+    if empty_array:
+        return message == empty_array[1]
+    if re.fullmatch(r"ERROR:\s*generic::out_of_range:\s*Invalid empty time zone\s*", expected):
+        return message == "Invalid empty time zone"
     if re.fullmatch(
         r"ERROR:\s*generic::out_of_range:\s*UPDATE with join requires that each row of the table being updated correspond with at most one joined row that matches the WHERE clause\s*",
         expected,

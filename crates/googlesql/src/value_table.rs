@@ -139,7 +139,14 @@ pub(super) fn rewrite(
             if table && !literal {
                 return Err("dynamic value table projection is unsupported");
             }
-            Ok(Some((format!("SELECT {expr} "), i)))
+            let alias = if table { scalar_alias(chars, i) } else { None };
+            Ok(Some((
+                match alias {
+                    Some(alias) => format!("SELECT {expr} AS {} ", crate::ident(&alias)),
+                    None => format!("SELECT {expr} "),
+                },
+                i,
+            )))
         }
     }
 }
@@ -171,4 +178,63 @@ fn field(item: &str, index: usize) -> (&str, String) {
     } else {
         (item, format!("__bq_anon_{index}"))
     }
+}
+
+fn scalar_alias(chars: &[char], end: usize) -> Option<String> {
+    if chars.get(end) != Some(&')') {
+        return None;
+    }
+    let mut i = end + 1;
+    while chars.get(i).is_some_and(|c| c.is_whitespace()) {
+        i += 1;
+    }
+    let mut start = i;
+    while chars
+        .get(i)
+        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+    {
+        i += 1;
+    }
+    let mut name: String = chars[start..i].iter().collect();
+    if name.eq_ignore_ascii_case("AS") {
+        while chars.get(i).is_some_and(|c| c.is_whitespace()) {
+            i += 1;
+        }
+        start = i;
+        while chars
+            .get(i)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+        {
+            i += 1;
+        }
+        name = chars[start..i].iter().collect();
+    }
+    if name.is_empty()
+        || [
+            "SELECT",
+            "FROM",
+            "WHERE",
+            "HAVING",
+            "WINDOW",
+            "GROUP",
+            "ORDER",
+            "LIMIT",
+            "QUALIFY",
+            "JOIN",
+            "CROSS",
+            "LEFT",
+            "RIGHT",
+            "FULL",
+            "INNER",
+            "UNION",
+            "EXCEPT",
+            "INTERSECT",
+            "ON",
+        ]
+        .iter()
+        .any(|word| name.eq_ignore_ascii_case(word))
+    {
+        return None;
+    }
+    Some(name)
 }

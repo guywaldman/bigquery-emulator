@@ -214,3 +214,13 @@ CREATE OR REPLACE MACRO bq_internal.variance_samp_checked
     (n STRUCT(__bq_bignumeric VARCHAR)) AS CASE WHEN count(n) < 2 THEN NULL ELSE main."*"(bq_internal.variance_pop(n), main."/"(CAST(count(n) AS DOUBLE), CAST(main."-"(count(n), 1::BIGINT) AS DOUBLE))) END,
     (n DOUBLE) AS CASE WHEN count(n) < 2 THEN NULL WHEN count_if(NOT isfinite(n)) > 0 THEN 'NaN'::DOUBLE ELSE main.var_samp(n) END,
     (n) AS main.var_samp(n);
+CREATE OR REPLACE MACRO bq_internal.stddev_pop_checked
+    (n DOUBLE) AS bq_stddev_pop_float(n),
+    (n DECIMAL(38,9)) AS sqrt(bq_internal.variance_pop(n)),
+    (n STRUCT(__bq_bignumeric VARCHAR)) AS sqrt(bq_internal.variance_pop(n)),
+    (n) AS main.stddev_pop(n);
+CREATE OR REPLACE MACRO bq_internal.stddev_samp_checked
+    (n DOUBLE) AS bq_stddev_samp_float(n),
+    (n DECIMAL(38,9)) AS sqrt(bq_internal.variance_samp_checked(n)),
+    (n STRUCT(__bq_bignumeric VARCHAR)) AS sqrt(bq_internal.variance_samp_checked(n)),
+    (n) AS main.stddev_samp(n);

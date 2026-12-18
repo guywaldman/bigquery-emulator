@@ -84,6 +84,17 @@ fn percentile_null_treatment_and_boundaries() {
 }
 
 #[test]
+fn percentile_respect_nulls_orders_nan_before_infinity() {
+    let e = Engine::open(None).unwrap();
+    let sql = "WITH p AS (SELECT DISTINCT PERCENTILE_CONT(x, 0 RESPECT NULLS) OVER() AS n, PERCENTILE_CONT(x, 0.25 RESPECT NULLS) OVER() AS nan, PERCENTILE_CONT(x, 0.5 RESPECT NULLS) OVER() AS mid, PERCENTILE_CONT(x, 1 RESPECT NULLS) OVER() AS hi, PERCENTILE_DISC(x, 0.4 RESPECT NULLS) OVER() AS d FROM UNNEST([CAST(NULL AS FLOAT64), CAST('NaN' AS FLOAT64), CAST('-inf' AS FLOAT64), 1.0, CAST('inf' AS FLOAT64)]) x) SELECT n IS NULL AS n, IS_NAN(nan) AS nan, IS_INF(mid) AND SIGN(mid) = -1 AS mid, IS_INF(hi) AND SIGN(hi) = 1 AS hi, IS_NAN(d) AS d FROM p";
+    let row = e.query("p", sql, &json!({})).unwrap().rows.remove(0);
+    assert_eq!(
+        row,
+        json!({"n":true,"nan":true,"mid":true,"hi":true,"d":true})
+    );
+}
+
+#[test]
 fn json_remove_and_strip_nulls_respect_paths_and_options() {
     let e = Engine::open(None).unwrap();
     for (expr, expected) in [

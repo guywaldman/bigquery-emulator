@@ -65,6 +65,38 @@ async fn strict_json_array_error_causes_are_distinct() {
     );
     for (query, message) in [
         (
+            "SELECT UINT64_ARRAY(JSON '[0.0,-0.0,1.1,1e100]')",
+            "JSON number has a fractional part",
+        ),
+        (
+            "SELECT UINT32_ARRAY(JSON '[0.0,-0.0,1.1,1e100]')",
+            "JSON number has a fractional part",
+        ),
+        (
+            "SELECT INT64_ARRAY(JSON '[1e100,1.1]')",
+            "JSON number is out of INT64 range",
+        ),
+        (
+            "SELECT INT64_ARRAY(JSON '[1.1,1e100]')",
+            "JSON number has a fractional part",
+        ),
+        (
+            "SELECT INT32_ARRAY(JSON '[1e100,1.1]')",
+            "JSON number is out of INT32 range",
+        ),
+        (
+            "SELECT UINT32_ARRAY(JSON '[1e100,1.1]')",
+            "JSON number is out of UINT32 range",
+        ),
+        (
+            "SELECT UINT64_ARRAY(JSON '[1e100,1.1]')",
+            "JSON number is out of UINT64 range",
+        ),
+        (
+            "SELECT UINT64_ARRAY(JSON '[true,1e100]')",
+            "JSON input is not an integer",
+        ),
+        (
             "SELECT INT64_ARRAY(JSON 'true')",
             "JSON input is not an array",
         ),

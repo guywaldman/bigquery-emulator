@@ -91,6 +91,42 @@ class ExpectedValuesTest(unittest.TestCase):
         actual["error"]["errors"][0]["reason"] = "invalid"
         self.assertFalse(verified_error(expected, 400, actual))
 
+    def test_empty_timezone_error_requires_exact_reason(self):
+        expected = "ERROR: generic::out_of_range: Invalid empty time zone"
+        actual = {"error": {"message": "Invalid empty time zone", "errors": [{"reason": "invalidQuery"}]}}
+        self.assertTrue(verified_error(expected, 400, actual))
+        self.assertFalse(verified_error(expected, 500, actual))
+        self.assertFalse(verified_error(expected.replace("out_of_range", "invalid_argument"), 400, actual))
+        actual["error"]["message"] = "Invalid time zone"
+        self.assertFalse(verified_error(expected, 400, actual))
+        actual["error"]["message"] = "Invalid empty time zone"
+        actual["error"]["errors"][0]["reason"] = "invalid"
+        self.assertFalse(verified_error(expected, 400, actual))
+
+    def test_empty_array_function_error_requires_matching_operation(self):
+        def actual(message):
+            return {"error": {"message": message, "errors": [{"reason": "invalidQuery"}]}}
+        first = "ARRAY_FIRST cannot get the first element of an empty array"
+        last = "ARRAY_LAST cannot get the last element of an empty array"
+        expected = f"ERROR: generic::out_of_range: {first}"
+        self.assertTrue(verified_error(expected, 400, actual(first)))
+        self.assertFalse(verified_error(expected, 400, actual(last)))
+        self.assertFalse(verified_error(expected, 400, actual("Invalid query")))
+        self.assertFalse(verified_error(expected, 500, actual(first)))
+        self.assertFalse(verified_error(expected.replace("out_of_range", "invalid_argument"), 400, actual(first)))
+
+    def test_int64_overflow_requires_out_of_range_int64(self):
+        def actual(message):
+            return {"error": {"message": message, "errors": [{"reason": "invalidQuery"}]}}
+        expected = "ERROR: generic::out_of_range: int64 overflow"
+        self.assertTrue(verified_error(expected, 400, actual("INT64 cast out of range: 9223372036854775808")))
+        self.assertTrue(verified_error(expected, 400, actual("INT64 cast out of range: -9223372036854775809")))
+        self.assertFalse(verified_error(expected, 400, actual("INT64 cast out of range: 9223372036854775807")))
+        self.assertFalse(verified_error(expected, 400, actual("UINT64 cast out of range: -1")))
+        self.assertFalse(verified_error(expected, 400, actual("Invalid query")))
+        self.assertFalse(verified_error(expected, 500, actual("INT64 cast out of range: 9223372036854775808")))
+        self.assertFalse(verified_error(expected.replace("out_of_range", "invalid_argument"), 400, actual("INT64 cast out of range: 9223372036854775808")))
+
     def test_civil_time_preserves_precision(self):
         parsed = parse_expected(
             "ARRAY<STRUCT<DATETIME>>[{2006-01-02 03:04:05.123456789}]"

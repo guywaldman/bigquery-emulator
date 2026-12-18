@@ -18,6 +18,9 @@ enum Zone {
 }
 impl Zone {
     fn parse(value: &str) -> Result<Self, Box<dyn Error>> {
+        if value.is_empty() {
+            return Err("Invalid empty time zone".into());
+        }
         if value.eq_ignore_ascii_case("z") {
             return Ok(Self::Fixed(FixedOffset::east_opt(0).unwrap()));
         }
@@ -35,9 +38,9 @@ impl Zone {
             {
                 return Err("Invalid time zone".into());
             }
-            let hours: i32 = parts[0].parse()?;
+            let hours: i32 = parts[0].parse().map_err(|_| "Invalid time zone")?;
             let minutes: i32 = if parts.len() == 2 {
-                parts[1].parse()?
+                parts[1].parse().map_err(|_| "Invalid time zone")?
             } else {
                 0
             };

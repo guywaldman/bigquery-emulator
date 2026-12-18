@@ -22,6 +22,7 @@ pub(crate) enum Value<'a> {
 }
 pub(crate) enum Output {
     Int(i64),
+    Float(f64),
     Bytes(Vec<u8>),
 }
 pub(crate) trait Aggregate: Default + Send + 'static {
@@ -205,7 +206,9 @@ unsafe extern "C" fn finalize<A: Aggregate>(
             if value.as_ref().is_some_and(|v| {
                 !matches!(
                     (spec.output, v),
-                    (Type::Int, Output::Int(_)) | (Type::Bytes, Output::Bytes(_))
+                    (Type::Int, Output::Int(_))
+                        | (Type::Float, Output::Float(_))
+                        | (Type::Bytes, Output::Bytes(_))
                 )
             }) {
                 return Err("invalid aggregate output type");
@@ -214,6 +217,9 @@ unsafe extern "C" fn finalize<A: Aggregate>(
                 None => f::duckdb_validity_set_row_invalid(validity, row as u64),
                 Some(Output::Int(v)) => {
                     *f::duckdb_vector_get_data(result).cast::<i64>().add(row) = v
+                }
+                Some(Output::Float(v)) => {
+                    *f::duckdb_vector_get_data(result).cast::<f64>().add(row) = v
                 }
                 Some(Output::Bytes(v)) => f::duckdb_vector_assign_string_element_len(
                     result,

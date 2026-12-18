@@ -168,6 +168,35 @@ impl Parser<'_> {
     }
 }
 
+fn has_aggregate(value: &str) -> bool {
+    let upper = value.to_ascii_uppercase();
+    [
+        "BIG_SUM",
+        "BIG_AVG",
+        "BIG_MIN",
+        "BIG_MAX",
+        "STDDEV",
+        "VARIANCE",
+        "VAR_POP(",
+        "VAR_SAMP(",
+        "WINDOW_NUMERIC",
+        " OVER(",
+        " OVER (",
+        "CORR(",
+        "COVAR_POP(",
+        "COVAR_SAMP(",
+        "COUNT(",
+        "ANY_VALUE(",
+        "MAX_BY(",
+        "MIN_BY(",
+        "APPROX_COUNT_DISTINCT",
+        "APPROX_QUANTILES",
+        "GROUPING(",
+    ]
+    .iter()
+    .any(|name| upper.contains(name))
+}
+
 pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
     if expr.len() > 65536 {
         return None;
@@ -236,27 +265,7 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
     }
     if operators.is_empty()
         || values.len() != operators.len() + 1
-        || !values.iter().any(|v| {
-            let value = v.to_ascii_uppercase();
-            [
-                "BIG_SUM",
-                "BIG_AVG",
-                "BIG_MIN",
-                "BIG_MAX",
-                "STDDEV_SAMP",
-                "VARIANCE_POP",
-                "VARIANCE_SAMP_CHECKED",
-                "WINDOW_NUMERIC",
-                " OVER(",
-                " OVER (",
-                "CORR",
-                "APPROX_COUNT_DISTINCT",
-                "APPROX_QUANTILES",
-                "GROUPING(",
-            ]
-            .iter()
-            .any(|name| value.contains(name))
-        })
+        || !values.iter().any(|v| has_aggregate(v))
     {
         return None;
     }
@@ -334,6 +343,8 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
     let float = values.iter().any(|v| {
         let v = v.to_ascii_uppercase();
         v.starts_with("STDDEV_SAMP(")
+            || v.contains("STDDEV_SAMP_CHECKED")
+            || v.contains("STDDEV_POP_CHECKED")
             || v.contains("VARIANCE_POP")
             || v.contains("VARIANCE_SAMP_CHECKED")
             || v.starts_with("CORR(")
@@ -379,22 +390,7 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
 }
 
 fn rewrite_aggregate_arithmetic(sql: &str) -> Option<String> {
-    if !sql.contains("big_")
-        && ![
-            "STDDEV_SAMP",
-            "variance_samp_checked",
-            "variance_pop_checked",
-            "CORR",
-            "APPROX_COUNT_DISTINCT",
-            "approx_quantiles",
-            "GROUPING(",
-            "window_numeric",
-            " OVER(",
-            " OVER (",
-        ]
-        .iter()
-        .any(|name| sql.contains(name))
-    {
+    if !has_aggregate(sql) {
         return None;
     }
     let (prefix, select) = super::clause(sql, "SELECT")?;

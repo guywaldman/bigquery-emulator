@@ -15,6 +15,7 @@ mod time_zone;
 pub use time_zone::{with_session_time_zone, with_time_zone};
 mod coercion;
 mod comparisons;
+mod forward_cte;
 mod functions;
 mod gap_fill;
 mod group_alias;
@@ -33,6 +34,7 @@ mod quantified;
 mod range_sessionize;
 mod recursive_sets;
 mod stat_aggregation;
+mod struct_star;
 mod unpivot;
 mod value_table;
 mod window_range;
@@ -98,7 +100,8 @@ pub fn translate_typed(
                 .get(..prefix.len())
                 .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
         });
-    let sql = group_rows::rewrite(sql)?;
+    let sql = struct_star::rewrite(sql)?;
+    let sql = group_rows::rewrite(&sql)?;
     let sql = group_alias::qualify(&sql)?;
     let sql = group_alias::rewrite(&sql)?;
     let sql = grouping_ordinals::rewrite(&sql)?;
@@ -120,6 +123,7 @@ pub fn translate_typed(
     let sql = coercion::rewrite(&sql)?;
     cancellation::check()?;
     let (sql, numbered_parameters) = literals::type_numbers(&sql)?;
+    let sql = forward_cte::rewrite(&sql)?;
     let sql = aggregate_filter::rewrite(&sql)?;
     let rewritten = rewrite_functions(&sql, 0)?;
     cancellation::check()?;
@@ -1629,6 +1633,12 @@ fn rewrite_functions_mode(
                         return Err("HAVING modifier is not allowed with OVER");
                     }
                     let (value, key) = (value.trim(), key.trim());
+                    let distinct = starts_distinct(value);
+                    let value = if distinct {
+                        value[8..].trim_start()
+                    } else {
+                        value
+                    };
                     let simple = |text: &str| {
                         text.split('.').all(|part| {
                             let mut chars = part.chars();
@@ -1638,15 +1648,24 @@ fn rewrite_functions_mode(
                                 && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
                         })
                     };
-                    if !simple(key) || !(value == "*" || simple(value)) {
+                    if !simple(key) || !(value == "*" && !distinct || simple(value)) {
                         return Err("unsupported COUNT HAVING expression");
                     }
-                    let included = if value == "*" {
+                    let included = if distinct {
+                        format!(
+                            "CASE WHEN {value} IS NULL THEN NULL ELSE create_sort_key({value}, 'ASC NULLS LAST', CAST('' AS VARCHAR), 'ASC NULLS LAST') END"
+                        )
+                    } else if value == "*" {
                         "1".to_string()
                     } else {
                         format!("CAST({value} IS NOT NULL AS BIGINT)")
                     };
-                    out.push_str(&format!("bq_count_having_{extremum}(CASE WHEN {key} IS NULL THEN NULL ELSE create_sort_key(bq_internal.`orderable`({key}, {key}), 'ASC NULLS LAST') END, {included}, CAST(CASE WHEN typeof({key}) IN ('FLOAT', 'DOUBLE') THEN coalesce(isnan(TRY_CAST({key} AS DOUBLE)), FALSE) ELSE FALSE END AS BIGINT))"));
+                    let function = if distinct {
+                        "count_distinct_having"
+                    } else {
+                        "count_having"
+                    };
+                    out.push_str(&format!("bq_{function}_{extremum}(CASE WHEN {key} IS NULL THEN NULL ELSE create_sort_key(bq_internal.`orderable`({key}, {key}), 'ASC NULLS LAST', CAST('' AS VARCHAR), 'ASC NULLS LAST') END, {included}, CAST(CASE WHEN typeof({key}) IN ('FLOAT', 'DOUBLE') THEN coalesce(isnan(TRY_CAST({key} AS DOUBLE)), FALSE) ELSE FALSE END AS BIGINT))"));
                     i = end;
                     continue;
                 }
@@ -3103,7 +3122,12 @@ fn rewrite_function_dispatch(
             };
             let variance = format!("bq_internal.`{function}`({value})");
             if upper.starts_with("STDDEV") {
-                format!("sqrt({variance})")
+                let function = if population {
+                    "stddev_pop_checked"
+                } else {
+                    "stddev_samp_checked"
+                };
+                format!("bq_internal.`{function}`({value})")
             } else {
                 variance
             }
@@ -3493,7 +3517,13 @@ fn rewrite_function_dispatch(
         }
         ("ARRAY_FIRST" | "ARRAY_LAST", [value]) => {
             let index = if upper == "ARRAY_FIRST" { 1 } else { -1 };
-            let empty = if safe { "NULL" } else { "error('empty array')" };
+            let empty = if safe {
+                "NULL"
+            } else if upper == "ARRAY_FIRST" {
+                "error('ARRAY_FIRST cannot get the first element of an empty array')"
+            } else {
+                "error('ARRAY_LAST cannot get the last element of an empty array')"
+            };
             format!(
                 "(SELECT CASE WHEN bq_array IS NULL THEN NULL WHEN len(bq_array) = 0 THEN {empty} ELSE list_extract(bq_array, {index}) END FROM (SELECT {value} AS bq_array))"
             )
@@ -3616,9 +3646,12 @@ fn rewrite_function_dispatch(
                 format!("CAST(date_trunc('{part}', {date}) AS DATE)")
             }
         }
-        ("UNIX_SECONDS", [value]) => format!(
-            "((epoch_us({value}) // 1000000) - CASE WHEN epoch_us({value}) < 0 AND epoch_us({value}) % 1000000 <> 0 THEN 1 ELSE 0 END)"
-        ),
+        ("UNIX_SECONDS", [value]) => {
+            let micros = names.get(true)?;
+            format!(
+                "list_extract(list_transform([epoch_us({value})], lambda {micros}: ({micros} // 1000000) + (({micros} % 1000000 + 1000000) // 1000000) - 1), 1)"
+            )
+        }
         ("APPROX_QUANTILES", [value, n]) => {
             let (n, respect) = if let Some((n, _)) = clause(n, "RESPECT NULLS") {
                 (n, true)
@@ -3915,8 +3948,23 @@ fn rewrite_function_dispatch(
             } else {
                 "error('JSON input is not an array')"
             };
+            let converted = if !safe
+                && matches!(
+                    name,
+                    "INT64_ARRAY" | "INT32_ARRAY" | "UINT32_ARRAY" | "UINT64_ARRAY"
+                ) {
+                let checked = names.get(true)?;
+                let function = name.strip_suffix("_ARRAY").unwrap().to_ascii_lowercase();
+                format!(
+                    "list_extract(list_transform([list_transform(CAST({source} AS JSON[]), lambda {item}: CASE WHEN {item} IS NULL THEN NULL ELSE bq_internal.`json_{function}`({item}, true) END)], lambda {result}: CASE WHEN list_count({result}) = len({result}) THEN {result} ELSE list_transform([list_extract(CAST({source} AS JSON[]), list_position(list_transform({result}, lambda {checked}: {checked} IS NULL), true))], lambda {item}: {scalar}) END), 1)"
+                )
+            } else {
+                format!(
+                    "list_extract(list_transform([list_transform(CAST({source} AS JSON[]), lambda {item}: {scalar})], lambda {result}: {null_on_error}), 1)"
+                )
+            };
             format!(
-                "list_extract(list_transform([{value}], lambda {source}: CASE WHEN NOT main.`=`(typeof({source}), 'JSON') THEN error('JSON array conversion requires JSON') WHEN {source} IS NULL THEN NULL WHEN NOT main.`=`(json_type({source}), 'ARRAY') THEN {not_array} ELSE list_extract(list_transform([list_transform(CAST({source} AS JSON[]), lambda {item}: {scalar})], lambda {result}: {null_on_error}), 1) END), 1)"
+                "list_extract(list_transform([{value}], lambda {source}: CASE WHEN NOT main.`=`(typeof({source}), 'JSON') THEN error('JSON array conversion requires JSON') WHEN {source} IS NULL THEN NULL WHEN NOT main.`=`(json_type({source}), 'ARRAY') THEN {not_array} ELSE {converted} END), 1)"
             )
         }
         (name @ ("INT32" | "UINT32" | "UINT64"), [value]) => {
@@ -4046,8 +4094,15 @@ fn rewrite_function_dispatch(
                 } else {
                     "percentile_respect_disc"
                 };
+                let order = if stat_aggregation::safe_operand(value) {
+                    format!(
+                        "({value} IS NOT NULL), CASE WHEN typeof({value}) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST({value} AS DOUBLE)) THEN 0 ELSE 1 END, {value} NULLS FIRST"
+                    )
+                } else {
+                    format!("{value} NULLS FIRST")
+                };
                 format!(
-                    "bq_internal.`{function}`(list({value} ORDER BY {value} NULLS FIRST) OVER ({spec}), {q})"
+                    "bq_internal.`{function}`(list({value} ORDER BY {order}) OVER ({spec}), {q})"
                 )
             } else {
                 let q = clause(quantile, "IGNORE NULLS").map_or(quantile.as_str(), |(q, _)| q);

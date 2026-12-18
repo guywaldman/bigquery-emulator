@@ -91,6 +91,17 @@ fn local_kll_weighted_merge_and_type_checks() {
     }
     let high = engine.query("p", "SELECT KLL_QUANTILES.EXTRACT_INT64(KLL_QUANTILES.INIT_INT64(x, 100000), 2) AS q FROM UNNEST([1,2,3]) x", &json!({})).unwrap();
     assert_eq!(high.rows, vec![json!({"q":[1,2,3]})]);
+    let weighted = engine.query("p", "SELECT KLL_QUANTILES.EXTRACT_POINT_INT64(KLL_QUANTILES.INIT_INT64(42, 100000, weight => 2147483647), 0.5) AS v", &json!({})).unwrap();
+    assert_eq!(weighted.rows, vec![json!({"v":42})]);
+    assert!(
+        engine
+            .query(
+                "p",
+                "SELECT KLL_QUANTILES.INIT_INT64(1, weight => 2147483648)",
+                &json!({})
+            )
+            .is_err()
+    );
     assert!(
         engine
             .query(
