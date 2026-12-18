@@ -155,11 +155,195 @@ fn parameterized_numeric_rounding_and_overflow() {
         .is_err()
     );
     assert_eq!(e.table_row_count("p", "d", "n2").unwrap(), 1);
-    assert!(e.create_table("p", "d", json!({"tableReference":{"tableId":"bad"},"schema":{"fields":[{"name":"x","type":"BIGNUMERIC","precision":"38"}]}})).is_err());
+}
+
+#[test]
+fn parameterized_bignumeric_api_rounds_and_checks_range() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.query("p", "CREATE TABLE `p.d.sdk` (n NUMERIC, n9 NUMERIC(9), n92 NUMERIC(9,2), bn BIGNUMERIC, bn9 BIGNUMERIC(38), bn92 BIGNUMERIC(38,22), s STRING, s9 STRING(9), b BYTES, b9 BYTES(9))", &json!({})).unwrap();
+    let schema = e.get_table("p", "d", "sdk").unwrap()["schema"].clone();
+    e.create_table(
+        "p",
+        "d",
+        json!({"tableReference":{"tableId":"sdk2"},"schema":schema}),
+    )
+    .unwrap();
+    assert_eq!(e.get_table("p", "d", "sdk2").unwrap()["schema"], schema);
+    e.query("p", "CREATE TABLE `p.d.sdk_arrow` (astring STRING, astring9 STRING(9), abytes BYTES, abytes9 BYTES(9), anumeric NUMERIC, anumeric9 NUMERIC(9), anumeric92 NUMERIC(9,2), abignumeric BIGNUMERIC, abignumeric49 BIGNUMERIC(37), abignumeric492 BIGNUMERIC(37,2), abool BOOL, adate DATE, adatetime DATETIME, ageography GEOGRAPHY, aint64 INT64, afloat64 FLOAT64, astruct STRUCT<v INT64>, atime TIME, atimestamp TIMESTAMP)", &json!({})).unwrap();
+    e.query("p", "INSERT INTO `p.d.sdk_arrow` (abignumeric, abignumeric49, abignumeric492) VALUES (42e30, 42e30, 42e30)", &json!({})).unwrap();
+    let geography = if cfg!(feature = "geo") {
+        "ST_GEOGFROMTEXT('point(0 0)')"
+    } else {
+        "'POINT (0 0)'"
+    };
+    let full_insert = format!(
+        "INSERT INTO `p.d.sdk_arrow` (astring, astring9, abytes, abytes9, anumeric, anumeric9, anumeric92, abignumeric, abignumeric49, abignumeric492, abool, adate, adatetime, ageography, aint64, afloat64, astruct, atime, atimestamp) VALUES ('x','x',b'x',b'x',42,42,42,42e30,42e30,42e30,true,'2021-09-06','2021-09-06T09:57:26',{geography},42,42.0,STRUCT(42),'1:2:3','2021-09-06T09:57:26')"
+    );
+    e.query("p", &full_insert, &json!({})).unwrap();
+    e.query(
+        "p",
+        "INSERT INTO `p.d.sdk_arrow` (abignumeric49, astruct) VALUES (BIGNUMERIC '1.2', NULL)",
+        &json!({}),
+    )
+    .unwrap();
     assert!(
         e.query(
             "p",
-            "CREATE TABLE `p.d.bad_sql` (v BIGNUMERIC(38))",
+            "INSERT INTO `p.d.sdk_arrow` (abignumeric49, astruct) VALUES (BIGNUMERIC '1.2', 1)",
+            &json!({})
+        )
+        .is_err()
+    );
+    let schema = json!({"fields":[{"name":"v","type":"BIGNUMERIC","precision":"5","scale":"2"}]});
+    e.create_table(
+        "p",
+        "d",
+        json!({"tableReference":{"tableId":"b"},"schema":schema}),
+    )
+    .unwrap();
+    e.insert(
+        "p",
+        "d",
+        "b",
+        &[json!({"v":"1.125"}), json!({"v":"-1.125"})],
+    )
+    .unwrap();
+    let r = e
+        .query("p", "SELECT v FROM `p.d.b` ORDER BY v", &json!({}))
+        .unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            json!({"v":{"__bq_bignumeric":"-1.13"}}),
+            json!({"v":{"__bq_bignumeric":"1.13"}})
+        ]
+    );
+    assert!(e.insert("p", "d", "b", &[json!({"v":"999.995"})]).is_err());
+    assert_eq!(e.table_row_count("p", "d", "b").unwrap(), 2);
+    e.query(
+        "p",
+        "CREATE TABLE `p.d.bsql` (v BIGNUMERIC(5,2))",
+        &json!({}),
+    )
+    .unwrap();
+    assert_eq!(
+        e.get_table("p", "d", "bsql").unwrap()["schema"]["fields"][0]["precision"],
+        "5"
+    );
+    e.query(
+        "p",
+        "INSERT INTO `p.d.bsql` VALUES (BIGNUMERIC '1.125'), (BIGNUMERIC '-1.125')",
+        &json!({}),
+    )
+    .unwrap();
+    let r = e
+        .query("p", "SELECT v FROM `p.d.bsql` ORDER BY v", &json!({}))
+        .unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            json!({"v":{"__bq_bignumeric":"-1.13"}}),
+            json!({"v":{"__bq_bignumeric":"1.13"}})
+        ]
+    );
+    assert!(
+        e.query(
+            "p",
+            "INSERT INTO `p.d.bsql` VALUES (BIGNUMERIC '999.995')",
+            &json!({})
+        )
+        .is_err()
+    );
+    assert_eq!(e.table_row_count("p", "d", "bsql").unwrap(), 2);
+    assert!(
+        e.query(
+            "p",
+            "UPDATE `p.d.bsql` SET v = BIGNUMERIC '2.345'",
+            &json!({})
+        )
+        .is_err()
+    );
+    e.query(
+        "p",
+        "CREATE TABLE `p.d.bcol` (v BIGNUMERIC(5,2), note STRING DEFAULT 'default')",
+        &json!({}),
+    )
+    .unwrap();
+    e.query(
+        "p",
+        "/* \"bq_70_64\".\"bcol\" */ INSERT INTO `p.d.bcol` (v) SELECT BIGNUMERIC '1.125'",
+        &json!({}),
+    )
+    .unwrap();
+    let r = e
+        .query("p", "SELECT v, note FROM `p.d.bcol`", &json!({}))
+        .unwrap();
+    assert_eq!(
+        r.rows[0],
+        json!({"v":{"__bq_bignumeric":"1.13"},"note":"default"})
+    );
+    let plain = json!({"fields":[{"name":"v","type":"BIGNUMERIC"}]});
+    e.write_job_rows(
+        "p",
+        "d",
+        "b",
+        &plain,
+        &[json!({"v":"2.345"})],
+        &json!({"writeDisposition":"WRITE_APPEND"}),
+    )
+    .unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT v FROM `p.d.b` ORDER BY v DESC LIMIT 1",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows[0]["v"]["__bq_bignumeric"], "2.35");
+    let config = json!({"queryParameters":[{"name":"v","parameterType":{"type":"BIGNUMERIC"},"parameterValue":{"value":"3.145"}}]});
+    e.query("p", "INSERT INTO `p.d.bsql` (v) SELECT @v", &config)
+        .unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT v FROM `p.d.bsql` ORDER BY v DESC LIMIT 1",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows[0]["v"]["__bq_bignumeric"], "3.15");
+    assert!(
+        e.query(
+            "p",
+            "INSERT INTO `p.d.bsql` (v) SELECT BIGNUMERIC '1', 2",
+            &json!({})
+        )
+        .is_err()
+    );
+    for (precision, scale) in [
+        ("0", "0"),
+        ("77", "38"),
+        ("39", "0"),
+        ("2", "39"),
+        ("18446744073709551615", "1"),
+        ("5", "-1"),
+    ] {
+        let field = json!({"name":"v","type":"BIGNUMERIC","precision":precision,"scale":scale});
+        assert!(
+            e.create_table(
+                "p",
+                "d",
+                json!({"tableReference":{"tableId":"bad"},"schema":{"fields":[field]}})
+            )
+            .is_err()
+        );
+    }
+    assert!(e.query("p", "MERGE `p.d.bsql` t USING (SELECT 1 AS x) s ON FALSE WHEN NOT MATCHED THEN INSERT (v) VALUES (BIGNUMERIC '1.234')", &json!({})).is_err());
+    assert!(
+        e.query(
+            "p",
+            "INSERT INTO `p.d.bsql` VALUES (BIGNUMERIC '2.345'); SELECT 1",
             &json!({})
         )
         .is_err()

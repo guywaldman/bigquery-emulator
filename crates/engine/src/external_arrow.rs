@@ -19,10 +19,11 @@ pub fn external_arrow_batch_with_precision(
 ) -> Result<RecordBatch> {
     let renamed = anonymous_names_batch(batch)?;
     let renamed = if renamed.schema().fields().iter().any(|field| {
-        field
-            .metadata()
-            .get("bq.logical_type")
-            .is_some_and(|value| value == "JSON")
+        matches!(field.data_type(), DataType::Timestamp(_, None))
+            || field
+                .metadata()
+                .get("bq.logical_type")
+                .is_some_and(|value| value == "JSON" || value == "GEOGRAPHY")
     }) {
         let fields = renamed
             .schema()
@@ -36,6 +37,17 @@ pub fn external_arrow_batch_with_precision(
                 {
                     metadata.remove("bq.logical_type");
                     metadata.insert("ARROW:extension:name", "google:sqlType:json");
+                }
+                if metadata
+                    .get("bq.logical_type")
+                    .is_some_and(|value| value == "GEOGRAPHY")
+                {
+                    metadata.remove("bq.logical_type");
+                    metadata.insert("ARROW:extension:name", "google:sqlType:geography");
+                    metadata.insert("ARROW:extension:metadata", r#"{"encoding": "WKT"}"#);
+                }
+                if matches!(field.data_type(), DataType::Timestamp(_, None)) {
+                    metadata.insert("ARROW:extension:name", "google:sqlType:datetime");
                 }
                 Arc::new(field.as_ref().clone().with_metadata(metadata))
             })

@@ -30,6 +30,11 @@ fn opt_out_preserves_existing_user_and_geo_macros() {
                 .query("p", "SELECT ST_GEOGPOINT(0,0)", &json!({}))
                 .is_err()
         );
+        assert!(
+            engine
+                .query("p", "SELECT CAST(NULL AS GEOGRAPHY)", &json!({}))
+                .is_err()
+        );
     }
     {
         let db = duckdb::Connection::open(&path).unwrap();

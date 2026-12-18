@@ -2,7 +2,7 @@ CREATE OR REPLACE MACRO bq_internal.field_at(a, i) AS struct_extract_at(a, i + 1
 CREATE OR REPLACE MACRO bq_internal.subscript(a, i BIGINT) AS
     a[CASE WHEN i IS NULL OR a IS NULL THEN NULL
            WHEN typeof(a) = 'JSON' THEN IF(i < 0, NULL, i)
-           WHEN i < 0 OR i >= len(a) THEN error('array index out of bounds')
+           WHEN i < 0 OR i >= len(a) THEN error('array index out of bounds: ' || CAST(i AS VARCHAR))
            ELSE i + 1 END],
     (a, i VARCHAR) AS a[i];
 CREATE OR REPLACE MACRO bq_internal.range_key(r) AS
@@ -143,11 +143,11 @@ CREATE OR REPLACE MACRO bq_internal.">>"(a BIGINT, b BIGINT) AS
     (a BLOB, b BIGINT) AS CASE WHEN b < 0 THEN error('negative shift') ELSE CAST(main.">>"(CAST(a AS BIT), CAST(least(b, bit_length(CAST(a AS BIT))) AS INTEGER)) AS BLOB) END;
 CREATE OR REPLACE MACRO bq_internal.array_offset(a, i) AS
     CASE WHEN a IS NULL OR i IS NULL THEN NULL
-         WHEN i < 0 OR i >= array_length(a) THEN error('array index out of bounds')
+         WHEN i < 0 OR i >= array_length(a) THEN error('array index out of bounds: ' || CAST(i AS VARCHAR))
          ELSE main.list_extract(a, i + 1) END;
 CREATE OR REPLACE MACRO bq_internal.array_ordinal(a, i) AS
     CASE WHEN a IS NULL OR i IS NULL THEN NULL
-         WHEN i < 1 OR i > array_length(a) THEN error('array index out of bounds')
+         WHEN i < 1 OR i > array_length(a) THEN error('array index out of bounds: ' || CAST(i AS VARCHAR))
          ELSE main.list_extract(a, i) END;
 CREATE OR REPLACE MACRO bq_internal.array_safe_offset(a, i) AS
     CASE WHEN a IS NULL OR i IS NULL OR i < 0 THEN NULL ELSE main.list_extract(a, i + 1) END;

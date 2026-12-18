@@ -94,3 +94,39 @@ async fn spherical_area_length_and_predicates() {
         .collect();
     assert_eq!(types, ["FLOAT", "FLOAT", "BOOLEAN", "BOOLEAN"]);
 }
+
+#[tokio::test]
+async fn geography_expression_and_null_keep_logical_schema() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let sql = "WITH p AS (SELECT ST_GEOGPOINT(1,2) g) SELECT TYPEOF(g) t, g, IF(TRUE,g,CAST(NULL AS GEOGRAPHY)) h, CAST(NULL AS GEOGRAPHY) n FROM p";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["rows"][0]["f"],
+        json!([{"v":"GEOGRAPHY"},{"v":"POINT(1 2)"},{"v":"POINT(1 2)"},{"v":null}])
+    );
+    let types: Vec<_> = body["schema"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(types, ["STRING", "GEOGRAPHY", "GEOGRAPHY", "GEOGRAPHY"]);
+}

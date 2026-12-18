@@ -139,3 +139,67 @@ fn exports_json_extension_metadata() {
         )
         .unwrap();
 }
+
+#[test]
+fn exports_datetime_and_geography_extension_metadata_without_mutating_input() {
+    use arrow_array::{RecordBatch, StringArray, TimestampMicrosecondArray};
+    use arrow_schema::{Field, Schema, TimeUnit};
+    use std::{collections::HashMap, sync::Arc};
+    let geography = Field::new("g", DataType::Utf8, true).with_metadata(HashMap::from([(
+        "bq.logical_type".into(),
+        "GEOGRAPHY".into(),
+    )]));
+    let datetime = Field::new("d", DataType::Timestamp(TimeUnit::Microsecond, None), true);
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![geography, datetime])),
+        vec![
+            Arc::new(StringArray::from(vec![Some("POINT (0 0)")])),
+            Arc::new(TimestampMicrosecondArray::from(vec![Some(0)])),
+        ],
+    )
+    .unwrap();
+    let converted = bq_engine::external_arrow_batch(&batch).unwrap();
+    assert_eq!(
+        converted
+            .schema()
+            .field(0)
+            .metadata()
+            .get("ARROW:extension:name")
+            .map(String::as_str),
+        Some("google:sqlType:geography")
+    );
+    assert_eq!(
+        converted
+            .schema()
+            .field(0)
+            .metadata()
+            .get("ARROW:extension:metadata")
+            .map(String::as_str),
+        Some(r#"{"encoding": "WKT"}"#)
+    );
+    assert_eq!(
+        converted
+            .schema()
+            .field(1)
+            .metadata()
+            .get("ARROW:extension:name")
+            .map(String::as_str),
+        Some("google:sqlType:datetime")
+    );
+    assert!(
+        !converted
+            .schema()
+            .field(0)
+            .metadata()
+            .contains_key("bq.logical_type")
+    );
+    assert_eq!(
+        batch
+            .schema()
+            .field(0)
+            .metadata()
+            .get("bq.logical_type")
+            .map(String::as_str),
+        Some("GEOGRAPHY")
+    );
+}

@@ -436,7 +436,7 @@ try:
                 if negative:
                     if error and verified_error(ex, status, j):
                         flags["verified_error_reason"] = True
-                        record("pass", "matching division by zero error")
+                        record("pass", "matching verified error reason")
                         continue
                     record(
                         "unverified_expected_error"

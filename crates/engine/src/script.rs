@@ -1192,6 +1192,17 @@ impl Runner<'_> {
                             && (tokens.len() == 1 || is(1, "TRANSACTION"));
                         let dml =
                             is(0, "INSERT") || is(0, "UPDATE") || is(0, "DELETE") || is(0, "MERGE");
+                        if (is(0, "INSERT") || is(0, "UPDATE") || is(0, "MERGE"))
+                            && self
+                                .engine
+                                .parameterized_big_target(self.project, self.default, sql)?
+                                .is_some()
+                        {
+                            return Err(Error::InvalidQuery(
+                                "script mutations on parameterized BIGNUMERIC are unsupported"
+                                    .into(),
+                            ));
+                        }
                         let persistent_ddl = !temporary_table && is(0, "CREATE");
                         if persistent_ddl {
                             if self.transaction || !self.variables.is_empty() {

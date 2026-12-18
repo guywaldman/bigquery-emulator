@@ -11,3 +11,17 @@ fn typed_null_range_casts() {
     assert_eq!(r.rows[0]["t"], json!(null));
     assert_eq!(r.rows[0]["dt"], json!(null));
 }
+
+#[test]
+fn datetime_range_ctas_preserves_element_type() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    let sql = "CREATE TABLE d.t AS SELECT RANGE<DATETIME> '[UNBOUNDED, UNBOUNDED)' AS r UNION ALL SELECT RANGE<DATETIME> '[2020-01-01 12:00:00, 2020-12-31 14:00:00)' UNION ALL SELECT CAST(NULL AS RANGE<DATETIME>)";
+    e.query("p", sql, &json!({})).unwrap();
+    let r = e.query("p", "SELECT r FROM d.t", &json!({})).unwrap();
+    assert_eq!(
+        r.schema["fields"][0]["rangeElementType"]["type"],
+        "DATETIME"
+    );
+}

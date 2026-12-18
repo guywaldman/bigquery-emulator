@@ -41,19 +41,28 @@ class Unsupported(ValueError):
 
 def verified_error(expected, status, response):
     error = response.get("error", {})
-    return (
-        status == 400
-        and "\nERROR:" not in expected
-        and "\n[" not in expected
-        and re.match(
-            r"^ERROR:\s*generic::out_of_range:\s*division by zero\b", expected, re.I
-        )
-        is not None
-        and error.get("message", "").casefold() == "division by zero"
-        and any(
-            item.get("reason") == "invalidQuery" for item in error.get("errors", [])
-        )
+    if (
+        status != 400
+        or "\nERROR:" in expected
+        or "\n[" in expected
+        or not any(item.get("reason") == "invalidQuery" for item in error.get("errors", []))
+    ):
+        return False
+    message = error.get("message", "")
+    if re.match(r"^ERROR:\s*generic::out_of_range:\s*division by zero\b", expected, re.I):
+        return message.casefold() == "division by zero"
+    if re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*Unequal array length in ARRAY_ZIP using STRICT mode\s*",
+        expected,
+        re.I,
+    ):
+        return message == "ARRAY_ZIP arrays must have equal lengths in STRICT mode"
+    match = re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*Array index (-?\d+) is out of bounds\s*",
+        expected,
+        re.I,
     )
+    return bool(match and message == f"Array index {int(match[1])} is out of bounds")
 
 
 def parse_json(text):
@@ -439,6 +448,8 @@ def value_matches(actual, expected, typ, field):
                     raise Unsupported("range timestamp timezone")
                 return result.astimezone(datetime.timezone.utc)
             except (ValueError, OverflowError, InvalidOperation) as e:
+                if actual_value and not isinstance(e, Unsupported):
+                    return object()
                 raise Unsupported("range boundary representation") from e
 
         return all(

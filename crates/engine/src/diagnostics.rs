@@ -120,6 +120,14 @@ pub(crate) fn query(
         "RANGE_BUCKET boundaries must be sorted and cannot contain NULL or NaN".into()
     } else if text.starts_with("Invalid Input Error: JSON is not comparable") {
         "JSON values are not comparable".into()
+    } else if text.starts_with("Invalid Input Error: Unequal ARRAY_ZIP lengths") {
+        "ARRAY_ZIP arrays must have equal lengths in STRICT mode".into()
+    } else if let Some(index) = text
+        .strip_prefix("Invalid Input Error: array index out of bounds: ")
+        .and_then(|s| s.lines().next())
+        .and_then(|s| s.parse::<i64>().ok())
+    {
+        format!("Array index {index} is out of bounds")
     } else if text.starts_with("Invalid Input Error: array index out of bounds") {
         "Array index out of bounds".into()
     } else if text.starts_with("Invalid Input Error: invalid or overflowing BIGNUMERIC") {

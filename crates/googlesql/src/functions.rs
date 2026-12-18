@@ -339,3 +339,28 @@ pub(crate) fn collated_affix(
         function.to_ascii_lowercase()
     )))
 }
+
+pub(crate) fn collated_instr(args: &[String]) -> Option<Result<String, &'static str>> {
+    let (left, right, position, occurrence) = match args {
+        [a, b] => (a, b, "1", "1"),
+        [a, b, p] => (a, b, p.as_str(), "1"),
+        [a, b, p, n] => (a, b, p.as_str(), n.as_str()),
+        _ => return None,
+    };
+    let first = unwrap_collation(left);
+    let second = unwrap_collation(right);
+    if first.is_none() && second.is_none() {
+        return None;
+    }
+    if let (Some((_, a)), Some((_, b))) = (&first, &second)
+        && !a.eq_ignore_ascii_case(b)
+    {
+        return Some(Err("Conflicting collations"));
+    }
+    let spec = first.as_ref().or(second.as_ref()).unwrap().1.clone();
+    let value = first.map_or_else(|| left.clone(), |(value, _)| value);
+    let pattern = second.map_or_else(|| right.clone(), |(value, _)| value);
+    Some(Ok(format!(
+        "bq_collated_instr({value}, {pattern}, {position}, {occurrence}, {spec})"
+    )))
+}

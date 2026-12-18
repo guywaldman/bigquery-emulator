@@ -22,6 +22,14 @@ fn points_distance_and_geography_storage() {
     assert_eq!(row["y"], 0.0);
     assert!((row["distance"].as_f64().unwrap() - 111195.0802).abs() < 0.01);
     assert_eq!(row["nearby"], true);
+    let typed = engine
+        .query("p", "SELECT TYPEOF(g) AS typ, g FROM `p.d.t`", &json!({}))
+        .unwrap();
+    assert_eq!(
+        typed.rows,
+        vec![json!({"typ":"GEOGRAPHY","g":"POINT(1 0)"})]
+    );
+    assert_eq!(typed.schema["fields"][1]["type"], "GEOGRAPHY");
     let result=engine.query("p","SELECT ST_X(ST_GEOGPOINT(181,20)) AS x, ST_GEOGFROMTEXT('POINT (10 20)') AS wkt, ST_GEOGFROMGEOJSON('{\"type\":\"Point\",\"coordinates\":[10,20]}') AS geojson, ST_GEOGPOINT(NULL, 1) AS nil",&json!({})).unwrap();
     assert_eq!(result.rows[0]["x"], -179.0);
     assert_eq!(result.rows[0]["wkt"], "POINT(10 20)");
@@ -300,5 +308,164 @@ fn geography_point_operations_propagate_null_and_empty() {
         vec![
             json!({"n":null,"u":"POINT(1 2)","i":"GEOMETRYCOLLECTION EMPTY","c":"GEOMETRYCOLLECTION EMPTY"})
         ]
+    );
+}
+
+#[test]
+fn geography_type_survives_expressions_and_multiple_result_chunks() {
+    let e = Engine::open(None).unwrap();
+    let q = "WITH p AS (SELECT ST_GEOGPOINT(1,2) AS g) SELECT TYPEOF(g) AS typ, g, IF(TRUE,g,CAST(NULL AS GEOGRAPHY)) AS h FROM p";
+    let r = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![json!({"typ":"GEOGRAPHY","g":"POINT(1 2)","h":"POINT(1 2)"})]
+    );
+    assert_eq!(r.schema["fields"][1]["type"], "GEOGRAPHY");
+    assert_eq!(r.schema["fields"][2]["type"], "GEOGRAPHY");
+    let q = "SELECT x, IF(MOD(x,2)=0,ST_GEOGPOINT(x,0),CAST(NULL AS GEOGRAPHY)) AS g FROM UNNEST(GENERATE_ARRAY(0,6000)) x ORDER BY x";
+    let r = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(r.rows.len(), 6001);
+    assert_eq!(r.rows[0]["g"], "POINT(0 0)");
+    assert!(r.rows[1]["g"].is_null());
+    assert_eq!(r.rows[6000]["g"], "POINT(-120 0)");
+    for (i, row) in r.rows.iter().enumerate() {
+        assert_eq!(row["x"], i);
+        if i % 2 == 0 {
+            let lon = if i == 180 {
+                180
+            } else {
+                (i as i64 + 180).rem_euclid(360) - 180
+            };
+            assert_eq!(row["g"], format!("POINT({lon} 0)"));
+        } else {
+            assert!(row["g"].is_null());
+        }
+    }
+    assert_eq!(r.schema["fields"][1]["type"], "GEOGRAPHY");
+}
+
+#[test]
+fn geography_array_values_keep_schema_and_nulls() {
+    let e = Engine::open(None).unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT [ST_GEOGPOINT(1,2), CAST(NULL AS GEOGRAPHY)] AS g",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows, vec![json!({"g":["POINT(1 2)",null]})]);
+    assert_eq!(r.schema["fields"][0]["type"], "GEOGRAPHY");
+    assert_eq!(r.schema["fields"][0]["mode"], "REPEATED");
+}
+
+#[test]
+fn legacy_varchar_geography_table_remains_readable() {
+    let path = std::env::temp_dir().join(format!("bq-legacy-geography-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let e = Engine::open(Some(&path)).unwrap();
+        e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+            .unwrap();
+        e.create_table("p","d",json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"g","type":"GEOGRAPHY"}]}})).unwrap();
+        e.insert("p", "d", "t", &[json!({"g":"POINT(1 2)"})])
+            .unwrap();
+    }
+    {
+        let db = duckdb::Connection::open(&path).unwrap();
+        db.execute_batch(&format!(
+            "ALTER TABLE {} ALTER COLUMN g TYPE VARCHAR",
+            googlesql::tbl("p", "d", "t")
+        ))
+        .unwrap();
+    }
+    {
+        let e = Engine::open(Some(&path)).unwrap();
+        assert_eq!(
+            e.get_table("p", "d", "t").unwrap()["schema"]["fields"][0]["type"],
+            "GEOGRAPHY"
+        );
+        let r = e.query("p", "SELECT * FROM `p.d.t`", &json!({})).unwrap();
+        assert_eq!(r.rows, vec![json!({"g":"POINT (1 2)"})]);
+        assert_eq!(r.schema["fields"][0]["type"], "GEOGRAPHY");
+        e.insert("p", "d", "t", &[json!({"g":"POINT(3 4)"})])
+            .unwrap();
+        assert_eq!(e.read_table("p", "d", "t", 0, 10).unwrap().total_rows, 2);
+        assert_eq!(
+            e.query(
+                "p",
+                "SELECT ST_X(g) x FROM `p.d.t` WHERE ST_X(g) = 1",
+                &json!({})
+            )
+            .unwrap()
+            .rows,
+            vec![json!({"x":1.0})]
+        );
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn geography_cast_identity_and_safe_null() {
+    let e = Engine::open(None).unwrap();
+    let q = "SELECT CAST(ST_GEOGPOINT(1,2) AS GEOGRAPHY) AS g, SAFE_CAST(NULL AS GEOGRAPHY) AS n";
+    let r = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(r.rows, vec![json!({"g":"POINT(1 2)","n":null})]);
+    assert!(
+        r.schema["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["type"] == "GEOGRAPHY")
+    );
+}
+
+#[test]
+fn geography_json_casts_preserve_other_field_values() {
+    let e = Engine::open(None).unwrap();
+    let q = "SELECT CAST(ST_GEOGPOINT(1,2) AS JSON) a, SAFE_CAST(ST_GEOGPOINT(1,2) AS JSON) b, CAST([ST_GEOGPOINT(1,2)] AS JSON) c, CAST(STRUCT(ST_GEOGPOINT(1,2) AS geo, 'POINT (unchanged)' AS text, NUMERIC '12345678901234567890123456789.123456789' AS n) AS JSON) d, TO_JSON_STRING(STRUCT(ST_GEOGPOINT(1,2) AS geo, b'\\x00\\xff' AS bytes)) e, CAST(b'\\x00\\xff' AS JSON) f";
+    let r = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(r.rows[0]["a"], "\"POINT(1 2)\"");
+    assert_eq!(r.rows[0]["b"], "\"POINT(1 2)\"");
+    assert_eq!(r.rows[0]["c"], "[\"POINT(1 2)\"]");
+    let d = r.rows[0]["d"].as_str().unwrap();
+    assert!(d.contains("POINT(1 2)"));
+    assert!(d.contains("POINT (unchanged)"));
+    assert!(d.contains("12345678901234567890123456789.123456789"));
+    assert_eq!(
+        r.rows[0]["e"],
+        "{\"geo\":\"POINT(1 2)\",\"bytes\":\"AP8=\"}"
+    );
+    assert_eq!(r.rows[0]["f"], "\"\\\\x00\\\\xFF\"");
+}
+
+#[test]
+fn geography_json_rewrite_preserves_negative_zero_and_nested_json_type() {
+    let e = Engine::open(None).unwrap();
+    let config = json!({"parameterMode":"NAMED","queryParameters":[{"name":"v","parameterType":{"type":"FLOAT64"},"parameterValue":{"value":"-0.0"}}]});
+    let r = e
+        .query(
+            "p",
+            "SELECT CAST(@v AS JSON) AS j, TO_JSON(TO_JSON(ST_GEOGPOINT(1,2))) AS nested",
+            &config,
+        )
+        .unwrap();
+    assert_eq!(r.rows[0]["j"], "-0.0");
+    assert_eq!(r.rows[0]["nested"], "\"POINT(1 2)\"");
+    assert_eq!(r.schema["fields"][0]["type"], "JSON");
+    assert_eq!(r.schema["fields"][1]["type"], "JSON");
+}
+
+#[test]
+fn geography_json_null_and_nested_collection() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT CAST(CAST(NULL AS GEOGRAPHY) AS JSON) a, TO_JSON(CAST(NULL AS GEOGRAPHY)) b, TO_JSON_STRING(CAST(NULL AS GEOGRAPHY)) c, TO_JSON_STRING(STRUCT(ST_GEOGFROMTEXT('GEOMETRYCOLLECTION(POINT(10 10),LINESTRING(4 0,5 1))') AS g, 'POINT (unchanged)' AS s)) d";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert!(r.rows[0]["a"].is_null());
+    assert_eq!(r.rows[0]["b"], "null");
+    assert_eq!(r.rows[0]["c"], "null");
+    assert_eq!(
+        r.rows[0]["d"],
+        "{\"g\":\"GEOMETRYCOLLECTION(POINT(10 10), LINESTRING(4 0, 5 1))\",\"s\":\"POINT (unchanged)\"}"
     );
 }

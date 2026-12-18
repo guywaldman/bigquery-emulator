@@ -186,3 +186,73 @@ fn ctas_preserves_float32_before_widening() {
         f64::from(0.1_f32)
     );
 }
+
+#[test]
+fn array_zip_positional_transformation() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let sql = "SELECT ARRAY_ZIP([1,2], ['a','b'], (x,y) -> x, mode => 'STRICT') AS z";
+    let result = engine.query("p", sql, &serde_json::json!({})).unwrap();
+    assert_eq!(result.rows[0]["z"], serde_json::json!([1, 2]));
+    let sql =
+        "SELECT ARRAY_ZIP([1,2], ['a','b'], (x,y) -> STRUCT(x AS first,y), mode => 'STRICT') AS z";
+    let result = engine.query("p", sql, &serde_json::json!({})).unwrap();
+    assert_eq!(result.rows[0]["z"][0]["first"], 1);
+    assert_eq!(result.rows[0]["z"][0]["y"], "a");
+    let sql = "SELECT ARRAY_ZIP(['->'], [1], (x,y) -> x) AS z";
+    let result = engine.query("p", sql, &serde_json::json!({})).unwrap();
+    assert_eq!(result.rows[0]["z"], serde_json::json!(["->"]));
+}
+
+#[test]
+fn generate_date_array_accepts_string_literals() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let r = engine
+        .query(
+            "p",
+            "SELECT GENERATE_DATE_ARRAY('2024-02-28', '2024-03-01') AS dates",
+            &serde_json::json!({}),
+        )
+        .unwrap();
+    assert_eq!(
+        r.rows[0]["dates"],
+        serde_json::json!(["2024-02-28", "2024-02-29", "2024-03-01"])
+    );
+}
+
+#[test]
+fn array_constructor_with_struct_elements() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let sql = "SELECT ARRAY_CONCAT(ARRAY[STRUCT(1 AS i)], ARRAY[STRUCT(2 AS i)]) AS z";
+    let r = engine
+        .query("p", sql, &serde_json::json!({}))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(r.rows[0]["z"], serde_json::json!([{"i":1},{"i":2}]));
+}
+
+#[test]
+fn array_search_value_overloads() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let sql = "SELECT ARRAY_FIND(a,'a') AS found, ARRAY_OFFSET(a,'a') AS off, ARRAY_OFFSETS(a,'a') AS offsets, ARRAY_FIND(a,CAST(NULL AS STRING)) AS missing FROM (SELECT ['a','b','a',NULL] a)";
+    let result = engine
+        .query("p", sql, &serde_json::json!({}))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        result.rows[0],
+        serde_json::json!({"found":"a","off":0,"offsets":[0,2],"missing":null})
+    );
+    let sql = "SELECT ARRAY_OFFSET(['a','b','a'], 'a', 'LAST') AS n, ARRAY_FIND_ALL(['a'], CAST(NULL AS STRING)) IS NULL AS null_array, ARRAY_OFFSET([CAST('NaN' AS FLOAT64)], CAST('NaN' AS FLOAT64)) AS nan";
+    let result = engine.query("p", sql, &serde_json::json!({})).unwrap();
+    assert_eq!(
+        result.rows[0],
+        serde_json::json!({"n":2,"null_array":true,"nan":null})
+    );
+}
+
+#[test]
+#[cfg(feature = "collation")]
+fn array_search_value_collation() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let sql = "SELECT ARRAY_FIND(['É','x'], COLLATE('é','und:ci')) AS v, ARRAY_OFFSET(['a','b'], COLLATE('A','und:ci')) AS n";
+    let result = engine.query("p", sql, &serde_json::json!({})).unwrap();
+    assert_eq!(result.rows[0], serde_json::json!({"v":"É","n":0}));
+}

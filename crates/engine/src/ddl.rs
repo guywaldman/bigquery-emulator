@@ -478,6 +478,13 @@ pub(super) fn execute(
                 .iter()
                 .any(|name| token.text.eq_ignore_ascii_case(name))
             && tokens.get(index + 1).is_some_and(|t| t.text == "(")
+            && (depth > 1
+                || tokens
+                    .get(index.wrapping_sub(1))
+                    .is_some_and(|t| t.text == "<")
+                || tokens
+                    .get(index.wrapping_sub(2))
+                    .is_some_and(|t| t.text == "<"))
         {
             return Err(invalid("parameterized BIGNUMERIC is unsupported"));
         }
@@ -490,12 +497,31 @@ pub(super) fn execute(
             geo_fields.push(
                 json!({"name": tokens[index - 1].text, "type": "GEOGRAPHY", "mode": "NULLABLE"}),
             );
-            replacements.push((token.start, token.end, "STRING".to_owned()));
+            replacements.push((
+                token.start,
+                token.end,
+                if cfg!(feature = "geo") {
+                    "GEOMETRY"
+                } else {
+                    "STRING"
+                }
+                .to_owned(),
+            ));
         }
         if depth == 1
             && !token.quoted
-            && (token.text.eq_ignore_ascii_case("NUMERIC")
-                || token.text.eq_ignore_ascii_case("DECIMAL"))
+            && token.text.eq_ignore_ascii_case("BYTES")
+            && index >= 2
+            && matches!(tokens[index - 2].text.as_str(), "(" | ",")
+            && !tokens.get(index + 1).is_some_and(|t| t.text == "(")
+        {
+            replacements.push((token.start, token.end, "BLOB".into()));
+        }
+        if depth == 1
+            && !token.quoted
+            && ["NUMERIC", "DECIMAL", "BIGNUMERIC", "BIGDECIMAL"]
+                .iter()
+                .any(|name| token.text.eq_ignore_ascii_case(name))
             && index >= 2
             && matches!(tokens[index - 2].text.as_str(), "(" | ",")
             && tokens.get(index + 1).is_some_and(|t| t.text == "(")
@@ -522,14 +548,23 @@ pub(super) fn execute(
                 && tokens
                     .get(end + 2)
                     .is_some_and(|t| t.text.eq_ignore_ascii_case("NULL"));
-            let mut field = json!({"name":tokens[index - 1].text,"type":"NUMERIC","mode":if required {"REQUIRED"} else {"NULLABLE"},"precision":precision.to_string()});
+            let big = token.text.eq_ignore_ascii_case("BIGNUMERIC")
+                || token.text.eq_ignore_ascii_case("BIGDECIMAL");
+            let mut field = json!({"name":tokens[index - 1].text,"type":if big {"BIGNUMERIC"} else {"NUMERIC"},"mode":if required {"REQUIRED"} else {"NULLABLE"},"precision":precision.to_string()});
             if let Some(scale) = scale {
                 field["scale"] = json!(scale.to_string());
+            }
+            if let Some(check) = catalog::bignumeric_constraint(&field)? {
+                constraints.push(check);
             }
             replacements.push((
                 token.start,
                 tokens[end].end,
-                crate::types::sql_type(&field)?,
+                if big {
+                    "BIGNUMERIC".into()
+                } else {
+                    crate::types::sql_type(&field)?
+                },
             ));
             geo_fields.push(field);
         }

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-geo = []
+geo = ["googlesql/geo", "serde_json/raw_value"]
 collation = ["dep:libloading"]
 bundled = ["duckdb/bundled", "duckdb/json"]
 

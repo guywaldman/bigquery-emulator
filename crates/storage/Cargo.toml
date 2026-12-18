@@ -5,6 +5,7 @@ edition = "2024"
 
 [features]
 default = []
+geo = ["bq-engine/geo"]
 compression = ["dep:lz4_flex", "arrow-ipc/lz4", "arrow-ipc/zstd"]
 avro = ["dep:bq-export"]
 

@@ -482,7 +482,7 @@ fn query_error_categories() {
             "SELECT no_such_function(1)",
             "Function not found: no_such_function",
         ),
-        ("SELECT [1][OFFSET(3)]", "Array index out of bounds"),
+        ("SELECT [1][OFFSET(3)]", "Array index 3 is out of bounds"),
         (
             "SELECT CAST('999999999999999999999999999999999999999999999999999999999999999999999999999999' AS BIGNUMERIC)",
             "Invalid or overflowing BIGNUMERIC value",

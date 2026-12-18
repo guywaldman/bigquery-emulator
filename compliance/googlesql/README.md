@@ -26,7 +26,7 @@ For `--upstream-aliases`, the padding testlib's `TestStringFunction<std::string>
 
 Feature gates are not enforced. A passing result is evidence for the extracted case, not a claim of full upstream compliance.
 
-Expected division-by-zero errors count as passes only when the upstream out-of-range reason and the API's sanitized error message match; these passes are separately flagged as `verified_error_reason`. Other expected errors remain unverified.
+Expected division-by-zero, array index and strict ARRAY_ZIP length errors count as passes only when the upstream out-of-range reason and the API's sanitized error message match. Array index checks also require the same index. These passes are separately flagged as `verified_error_reason`. Other expected errors remain unverified.
 
 The internal-only `regexp_match` builtin is adapted to `REGEXP_CONTAINS` with absolute start/end anchors in `--upstream-aliases`. Its upstream testlib vectors specify full-match behavior and the builtin is marked unavailable for external SQL use. Arguments and expected booleans are unchanged.
 
@@ -34,4 +34,6 @@ Binary `starts_with_collator`, `ends_with_collator`, and `strpos_with_collator` 
 
 `repeat` BYTES vectors use the same C++ `TestStringFunction<std::string>` byte comparison as padding. The emulator supports the primitive idempotent `from_proto` and INT64 `bit_cast_to_int64` overloads. Proto-wrapper, unsigned, and BYTES bit-cast overloads remain unsupported.
 
-The `und:ci`, `sk`, and `sk:ci` affix and replacement vectors use SQL `COLLATE` and ICU StringSearch. These require the `collation` feature and a system ICU library.
+The `und:ci`, `sk`, and `sk:ci` affix, replacement and SPLIT vectors use SQL `COLLATE` and ICU StringSearch. These require the `collation` feature and a system ICU library.
+
+The scalar-value overloads of `ARRAY_FIND`, `ARRAY_FIND_ALL`, `ARRAY_OFFSET` and `ARRAY_OFFSETS` cover GoogleSQL compatibility cases. They are not listed in BigQuery's public array-function reference.

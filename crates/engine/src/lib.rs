@@ -98,17 +98,18 @@ pub struct Engine {
 #[derive(Default)]
 pub struct QueryCancellation {
     cancelled: std::sync::atomic::AtomicBool,
-    interrupt: Mutex<Option<Arc<duckdb::InterruptHandle>>>,
+    interrupts: Mutex<Vec<(u64, Arc<duckdb::InterruptHandle>)>>,
+    next_registration: std::sync::atomic::AtomicU64,
 }
 
 impl QueryCancellation {
     pub fn cancel(&self) {
         self.cancelled
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Ok(handle) = self.interrupt.lock()
-            && let Some(handle) = handle.as_ref()
-        {
-            handle.interrupt();
+        if let Ok(handles) = self.interrupts.lock() {
+            for (_, handle) in handles.iter() {
+                handle.interrupt();
+            }
         }
     }
 
@@ -116,7 +117,7 @@ impl QueryCancellation {
         self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         if self.is_cancelled() {
             Err(Error::Invalid("Job execution was cancelled".into()))
         } else {
@@ -124,22 +125,25 @@ impl QueryCancellation {
         }
     }
 
-    fn register(&self, db: &Connection) -> Result<InterruptRegistration<'_>> {
+    pub(crate) fn register(&self, db: &Connection) -> Result<InterruptRegistration<'_>> {
         let mut slot = self
-            .interrupt
+            .interrupts
             .lock()
             .map_err(|_| Error::Internal("cancellation unavailable".into()))?;
         self.check()?;
-        *slot = Some(db.interrupt_handle());
-        Ok(InterruptRegistration(self))
+        let id = self
+            .next_registration
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        slot.push((id, db.interrupt_handle()));
+        Ok(InterruptRegistration(self, id))
     }
 }
 
-struct InterruptRegistration<'a>(&'a QueryCancellation);
+pub(crate) struct InterruptRegistration<'a>(&'a QueryCancellation, u64);
 impl Drop for InterruptRegistration<'_> {
     fn drop(&mut self) {
-        if let Ok(mut handle) = self.0.interrupt.lock() {
-            *handle = None;
+        if let Ok(mut handles) = self.0.interrupts.lock() {
+            handles.retain(|(id, _)| *id != self.1);
         }
     }
 }
@@ -158,6 +162,77 @@ pub struct QueryResult {
     pub rows: Vec<Value>,
     pub total_rows: u64,
     pub dml_affected_rows: Option<u64>,
+}
+struct ParameterizedBigInsert {
+    target: String,
+    fields: Vec<Value>,
+}
+fn insert_projection(
+    field: &Value,
+    value: &str,
+    repeated: bool,
+    depth: usize,
+    source_type: Option<&str>,
+) -> Result<String> {
+    if depth > 32 {
+        return Err(Error::Invalid("schema nesting limit exceeded".into()));
+    }
+    if repeated {
+        let item = format!("__bq_element_{depth}");
+        let element_type = source_type.and_then(|typ| typ.strip_suffix("[]"));
+        let projection = insert_projection(field, &item, false, depth + 1, element_type)?;
+        return Ok(format!(
+            "list_transform({value}, lambda {item}: {projection})"
+        ));
+    }
+    if rows::is_bignumeric(field) {
+        let cast = format!("bq_internal.big_cast({value}, false, false, false)");
+        let converted = if let Some((_, _, scale)) = types::decimal_parameters(field)? {
+            format!("bq_internal.round_big({cast}, {scale}, 'ROUND_HALF_AWAY_FROM_ZERO')")
+        } else {
+            cast
+        };
+        return Ok(format!(
+            "CASE WHEN {value} IS NULL THEN NULL ELSE {converted} END"
+        ));
+    }
+    if matches!(field["type"].as_str(), Some("RECORD" | "STRUCT")) {
+        if source_type.is_some_and(|typ| !typ.to_ascii_uppercase().starts_with("STRUCT(")) {
+            let mut target = types::sql_type(field)?;
+            if field["mode"] == "REPEATED" {
+                target.truncate(target.len() - 2);
+            }
+            return Ok(format!(
+                "CASE WHEN {value} IS NULL THEN CAST(NULL AS {target}) ELSE error('Invalid record value') END"
+            ));
+        }
+        let fields = field["fields"]
+            .as_array()
+            .ok_or_else(|| Error::Invalid("invalid record schema".into()))?;
+        let parts = fields
+            .iter()
+            .enumerate()
+            .map(|(index, child)| {
+                let name = child["name"]
+                    .as_str()
+                    .ok_or_else(|| Error::Invalid("missing field name".into()))?;
+                let source = format!("struct_extract_at({value}, {})", index + 1);
+                let projection = insert_projection(
+                    child,
+                    &source,
+                    child["mode"] == "REPEATED",
+                    depth + 1,
+                    None,
+                )?;
+                Ok(format!("{} := {projection}", googlesql::ident(name)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(format!(
+            "CASE WHEN {value} IS NULL THEN NULL ELSE struct_pack({}) END",
+            parts.join(", ")
+        ));
+    }
+    Ok(value.to_owned())
 }
 use googlesql::{ns, tbl};
 pub fn table_sql(p: &str, d: &str, t: &str) -> Result<String> {
@@ -955,6 +1030,55 @@ impl Engine {
             .get(p, d, t, nanos))
     }
 
+    fn parameterized_big_target(
+        &self,
+        project: &str,
+        default: Option<&str>,
+        sql: &str,
+    ) -> Result<Option<ParameterizedBigInsert>> {
+        let tokens = lex::tokens(sql, true);
+        let keyword = |i: usize, word: &str| {
+            tokens
+                .get(i)
+                .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
+        };
+        let index = if keyword(0, "INSERT") || keyword(0, "MERGE") {
+            if keyword(1, "INTO") { 2 } else { 1 }
+        } else if keyword(0, "UPDATE") {
+            1
+        } else {
+            return Ok(None);
+        };
+        let Some(((p, d, t), _)) = lex::table_reference(&tokens, index, project, default) else {
+            return Ok(None);
+        };
+        let db = self.lock()?;
+        let possible = catalog::may_have_parameterized_big(&db, p, d, t)?;
+        drop(db);
+        if !possible {
+            return Ok(None);
+        }
+        let table = match self.get_table(p, d, t) {
+            Ok(table) => table,
+            Err(Error::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let fields = table["schema"]["fields"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if !fields
+            .iter()
+            .any(|field| rows::is_bignumeric(field) && !field["precision"].is_null())
+        {
+            return Ok(None);
+        }
+        Ok(Some(ParameterizedBigInsert {
+            target: tbl(p, d, t),
+            fields,
+        }))
+    }
+
     fn stream_mode(
         &self,
         p: &str,
@@ -974,6 +1098,18 @@ impl Engine {
             .and_then(Value::as_str)
             .unwrap_or(p);
         let keyword = googlesql::first_keyword(sql).to_ascii_uppercase();
+        let big_target = if mode == QueryMode::GoogleSql
+            && matches!(keyword.as_str(), "INSERT" | "UPDATE" | "MERGE")
+        {
+            self.parameterized_big_target(default_project, default, sql)?
+        } else {
+            None
+        };
+        if big_target.is_some() && keyword != "INSERT" {
+            return Err(Error::Invalid(
+                "UPDATE and MERGE on parameterized BIGNUMERIC are unsupported".into(),
+            ));
+        }
         let ddl_tokens =
             if mode == QueryMode::GoogleSql && matches!(keyword.as_str(), "CREATE" | "DROP") {
                 lex::tokens(sql, true)
@@ -1144,6 +1280,11 @@ impl Engine {
             .as_str()
             .map(|id| self.session(p, id))
             .transpose()?;
+        if big_target.is_some() && session.is_some() {
+            return Err(Error::Invalid(
+                "parameterized BIGNUMERIC INSERT in sessions is unsupported".into(),
+            ));
+        }
         let owned = if session.is_none() {
             Some(self.lock()?.try_clone()?)
         } else {
@@ -1209,6 +1350,137 @@ impl Engine {
                 return Ok(());
             }
             let mut prepared_sql = wildcard::expand(db, sql)?;
+            if let Some(target) = big_target {
+                let tokens = lex::tokens(&prepared_sql, true);
+                let insert = tokens
+                    .iter()
+                    .position(|t| !t.quoted && t.text.eq_ignore_ascii_case("INSERT"))
+                    .ok_or_else(|| {
+                        Error::Invalid("Unsupported parameterized BIGNUMERIC INSERT".into())
+                    })?;
+                let target_index = insert
+                    + if tokens
+                        .get(insert + 1)
+                        .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("INTO"))
+                    {
+                        2
+                    } else {
+                        1
+                    };
+                let start = tokens
+                    .get(target_index)
+                    .ok_or_else(|| {
+                        Error::Invalid("Unsupported parameterized BIGNUMERIC INSERT target".into())
+                    })?
+                    .start;
+                if !prepared_sql[start..].starts_with(&target.target) {
+                    return Err(Error::Invalid(
+                        "Unsupported parameterized BIGNUMERIC INSERT target".into(),
+                    ));
+                }
+                let end_of_target = start + target.target.len();
+                let mut next = tokens
+                    .iter()
+                    .position(|token| token.start >= end_of_target)
+                    .ok_or_else(|| Error::Invalid("Missing INSERT source".into()))?;
+                let mut fields = Vec::new();
+                if tokens.get(next).is_some_and(|token| token.text == "(") {
+                    next += 1;
+                    loop {
+                        let token = tokens
+                            .get(next)
+                            .ok_or_else(|| Error::Invalid("Invalid INSERT columns".into()))?;
+                        let field = target
+                            .fields
+                            .iter()
+                            .find(|field| {
+                                field["name"]
+                                    .as_str()
+                                    .is_some_and(|name| name.eq_ignore_ascii_case(&token.text))
+                            })
+                            .ok_or_else(|| Error::Invalid("Unknown INSERT column".into()))?;
+                        if fields
+                            .iter()
+                            .any(|existing: &&Value| existing["name"] == field["name"])
+                        {
+                            return Err(Error::Invalid("Duplicate INSERT column".into()));
+                        }
+                        fields.push(field);
+                        next += 1;
+                        if tokens.get(next).is_some_and(|token| token.text == ")") {
+                            next += 1;
+                            break;
+                        }
+                        if !tokens.get(next).is_some_and(|token| token.text == ",") {
+                            return Err(Error::Invalid("Invalid INSERT columns".into()));
+                        }
+                        next += 1;
+                    }
+                } else {
+                    fields.extend(target.fields.iter());
+                }
+                let source_start = tokens
+                    .get(next)
+                    .ok_or_else(|| Error::Invalid("Missing INSERT source".into()))?
+                    .start;
+                let source_end = tokens
+                    .last()
+                    .filter(|token| !token.quoted && token.text == ";")
+                    .map_or(prepared_sql.len(), |token| token.start);
+                let source = prepared_sql[source_start..source_end].trim();
+                let source = if tokens[next].text.eq_ignore_ascii_case("VALUES") {
+                    format!("SELECT * FROM ({source}\n)")
+                } else {
+                    source.to_owned()
+                };
+                let source_types = {
+                    let mut describe = db.prepare(&format!("DESCRIBE {source}"))?;
+                    let mut rows = describe.query(duckdb::params_from_iter(values.iter()))?;
+                    let mut types = Vec::new();
+                    while let Some(row) = rows.next()? {
+                        types.push(row.get::<_, String>(1)?);
+                    }
+                    types
+                };
+                if source_types.len() != fields.len() {
+                    return Err(Error::Invalid(
+                        "INSERT column count does not match source".into(),
+                    ));
+                }
+                let source_columns = (0..fields.len())
+                    .map(|i| format!("c{i}"))
+                    .collect::<Vec<_>>();
+                let columns = fields
+                    .iter()
+                    .map(|field| {
+                        field["name"]
+                            .as_str()
+                            .map(googlesql::ident)
+                            .ok_or_else(|| Error::Invalid("missing field name".into()))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let projections = fields
+                    .iter()
+                    .zip(&source_columns)
+                    .zip(&source_types)
+                    .map(|((field, name), source_type)| {
+                        insert_projection(
+                            field,
+                            &format!("__bq_input.{name}"),
+                            field["mode"] == "REPEATED",
+                            0,
+                            Some(source_type),
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                prepared_sql = format!(
+                    "INSERT INTO {} ({}) WITH __bq_insert_source AS MATERIALIZED ({source}\n) SELECT {} FROM __bq_insert_source AS __bq_input({})",
+                    target.target,
+                    columns.join(", "),
+                    projections.join(", "),
+                    source_columns.join(", ")
+                );
+            }
             let candidate_stmt = if !internal
                 && prepared_sql.contains("STRUCT(")
                 && let Some(candidate) = lex::retry_unnest_struct_fields(&prepared_sql)
@@ -1374,6 +1646,8 @@ impl Engine {
                 original_schema
             };
 
+            #[cfg(feature = "geo")]
+            let mut conversion_db = None;
             let mut any = false;
             for batch in batches {
                 any = true;
@@ -1386,11 +1660,32 @@ impl Engine {
                 } else {
                     batch
                 };
+                #[cfg(feature = "geo")]
+                let batch = {
+                    if let Some(control) = &self.cancellation {
+                        control.check()?;
+                    }
+                    let batch = geo::result_batch(
+                        db,
+                        &mut conversion_db,
+                        self.cancellation.as_deref(),
+                        batch,
+                    )?;
+                    if let Some(control) = &self.cancellation {
+                        control.check()?;
+                    }
+                    batch
+                };
                 consume(batch)?;
             }
             if !any {
-                consume(arrow_array::RecordBatch::new_empty(schema))?;
+                let batch = arrow_array::RecordBatch::new_empty(schema);
+                #[cfg(feature = "geo")]
+                let batch =
+                    geo::result_batch(db, &mut conversion_db, self.cancellation.as_deref(), batch)?;
+                consume(batch)?;
             }
+            drop(stmt);
             Ok(())
         };
         let result = if large_with || deep {
@@ -1832,4 +2127,24 @@ fn interval_text(months: i32, days: i32, nanos: i128) -> String {
         months / 12,
         months % 12
     )
+}
+
+#[cfg(test)]
+mod cancellation_registration_tests {
+    use super::*;
+    #[test]
+    fn independent_registrations_are_removed_individually() {
+        let control = QueryCancellation::default();
+        let first = Connection::open_in_memory().unwrap();
+        let second = Connection::open_in_memory().unwrap();
+        let one = control.register(&first).unwrap();
+        let two = control.register(&second).unwrap();
+        assert_eq!(control.interrupts.lock().unwrap().len(), 2);
+        drop(two);
+        assert_eq!(control.interrupts.lock().unwrap().len(), 1);
+        control.cancel();
+        assert!(control.register(&second).is_err());
+        drop(one);
+        assert!(control.interrupts.lock().unwrap().is_empty());
+    }
 }

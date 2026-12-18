@@ -1,6 +1,39 @@
 use crate::{Error, Result};
 use serde_json::Value;
 
+pub(crate) fn decimal_parameters(field: &Value) -> Result<Option<(bool, u32, u32)>> {
+    if field["precision"].is_null() && field["scale"].is_null() {
+        return Ok(None);
+    }
+    let name = field["type"].as_str().unwrap_or("").to_ascii_uppercase();
+    let big = matches!(name.as_str(), "BIGNUMERIC" | "BIGDECIMAL");
+    if !big && !matches!(name.as_str(), "NUMERIC" | "DECIMAL") {
+        return Err(Error::Invalid(
+            "parameterized decimal type is unsupported".into(),
+        ));
+    }
+    let parse = |value: &Value| {
+        value
+            .as_u64()
+            .or_else(|| value.as_str().and_then(|v| v.parse().ok()))
+            .and_then(|v| u32::try_from(v).ok())
+    };
+    let precision = parse(&field["precision"])
+        .ok_or_else(|| Error::Invalid("invalid decimal precision".into()))?;
+    let scale = if field["scale"].is_null() {
+        0
+    } else {
+        parse(&field["scale"]).ok_or_else(|| Error::Invalid("invalid decimal scale".into()))?
+    };
+    if scale > if big { 38 } else { 9 }
+        || precision < scale.max(1)
+        || precision > scale + if big { 38 } else { 29 }
+    {
+        return Err(Error::Invalid("invalid decimal precision or scale".into()));
+    }
+    Ok(Some((big, precision, scale)))
+}
+
 pub(crate) fn sql_type(field: &Value) -> Result<String> {
     sql_type_inner(field, 0)
 }
@@ -12,28 +45,21 @@ fn sql_type_inner(field: &Value, depth: usize) -> Result<String> {
         .as_str()
         .unwrap_or("STRING")
         .to_ascii_uppercase();
-    let decimal = if !field["precision"].is_null() || !field["scale"].is_null() {
-        if name != "NUMERIC" && name != "DECIMAL" {
-            return Err(Error::Invalid(
-                "parameterized decimal type is unsupported".into(),
-            ));
-        }
-        let parse = |value: &Value| {
-            value
-                .as_u64()
-                .or_else(|| value.as_str().and_then(|v| v.parse().ok()))
-        };
-        let precision = parse(&field["precision"])
-            .ok_or_else(|| Error::Invalid("invalid decimal precision".into()))?;
-        let scale = if field["scale"].is_null() {
-            0
+    let decimal = if let Some((big, precision, scale)) = decimal_parameters(field)? {
+        if big {
+            if depth > 0
+                || field["mode"]
+                    .as_str()
+                    .is_some_and(|mode| mode.eq_ignore_ascii_case("REPEATED"))
+            {
+                return Err(Error::Invalid(
+                    "nested parameterized BIGNUMERIC is unsupported".into(),
+                ));
+            }
+            Some("STRUCT(__bq_bignumeric VARCHAR)".into())
         } else {
-            parse(&field["scale"]).ok_or_else(|| Error::Invalid("invalid decimal scale".into()))?
-        };
-        if scale > 9 || precision < scale.max(1) || precision > scale + 29 {
-            return Err(Error::Invalid("invalid decimal precision or scale".into()));
+            Some(format!("DECIMAL({precision},{scale})"))
         }
-        Some(format!("DECIMAL({precision},{scale})"))
     } else {
         None
     };
@@ -152,7 +178,11 @@ fn arrow_field_inner(field: &arrow_schema::Field, nested: bool) -> Value {
         let element = arrow_field(&fields[0]);
         return serde_json::json!({"name":name_out,"type":"RANGE","mode":mode,"rangeElementType":{"type":element["type"]}});
     }
-    let name = if let Some(name) = field
+    let logical_field = match field.data_type() {
+        DataType::List(child) | DataType::LargeList(child) => child.as_ref(),
+        _ => field,
+    };
+    let name = if let Some(name) = logical_field
         .metadata()
         .get("bq.logical_type")
         .filter(|name| matches!(name.as_str(), "JSON" | "GEOGRAPHY"))
@@ -620,7 +650,7 @@ fn scalar_sql_type(name: &str) -> Option<&'static str> {
     Some(match name {
         "STRING" => "VARCHAR",
         #[cfg(feature = "geo")]
-        "GEOGRAPHY" => "VARCHAR",
+        "GEOGRAPHY" => "GEOMETRY",
         "BYTES" => "BLOB",
         "INTEGER" | "INT64" => "BIGINT",
         "FLOAT" | "FLOAT64" => "DOUBLE",

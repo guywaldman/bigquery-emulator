@@ -421,7 +421,9 @@ impl Engine {
                 existing.get(name.as_str()).and_then(|fields| {
                     fields.iter().copied().find(|field| {
                         crate::types::sql_type(field).is_ok_and(|physical| {
-                            normalize_type(&physical) == normalize_type(typ)
+                            (normalize_type(&physical) == normalize_type(typ)
+                                || (field["type"] == "GEOGRAPHY"
+                                    && typ.eq_ignore_ascii_case("VARCHAR")))
                                 && ((field["mode"] == "REQUIRED") == (nullable == "NO"))
                         })
                     })
@@ -751,6 +753,8 @@ pub(super) fn column_definition(field: &Value) -> Result<String> {
     let typ = crate::types::sql_type(field)?;
     let length_check =
         length_constraint(field)?.map_or_else(String::new, |check| format!(" {check}"));
+    let big_check =
+        bignumeric_constraint(field)?.map_or_else(String::new, |check| format!(" {check}"));
     let default = if let Some(expr) = field["defaultValueExpression"].as_str() {
         let text = expr.trim();
         let valid_string = text.starts_with('\'') && text.ends_with('\'') && text.len() >= 2 && {
@@ -785,17 +789,36 @@ pub(super) fn column_definition(field: &Value) -> Result<String> {
         String::new()
     };
     Ok(format!(
-        "{} {}{}{}{}",
+        "{} {}{}{}{}{}",
         ident(name),
         typ,
         default,
         length_check,
+        big_check,
         if field["mode"] == "REQUIRED" {
             " NOT NULL"
         } else {
             ""
         }
     ))
+}
+
+pub(super) fn bignumeric_constraint(field: &Value) -> Result<Option<String>> {
+    if !crate::rows::is_bignumeric(field) || field["precision"].is_null() {
+        return Ok(None);
+    }
+    let (_, precision, scale) = crate::types::decimal_parameters(field)?
+        .ok_or_else(|| Error::Invalid("missing decimal precision".into()))?;
+    let column = ident(
+        field["name"]
+            .as_str()
+            .ok_or_else(|| Error::Invalid("missing field name".into()))?,
+    );
+    let scaled = format!("bq_big_scaled(({column}).__bq_bignumeric)");
+    Ok(Some(format!(
+        "CHECK ({column} IS NULL OR ({scaled} IS NOT NULL AND {scaled} = bq_big_round({scaled}, {scale}, 'ROUND_HALF_AWAY_FROM_ZERO') AND length(ltrim(ltrim({scaled}, '-'), '0')) <= {}))",
+        precision + 38 - scale
+    )))
 }
 
 fn routine_sql(p: &str, d: &str, name: &str, value: &Value, replace: bool) -> Result<String> {
@@ -870,6 +893,22 @@ fn normalize_type(typ: &str) -> String {
         .flat_map(char::to_uppercase)
         .collect::<String>()
         .replace("TIMESTAMPWITHTIMEZONE", "TIMESTAMPTZ")
+}
+
+pub(super) fn may_have_parameterized_big(
+    db: &duckdb::Connection,
+    p: &str,
+    d: &str,
+    t: &str,
+) -> Result<bool> {
+    use duckdb::OptionalExt;
+    let comment: Option<Option<String>> = db.query_row("SELECT comment FROM duckdb_tables() WHERE lower(schema_name)=lower(?) AND lower(table_name)=lower(?) LIMIT 1", params![ns(p,d),t], |row| row.get(0)).optional()?;
+    Ok(comment.flatten().is_some_and(|comment| {
+        comment.contains("\"precision\"") && {
+            let text = comment.to_ascii_uppercase();
+            text.contains("BIGNUMERIC") || text.contains("BIGDECIMAL")
+        }
+    }))
 }
 
 fn table_resource(

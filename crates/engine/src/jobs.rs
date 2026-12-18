@@ -53,6 +53,11 @@ impl Engine {
                 "source and destination schemas differ".into(),
             ));
         }
+        let fields = existing
+            .as_ref()
+            .filter(|_| !empty_existing)
+            .and_then(|table| table["schema"]["fields"].as_array())
+            .unwrap_or(fields);
         let columns = fields
             .iter()
             .map(super::catalog::column_definition)

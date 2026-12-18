@@ -1936,3 +1936,51 @@ async fn query_deadlines_and_cancellation_leave_other_jobs_responsive() {
         .unwrap();
     assert_eq!(stopped["status"]["errorResult"]["reason"], "stopped");
 }
+
+#[tokio::test]
+async fn parameterized_bignumeric_insert_dry_run_and_duplicate_job() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    let app = bq_rest::router(
+        engine.clone(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let (_, _) = call(
+        &app,
+        "POST",
+        "/bigquery/v2/projects/p/queries",
+        json!({"query":"CREATE TABLE `p.d.b` (v BIGNUMERIC(5,2))"}),
+    )
+    .await;
+    let sql = "INSERT INTO `p.d.b` (v) SELECT BIGNUMERIC '1.125'";
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/bigquery/v2/projects/p/queries",
+        json!({"query":sql,"dryRun":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(engine.table_row_count("p", "d", "b").unwrap(), 0);
+    let body = json!({"jobReference":{"jobId":"once"},"configuration":{"query":{"query":sql}}});
+    let (status, job) = call(&app, "POST", "/bigquery/v2/projects/p/jobs", body.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(job["status"]["state"], "DONE");
+    assert!(job["status"]["errorResult"].is_null());
+    let (status, _) = call(&app, "POST", "/bigquery/v2/projects/p/jobs", body).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(engine.table_row_count("p", "d", "b").unwrap(), 1);
+    let (status, rows) = call(
+        &app,
+        "POST",
+        "/bigquery/v2/projects/p/queries",
+        json!({"query":"SELECT v FROM `p.d.b`"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rows["schema"]["fields"][0]["type"], "BIGNUMERIC");
+    assert_eq!(rows["rows"][0]["f"][0]["v"], "1.13");
+}

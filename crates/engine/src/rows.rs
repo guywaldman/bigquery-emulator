@@ -27,7 +27,13 @@ fn normalize_bignumeric_value(value: &mut Value, field: &Value, is_repeated: boo
                 .to_owned(),
             _ => return Err(Error::Invalid("invalid BIGNUMERIC value".into())),
         };
-        *value = serde_json::json!({"__bq_bignumeric": crate::types::bignumeric(&text)?});
+        let normalized =
+            if let Some((_, precision, scale)) = crate::types::decimal_parameters(field)? {
+                crate::bignumeric::parameterized(&text, precision, scale)?
+            } else {
+                crate::types::bignumeric(&text)?
+            };
+        *value = serde_json::json!({"__bq_bignumeric": normalized});
     } else if let Some(fields) = field["fields"].as_array() {
         let object = value
             .as_object_mut()

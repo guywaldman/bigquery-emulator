@@ -675,8 +675,51 @@ fn star_except_before(sql: &str) -> bool {
             .is_ok_and(|(_, end)| chars[end..].iter().all(|c| c.is_whitespace()))
 }
 
+struct RewriteNames<'a> {
+    sql: &'a str,
+    binding: Option<String>,
+    encoded: Option<String>,
+}
+impl RewriteNames<'_> {
+    fn get(&mut self, encoded: bool) -> Result<String, &'static str> {
+        let (slot, stem) = if encoded {
+            (&mut self.encoded, "__bq_json_value")
+        } else {
+            (&mut self.binding, "__bq_json_arg")
+        };
+        if slot.is_none() {
+            let mut name = stem.to_string();
+            for _ in 0..32 {
+                cancellation::check()?;
+                if !self
+                    .sql
+                    .as_bytes()
+                    .windows(name.len())
+                    .any(|part| part.eq_ignore_ascii_case(name.as_bytes()))
+                {
+                    *slot = Some(name);
+                    break;
+                }
+                name.push('_');
+            }
+        }
+        slot.clone().ok_or("SQL internal name limit exceeded")
+    }
+}
 fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
-    rewrite_functions_mode(sql, depth, true)
+    let mut names = RewriteNames {
+        sql,
+        binding: None,
+        encoded: None,
+    };
+    rewrite_functions_mode(sql, depth, true, &mut names)
+}
+fn rewrite_functions_nested(
+    sql: &str,
+    depth: usize,
+    names: &mut RewriteNames<'_>,
+) -> Result<String, &'static str> {
+    rewrite_functions_mode(sql, depth, true, names)
 }
 
 fn range_table_position(chars: &[char], end: usize) -> bool {
@@ -754,7 +797,12 @@ fn range_table_position(chars: &[char], end: usize) -> bool {
     last == "from" || last == "," && *from.last().unwrap()
 }
 
-fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<String, &'static str> {
+fn rewrite_functions_mode(
+    sql: &str,
+    depth: usize,
+    tuples: bool,
+    names: &mut RewriteNames<'_>,
+) -> Result<String, &'static str> {
     cancellation::check()?;
     if depth > 64 {
         return Err("function nesting limit exceeded");
@@ -814,7 +862,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                             Ok(format!(
                                 "_field_{} := {}",
                                 index + 1,
-                                rewrite_functions(field, depth + 1)?
+                                rewrite_functions_nested(field, depth + 1, names)?
                             ))
                         })
                         .collect::<Result<Vec<_>, &'static str>>()?;
@@ -839,7 +887,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
             let json_start = prefix.len();
             let value = out[json_start..].trim().to_string();
             out.truncate(json_start);
-            let index = rewrite_functions(&index, depth + 1)?;
+            let index = rewrite_functions_nested(&index, depth + 1, names)?;
             out.push_str(&format!("bq_internal.`json_subscript`({value}, {index})"));
             i = end;
             continue;
@@ -848,6 +896,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
             && i > 0
             && !chars[i - 1].is_whitespace()
             && let Some((start, array_literal)) = subscript_operand(&out)
+            && !out[start..].eq_ignore_ascii_case("ARRAY")
             && let Some((index, end)) = subscript_content(&chars, i)
             && !index.trim().is_empty()
         {
@@ -930,7 +979,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
             if method.is_none() && !out[start..].starts_with('.') {
                 let array = out[start..].to_string();
                 out.truncate(start);
-                let index = rewrite_functions(argument, depth + 1)?;
+                let index = rewrite_functions_nested(argument, depth + 1, names)?;
                 out.push_str(&format!("bq_internal.`subscript`({array}, {index})"));
                 i = end;
                 continue;
@@ -938,7 +987,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
             if let Some(method) = method {
                 let array = out[start..].to_string();
                 out.truncate(start);
-                let index = rewrite_functions(argument, depth + 1)?;
+                let index = rewrite_functions_nested(argument, depth + 1, names)?;
                 out.push_str(&format!("bq_internal.`array_{method}`({array}, {index})"));
                 i = end;
                 continue;
@@ -1110,7 +1159,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         {
                             format!("[{}]", values.join(", "))
                         } else {
-                            rewrite_functions_mode(&value, depth + 1, false)?
+                            rewrite_functions_mode(&value, depth + 1, false, names)?
                         };
                         if struct_type && !null_only {
                             let fields = struct_type_fields(&ty[7..ty.len() - 1], 0)?;
@@ -1163,7 +1212,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     }
                     let mut parts = Vec::new();
                     for ((name, ty), value) in fields.iter().zip(values.iter()) {
-                        let value = rewrite_functions(value, depth + 1)?;
+                        let value = rewrite_functions_nested(value, depth + 1, names)?;
                         parts.push(format!("{name} := CAST({value} AS {ty})"));
                     }
                     out.push_str(&format!("struct_pack({})", parts.join(", ")));
@@ -1365,12 +1414,12 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         return Err("invalid quantified LIKE patterns");
                     }
                     let patterns = if unnest {
-                        rewrite_functions(&args[0], depth + 1)?
+                        rewrite_functions_nested(&args[0], depth + 1, names)?
                     } else {
                         format!(
                             "[{}]",
                             args.iter()
-                                .map(|a| rewrite_functions(a, depth + 1))
+                                .map(|a| rewrite_functions_nested(a, depth + 1, names))
                                 .collect::<Result<Vec<_>, _>>()?
                                 .join(",")
                         )
@@ -1416,7 +1465,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                 }
                 let args = args
                     .iter()
-                    .map(|arg| rewrite_functions(arg, depth + 1))
+                    .map(|arg| rewrite_functions_nested(arg, depth + 1, names))
                     .collect::<Result<Vec<_>, _>>()?;
                 out.push_str(&format!("CAST(GROUPING({}) AS BIGINT)", args.join(", ")));
                 i = end;
@@ -1432,7 +1481,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("DISTINCT"))
                     && let Some((value, spec)) = functions::unwrap_collation(rest.trim())
                 {
-                    let value = rewrite_functions(&value, depth + 1)?;
+                    let value = rewrite_functions_nested(&value, depth + 1, names)?;
                     out.push_str(&format!(
                         "COUNT(DISTINCT bq_collation_key({value}, {spec}))"
                     ));
@@ -1461,7 +1510,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                 let (args, end) = function_args(&chars, open)?;
                 let args = args
                     .iter()
-                    .map(|arg| rewrite_functions(arg, depth + 1))
+                    .map(|arg| rewrite_functions_nested(arg, depth + 1, names))
                     .collect::<Result<Vec<_>, _>>()?;
                 let safe = out
                     .get(out.len().saturating_sub(5)..)
@@ -1493,7 +1542,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
             if upper == "ERROR" && chars.get(open) == Some(&'(') {
                 let (args, end) = function_args(&chars, open)?;
                 if let [arg] = args.as_slice() {
-                    let arg = rewrite_functions(arg, depth + 1)?;
+                    let arg = rewrite_functions_nested(arg, depth + 1, names)?;
                     out.push_str(&format!("error('__bq_user_error_v1__' || to_base64(encode(coalesce({arg}, 'Input to ERROR function must not be NULL'))))"));
                     i = end;
                     continue;
@@ -1522,12 +1571,12 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     let target = match typ.trim().to_ascii_uppercase().as_str() {
                         "RANGE<DATE>" => Some("STRUCT(__bq_range_start DATE, __bq_range_end DATE)"),
                         "RANGE<DATETIME>" => {
-                            Some("STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP)")
+                            Some("STRUCT(__bq_range_start DATETIME, __bq_range_end DATETIME)")
                         }
                         "RANGE<TIMESTAMP>" => {
                             Some("STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ)")
                         }
-                        "GEOGRAPHY" => Some("GEOMETRY"),
+                        "GEOGRAPHY" if cfg!(feature = "geo") => Some("GEOMETRY"),
                         _ => None,
                     };
                     if let Some(target) = target {
@@ -1535,6 +1584,21 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         i = end;
                         continue;
                     }
+                }
+                if cfg!(feature = "geo")
+                    && let Some((value, typ)) = clause(&raw_arg, "AS")
+                    && typ.trim().eq_ignore_ascii_case("JSON")
+                {
+                    let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
+                    let cast = if upper == "SAFE_CAST" {
+                        "TRY_CAST"
+                    } else {
+                        "CAST"
+                    };
+                    let binding = names.get(false)?;
+                    out.push_str(&format!("CAST(list_extract(list_transform([{value}], lambda {binding}: CASE WHEN contains(typeof({binding}), 'GEOMETRY') THEN CAST(bq_json_geography(CAST(to_json({binding}) AS VARCHAR), typeof({binding})) AS JSON) ELSE {cast}({binding} AS JSON) END), 1) AS JSON)"));
+                    i = end;
+                    continue;
                 }
                 if upper == "CAST"
                     && let Some((value, typ)) = clause(&raw_arg, "AS")
@@ -1547,7 +1611,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         && !value.trim().eq_ignore_ascii_case("NULL")
                     {
                         let fields = struct_type_fields(&typ[13..typ.len() - 2], 0)?;
-                        let value = rewrite_functions(value.trim(), depth + 1)?;
+                        let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
                         let converted = struct_cast_inline("__bq_array_item", &fields)?;
                         out.push_str(&format!(
                             "list_transform({value}, lambda __bq_array_item: {converted})"
@@ -1555,6 +1619,16 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         i = end;
                         continue;
                     }
+                }
+                if let [arg] = args.as_slice()
+                    && let Some((value, typ)) = clause(arg, "AS")
+                    && typ.trim().eq_ignore_ascii_case("GEOGRAPHY")
+                    && cfg!(feature = "geo")
+                {
+                    let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
+                    out.push_str(&format!("list_extract(list_transform([{value}], lambda v: CASE WHEN typeof(v) = 'GEOMETRY' THEN CAST(v AS GEOMETRY) ELSE error('invalid GEOGRAPHY cast') END), 1)"));
+                    i = end;
+                    continue;
                 }
                 if upper == "CAST"
                     && let Some((value, typ)) = clause(&raw_arg, "AS")
@@ -1567,7 +1641,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                 {
                     let target = typ.trim();
                     let fields = struct_type_fields(&target[7..target.len() - 1], 0)?;
-                    let value = rewrite_functions(value.trim(), depth + 1)?;
+                    let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
                     out.push_str(&struct_cast(&value, &fields)?);
                     i = end;
                     continue;
@@ -1580,8 +1654,8 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         "BYTES" | "STRING" | "DATE"
                     )
                 {
-                    let value = rewrite_functions(value, depth + 1)?;
-                    let format = rewrite_functions(format, depth + 1)?;
+                    let value = rewrite_functions_nested(value, depth + 1, names)?;
+                    let format = rewrite_functions_nested(format, depth + 1, names)?;
                     let expression = if typ.trim().eq_ignore_ascii_case("BYTES") {
                         format!("bq_string_to_bytes({value}, {format})")
                     } else if typ.trim().eq_ignore_ascii_case("DATE") {
@@ -1604,7 +1678,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         before_type.trim_end().rsplit_once(char::is_whitespace)
                     && keyword.eq_ignore_ascii_case("AS")
                 {
-                    let value = rewrite_functions(value.trim(), depth + 1)?;
+                    let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
                     let safe = upper == "SAFE_CAST";
                     out.push_str(&format!("(SELECT CASE WHEN v IS NULL THEN NULL ELSE struct_pack(__bq_timestamp_picos := CAST(v AS HUGEINT)) END FROM (SELECT bq_parse_pico_timestamp(CAST({value} AS VARCHAR), {safe}) AS v))"));
                     i = end;
@@ -1620,7 +1694,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     && keyword.eq_ignore_ascii_case("AS")
                     && value.trim().starts_with('\'')
                 {
-                    let value = rewrite_functions(value.trim(), depth + 1)?;
+                    let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
                     out.push_str(&timestamp_from_micros(&format!(
                         "bq_parse_timestamp({value})"
                     )));
@@ -1640,7 +1714,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         before_type.trim_end().rsplit_once(char::is_whitespace)
                     && keyword.eq_ignore_ascii_case("AS")
                 {
-                    let value = rewrite_functions(value.trim(), depth + 1)?;
+                    let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
                     let cast = if upper == "SAFE_CAST" {
                         "TRY_CAST"
                     } else {
@@ -1673,7 +1747,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         before_type.trim_end().rsplit_once(char::is_whitespace)
                     && keyword.eq_ignore_ascii_case("AS")
                 {
-                    let value = rewrite_functions(value.trim(), depth + 1)?;
+                    let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
                     let safe = upper == "SAFE_CAST";
                     out.push_str(&format!(
                         "bq_internal.`big_cast`({value}, {safe}, false, false)"
@@ -1688,7 +1762,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         before_type.trim_end().rsplit_once(char::is_whitespace)
                     && keyword.eq_ignore_ascii_case("AS")
                 {
-                    let value = rewrite_functions(value.trim(), depth + 1)?;
+                    let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
                     out.push_str(&format!("bq_internal.`to_bytes`({value})"));
                     i = end;
                     continue;
@@ -1711,7 +1785,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     .any(|word| name.eq_ignore_ascii_case(word))
                 });
                 let arg = if (args.len() == 1 || typed_struct) && unaliased {
-                    Some(rewrite_functions(&raw_arg, depth + 1)?)
+                    Some(rewrite_functions_nested(&raw_arg, depth + 1, names)?)
                 } else {
                     None
                 };
@@ -1760,7 +1834,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     if (args.len() != 1 && !typed_struct) || alias.is_empty() {
                         return Err("invalid UNNEST arguments");
                     }
-                    let arg = rewrite_functions(&raw_arg, depth + 1)?;
+                    let arg = rewrite_functions_nested(&raw_arg, depth + 1, names)?;
                     let quote = |name: &str| {
                         if name.starts_with('`') {
                             name.to_string()
@@ -1797,7 +1871,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                 if args.len() != 1 {
                     return Err("invalid UNNEST arguments");
                 }
-                let arg = rewrite_functions_mode(&args[0], depth + 1, false)?;
+                let arg = rewrite_functions_mode(&args[0], depth + 1, false, names)?;
                 out.push_str(&format!("(SELECT UNNEST({arg}))"));
                 i = end;
                 continue;
@@ -2043,16 +2117,23 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     .iter()
                     .enumerate()
                     .map(|(index, s)| {
-                        if upper == "ARRAY_REDUCE"
-                            && (index == 1 || index == 2)
-                            && let Some((parameters, body)) = s.split_once("->")
-                        {
-                            return Ok(format!(
-                                "{parameters}->{}",
-                                rewrite_functions(body, depth + 1)?
-                            ));
+                        if let Some((parameters, body)) = s.split_once("->") {
+                            let zip_parameters = parameters
+                                .split_once("=>")
+                                .map_or(parameters, |(_, value)| value)
+                                .trim();
+                            let zip_lambda = upper == "ARRAY_ZIP"
+                                && zip_parameters.starts_with('(')
+                                && zip_parameters.ends_with(')');
+                            if (upper == "ARRAY_REDUCE" && (index == 1 || index == 2)) || zip_lambda
+                            {
+                                return Ok(format!(
+                                    "{parameters}->{}",
+                                    rewrite_functions_nested(body, depth + 1, names)?
+                                ));
+                            }
                         }
-                        rewrite_functions(s, depth + 1)
+                        rewrite_functions_nested(s, depth + 1, names)
                     })
                     .collect::<Result<_, _>>()?;
                 let safe = out
@@ -2189,7 +2270,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                             finish
                         };
                         let clause: String = chars[next..finish].iter().collect();
-                        let clause = rewrite_functions(&clause, depth + 1)?;
+                        let clause = rewrite_functions_nested(&clause, depth + 1, names)?;
                         i = finish;
                         let distinct = starts_distinct(value);
                         let value = if distinct {
@@ -2442,8 +2523,16 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     }
                     ("TO_JSON_STRING", [value]) | ("TO_JSON_STRING", [value, _]) => {
                         let pretty = args.get(1).map_or("FALSE", String::as_str);
+                        let binding = names.get(false)?;
+                        let encoded = names.get(true)?;
                         format!(
-                            "(SELECT CASE WHEN bq_pretty IS NULL THEN NULL WHEN bq_json IN ('0.0', '-0.0') THEN '0' WHEN bq_pretty THEN bq_json_pretty(bq_json) ELSE bq_json END FROM (SELECT bq_json_stringify(COALESCE(CAST(to_json({value}) AS VARCHAR), 'null'), typeof({value})) AS bq_json, {pretty} AS bq_pretty))"
+                            "list_extract(list_transform([struct_pack(v := {value}, p := {pretty})], lambda {binding}: list_extract(list_transform([bq_json_stringify(COALESCE(CAST(to_json({binding}.v) AS VARCHAR), 'null'), typeof({binding}.v))], lambda {encoded}: CASE WHEN {binding}.p IS NULL THEN NULL WHEN {encoded} IN ('0.0', '-0.0') THEN '0' WHEN {binding}.p THEN bq_json_pretty({encoded}) ELSE {encoded} END), 1)), 1)"
+                        )
+                    }
+                    ("TO_JSON", [value]) if cfg!(feature = "geo") => {
+                        let binding = names.get(false)?;
+                        format!(
+                            "CAST(list_extract(list_transform([{value}], lambda {binding}: CASE WHEN contains(typeof({binding}), 'GEOMETRY') THEN coalesce(CAST(bq_json_geography(CAST(to_json({binding}) AS VARCHAR), typeof({binding})) AS JSON), CAST('null' AS JSON)) ELSE coalesce(to_json({binding}), CAST('null' AS JSON)) END), 1) AS JSON)"
                         )
                     }
                     ("TO_JSON", [value]) => {
@@ -2565,9 +2654,15 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         };
                         format!("bq_edit_distance({a}, {b}, CAST({limit} AS BIGINT))")
                     }
-                    ("INSTR", _) => functions::Instr::parse(&args)
-                        .ok_or("Invalid INSTR arguments")?
-                        .render(),
+                    ("INSTR", _) => {
+                        if let Some(collated) = functions::collated_instr(&args) {
+                            collated?
+                        } else {
+                            functions::Instr::parse(&args)
+                                .ok_or("Invalid INSTR arguments")?
+                                .render()
+                        }
+                    }
                     ("REGEXP_INSTR", [value, pattern]) => {
                         format!("bq_regexp_instr({value}, {pattern}, 1, 1, 0)")
                     }
@@ -2600,9 +2695,20 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         .or_else(|| functions::dynamic_format(&args))
                         .or_else(|| functions::text_format(&args))
                         .unwrap_or_else(|| format!("printf({})", args.join(", "))),
-                    ("SPLIT", [value]) => format!("string_split({value}, ',')"),
+                    ("SPLIT", [value]) => {
+                        let args = [value.clone(), "','".to_string()];
+                        if let Some(collated) = functions::collated_affix("SPLIT", &args) {
+                            collated?
+                        } else {
+                            format!("string_split({value}, ',')")
+                        }
+                    }
                     ("SPLIT", [value, delimiter]) => {
-                        format!("bq_internal.`split_values`({value}, {delimiter})")
+                        if let Some(collated) = functions::collated_affix("SPLIT", &args) {
+                            collated?
+                        } else {
+                            format!("bq_internal.`split_values`({value}, {delimiter})")
+                        }
                     }
                     ("CONCAT", [value]) => format!("bq_internal.`concat_one`({value})"),
                     ("CONCAT", [_, _, ..]) => format!("(({}))", args.join(") || (")),
@@ -2652,7 +2758,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                             }
                             let (_, close) = function_args(&chars, open)?;
                             let spec: String = chars[open + 1..close - 1].iter().collect();
-                            let spec = rewrite_functions(&spec, depth + 1)?;
+                            let spec = rewrite_functions_nested(&spec, depth + 1, names)?;
                             i = close;
                             let distinct = if distinct { "DISTINCT " } else { "" };
                             format!(
@@ -2875,12 +2981,26 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         };
                         format!("CAST(({value} {op} {interval}) AS {typ})")
                     }
-                    ("GENERATE_DATE_ARRAY", [start, end]) => format!(
-                        "list_transform(generate_series({start}, {end}, INTERVAL 1 DAY), lambda x: CAST(x AS DATE))"
-                    ),
-                    ("GENERATE_DATE_ARRAY", [start, end, step]) => format!(
-                        "list_transform(generate_series({start}, {end}, {step}), lambda x: CAST(x AS DATE))"
-                    ),
+                    ("GENERATE_DATE_ARRAY", [start, end])
+                    | ("GENERATE_DATE_ARRAY", [start, end, _]) => {
+                        let date = |value: &str| {
+                            let value = value.trim();
+                            let chars: Vec<_> = value.chars().collect();
+                            if chars.first() == Some(&'\'')
+                                && skip_quoted(&chars, 0) == Some(chars.len())
+                            {
+                                format!("CAST({value} AS DATE)")
+                            } else {
+                                value.to_string()
+                            }
+                        };
+                        let start = date(start);
+                        let end = date(end);
+                        let step = args.get(2).map_or("INTERVAL 1 DAY", String::as_str);
+                        format!(
+                            "list_transform(generate_series({start}, {end}, {step}), lambda x: CAST(x AS DATE))"
+                        )
+                    }
                     ("GENERATE_TIMESTAMP_ARRAY", [start, end, step]) => format!(
                         "list_transform(generate_series(make_timestamp(epoch_us({start})), make_timestamp(epoch_us({end})), {step}), lambda x: {})",
                         timestamp_from_micros("epoch_us(x)")
@@ -3221,7 +3341,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                             }
                             let (_, close) = function_args(&chars, open)?;
                             let spec: String = chars[open + 1..close - 1].iter().collect();
-                            let spec = rewrite_functions(&spec, depth + 1)?;
+                            let spec = rewrite_functions_nested(&spec, depth + 1, names)?;
                             i = close;
                             let function = if upper == "PERCENTILE_CONT" {
                                 "percentile_respect_cont"
@@ -3424,7 +3544,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                 let (args, end) = function_args(&chars, open)?;
                 let args = args
                     .iter()
-                    .map(|arg| rewrite_functions(arg, depth + 1))
+                    .map(|arg| rewrite_functions_nested(arg, depth + 1, names))
                     .collect::<Result<Vec<_>, _>>()?;
                 out.truncate(out.len() - 5);
                 out.push_str(&format!("TRY({name}({}))", args.join(", ")));

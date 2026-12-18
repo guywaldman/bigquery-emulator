@@ -20,6 +20,16 @@ pub(crate) fn replace(_: &str, _: &str, _: &str, _: &str) -> Result<String, &'st
 }
 
 #[cfg(not(feature = "collation"))]
+pub(crate) fn instr(_: &str, _: &str, _: &str, _: i64, _: i64) -> Result<i64, &'static str> {
+    Err("ICU collation support is unavailable")
+}
+
+#[cfg(not(feature = "collation"))]
+pub(crate) fn split(_: &str, _: &str, _: &str) -> Result<Vec<String>, &'static str> {
+    Err("ICU collation support is unavailable")
+}
+
+#[cfg(not(feature = "collation"))]
 pub(crate) fn sort_key(_: &str, _: &str) -> Result<Vec<u8>, &'static str> {
     Err("ICU collation support is unavailable")
 }
@@ -46,6 +56,7 @@ mod icu {
         *mut i32,
     ) -> *mut c_void;
     type SearchMove = unsafe extern "C" fn(*mut c_void, *mut i32) -> i32;
+    type SearchAttribute = unsafe extern "C" fn(*mut c_void, i32, i32, *mut i32);
     type SearchLength = unsafe extern "C" fn(*const c_void) -> i32;
     type SearchCollator = unsafe extern "C" fn(*const c_void) -> *const c_void;
     type SortKey = unsafe extern "C" fn(*const c_void, *const u16, i32, *mut u8, i32) -> i32;
@@ -59,6 +70,8 @@ mod icu {
         first: SearchMove,
         last: SearchMove,
         next: SearchMove,
+        previous: SearchMove,
+        set_attribute: SearchAttribute,
         length: SearchLength,
         search_collator: SearchCollator,
         sort_key: SortKey,
@@ -133,6 +146,8 @@ mod icu {
                             first: symbol(&library, "usearch_first", &suffix)?,
                             last: symbol(&library, "usearch_last", &suffix)?,
                             next: symbol(&library, "usearch_next", &suffix)?,
+                            previous: symbol(&library, "usearch_previous", &suffix)?,
+                            set_attribute: symbol(&library, "usearch_setAttribute", &suffix)?,
                             length: symbol(&library, "usearch_getMatchedLength", &suffix)?,
                             search_collator: symbol(&library, "usearch_getCollator", &suffix)?,
                             sort_key: symbol(&library, "ucol_getSortKey", &suffix)?,
@@ -256,6 +271,120 @@ mod icu {
             Ok(result)
         })
     }
+    pub(crate) fn instr(
+        text: &str,
+        pattern: &str,
+        spec: &str,
+        position: i64,
+        occurrence: i64,
+    ) -> Result<i64, &'static str> {
+        if position == 0 || occurrence <= 0 {
+            return Err("Invalid INSTR argument");
+        }
+        let len = text.chars().count() as i64;
+        let start = if position > 0 {
+            position - 1
+        } else {
+            len.saturating_add(position)
+                .saturating_add(i64::from(pattern.is_empty()))
+        };
+        if pattern.is_empty() {
+            search("a", "a", spec, |_, _, _, _| Ok(()))?;
+            let index = if position > 0 {
+                start.checked_add(occurrence - 1)
+            } else {
+                start.checked_sub(occurrence - 1)
+            };
+            return Ok(index.filter(|i| *i >= 0 && *i <= len).map_or(0, |i| i + 1));
+        }
+        if start < 0 || start > len || text.is_empty() {
+            search("a", "a", spec, |_, _, _, _| Ok(()))?;
+            return Ok(0);
+        }
+        let target = text
+            .chars()
+            .take(start as usize)
+            .map(char::len_utf16)
+            .sum::<usize>();
+        search(text, pattern, spec, |api, search, text, status| unsafe {
+            // Enable overlapping matches, as INSTR counts each matching start position.
+            (api.set_attribute)(search, 0, 1, status);
+            let mut found = if position > 0 {
+                (api.first)(search, status)
+            } else {
+                (api.last)(search, status)
+            };
+            let mut remaining = occurrence;
+            while found >= 0 && *status <= 0 {
+                if (position > 0 && found as usize >= target)
+                    || (position < 0 && found as usize <= target)
+                {
+                    remaining -= 1;
+                    if remaining == 0 {
+                        let count =
+                            std::char::decode_utf16(text[..found as usize].iter().copied()).count();
+                        return Ok(count as i64 + 1);
+                    }
+                }
+                found = if position > 0 {
+                    (api.next)(search, status)
+                } else {
+                    (api.previous)(search, status)
+                };
+            }
+            Ok(0)
+        })
+    }
+    pub(crate) fn split(
+        text: &str,
+        pattern: &str,
+        spec: &str,
+    ) -> Result<Vec<String>, &'static str> {
+        if text.len() > 10 * 1024 * 1024 {
+            return Err("SPLIT input too large");
+        }
+        if pattern.is_empty() {
+            search("a", "a", spec, |_, _, _, _| Ok(()))?;
+            if text.is_empty() {
+                return Ok(vec![String::new()]);
+            }
+            let result: Vec<String> = text
+                .chars()
+                .take(1_000_001)
+                .map(|c| c.to_string())
+                .collect();
+            if result.len() > 1_000_000 {
+                return Err("SPLIT result too large");
+            }
+            return Ok(result);
+        }
+        if text.is_empty() {
+            search("a", "a", spec, |_, _, _, _| Ok(()))?;
+            return Ok(vec![String::new()]);
+        }
+        search(text, pattern, spec, |api, search, text, status| unsafe {
+            let mut result = Vec::new();
+            let mut previous = 0;
+            let mut position = (api.first)(search, status);
+            while position >= 0 && *status <= 0 {
+                let start = position as usize;
+                let end = start + (api.length)(search) as usize;
+                if end <= start || start < previous || end > text.len() {
+                    return Err("Invalid ICU match");
+                }
+                if result.len() >= 1_000_000 {
+                    return Err("SPLIT result too large");
+                }
+                result.push(
+                    String::from_utf16(&text[previous..start]).map_err(|_| "Invalid ICU match")?,
+                );
+                previous = end;
+                position = (api.next)(search, status);
+            }
+            result.push(String::from_utf16(&text[previous..]).map_err(|_| "Invalid ICU match")?);
+            Ok(result)
+        })
+    }
     pub(crate) fn replace(
         text: &str,
         pattern: &str,
@@ -302,7 +431,7 @@ mod icu {
     }
 }
 #[cfg(feature = "collation")]
-pub(crate) use icu::{find, replace, sort_key};
+pub(crate) use icu::{find, instr, replace, sort_key, split};
 
 #[cfg(test)]
 mod tests {

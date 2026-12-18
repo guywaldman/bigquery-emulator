@@ -4,7 +4,7 @@ use duckdb::{
         array::{
             Array, BinaryArray, BooleanArray, Float64Array, Int64Array, ListArray, RecordBatch,
             StringArray,
-            builder::{BinaryBuilder, Int64Builder, ListBuilder},
+            builder::{BinaryBuilder, Int64Builder, ListBuilder, StringBuilder},
         },
         datatypes::{DataType, Field},
     },
@@ -730,6 +730,178 @@ trim_impl!(Trim, true, true);
 trim_impl!(Ltrim, true, false);
 trim_impl!(Rtrim, false, true);
 
+struct CollatedInstr;
+impl VArrowScalar for CollatedInstr {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![
+                DataType::Utf8,
+                DataType::Utf8,
+                DataType::Int64,
+                DataType::Int64,
+                DataType::Utf8,
+            ],
+            DataType::Int64,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let value = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let pattern = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let position = input
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let occurrence = input
+            .column(3)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let specs = input
+            .column(4)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let mut output = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if input.columns().iter().any(|c| c.is_null(i)) {
+                output.push(None);
+                continue;
+            }
+            let (text, needle, pos, nth, spec) = (
+                value.value(i),
+                pattern.value(i),
+                position.value(i),
+                occurrence.value(i),
+                specs.value(i),
+            );
+            if pos == 0 || nth <= 0 {
+                return Err("Invalid INSTR argument".into());
+            }
+            let result = if spec.is_empty() || spec == "binary" {
+                let len = text.chars().count() as i64;
+                let start = if pos > 0 {
+                    pos - 1
+                } else {
+                    len.saturating_add(pos)
+                        .saturating_add(i64::from(needle.is_empty()))
+                };
+                if needle.is_empty() {
+                    let index = if pos > 0 {
+                        start.checked_add(nth - 1)
+                    } else {
+                        start.checked_sub(nth - 1)
+                    };
+                    index.filter(|j| *j >= 0 && *j <= len).map_or(0, |j| j + 1)
+                } else {
+                    if start < 0 || start > len {
+                        0
+                    } else if pos > 0 {
+                        text.char_indices()
+                            .enumerate()
+                            .filter(|(index, (offset, _))| {
+                                *index as i64 >= start && text[*offset..].starts_with(needle)
+                            })
+                            .map(|(index, _)| index as i64 + 1)
+                            .nth((nth - 1) as usize)
+                            .unwrap_or(0)
+                    } else {
+                        text.char_indices()
+                            .rev()
+                            .enumerate()
+                            .map(|(index, (offset, _))| (len - 1 - index as i64, offset))
+                            .filter(|(index, offset)| {
+                                *index <= start && text[*offset..].starts_with(needle)
+                            })
+                            .map(|(index, _)| index + 1)
+                            .nth((nth - 1) as usize)
+                            .unwrap_or(0)
+                    }
+                }
+            } else {
+                crate::collation::instr(text, needle, spec, pos, nth)?
+            };
+            output.push(Some(result));
+        }
+        Ok(Arc::new(Int64Array::from(output)))
+    }
+}
+struct CollatedSplit;
+impl VArrowScalar for CollatedSplit {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8, DataType::Utf8, DataType::Utf8],
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let patterns = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let specs = input
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let mut output = ListBuilder::new(StringBuilder::new());
+        for i in 0..input.num_rows() {
+            if values.is_null(i) || patterns.is_null(i) || specs.is_null(i) {
+                output.append(false);
+                continue;
+            }
+            let (value, pattern, spec) = (values.value(i), patterns.value(i), specs.value(i));
+            if value.len() > 10 * 1024 * 1024 {
+                return Err("SPLIT input too large".into());
+            }
+            let parts = if spec.is_empty() || spec == "binary" {
+                if pattern.is_empty() {
+                    if value.is_empty() {
+                        vec![String::new()]
+                    } else {
+                        value
+                            .chars()
+                            .take(1_000_001)
+                            .map(|c| c.to_string())
+                            .collect()
+                    }
+                } else {
+                    value
+                        .split(pattern)
+                        .take(1_000_001)
+                        .map(str::to_owned)
+                        .collect()
+                }
+            } else {
+                crate::collation::split(value, pattern, spec)?
+            };
+            if parts.len() > 1_000_000 {
+                return Err("SPLIT result too large".into());
+            }
+            for part in parts {
+                output.values().append_value(part);
+            }
+            output.append(true);
+        }
+        Ok(Arc::new(output.finish()))
+    }
+}
 struct CollatedStartsWith;
 struct CollatedEndsWith;
 struct CollationKey;
@@ -2644,6 +2816,8 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<Trim>("bq_trim")?;
     db.register_scalar_function::<Ltrim>("bq_ltrim")?;
     db.register_scalar_function::<Rtrim>("bq_rtrim")?;
+    db.register_scalar_function::<CollatedInstr>("bq_collated_instr")?;
+    db.register_scalar_function::<CollatedSplit>("bq_collated_split")?;
     db.register_scalar_function::<CollatedStartsWith>("bq_collated_starts_with")?;
     db.register_scalar_function::<CollationKey>("bq_collation_key")?;
     db.register_scalar_function::<CollatedEndsWith>("bq_collated_ends_with")?;

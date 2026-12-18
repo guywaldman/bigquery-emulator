@@ -1,16 +1,16 @@
-CREATE OR REPLACE MACRO bq_geo.ST_ASTEXT(value) AS regexp_replace(main.ST_AsText(value::GEOMETRY), '^([A-Z]+) \(', '\1(');
+CREATE OR REPLACE MACRO bq_geo.ST_ASTEXT(value) AS regexp_replace(main.ST_AsText(value::GEOMETRY), '([A-Z]+) \(', '\1(', 'g');
 CREATE OR REPLACE MACRO bq_geo.ST_ASGEOJSON(value) AS main.ST_AsGeoJSON(value::GEOMETRY)::VARCHAR;
 CREATE OR REPLACE MACRO bq_geo.ST_GEOGPOINT(lon, lat) AS (
  CASE WHEN lon IS NULL OR lat IS NULL THEN NULL
       WHEN NOT isfinite(lon::DOUBLE) OR NOT isfinite(lat::DOUBLE) OR lat::DOUBLE < -90 OR lat::DOUBLE > 90 THEN error('invalid longitude or latitude')
-      ELSE replace(ST_AsText(printf('POINT (%s %s)', (CASE WHEN lon::DOUBLE BETWEEN -180 AND 180 THEN lon::DOUBLE ELSE (((lon::DOUBLE + 180) % 360 + 360) % 360) - 180 END)::VARCHAR, lat::VARCHAR)::GEOMETRY), 'POINT (', 'POINT(') END
+      ELSE printf('POINT (%s %s)', (CASE WHEN lon::DOUBLE BETWEEN -180 AND 180 THEN lon::DOUBLE ELSE (((lon::DOUBLE + 180) % 360 + 360) % 360) - 180 END)::VARCHAR, lat::VARCHAR)::GEOMETRY END
 );
 CREATE OR REPLACE MACRO bq_geo.ST_GEOGFROMTEXT(wkt) AS (
  CASE WHEN wkt IS NULL THEN NULL
- WHEN ends_with(upper(trim(main.ST_AsText(wkt::GEOMETRY))), ' EMPTY') THEN 'GEOMETRYCOLLECTION EMPTY'
+ WHEN ends_with(upper(trim(main.ST_AsText(wkt::GEOMETRY))), ' EMPTY') THEN 'GEOMETRYCOLLECTION EMPTY'::GEOMETRY
  WHEN json_extract_string(ST_AsGeoJSON(wkt::GEOMETRY), '$.type') = 'Point'
  THEN ST_GEOGPOINT((try_cast(json_extract(ST_AsGeoJSON(wkt::GEOMETRY), '$.coordinates') AS DOUBLE[]))[1], (try_cast(json_extract(ST_AsGeoJSON(wkt::GEOMETRY), '$.coordinates') AS DOUBLE[]))[2])
- ELSE ST_ASTEXT(wkt::GEOMETRY) END
+ ELSE wkt::GEOMETRY END
 );
 CREATE OR REPLACE MACRO bq_geo.ST_GEOGFROMGEOJSON(value) AS (ST_GEOGFROMTEXT(ST_AsText(ST_GeomFromGeoJSON(value::VARCHAR))));
 CREATE OR REPLACE MACRO bq_geo.ST_X(g) AS (CASE WHEN g IS NULL THEN NULL WHEN json_extract_string(ST_AsGeoJSON(g::GEOMETRY), '$.type') <> 'Point' THEN error('ST_X requires a point') ELSE (json_extract(ST_AsGeoJSON(g::GEOMETRY), '$.coordinates')::DOUBLE[])[1] END);
@@ -73,24 +73,24 @@ CREATE OR REPLACE MACRO bq_geo.ST_EQUALS(a, b) AS (
       ELSE error('ST_EQUALS supports point-point only') END
 );
 CREATE OR REPLACE MACRO bq_geo.ST_UNION(a, b) AS (SELECT CASE WHEN v.a IS NULL OR v.b IS NULL THEN NULL
-      WHEN ST_ISEMPTY(v.a) THEN ST_ASTEXT(v.b) WHEN ST_ISEMPTY(v.b) THEN ST_ASTEXT(v.a)
+      WHEN ST_ISEMPTY(v.a) THEN v.b::GEOMETRY WHEN ST_ISEMPTY(v.b) THEN v.a::GEOMETRY
       WHEN json_extract_string(main.ST_AsGeoJSON(v.a::GEOMETRY), '$.type') = 'Point'
        AND json_extract_string(main.ST_AsGeoJSON(v.b::GEOMETRY), '$.type') = 'Point'
-       THEN CASE WHEN ST_EQUALS(v.a, v.b) THEN ST_ASTEXT(v.a)
+       THEN CASE WHEN ST_EQUALS(v.a, v.b) THEN v.a::GEOMETRY
                  ELSE ST_GEOGFROMTEXT(printf('MULTIPOINT(%s %s,%s %s)', CAST(ST_X(v.a) AS VARCHAR), CAST(ST_Y(v.a) AS VARCHAR), CAST(ST_X(v.b) AS VARCHAR), CAST(ST_Y(v.b) AS VARCHAR))) END
       ELSE error('ST_UNION supports point-point only') END FROM (SELECT struct_pack(a := a, b := b) AS v));
 CREATE OR REPLACE MACRO bq_geo.ST_INTERSECTION(a, b) AS (SELECT CASE WHEN v.a IS NULL OR v.b IS NULL THEN NULL
-      WHEN ST_ISEMPTY(v.a) OR ST_ISEMPTY(v.b) THEN 'GEOMETRYCOLLECTION EMPTY'
-      WHEN NOT ST_INTERSECTS(v.a, v.b) THEN 'GEOMETRYCOLLECTION EMPTY'
-      WHEN json_extract_string(main.ST_AsGeoJSON(v.a::GEOMETRY), '$.type') = 'Point' THEN ST_ASTEXT(v.a)
-      WHEN json_extract_string(main.ST_AsGeoJSON(v.b::GEOMETRY), '$.type') = 'Point' THEN ST_ASTEXT(v.b)
+      WHEN ST_ISEMPTY(v.a) OR ST_ISEMPTY(v.b) THEN 'GEOMETRYCOLLECTION EMPTY'::GEOMETRY
+      WHEN NOT ST_INTERSECTS(v.a, v.b) THEN 'GEOMETRYCOLLECTION EMPTY'::GEOMETRY
+      WHEN json_extract_string(main.ST_AsGeoJSON(v.a::GEOMETRY), '$.type') = 'Point' THEN v.a::GEOMETRY
+      WHEN json_extract_string(main.ST_AsGeoJSON(v.b::GEOMETRY), '$.type') = 'Point' THEN v.b::GEOMETRY
       ELSE error('ST_INTERSECTION supports point-point and polygon-point only') END FROM (SELECT struct_pack(a := a, b := b) AS v));
 CREATE OR REPLACE MACRO bq_geo.ST_DIFFERENCE(a, b) AS (SELECT CASE WHEN v.a IS NULL OR v.b IS NULL THEN NULL
-      WHEN ST_ISEMPTY(v.a) THEN 'GEOMETRYCOLLECTION EMPTY' WHEN ST_ISEMPTY(v.b) THEN ST_ASTEXT(v.a)
+      WHEN ST_ISEMPTY(v.a) THEN 'GEOMETRYCOLLECTION EMPTY'::GEOMETRY WHEN ST_ISEMPTY(v.b) THEN v.a::GEOMETRY
       WHEN json_extract_string(main.ST_AsGeoJSON(v.a::GEOMETRY), '$.type') = 'Point'
        AND json_extract_string(main.ST_AsGeoJSON(v.b::GEOMETRY), '$.type') = 'Point'
-       THEN CASE WHEN ST_EQUALS(v.a, v.b) THEN 'GEOMETRYCOLLECTION EMPTY' ELSE ST_ASTEXT(v.a) END
+       THEN CASE WHEN ST_EQUALS(v.a, v.b) THEN 'GEOMETRYCOLLECTION EMPTY'::GEOMETRY ELSE v.a::GEOMETRY END
       ELSE error('ST_DIFFERENCE supports point-point only') END FROM (SELECT struct_pack(a := a, b := b) AS v));
-CREATE OR REPLACE MACRO bq_geo.ST_CENTROID(value) AS (SELECT CASE WHEN v IS NULL THEN NULL WHEN ST_ISEMPTY(v) THEN 'GEOMETRYCOLLECTION EMPTY'
-      WHEN json_extract_string(main.ST_AsGeoJSON(v::GEOMETRY), '$.type') = 'Point' THEN ST_ASTEXT(v)
+CREATE OR REPLACE MACRO bq_geo.ST_CENTROID(value) AS (SELECT CASE WHEN v IS NULL THEN NULL WHEN ST_ISEMPTY(v) THEN 'GEOMETRYCOLLECTION EMPTY'::GEOMETRY
+      WHEN json_extract_string(main.ST_AsGeoJSON(v::GEOMETRY), '$.type') = 'Point' THEN v::GEOMETRY
       ELSE error('ST_CENTROID supports points only') END FROM (SELECT value AS v));

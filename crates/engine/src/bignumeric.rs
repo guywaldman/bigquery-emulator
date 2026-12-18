@@ -430,6 +430,24 @@ fn result_fields() -> Fields {
     ))]
     .into()
 }
+pub(crate) fn parameterized(value: &str, precision: u32, scale: u32) -> crate::Result<String> {
+    let invalid = || crate::Error::Invalid("BIGNUMERIC value is out of range".into());
+    if scale > 38 || precision < scale.max(1) || precision > scale + 38 {
+        return Err(invalid());
+    }
+    let value = parse_scaled(value, false).ok_or_else(invalid)?;
+    let unit = BigInt::from(10u8).pow(38 - scale);
+    let rounded = rounded(value, &unit);
+    let limit = BigInt::from(10u8).pow(precision);
+    if rounded <= -&limit || rounded >= limit {
+        return Err(invalid());
+    }
+    let scaled = rounded * unit;
+    let max = (BigInt::from(1u8) << 255usize) - 1;
+    let min = -(BigInt::from(1u8) << 255usize);
+    format_scaled(&scaled, &min, &max).map_err(|_| invalid())
+}
+
 fn format_scaled(n: &BigInt, min: &BigInt, max: &BigInt) -> Result<String, Box<dyn Error>> {
     if n < min || n > max {
         return Err("BIGNUMERIC overflow".into());

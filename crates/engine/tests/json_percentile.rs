@@ -270,3 +270,15 @@ fn contains_substr_scans_values_with_unicode_and_nulls() {
             .is_err()
     );
 }
+
+#[test]
+fn json_string_table_aliases_do_not_capture_lambda() {
+    let e = Engine::open(None).unwrap();
+    let q = "SELECT TO_JSON_STRING(t) AS j FROM (SELECT 1 AS __bq_json_arg, 2 AS x) t";
+    assert_eq!(
+        e.query("p", q, &json!({})).unwrap().rows,
+        vec![json!({"j":"{\"__bq_json_arg\":1,\"x\":2}"})]
+    );
+    let nested = "SELECT TO_JSON_STRING(TO_JSON_STRING(t)) AS j FROM (SELECT 1 AS __bq_json_arg) t";
+    assert!(e.query("p", nested, &json!({})).is_ok());
+}

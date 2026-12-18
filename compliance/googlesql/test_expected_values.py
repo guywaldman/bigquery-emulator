@@ -48,6 +48,20 @@ class ExpectedValuesTest(unittest.TestCase):
             )
         )
 
+    def test_array_errors_require_exact_cause_and_index(self):
+        actual = {"error": {"message": "ARRAY_ZIP arrays must have equal lengths in STRICT mode", "errors": [{"reason": "invalidQuery"}]}}
+        expected = "ERROR: generic::out_of_range: Unequal array length in ARRAY_ZIP using STRICT mode"
+        self.assertTrue(verified_error(expected, 400, actual))
+        self.assertFalse(verified_error(expected, 500, actual))
+        self.assertFalse(verified_error(expected.replace("out_of_range", "invalid_argument"), 400, actual))
+        actual["error"]["message"] = "Invalid query"
+        self.assertFalse(verified_error(expected, 400, actual))
+        actual["error"]["message"] = "Array index -1 is out of bounds"
+        self.assertTrue(verified_error("ERROR: generic::out_of_range: Array index -1 is out of bounds", 400, actual))
+        self.assertFalse(verified_error("ERROR: generic::out_of_range: Array index 2 is out of bounds", 400, actual))
+        actual["error"]["errors"][0]["reason"] = "invalid"
+        self.assertFalse(verified_error("ERROR: generic::out_of_range: Array index -1 is out of bounds", 400, actual))
+
     def test_civil_time_preserves_precision(self):
         parsed = parse_expected(
             "ARRAY<STRUCT<DATETIME>>[{2006-01-02 03:04:05.123456789}]"
@@ -190,6 +204,8 @@ class ExpectedValuesTest(unittest.TestCase):
         actual["rows"][0]["f"][0]["v"] = "[2024-01-01, 2024-02-29)"
         self.assertFalse(compare_response(actual, parsed))
         actual["rows"][0]["f"][0]["v"] = "[UNBOUNDED, 2024-02-28)"
+        self.assertFalse(compare_response(actual, parsed))
+        actual["rows"][0]["f"][0]["v"] = "[UNBOUNDED, invalid)"
         self.assertFalse(compare_response(actual, parsed))
         actual["rows"][0]["f"][0]["v"] = "[UNBOUNDED, 2024-02-29)"
         field["rangeElementType"]["type"] = "DATETIME"

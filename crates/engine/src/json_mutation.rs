@@ -14,6 +14,8 @@ struct JsonArrayMutation;
 struct JsonSet;
 struct JsonParse;
 struct JsonStringify;
+#[cfg(feature = "geo")]
+struct JsonGeography;
 struct JsonKeys;
 struct ContainsSubstr;
 impl VArrowScalar for ContainsSubstr {
@@ -356,6 +358,12 @@ fn write_json_string(value: &Value, typ: &str, output: &mut String) -> Result<()
         output.push_str("null");
         return Ok(());
     }
+    #[cfg(feature = "geo")]
+    if typ == "GEOMETRY" {
+        let text = value.as_str().ok_or("invalid geography JSON")?;
+        output.push_str(&serde_json::to_string(&geography_json_text(text))?);
+        return Ok(());
+    }
     if let Some(inner) = typ.strip_suffix("[]")
         && let Some(items) = value.as_array()
     {
@@ -420,6 +428,90 @@ fn write_json_string(value: &Value, typ: &str, output: &mut String) -> Result<()
     }
     Ok(())
 }
+#[cfg(feature = "geo")]
+fn geography_json_text(text: &str) -> String {
+    text.replace(" (", "(")
+}
+#[cfg(feature = "geo")]
+fn normalize_geography_json(
+    raw: &serde_json::value::RawValue,
+    typ: &str,
+    output: &mut String,
+) -> Result<(), Box<dyn Error>> {
+    if raw.get() == "null" {
+        output.push_str("null");
+        return Ok(());
+    }
+    if typ == "GEOMETRY" {
+        let value: String = serde_json::from_str(raw.get())?;
+        output.push_str(&serde_json::to_string(&geography_json_text(&value))?);
+    } else if let Some(inner) = typ.strip_suffix("[]") {
+        let items: Vec<Box<serde_json::value::RawValue>> = serde_json::from_str(raw.get())?;
+        output.push('[');
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                output.push(',');
+            }
+            normalize_geography_json(item, inner, output)?;
+        }
+        output.push(']');
+    } else if let Some(fields) = struct_fields(typ) {
+        let values: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
+            serde_json::from_str(raw.get())?;
+        output.push('{');
+        for (i, (name, value)) in values.iter().enumerate() {
+            if i > 0 {
+                output.push(',');
+            }
+            output.push_str(&serde_json::to_string(name)?);
+            output.push(':');
+            if let Some((_, field_type)) = fields.iter().find(|(field, _)| field == name) {
+                normalize_geography_json(value, field_type, output)?;
+            } else {
+                output.push_str(value.get());
+            }
+        }
+        output.push('}');
+    } else {
+        output.push_str(raw.get());
+    }
+    Ok(())
+}
+#[cfg(feature = "geo")]
+impl VArrowScalar for JsonGeography {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8, DataType::Utf8],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or("invalid JSON")?;
+        let types = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or("invalid type")?;
+        let mut out = Vec::with_capacity(values.len());
+        for i in 0..values.len() {
+            if values.is_null(i) || types.is_null(i) {
+                out.push(None);
+                continue;
+            }
+            let value: Box<serde_json::value::RawValue> = serde_json::from_str(values.value(i))?;
+            let mut result = String::with_capacity(values.value(i).len());
+            normalize_geography_json(&value, types.value(i), &mut result)?;
+            out.push(Some(result));
+        }
+        Ok(Arc::new(StringArray::from(out)))
+    }
+}
+
 impl VArrowScalar for JsonParse {
     type State = ();
     fn signatures() -> Vec<ArrowFunctionSignature> {
@@ -981,6 +1073,8 @@ pub(crate) fn install(db: &Connection) -> Result<(), duckdb::Error> {
     db.register_scalar_function::<JsonParse>("bq_parse_json")?;
     db.register_scalar_function::<JsonKeys>("bq_json_keys")?;
     db.register_scalar_function::<ContainsSubstr>("bq_contains_substr")?;
+    #[cfg(feature = "geo")]
+    db.register_scalar_function::<JsonGeography>("bq_json_geography")?;
     db.register_scalar_function::<JsonStringify>("bq_json_stringify")
 }
 

@@ -7,6 +7,56 @@ pub(super) fn render(name: &str, args: &[String]) -> Result<String, &'static str
         ("ARRAY_FIND_ALL" | "ARRAY_OFFSETS", [array, lambda]) => (array, lambda, "'FIRST'"),
         _ => return Err("invalid array search arguments"),
     };
+    let is_lambda = lambda.split_once("->").is_some_and(|(variable, _)| {
+        let variable = variable.trim();
+        variable
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && variable
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    });
+    if !is_lambda {
+        let collated = crate::functions::unwrap_collation(lambda);
+        let predicate = if collated.is_some() {
+            "bq_internal.`eq`(bq_collation_key(__bq_search_item, __bq_search_spec), __bq_search_key) IS TRUE"
+        } else {
+            "bq_internal.`eq`(__bq_search_item, __bq_search_needle) IS TRUE"
+        };
+        let matching =
+            format!("list_filter(__bq_search_value, lambda __bq_search_item: {predicate})");
+        let offsets = format!(
+            "list_filter(list_transform(__bq_search_value, lambda __bq_search_item, __bq_search_index: CASE WHEN {predicate} THEN __bq_search_index - 1 ELSE NULL END), lambda __bq_search_offset: __bq_search_offset IS NOT NULL)"
+        );
+        let result = match name {
+            "ARRAY_FIND_ALL" => matching,
+            "ARRAY_OFFSETS" => offsets,
+            "ARRAY_FIND" | "ARRAY_OFFSET" => {
+                let selected = if name == "ARRAY_FIND" {
+                    matching
+                } else {
+                    offsets
+                };
+                format!(
+                    "list_extract({selected}, CASE __bq_search_mode WHEN 'FIRST' THEN 1 ELSE -1 END)"
+                )
+            }
+            _ => return Err("invalid array search function"),
+        };
+        let source = if let Some((needle, spec)) = collated {
+            format!(
+                "SELECT *, bq_collation_key(__bq_search_needle, __bq_search_spec) AS __bq_search_key FROM (SELECT {array} AS __bq_search_value, {needle} AS __bq_search_needle, {spec} AS __bq_search_spec, {mode} AS __bq_search_mode)"
+            )
+        } else {
+            format!(
+                "SELECT {array} AS __bq_search_value, {lambda} AS __bq_search_needle, {mode} AS __bq_search_mode"
+            )
+        };
+        return Ok(format!(
+            "(SELECT CASE WHEN __bq_search_value IS NULL OR __bq_search_needle IS NULL OR __bq_search_mode IS NULL THEN NULL WHEN __bq_search_mode NOT IN ('FIRST', 'LAST') THEN error('Invalid array find mode') ELSE {result} END FROM ({source}))"
+        ));
+    }
     let (variable, predicate) = lambda
         .split_once("->")
         .ok_or("expected array search lambda")?;

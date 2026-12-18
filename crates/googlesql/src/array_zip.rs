@@ -31,6 +31,24 @@ pub(super) fn render(args: &[String], safe: bool) -> Result<String, &'static str
                 continue;
             }
         }
+        let trimmed = arg.trim();
+        if trimmed.starts_with('(') {
+            let chars: Vec<char> = trimmed.chars().collect();
+            if let Ok((_, end)) = crate::lexer::function_args(&chars, 0)
+                && chars[end..]
+                    .iter()
+                    .collect::<String>()
+                    .trim_start()
+                    .starts_with("->")
+            {
+                if transformation.is_some() || named_arguments {
+                    return Err("duplicate or misplaced ARRAY_ZIP transformation");
+                }
+                transformation = Some(trimmed.to_string());
+                named_arguments = true;
+                continue;
+            }
+        }
         if named_arguments {
             return Err("ARRAY_ZIP arrays must precede mode");
         }
