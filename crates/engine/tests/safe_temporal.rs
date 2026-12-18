@@ -317,4 +317,12 @@ fn format_arrays_and_null_elements() {
             json!({"a":"[1, NULL, 3]","b":"[1, 2, 3]","c":"[a, NULL, b]","d":"[\"a\", NULL, \"b\"]","n":"NULL","empty":"[]"})
         ]
     );
+    let mixed = e
+        .query(
+            "p",
+            "SELECT FORMAT('%T', a) AS v FROM (SELECT [1, 2.5, NULL] AS a)",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(mixed.rows, vec![json!({"v":"[1.0, 2.5, NULL]"})]);
 }

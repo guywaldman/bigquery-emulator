@@ -1974,6 +1974,7 @@ fn rewrite_functions_mode(
                         | "ARRAY_FIND_ALL"
                         | "ARRAY_OFFSET"
                         | "ARRAY_OFFSETS"
+                        | "ARRAY_FIRST_N"
                         | "ARRAY_FIRST"
                         | "ARRAY_LAST"
                         | "ARRAY_CONCAT"
@@ -2933,6 +2934,21 @@ fn rewrite_functions_mode(
                     ("ARRAY_FIND" | "ARRAY_FIND_ALL" | "ARRAY_OFFSET" | "ARRAY_OFFSETS", _) => {
                         array_search::render(&upper, &args)?
                     }
+                    ("ARRAY_FIRST_N", [value, count]) => {
+                        let value = if value.trim().eq_ignore_ascii_case("NULL") {
+                            "CAST(NULL AS BIGINT[])"
+                        } else {
+                            value.as_str()
+                        };
+                        let negative = if safe {
+                            "NULL"
+                        } else {
+                            "error('ARRAY_FIRST_N count must not be negative')"
+                        };
+                        format!(
+                            "(SELECT CASE WHEN a IS NULL OR n IS NULL THEN NULL WHEN typeof(n) NOT IN ('TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT') THEN error('invalid ARRAY_FIRST_N count') WHEN n < 0 THEN {negative} WHEN n >= len(a) THEN a ELSE list_slice(a, 1, CAST(n AS BIGINT)) END FROM (SELECT {value} AS a, {count} AS n))"
+                        )
+                    }
                     ("ARRAY_FIRST" | "ARRAY_LAST", [value]) => {
                         let index = if upper == "ARRAY_FIRST" { 1 } else { -1 };
                         let empty = if safe { "NULL" } else { "error('empty array')" };
@@ -3540,6 +3556,7 @@ fn rewrite_functions_mode(
                     && !matches!(
                         upper.as_str(),
                         "ARRAY_ZIP"
+                            | "ARRAY_FIRST_N"
                             | "ARRAY_FIRST"
                             | "ARRAY_LAST"
                             | "RANGE_INTERSECT"

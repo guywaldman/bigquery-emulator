@@ -1504,6 +1504,12 @@ impl Engine {
                     source_columns.join(", ")
                 );
             }
+            if !internal
+                && lex::has_lateral_array_subquery(&prepared_sql)
+                && let Some(rewritten) = lex::retry_scalar_projection(&prepared_sql)
+            {
+                prepared_sql = rewritten;
+            }
             let candidate_stmt = if !internal
                 && prepared_sql.contains("STRUCT(")
                 && let Some(candidate) = lex::retry_unnest_struct_fields(&prepared_sql)
@@ -1570,8 +1576,9 @@ impl Engine {
                                 .to_string()
                                 .contains("unordered_map::at: key not found") =>
                     {
-                        prepared_sql =
-                            lex::retry_correlated_equality(&prepared_sql).ok_or(error)?;
+                        prepared_sql = lex::retry_correlated_equality(&prepared_sql)
+                            .or_else(|| lex::retry_scalar_projection(&prepared_sql))
+                            .ok_or(error)?;
                         db.prepare(&prepared_sql).map_err(|e| {
                             diagnostics::query(
                                 e,

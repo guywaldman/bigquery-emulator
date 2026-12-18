@@ -36,4 +36,4 @@ Binary `starts_with_collator`, `ends_with_collator`, and `strpos_with_collator` 
 
 The `und:ci`, `sk`, and `sk:ci` affix, replacement and SPLIT vectors use SQL `COLLATE` and ICU StringSearch. These require the `collation` feature and a system ICU library.
 
-`ARRAY_IS_DISTINCT` and the scalar-value overloads of `ARRAY_FIND`, `ARRAY_FIND_ALL`, `ARRAY_OFFSET` and `ARRAY_OFFSETS` cover GoogleSQL compatibility cases. They are not listed in BigQuery's public array-function reference.
+`ARRAY_FIRST_N`, `ARRAY_IS_DISTINCT` and the scalar-value overloads of `ARRAY_FIND`, `ARRAY_FIND_ALL`, `ARRAY_OFFSET` and `ARRAY_OFFSETS` cover GoogleSQL compatibility cases. They are not listed in BigQuery's public array-function reference.

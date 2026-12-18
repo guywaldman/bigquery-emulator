@@ -279,3 +279,26 @@ fn safe_array_first_and_last_empty_subquery() {
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(r.rows[0], serde_json::json!({"a":null,"b":null}));
 }
+
+#[test]
+fn array_first_n_boundaries() {
+    let e = bq_engine::Engine::open(None).unwrap();
+    let sql = "SELECT ARRAY_FIRST_N([1,2,3],2) AS a, ARRAY_FIRST_N([1],3) AS b, ARRAY_FIRST_N([1],0) AS c, ARRAY_FIRST_N(NULL,2) IS NULL AS d";
+    let r = e.query("p", sql, &serde_json::json!({})).unwrap();
+    assert_eq!(
+        r.rows[0],
+        serde_json::json!({"a":[1,2],"b":[1],"c":[],"d":true})
+    );
+    assert!(
+        e.query("p", "SELECT ARRAY_FIRST_N([1], -1)", &serde_json::json!({}))
+            .is_err()
+    );
+    assert!(
+        e.query(
+            "p",
+            "SELECT ARRAY_FIRST_N([1], 1.5)",
+            &serde_json::json!({})
+        )
+        .is_err()
+    );
+}

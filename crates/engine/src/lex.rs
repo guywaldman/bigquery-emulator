@@ -41,6 +41,123 @@ pub(super) fn retry_correlated_equality(sql: &str) -> Option<String> {
     Some(result)
 }
 
+fn is_read_only_select(words: &[Token]) -> bool {
+    if !words.first().is_some_and(|w| {
+        !w.quoted && (w.text.eq_ignore_ascii_case("SELECT") || w.text.eq_ignore_ascii_case("WITH"))
+    }) {
+        return false;
+    }
+    let mut depth = 0usize;
+    for (index, word) in words.iter().enumerate() {
+        if !word.quoted && word.text == ";" && index + 1 != words.len() {
+            return false;
+        }
+        if !word.quoted
+            && depth == 0
+            && ["INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "DROP"]
+                .iter()
+                .any(|v| word.text.eq_ignore_ascii_case(v))
+        {
+            return false;
+        }
+        if !word.quoted && word.text == "(" {
+            depth += 1;
+        }
+        if !word.quoted && word.text == ")" {
+            depth = depth.saturating_sub(1);
+        }
+    }
+    true
+}
+
+pub(super) fn has_lateral_array_subquery(sql: &str) -> bool {
+    if !sql
+        .as_bytes()
+        .windows(6)
+        .any(|w| w.eq_ignore_ascii_case(b"UNNEST"))
+        || !sql
+            .as_bytes()
+            .windows(5)
+            .any(|w| w.eq_ignore_ascii_case(b"ARRAY"))
+    {
+        return false;
+    }
+    let words = tokens(sql, false);
+    is_read_only_select(&words)
+        && words.windows(5).any(|w| {
+            !w[0].quoted
+                && w[0].text.eq_ignore_ascii_case("UNNEST")
+                && w[1].text == "("
+                && !w[2].quoted
+                && w[2].text.eq_ignore_ascii_case("ARRAY")
+                && w[3].text == "("
+                && !w[4].quoted
+                && w[4].text.eq_ignore_ascii_case("SELECT")
+        })
+}
+
+pub(super) fn retry_scalar_projection(sql: &str) -> Option<String> {
+    let words = tokens(sql, false);
+    if !is_read_only_select(&words) {
+        return None;
+    }
+    let mut edits = Vec::new();
+    for (i, word) in words.iter().enumerate() {
+        if word.quoted
+            || !word.text.eq_ignore_ascii_case("SELECT")
+            || i < 3
+            || words[i - 1].text != "("
+            || words[i - 2].quoted
+            || !words[i - 2].text.eq_ignore_ascii_case("SELECT")
+            || words[i - 3].text != "("
+        {
+            continue;
+        }
+        let mut end = i + 1;
+        while end < words.len() && words[end].text != ")" {
+            let t = &words[end];
+            if t.quoted
+                || !t
+                    .text
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_.$+-*/%".contains(c))
+                || [
+                    "SELECT",
+                    "FROM",
+                    "WHERE",
+                    "AS",
+                    "DISTINCT",
+                    "OVER",
+                    "LIMIT",
+                    "GROUP",
+                    "ORDER",
+                    "HAVING",
+                    "QUALIFY",
+                    "UNION",
+                    "EXCEPT",
+                    "INTERSECT",
+                ]
+                .iter()
+                .any(|v| t.text.eq_ignore_ascii_case(v))
+            {
+                break;
+            }
+            end += 1;
+        }
+        if end > i + 1 && end < words.len() && words[end].text == ")" {
+            edits.push((word.start, word.end));
+        }
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let mut result = sql.to_owned();
+    for (start, end) in edits.into_iter().rev() {
+        result.replace_range(start..end, "");
+    }
+    Some(result)
+}
+
 pub(super) fn retry_unnest_struct_fields(sql: &str) -> Option<String> {
     let words = tokens(sql, false);
     if !words.first().is_some_and(|word| {
@@ -535,4 +652,25 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
         result.replace_range(start..end, &source);
     }
     Some(result)
+}
+
+#[cfg(test)]
+mod correlation_tests {
+    use super::*;
+
+    #[test]
+    fn scalar_retry_keeps_table_and_array_subqueries() {
+        let sql = "WITH t AS (SELECT 1 AS x) SELECT (SELECT (SELECT x + y) FROM UNNEST([2]) y), EXISTS(SELECT 1), 1 IN (SELECT 1) FROM t, UNNEST(ARRAY(SELECT 1)) a, (SELECT 1 AS n) b";
+        let result = retry_scalar_projection(sql).unwrap();
+        assert_eq!(
+            result,
+            "WITH t AS (SELECT 1 AS x) SELECT (SELECT ( x + y) FROM UNNEST([2]) y), EXISTS(SELECT 1), 1 IN (SELECT 1) FROM t, UNNEST(ARRAY(SELECT 1)) a, (SELECT 1 AS n) b"
+        );
+        assert!(
+            retry_scalar_projection(
+                "WITH t AS (SELECT 1) INSERT INTO t SELECT (SELECT (SELECT 1))"
+            )
+            .is_none()
+        );
+    }
 }

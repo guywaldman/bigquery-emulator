@@ -2,10 +2,6 @@ use crate::lexer::{skip_comment, skip_quoted};
 use alloc::{borrow::Cow, format, string::String, vec::Vec};
 
 pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
-    inner(sql, 0)
-}
-
-fn inner(sql: &str, depth: usize) -> Result<Cow<'_, str>, &'static str> {
     if !sql
         .as_bytes()
         .windows(5)
@@ -13,6 +9,10 @@ fn inner(sql: &str, depth: usize) -> Result<Cow<'_, str>, &'static str> {
     {
         return Ok(Cow::Borrowed(sql));
     }
+    inner(sql, 0)
+}
+
+fn inner(sql: &str, depth: usize) -> Result<Cow<'_, str>, &'static str> {
     if depth >= 64 {
         return Err("window nesting limit exceeded");
     }

@@ -82,3 +82,103 @@ fn unnest_struct_parameter_fields_are_visible() {
     let sql = "WITH t AS (SELECT @params AS params) SELECT (SELECT v FROM UNNEST(params), UNNEST(params) WHERE k='price') AS u FROM t";
     assert!(e.query("p", sql, &config).is_err());
 }
+
+#[test]
+fn lateral_arrays_and_two_outer_scopes() {
+    let e = Engine::open(None).unwrap();
+    assert_eq!(
+        e.query("p", "SELECT x FROM UNNEST(ARRAY(SELECT 1)) x", &json!({}))
+            .unwrap()
+            .rows,
+        vec![json!({"x":1})]
+    );
+    assert_eq!(
+        e.query(
+            "p",
+            "WITH t AS (SELECT 1 AS x) SELECT x FROM t WHERE EXISTS(SELECT 1) AND x IN (SELECT 1)",
+            &json!({})
+        )
+        .unwrap()
+        .rows,
+        vec![json!({"x":1})]
+    );
+    let cases = [
+        (
+            "SELECT x, y FROM UNNEST([1,2,3]) AS x, UNNEST(ARRAY(SELECT z FROM UNNEST([x,x+10]) AS z WHERE x < 3 ORDER BY z)) AS y ORDER BY x,y",
+            vec![
+                json!({"x":1,"y":1}),
+                json!({"x":1,"y":11}),
+                json!({"x":2,"y":2}),
+                json!({"x":2,"y":12}),
+            ],
+        ),
+        (
+            "SELECT x, y.a AS a FROM UNNEST([1,2]) AS x, UNNEST(ARRAY(SELECT AS STRUCT x AS a)) AS y ORDER BY x",
+            vec![json!({"x":1,"a":1}), json!({"x":2,"a":2})],
+        ),
+        (
+            "SELECT x, (SELECT (SELECT x + y) FROM UNNEST([10]) AS y) AS v FROM UNNEST([1,2]) AS x ORDER BY x",
+            vec![json!({"x":1,"v":11}), json!({"x":2,"v":12})],
+        ),
+    ];
+    assert_eq!(e.query("p", "SELECT (SELECT (SELECT x) FROM UNNEST([10]) AS x) AS v FROM UNNEST([1,2]) AS x ORDER BY x", &json!({})).unwrap().rows, vec![json!({"v":10}),json!({"v":10})]);
+    assert_eq!(
+        e.query("p", "SELECT (SELECT 1 WHERE FALSE) AS v", &json!({}))
+            .unwrap()
+            .rows,
+        vec![json!({"v":null})]
+    );
+    for (q, rows) in cases {
+        assert_eq!(
+            e.query("p", q, &json!({}))
+                .unwrap_or_else(|err| panic!("{q}: {err}"))
+                .rows,
+            rows
+        );
+    }
+}
+
+#[test]
+fn correlated_query_keeps_persistent_database_usable() {
+    let path = std::env::temp_dir().join(format!("bq-correlated-{}.duckdb", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let e = Engine::open(Some(&path)).unwrap();
+        e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+            .unwrap();
+        e.create_table("p", "d", json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"n","type":"INTEGER"}]}})).unwrap();
+        e.insert("p", "d", "t", &[json!({"n":42})]).unwrap();
+        let q = "SELECT x, y, (SELECT (SELECT x + z) FROM UNNEST([10]) z) AS v FROM UNNEST([1,2,3]) x, UNNEST(ARRAY(SELECT a FROM UNNEST([x,x+10]) a WHERE x<3 ORDER BY a)) y ORDER BY x,y";
+        assert_eq!(e.query("p", q, &json!({})).unwrap().rows.len(), 4);
+        assert_eq!(
+            e.query("p", &format!("{q}; -- trailing comment"), &json!({}))
+                .unwrap()
+                .rows
+                .len(),
+            4
+        );
+        assert_eq!(
+            e.query("p", "SELECT n FROM `p.d.t`", &json!({}))
+                .unwrap()
+                .rows,
+            vec![json!({"n":42})]
+        );
+        let unsupported = "SELECT x, (SELECT (SELECT SUM(x)) FROM UNNEST([10]) z) AS v FROM UNNEST([1]) x, UNNEST(ARRAY(SELECT x)) y";
+        assert!(e.query("p", unsupported, &json!({})).is_err());
+        assert_eq!(
+            e.query("p", "SELECT n FROM `p.d.t`", &json!({}))
+                .unwrap()
+                .rows,
+            vec![json!({"n":42})]
+        );
+    }
+    let e = Engine::open(Some(&path)).unwrap();
+    assert_eq!(
+        e.query("p", "SELECT n FROM `p.d.t`", &json!({}))
+            .unwrap()
+            .rows,
+        vec![json!({"n":42})]
+    );
+    drop(e);
+    std::fs::remove_file(path).unwrap();
+}
