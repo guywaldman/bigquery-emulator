@@ -155,3 +155,40 @@ fn untyped_routines_defer_numeric_operator_binding() {
         json!({"i":6,"n":"0.000000002","d":"0.500000000","s":"0.500000000"})
     );
 }
+
+#[test]
+fn typed_routines_create_and_update() {
+    let engine = Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"r"}}))
+        .unwrap();
+    for (name, kind, value, expected) in [
+        ("int_fn", "INT64", "3", json!(6)),
+        (
+            "num_fn",
+            "NUMERIC",
+            "NUMERIC '0.000000001'",
+            json!("0.000000002"),
+        ),
+    ] {
+        let mut routine = json!({"routineReference":{"routineId":name},"routineType":"SCALAR_FUNCTION","arguments":[{"name":"x","dataType":{"typeKind":kind}}],"definitionBody":"x * 2"});
+        engine.create_routine("p", "r", routine.clone()).unwrap();
+        let result = engine
+            .query("p", &format!("SELECT r.{name}({value}) AS v"), &json!({}))
+            .unwrap();
+        assert_eq!(result.rows[0]["v"], expected);
+        routine["definitionBody"] = json!("x * 3");
+        engine.update_routine("p", "r", name, routine).unwrap();
+        let result = engine
+            .query("p", &format!("SELECT r.{name}({value}) AS v"), &json!({}))
+            .unwrap();
+        assert_eq!(
+            result.rows[0]["v"],
+            if kind == "INT64" {
+                json!(9)
+            } else {
+                json!("0.000000003")
+            }
+        );
+    }
+}

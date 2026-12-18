@@ -836,9 +836,7 @@ fn routine_sql(p: &str, d: &str, name: &str, value: &Value, replace: bool) -> Re
     }
     if !table {
         for arg in value["arguments"].as_array().into_iter().flatten().rev() {
-            if arg["dataType"].is_null()
-                && let Some(name) = arg["name"].as_str()
-            {
+            if let Some(name) = arg["name"].as_str() {
                 let name = ident(name);
                 body = format!("list_extract(list_transform([{name}], lambda {name}: {body}), 1)");
             }
