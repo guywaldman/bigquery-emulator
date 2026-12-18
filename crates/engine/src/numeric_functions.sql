@@ -56,9 +56,15 @@ CREATE OR REPLACE MACRO bq_internal.window_min_result
     (n STRUCT(__bq_bignumeric VARCHAR), value) AS bq_internal.big_result(value),
     (n, value) AS value.value;
 CREATE OR REPLACE MACRO bq_internal.big_min
+    (n STRUCT(__bq_range_start DATE, __bq_range_end DATE)) AS main.arg_min(n, bq_internal.range_key(n)),
+    (n STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP)) AS main.arg_min(n, bq_internal.range_key(n)),
+    (n STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ)) AS main.arg_min(n, bq_internal.range_key(n)),
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(main.min(CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM))),
     (n) AS bq_internal.window_min_result(n, main.min(bq_internal.window_min_input(n)));
 CREATE OR REPLACE MACRO bq_internal.big_max
+    (n STRUCT(__bq_range_start DATE, __bq_range_end DATE)) AS main.arg_max(n, bq_internal.range_key(n)),
+    (n STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP)) AS main.arg_max(n, bq_internal.range_key(n)),
+    (n STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ)) AS main.arg_max(n, bq_internal.range_key(n)),
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(main.max(CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM))),
     (n) AS main.max(n);
 CREATE OR REPLACE MACRO bq_internal.big_avg
@@ -73,9 +79,15 @@ CREATE OR REPLACE MACRO bq_internal.big_sum_distinct
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(main.sum(DISTINCT CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM))),
     (n) AS main.sum(DISTINCT n);
 CREATE OR REPLACE MACRO bq_internal.big_min_distinct
+    (n STRUCT(__bq_range_start DATE, __bq_range_end DATE)) AS main.arg_min(n, bq_internal.range_key(n)),
+    (n STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP)) AS main.arg_min(n, bq_internal.range_key(n)),
+    (n STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ)) AS main.arg_min(n, bq_internal.range_key(n)),
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(main.min(DISTINCT CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM))),
     (n) AS bq_internal.window_min_result(n, main.min(DISTINCT bq_internal.window_min_input(n)));
 CREATE OR REPLACE MACRO bq_internal.big_max_distinct
+    (n STRUCT(__bq_range_start DATE, __bq_range_end DATE)) AS main.arg_max(n, bq_internal.range_key(n)),
+    (n STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP)) AS main.arg_max(n, bq_internal.range_key(n)),
+    (n STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ)) AS main.arg_max(n, bq_internal.range_key(n)),
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(main.max(DISTINCT CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM))),
     (n) AS main.max(DISTINCT n);
 CREATE OR REPLACE MACRO bq_internal.big_avg_distinct

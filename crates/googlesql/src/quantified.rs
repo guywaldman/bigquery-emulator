@@ -131,7 +131,10 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                 ("FALSE", "FALSE", "TRUE")
             };
             let comparison = if op.contains("LIKE") {
-                format!("__bq_left {op} __bq_value ESCAPE chr(92)")
+                format!(
+                    "{}bq_like(__bq_left, __bq_value)",
+                    if op.starts_with("NOT") { "NOT " } else { "" }
+                )
             } else if matches!(op, "<" | ">" | "<=" | ">=") {
                 format!("bq_internal.`quantified_order`(__bq_left, __bq_value, '{op}')")
             } else {

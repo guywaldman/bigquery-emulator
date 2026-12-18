@@ -25,3 +25,16 @@ fn range_unbounded_order() {
         );
     }
 }
+
+#[test]
+fn range_comparison_and_aggregates() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT RANGE<DATE> '[UNBOUNDED, 2020-01-01)' < RANGE<DATE> '[2020-01-01, UNBOUNDED)' AS a, RANGE<DATE> '[2020-01-01, 2020-02-01)' < RANGE<DATE> '[2020-01-01, UNBOUNDED)' AS b, CAST(NULL AS RANGE<DATE>) < RANGE<DATE> '[UNBOUNDED, UNBOUNDED)' AS c";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(r.rows[0], json!({"a":true,"b":true,"c":null}));
+    let sql = "SELECT MIN(r) AS lo, MAX(r) AS hi FROM (SELECT RANGE<DATE> '[UNBOUNDED, 2020-01-01)' r UNION ALL SELECT RANGE<DATE> '[2020-01-01, UNBOUNDED)' UNION ALL SELECT CAST(NULL AS RANGE<DATE>))";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(r.rows[0]["lo"]["__bq_range_start"], json!(null));
+    assert_eq!(r.rows[0]["hi"]["__bq_range_end"], json!(null));
+    assert_eq!(r.schema["fields"][0]["type"], "RANGE");
+}

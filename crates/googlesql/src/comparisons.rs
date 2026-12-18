@@ -8,9 +8,136 @@ use alloc::{
 pub(crate) fn rewrite(sql: String) -> Result<String, &'static str> {
     crate::cancellation::check()?;
     rewrite_float_order(rewrite_simple_cases(
-        rewrite_inner(rewrite_membership(rewrite_collated_group(sql)?)?, 0)?,
+        rewrite_like(rewrite_inner(
+            rewrite_membership(rewrite_collated_group(sql)?)?,
+            0,
+        )?)?,
         0,
     )?)
+}
+
+fn rewrite_like(sql: String) -> Result<String, &'static str> {
+    if !sql
+        .as_bytes()
+        .windows(4)
+        .any(|word| word.eq_ignore_ascii_case(b"LIKE"))
+    {
+        return Ok(sql);
+    }
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    let mut next_cancel_check = 0;
+    while i < chars.len() {
+        if i >= next_cancel_check {
+            crate::cancellation::check()?;
+            next_cancel_check = i.saturating_add(1024);
+        }
+        if matches!(chars[i], '\'' | '"' | '`') {
+            let end = skip_quoted(&chars, i).ok_or("unterminated string")?;
+            out.extend(chars[i..end].iter());
+            i = end;
+            continue;
+        }
+        if let Some(end) = skip_comment(&chars, i)? {
+            out.extend(chars[i..end].iter());
+            i = end;
+            continue;
+        }
+        if chars.get(i..i + 4).is_some_and(|w| {
+            w.iter()
+                .zip(['L', 'I', 'K', 'E'])
+                .all(|(a, b)| a.eq_ignore_ascii_case(&b))
+        }) && (i == 0 || !chars[i - 1].is_ascii_alphanumeric() && chars[i - 1] != '_')
+            && chars
+                .get(i + 4)
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != '_')
+        {
+            let before = out.trim_end();
+            let negated = before
+                .get(before.len().saturating_sub(3)..)
+                .is_some_and(|s| s.eq_ignore_ascii_case("NOT"))
+                && before
+                    .get(..before.len().saturating_sub(3))
+                    .and_then(|s| s.chars().last())
+                    .is_some_and(char::is_whitespace);
+            let before = if negated {
+                before[..before.len() - 3].trim_end()
+            } else {
+                before
+            };
+            if let Some(mut start) = simple_operand_start(before) {
+                while start > 0 && before.as_bytes()[start - 1] == b'.' {
+                    let Some(previous) = simple_operand_start(&before[..start - 1]) else {
+                        break;
+                    };
+                    start = previous;
+                }
+                if before[..start].trim_end().ends_with("BLOB") {
+                    let blob = before[..start].trim_end();
+                    start = blob.len() - 4;
+                }
+                let mut next = i + 4;
+                while chars.get(next).is_some_and(|c| c.is_whitespace()) {
+                    next += 1;
+                }
+                let mut end = operand_end(&chars, next).unwrap_or(next);
+                let mut prefix_end = next;
+                while prefix_end < next + 2
+                    && chars.get(prefix_end).is_some_and(|c| {
+                        c.eq_ignore_ascii_case(&'b') || c.eq_ignore_ascii_case(&'r')
+                    })
+                {
+                    prefix_end += 1;
+                }
+                if prefix_end > next && matches!(chars.get(prefix_end), Some('\'' | '"')) {
+                    end = skip_quoted(&chars, prefix_end).unwrap_or(end);
+                }
+                if chars.get(next..end).is_some_and(|part| {
+                    part.iter().collect::<String>().eq_ignore_ascii_case("BLOB")
+                }) {
+                    let mut quoted = end;
+                    while chars.get(quoted).is_some_and(|c| c.is_whitespace()) {
+                        quoted += 1;
+                    }
+                    if matches!(chars.get(quoted), Some('\'' | '"')) {
+                        end = skip_quoted(&chars, quoted).unwrap_or(end);
+                    }
+                }
+                if end > next {
+                    let mut suffix = end;
+                    while chars.get(suffix).is_some_and(|c| c.is_whitespace()) {
+                        suffix += 1;
+                    }
+                    let complex_right = chars
+                        .get(suffix)
+                        .is_some_and(|c| matches!(c, '+' | '-' | '*' | '/' | '%' | '|' | '&'));
+                    let complex_left = before[..start]
+                        .trim_end()
+                        .chars()
+                        .last()
+                        .is_some_and(|c| matches!(c, '+' | '-' | '*' | '/' | '%' | '|' | '&'));
+                    if complex_left || complex_right {
+                        out.extend(chars[i..i + 4].iter());
+                        i += 4;
+                        continue;
+                    }
+                    let pattern: String = chars[next..end].iter().collect();
+                    let value = before[start..].to_string();
+                    out.truncate(start);
+                    out.push_str(&format!(
+                        "{}bq_like({value}, {pattern})",
+                        if negated { "NOT " } else { "" }
+                    ));
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    Ok(out)
 }
 
 fn rewrite_simple_cases(sql: String, depth: usize) -> Result<String, &'static str> {

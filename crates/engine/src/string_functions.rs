@@ -4,7 +4,7 @@ use duckdb::{
         array::{
             Array, BinaryArray, BooleanArray, Float64Array, Int64Array, ListArray, RecordBatch,
             StringArray,
-            builder::{Int64Builder, ListBuilder},
+            builder::{BinaryBuilder, Int64Builder, ListBuilder},
         },
         datatypes::{DataType, Field},
     },
@@ -14,6 +14,144 @@ use std::{error::Error, sync::Arc};
 use unicode_normalization::UnicodeNormalization;
 
 struct Normalize;
+struct Like;
+impl VArrowScalar for Like {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        [DataType::Utf8, DataType::Binary]
+            .into_iter()
+            .map(|typ| ArrowFunctionSignature::exact(vec![typ.clone(), typ], DataType::Boolean))
+            .collect()
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input.column(0);
+        let patterns = input.column(1);
+        let mut result = Vec::with_capacity(input.num_rows());
+        let mut cache: Option<(Vec<u8>, regex::bytes::Regex)> = None;
+        let text = values.as_any().downcast_ref::<StringArray>();
+        for i in 0..input.num_rows() {
+            if values.is_null(i) || patterns.is_null(i) {
+                result.push(None);
+                continue;
+            }
+            let (value, pattern) = if let Some(values) = text {
+                (
+                    values.value(i).as_bytes(),
+                    patterns
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap()
+                        .value(i)
+                        .as_bytes(),
+                )
+            } else {
+                (
+                    values
+                        .as_any()
+                        .downcast_ref::<BinaryArray>()
+                        .unwrap()
+                        .value(i),
+                    patterns
+                        .as_any()
+                        .downcast_ref::<BinaryArray>()
+                        .unwrap()
+                        .value(i),
+                )
+            };
+            if cache.as_ref().is_none_or(|(last, _)| last != pattern) {
+                let mut re = String::from("\\A");
+                if text.is_some() {
+                    let mut chars = std::str::from_utf8(pattern)?.chars();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\\' {
+                            re.push_str(&regex::escape(
+                                &chars.next().ok_or("Invalid LIKE pattern")?.to_string(),
+                            ));
+                        } else if ch == '%' {
+                            re.push_str(".*");
+                        } else if ch == '_' {
+                            re.push('.');
+                        } else {
+                            re.push_str(&regex::escape(&ch.to_string()));
+                        }
+                    }
+                } else {
+                    let mut bytes = pattern.iter().copied();
+                    while let Some(byte) = bytes.next() {
+                        if byte == b'\\' {
+                            re.push_str(&format!(
+                                "\\x{:02X}",
+                                bytes.next().ok_or("Invalid LIKE pattern")?
+                            ));
+                        } else if byte == b'%' {
+                            re.push_str(".*");
+                        } else if byte == b'_' {
+                            re.push('.');
+                        } else {
+                            re.push_str(&format!("\\x{byte:02X}"));
+                        }
+                    }
+                }
+                re.push_str("\\z");
+                let re = regex::bytes::RegexBuilder::new(&re)
+                    .unicode(text.is_some())
+                    .dot_matches_new_line(true)
+                    .build()
+                    .map_err(|_| "Invalid LIKE pattern")?;
+                cache = Some((pattern.to_vec(), re));
+            }
+            result.push(Some(cache.as_ref().unwrap().1.is_match(value)));
+        }
+        Ok(Arc::new(BooleanArray::from(result)))
+    }
+}
+struct SplitBytes;
+impl VArrowScalar for SplitBytes {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Binary, DataType::Binary],
+            DataType::List(Arc::new(Field::new("item", DataType::Binary, true))),
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let a = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+        let b = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+        let mut result = ListBuilder::new(BinaryBuilder::new());
+        for i in 0..input.num_rows() {
+            if a.is_null(i) || b.is_null(i) {
+                result.append(false);
+                continue;
+            }
+            let (value, delimiter) = (a.value(i), b.value(i));
+            if delimiter.is_empty() {
+                for byte in value {
+                    result.values().append_value([*byte]);
+                }
+            } else {
+                let mut start = 0;
+                while let Some(offset) = value[start..]
+                    .windows(delimiter.len())
+                    .position(|part| part == delimiter)
+                {
+                    result.values().append_value(&value[start..start + offset]);
+                    start += offset + delimiter.len();
+                }
+                result.values().append_value(&value[start..]);
+            }
+            result.append(true);
+        }
+        Ok(Arc::new(result.finish()))
+    }
+}
 struct NormalizeCasefold;
 struct ToCodePoints;
 impl VArrowScalar for ToCodePoints {
@@ -2496,6 +2634,9 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<CodePointsToString>("bq_code_points_to_string")?;
     db.register_scalar_function::<CodePointsToBytes>("bq_code_points_to_bytes")?;
     db.register_scalar_function::<NormalizeCasefold>("bq_normalize_casefold")?;
+    db.register_scalar_function::<Like>("bq_like")?;
+    db.register_scalar_function::<SplitBytes>("bq_split_bytes")?;
+    db.execute_batch("CREATE OR REPLACE MACRO bq_internal.split_values (v BLOB, d BLOB) AS bq_split_bytes(v,d), (v,d) AS string_split(v,d)")?;
     db.register_scalar_function::<SafeUtf8>("bq_safe_utf8")?;
     db.register_scalar_function::<FormatText>("bq_format_text")?;
     db.register_scalar_function::<FormatGrouped>("bq_format_grouped")?;

@@ -592,3 +592,23 @@ async fn parameterized_numeric_rounds_and_rejects_overflow() {
         StatusCode::BAD_REQUEST
     );
 }
+
+#[tokio::test]
+async fn binary_split_and_regex_preserve_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let sql = r"SELECT SPLIT(b'\xff\x00a', b'\x00') AS parts, REGEXP_EXTRACT(b'\xff\x00a', br'(\x00.)') AS match, b'a_b' LIKE br'a\_b' AS matches, 'a%b' LIKE r'a\%b' AS escaped, NULL LIKE 'x' AS null_value";
+    let (status, result) = query(&app, sql).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        result["rows"][0]["f"],
+        json!([{"v":[{"v":"/w=="},{"v":"YQ=="}]},{"v":"AGE="},{"v":"true"},{"v":"true"},{"v":null}])
+    );
+    assert_eq!(result["schema"]["fields"][0]["type"], "BYTES");
+    assert_eq!(result["schema"]["fields"][0]["mode"], "REPEATED");
+    assert_eq!(result["schema"]["fields"][1]["type"], "BYTES");
+    assert_eq!(result["schema"]["fields"][2]["type"], "BOOLEAN");
+}

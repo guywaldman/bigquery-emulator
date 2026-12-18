@@ -134,6 +134,22 @@ pub fn translate_typed(
             i = end;
             continue;
         }
+        if ((c.eq_ignore_ascii_case(&'b')
+            && chars
+                .get(i + 1)
+                .is_some_and(|c| c.eq_ignore_ascii_case(&'r')))
+            || (c.eq_ignore_ascii_case(&'r')
+                && chars
+                    .get(i + 1)
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&'b'))))
+            && matches!(chars.get(i + 2), Some('\'') | Some('"'))
+        {
+            out.push_str("BLOB ");
+            bytes_string = true;
+            raw_string = true;
+            i += 2;
+            continue;
+        }
         if (c == 'b' || c == 'B') && matches!(chars.get(i + 1), Some('\'') | Some('"')) {
             out.push_str("BLOB ");
             bytes_string = true;
@@ -213,7 +229,14 @@ pub fn translate_typed(
                 }
             } else if bytes_string {
                 out.push('\'');
-                if c == '"' {
+                if raw_string {
+                    let value = if c == '"' {
+                        value.replace("\"\"", "\"").replace('\'', "''")
+                    } else {
+                        value.clone()
+                    };
+                    out.push_str(&value.replace('\\', "\\x5C"));
+                } else if c == '"' {
                     out.push_str(
                         &value
                             .replace("\"\"", "\"")
@@ -1377,11 +1400,11 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     }
                     let value = before[start..].to_string();
                     out.truncate(start);
-                    let comparison = if negated { "NOT LIKE" } else { "LIKE" };
+                    let comparison = if negated { "NOT " } else { "" };
                     let all = quantifier.eq_ignore_ascii_case("ALL");
                     let decisive = if all { "FALSE" } else { "TRUE" };
                     let fallback = if all { "TRUE" } else { "FALSE" };
-                    out.push_str(&format!("(SELECT CASE WHEN count(*)=0 THEN {fallback} WHEN count_if(m IS {decisive})>0 THEN {decisive} WHEN count_if(m IS NULL)>0 THEN NULL ELSE {fallback} END FROM (SELECT {value} {comparison} pattern AS m FROM UNNEST({patterns}) AS bq_patterns(pattern)))"));
+                    out.push_str(&format!("(SELECT CASE WHEN count(*)=0 THEN {fallback} WHEN count_if(m IS {decisive})>0 THEN {decisive} WHEN count_if(m IS NULL)>0 THEN NULL ELSE {fallback} END FROM (SELECT {comparison}bq_like({value}, pattern) AS m FROM UNNEST({patterns}) AS bq_patterns(pattern)))"));
                     i = end;
                     continue;
                 }
@@ -2561,7 +2584,9 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         .or_else(|| functions::text_format(&args))
                         .unwrap_or_else(|| format!("printf({})", args.join(", "))),
                     ("SPLIT", [value]) => format!("string_split({value}, ',')"),
-                    ("SPLIT", [value, delimiter]) => format!("string_split({value}, {delimiter})"),
+                    ("SPLIT", [value, delimiter]) => {
+                        format!("bq_internal.`split_values`({value}, {delimiter})")
+                    }
                     ("CONCAT", [value]) => format!("bq_internal.`concat_one`({value})"),
                     ("CONCAT", [_, _, ..]) => format!("(({}))", args.join(") || (")),
                     ("ELEMENTWISE_SUM" | "ELEMENTWISE_AVG", [value]) => {
@@ -3569,7 +3594,20 @@ fn simple_operand_start(out: &str) -> Option<usize> {
                 slash -= 1;
             }
             if (i - slash).is_multiple_of(2) {
-                return Some(i);
+                let mut start = i;
+                while start > 0
+                    && i - start < 2
+                    && matches!(bytes[start - 1], b'b' | b'B' | b'r' | b'R')
+                {
+                    start -= 1;
+                }
+                if start < i
+                    && start > 0
+                    && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_')
+                {
+                    start = i;
+                }
+                return Some(start);
             }
         }
         return None;

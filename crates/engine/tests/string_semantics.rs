@@ -246,3 +246,40 @@ fn base32_chr_and_edit_distance_options() {
     let r = engine.query("p", "SELECT EDIT_DISTANCE(REPEAT('a', 50000), CONCAT(REPEAT('a', 49999), 'b'), max_distance => 2) AS d", &json!({})).unwrap();
     assert_eq!(r.rows[0]["d"], 1);
 }
+
+#[test]
+fn split_bytes_preserves_binary_values() {
+    let engine = Engine::open(None).unwrap();
+    let r = engine.query("p", "SELECT SPLIT(b'\\xff\\x00a\\x00', b'\\x00') AS parts, SPLIT(b'\\xffa', b'') AS each, SPLIT('a,b', ',') AS text", &json!({})).unwrap();
+    assert_eq!(
+        r.rows[0],
+        json!({"parts":["/w==","YQ==",""],"each":["/w==","YQ=="],"text":["a","b"]})
+    );
+    assert_eq!(r.schema["fields"][0]["type"], "BYTES");
+    assert_eq!(r.schema["fields"][0]["mode"], "REPEATED");
+    let r = engine.query("p", r"SELECT REGEXP_EXTRACT(b'\xff\x00a', br'(\x00.)') AS x, REGEXP_EXTRACT(b'\xff\x00a', rb'(\x00.)') AS y", &json!({})).unwrap();
+    assert_eq!(r.rows[0], json!({"x":"AGE=","y":"AGE="}));
+    assert!(
+        r.schema["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|field| field["type"] == "BYTES")
+    );
+    let r = engine.query("p", r"SELECT NULL LIKE 'x%' AS null_left, 'abc' LIKE NULL AS null_pattern, 'é' LIKE '_' AS one_char, b'\xff\x80' LIKE b'_' AS one_byte, b'a_b' NOT LIKE ALL (br'a\_b', b'x%') AS all_negated, (STRUCT('abc' AS value)).value LIKE 'a%' AS nested", &json!({})).unwrap();
+    assert_eq!(
+        r.rows[0],
+        json!({"null_left":null,"null_pattern":null,"one_char":true,"one_byte":false,"all_negated":false,"nested":true})
+    );
+}
+
+#[test]
+fn like_handles_escaped_wildcards_and_binary() {
+    let e = Engine::open(None).unwrap();
+    let sql = r"SELECT 'a_b' LIKE r'a\_b' AS a, 'a%b' LIKE r'a\%b' AS b, 'é' LIKE '_' AS unicode, b'\xff\x00a' LIKE b'__a' AS bytes, b'a_b' LIKE br'a\_b' AS escaped, b'\xffa' NOT LIKE b'_b' AS negated, b'a_b' LIKE ANY (br'a\_b', b'x%') AS quantified";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(
+        r.rows[0],
+        json!({"a":true,"b":true,"unicode":true,"bytes":true,"escaped":true,"negated":true,"quantified":true})
+    );
+}
