@@ -99,6 +99,13 @@ pub(crate) fn query(
         "invalid JSON conversion to INT64",
         "JSON number has a fractional part",
         "JSON input is not an integer",
+        "JSON input is not an array",
+        "JSON input is not a boolean",
+        "JSON input is not a string",
+        "JSON input is not a number",
+        "JSON number cannot be converted to FLOAT64",
+        "Unnested arrays under STRICT mode must have equal lengths",
+        "UNNEST does not allow NULL mode argument",
         "invalid JSON conversion to BOOL",
         "invalid JSON conversion to STRING",
     ]

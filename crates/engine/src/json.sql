@@ -54,7 +54,8 @@ CREATE OR REPLACE MACRO bq_internal.lax_string(v) AS
     CASE WHEN json_type(v) = 'DOUBLE' THEN bq_json_lax_number(CAST(v AS VARCHAR))
     WHEN json_type(v) IN ('VARCHAR','BIGINT','UBIGINT','BOOLEAN') THEN json_extract_string(v,'$') ELSE NULL END;
 CREATE OR REPLACE MACRO bq_internal.json_int64(v, safe := false) AS
-    CASE WHEN v IS NULL THEN NULL
+    CASE WHEN typeof(v) <> 'JSON' THEN error('INT64 requires JSON')
+         WHEN v IS NULL THEN NULL
          WHEN typeof(v) = 'JSON' AND (
              json_type(v) IN ('BIGINT', 'UBIGINT') OR
              (json_type(v) = 'DOUBLE' AND trunc(TRY_CAST(v AS DOUBLE)) = TRY_CAST(v AS DOUBLE)))
@@ -67,13 +68,15 @@ CREATE OR REPLACE MACRO bq_internal.json_int64(v, safe := false) AS
               THEN error('JSON input is not an integer')
          WHEN NOT safe THEN error('invalid JSON conversion to INT64') END;
 CREATE OR REPLACE MACRO bq_internal.json_bool(v, safe := false) AS
-    CASE WHEN v IS NULL THEN NULL
+    CASE WHEN typeof(v) <> 'JSON' THEN error('BOOL requires JSON')
+         WHEN v IS NULL THEN NULL
          WHEN typeof(v) = 'JSON' AND json_type(v) = 'BOOLEAN' THEN CAST(json_extract_string(v, '$') AS BOOLEAN)
-         WHEN NOT safe THEN error('invalid JSON conversion to BOOL') END;
+         WHEN NOT safe THEN error('JSON input is not a boolean') END;
 CREATE OR REPLACE MACRO bq_internal.json_string(v, safe := false) AS
-    CASE WHEN v IS NULL THEN NULL
+    CASE WHEN typeof(v) <> 'JSON' THEN error('STRING requires JSON')
+         WHEN v IS NULL THEN NULL
          WHEN typeof(v) = 'JSON' AND json_type(v) = 'VARCHAR' THEN json_extract_string(v, '$')
-         WHEN NOT safe THEN error('invalid JSON conversion to STRING') END;
+         WHEN NOT safe THEN error('JSON input is not a string') END;
 CREATE OR REPLACE MACRO bq_internal.string_function(v, safe) AS
     CASE WHEN typeof(v) IN ('TIMESTAMP', 'TIMESTAMP WITH TIME ZONE', 'TIME') THEN CAST(v AS VARCHAR)
          ELSE bq_internal.json_string(v, safe) END;

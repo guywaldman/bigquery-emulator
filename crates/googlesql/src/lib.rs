@@ -1818,6 +1818,44 @@ fn rewrite_functions_mode(
                 let table_unnest = before.ends_with(',')
                     || word.eq_ignore_ascii_case("FROM")
                     || word.eq_ignore_ascii_case("JOIN");
+                if table_unnest && unaliased && !typed_struct && args.len() > 1 {
+                    let values = args
+                        .iter()
+                        .map(|arg| rewrite_functions_nested(arg, depth + 1, names))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let zipped = array_zip::render_unnest(&values)?;
+                    if let Some((with, after_with)) = offset_word(&chars, end, false)
+                        && with.eq_ignore_ascii_case("WITH")
+                        && let Some((offset, after_offset)) = offset_word(&chars, after_with, false)
+                        && offset.eq_ignore_ascii_case("OFFSET")
+                    {
+                        let (name, close) = match offset_word(&chars, after_offset, true) {
+                            Some((name, _))
+                                if [
+                                    "WHERE", "GROUP", "ORDER", "LIMIT", "JOIN", "LEFT", "CROSS",
+                                    "ON", "QUALIFY", "UNION",
+                                ]
+                                .iter()
+                                .any(|word| name.eq_ignore_ascii_case(word)) =>
+                            {
+                                ("offset".to_string(), after_offset)
+                            }
+                            Some(value) => value,
+                            None => ("offset".to_string(), after_offset),
+                        };
+                        let name = if name.starts_with('`') {
+                            name
+                        } else {
+                            format!("`{name}`")
+                        };
+                        out.push_str(&format!("(SELECT unnest(_bq_item), _bq_ordinal - 1 AS {name} FROM UNNEST({zipped}) WITH ORDINALITY AS _bq_multi_items(_bq_item, _bq_ordinal)) "));
+                        i = close;
+                    } else {
+                        out.push_str(&format!("(SELECT unnest(_bq_item) FROM UNNEST({zipped}) AS _bq_multi_items(_bq_item))"));
+                        i = end;
+                    }
+                    continue;
+                }
                 let struct_array = table_unnest
                     && (typed_struct
                         || arg.as_ref().is_some_and(|arg| {
@@ -2029,6 +2067,11 @@ fn rewrite_functions_mode(
                         | "LAX_DOUBLE"
                         | "LAX_BOOL_ARRAY"
                         | "LAX_STRING_ARRAY"
+                        | "INT64_ARRAY"
+                        | "BOOL_ARRAY"
+                        | "STRING_ARRAY"
+                        | "DOUBLE_ARRAY"
+                        | "FLOAT64_ARRAY"
                         | "LAX_INT32_ARRAY"
                         | "LAX_INT64_ARRAY"
                         | "LAX_UINT32_ARRAY"
@@ -2122,6 +2165,7 @@ fn rewrite_functions_mode(
                         | "TO_JSON_STRING"
                         | "TO_JSON"
                         | "LAX_FLOAT64"
+                        | "FLOAT64"
                         | "REGEXP_REPLACE"
                         | "OFFSET"
                         | "SAFE_OFFSET"
@@ -2623,6 +2667,27 @@ fn rewrite_functions_mode(
                         )
                     }
                     ("TO_JSON", [value]) => format!("bq_internal.`to_json_value`({value})"),
+                    ("FLOAT64", [value]) | ("FLOAT64", [value, _]) => {
+                        let mode = if let Some(option) = args.get(1) {
+                            let (name, mode) =
+                                option.split_once("=>").ok_or("invalid FLOAT64 option")?;
+                            if !name.trim().eq_ignore_ascii_case("wide_number_mode") {
+                                return Err("invalid FLOAT64 option");
+                            }
+                            mode.trim()
+                        } else {
+                            "'round'"
+                        };
+                        let value = if value.trim().eq_ignore_ascii_case("NULL") {
+                            "CAST(NULL AS JSON)"
+                        } else {
+                            value
+                        };
+                        let binding = names.get(false)?;
+                        format!(
+                            "list_extract(list_transform([{value}], lambda {binding}: CASE WHEN NOT main.`=`(typeof({binding}), 'JSON') THEN error('FLOAT64 requires JSON') WHEN {binding} IS NULL THEN NULL ELSE bq_json_float64(CAST({binding} AS VARCHAR), {mode}, {safe}) END), 1)"
+                        )
+                    }
                     ("LAX_FLOAT64", [value]) => format!("bq_internal.`lax_float64`({value})"),
                     ("CHR", [value]) => format!(
                         "list_extract(list_transform([{value}], lambda v: CASE WHEN v = 0 THEN '' ELSE chr(CAST(v AS INTEGER)) END), 1)"
@@ -3438,10 +3503,92 @@ fn rewrite_functions_mode(
                             "(SELECT CASE WHEN json_type(__bq_json_array) = 'ARRAY' THEN list_transform(CAST(__bq_json_array AS JSON[]), lambda __bq_json_item: bq_internal.`{scalar}`(__bq_json_item)) END FROM (SELECT {value} AS __bq_json_array))"
                         )
                     }
+                    (
+                        name @ ("INT64_ARRAY" | "BOOL_ARRAY" | "STRING_ARRAY" | "DOUBLE_ARRAY"
+                        | "FLOAT64_ARRAY"),
+                        [value, options @ ..],
+                    ) if options.len() <= 1 => {
+                        let mode = if let Some(option) = options.first() {
+                            if !matches!(name, "DOUBLE_ARRAY" | "FLOAT64_ARRAY") {
+                                return Err("invalid JSON array conversion argument");
+                            }
+                            let (key, mode) = option
+                                .split_once("=>")
+                                .ok_or("invalid JSON array conversion option")?;
+                            if !key.trim().eq_ignore_ascii_case("wide_number_mode")
+                                || !matches!(
+                                    mode.trim(),
+                                    "'round'" | "'exact'" | "\"round\"" | "\"exact\""
+                                )
+                            {
+                                return Err("invalid JSON array conversion option");
+                            }
+                            if mode.trim().contains("exact") {
+                                "'exact'"
+                            } else {
+                                "'round'"
+                            }
+                        } else {
+                            "'round'"
+                        };
+                        let value = if value.trim().eq_ignore_ascii_case("NULL") {
+                            "CAST(NULL AS JSON)"
+                        } else {
+                            value
+                        };
+                        let source = names.get(false)?;
+                        let result = names.get(true)?;
+                        let item = "__bq_json_array_element";
+                        let scalar = match name {
+                            "INT64_ARRAY" => format!("bq_internal.`json_int64`({item}, {safe})"),
+                            "BOOL_ARRAY" => format!("bq_internal.`json_bool`({item}, {safe})"),
+                            "STRING_ARRAY" => format!("bq_internal.`json_string`({item}, {safe})"),
+                            _ => {
+                                format!("bq_json_float64(CAST({item} AS VARCHAR), {mode}, {safe})")
+                            }
+                        };
+                        let null_item = if safe {
+                            "NULL"
+                        } else {
+                            match name {
+                                "INT64_ARRAY" => "error('JSON input is not an integer')",
+                                "BOOL_ARRAY" => "error('JSON input is not a boolean')",
+                                "STRING_ARRAY" => "error('JSON input is not a string')",
+                                _ => "error('JSON input is not a number')",
+                            }
+                        };
+                        let scalar =
+                            format!("CASE WHEN {item} IS NULL THEN {null_item} ELSE {scalar} END");
+                        let null_on_error = if safe {
+                            format!(
+                                "CASE WHEN NOT main.`=`(list_count({result}), len({result})) THEN NULL ELSE {result} END"
+                            )
+                        } else {
+                            result.to_string()
+                        };
+                        let not_array = if safe {
+                            "NULL"
+                        } else {
+                            "error('JSON input is not an array')"
+                        };
+                        format!(
+                            "list_extract(list_transform([{value}], lambda {source}: CASE WHEN NOT main.`=`(typeof({source}), 'JSON') THEN error('JSON array conversion requires JSON') WHEN {source} IS NULL THEN NULL WHEN NOT main.`=`(json_type({source}), 'ARRAY') THEN {not_array} ELSE list_extract(list_transform([list_transform(CAST({source} AS JSON[]), lambda {item}: {scalar})], lambda {result}: {null_on_error}), 1) END), 1)"
+                        )
+                    }
                     ("STRING", [value]) => {
+                        let value = if value.trim().eq_ignore_ascii_case("NULL") {
+                            "CAST(NULL AS JSON)"
+                        } else {
+                            value
+                        };
                         format!("bq_internal.`string_function`({value}, {safe})")
                     }
                     ("INT64" | "BOOL", [value]) => {
+                        let value = if value.trim().eq_ignore_ascii_case("NULL") {
+                            "CAST(NULL AS JSON)"
+                        } else {
+                            value
+                        };
                         format!(
                             "bq_internal.`json_{}`({value}, {safe})",
                             upper.to_ascii_lowercase()
@@ -3730,6 +3877,12 @@ fn rewrite_functions_mode(
                             | "PARSE_BIGNUMERIC"
                             | "PARSE_JSON"
                             | "INT64"
+                            | "FLOAT64"
+                            | "INT64_ARRAY"
+                            | "BOOL_ARRAY"
+                            | "STRING_ARRAY"
+                            | "DOUBLE_ARRAY"
+                            | "FLOAT64_ARRAY"
                             | "BOOL"
                             | "STRING"
                     )

@@ -5,8 +5,16 @@ use alloc::{
 };
 
 pub(super) fn render(args: &[String], safe: bool) -> Result<String, &'static str> {
+    render_inner(args, safe, false)
+}
+
+pub(super) fn render_unnest(args: &[String]) -> Result<String, &'static str> {
+    render_inner(args, false, true)
+}
+
+fn render_inner(args: &[String], safe: bool, unnest: bool) -> Result<String, &'static str> {
     let mut arrays = Vec::new();
-    let mut mode = "'STRICT'".to_string();
+    let mut mode = if unnest { "'PAD'" } else { "'STRICT'" }.to_string();
     let mut saw_mode = false;
     let mut transformation = None;
     let mut named_arguments = false;
@@ -23,6 +31,9 @@ pub(super) fn render(args: &[String], safe: bool) -> Result<String, &'static str
                 continue;
             }
             if key.trim().eq_ignore_ascii_case("transformation") {
+                if unnest {
+                    return Err("invalid UNNEST arguments");
+                }
                 if transformation.is_some() {
                     return Err("duplicate ARRAY_ZIP transformation");
                 }
@@ -87,7 +98,13 @@ pub(super) fn render(args: &[String], safe: bool) -> Result<String, &'static str
     let lengths = vars
         .iter()
         .skip(1)
-        .map(|v| format!("len({v}) <> len({})", vars[0]))
+        .map(|v| {
+            if unnest {
+                format!("coalesce(len({v}), 0) <> coalesce(len({}), 0)", vars[0])
+            } else {
+                format!("len({v}) <> len({})", vars[0])
+            }
+        })
         .collect::<Vec<_>>()
         .join(" OR ");
     let expression = if let Some(lambda) = transformation {
@@ -140,13 +157,21 @@ pub(super) fn render(args: &[String], safe: bool) -> Result<String, &'static str
     } else {
         "error('Invalid ARRAY_ZIP mode')"
     };
-    let invalid_length = if safe {
+    let invalid_length = if unnest {
+        "error('Unnested arrays under STRICT mode must have equal lengths')"
+    } else if safe {
         "NULL"
     } else {
         "error('Unequal ARRAY_ZIP lengths')"
     };
+    let null_check = if unnest {
+        "WHEN __bq_zip_mode IS NULL THEN error('UNNEST does not allow NULL mode argument')"
+            .to_string()
+    } else {
+        format!("WHEN __bq_zip_mode IS NULL OR {nulls} THEN NULL")
+    };
     Ok(format!(
-        "(SELECT CASE WHEN __bq_zip_mode IS NULL OR {nulls} THEN NULL WHEN __bq_zip_mode NOT IN ('STRICT', 'PAD', 'TRUNCATE') THEN {invalid_mode} WHEN __bq_zip_mode IN ('STRICT') AND ({lengths}) THEN {invalid_length} ELSE list_transform(list_zip({}, CASE __bq_zip_mode WHEN 'TRUNCATE' THEN true ELSE false END), lambda __bq_zip_item: {expression}) END FROM (SELECT {select}, {mode} AS __bq_zip_mode))",
+        "(SELECT CASE {null_check} WHEN __bq_zip_mode NOT IN ('STRICT', 'PAD', 'TRUNCATE') THEN {invalid_mode} WHEN __bq_zip_mode IN ('STRICT') AND ({lengths}) THEN {invalid_length} ELSE list_transform(list_zip({}, CASE __bq_zip_mode WHEN 'TRUNCATE' THEN true ELSE false END), lambda __bq_zip_item: {expression}) END FROM (SELECT {select}, {mode} AS __bq_zip_mode))",
         vars.join(", ")
     ))
 }

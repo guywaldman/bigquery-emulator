@@ -161,9 +161,23 @@ class ExpectedValuesTest(unittest.TestCase):
         wrong_reason = error("JSON input is not an integer")
         wrong_reason["error"]["errors"][0]["reason"] = "notFound"
         self.assertFalse(verified_error(json_expected, 400, wrong_reason))
+        for kind in ("array", "boolean", "string", "number"):
+            article = "an" if kind == "array" else "a"
+            expected = f"ERROR: generic::out_of_range: The provided JSON input is not {article} {kind}"
+            message = f"JSON input is not {article} {kind}"
+            self.assertTrue(verified_error(expected, 400, error(message)))
+            self.assertFalse(verified_error(expected, 400, error("Invalid query")))
+            self.assertFalse(verified_error(expected, 400, error("JSON input is not an integer")))
+            self.assertFalse(verified_error(expected, 500, error(message)))
+            wrong_reason = error(message)
+            wrong_reason["error"]["errors"][0]["reason"] = "notFound"
+            self.assertFalse(verified_error(expected, 400, wrong_reason))
         separator = "ERROR: generic::out_of_range: Illegal NULL separator in STRING_AGG"
         self.assertTrue(verified_error(separator, 400, error("Illegal NULL separator in STRING_AGG")))
         self.assertFalse(verified_error(separator, 400, error("Invalid query")))
+        strict = "ERROR: generic::out_of_range: Unnested arrays under STRICT mode must have equal lengths"
+        self.assertTrue(verified_error(strict, 400, error("Unnested arrays under STRICT mode must have equal lengths")))
+        self.assertFalse(verified_error(strict, 400, error("ARRAY_ZIP arrays must have equal lengths in STRICT mode")))
 
     def test_unordered_array_and_nested_struct(self):
         parsed = parse_expected(

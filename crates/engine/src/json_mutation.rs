@@ -17,6 +17,7 @@ struct JsonParse;
 struct JsonStringify;
 struct JsonQuoteNonfinite;
 struct JsonLaxNumber;
+struct JsonFloat64;
 struct JsonGeography;
 struct JsonKeys;
 struct ContainsSubstr;
@@ -261,6 +262,70 @@ impl VArrowScalar for JsonStringify {
             output.push(Some(text));
         }
         Ok(Arc::new(StringArray::from(output)))
+    }
+}
+
+impl VArrowScalar for JsonFloat64 {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8, DataType::Utf8, DataType::Boolean],
+            DataType::Float64,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let modes = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let safe = input
+            .column(2)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        let mut output = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if values.is_null(i) || modes.is_null(i) || safe.is_null(i) {
+                output.push(None);
+                continue;
+            }
+            let mode = modes.value(i);
+            if mode != "round" && mode != "exact" {
+                return Err("invalid wide number mode".into());
+            }
+            let text = values.value(i).trim();
+            let is_number = text.len() <= 2 * 1024 * 1024
+                && serde_json::from_str::<&serde_json::value::RawValue>(text).is_ok()
+                && text
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| *b == b'-' || b.is_ascii_digit());
+            let parsed = is_number
+                .then(|| text.parse::<f64>().ok().filter(|v| v.is_finite()))
+                .flatten();
+            let result = parsed.filter(|v| {
+                if mode != "exact" || text.contains(['.', 'e', 'E']) {
+                    return true;
+                }
+                text.parse::<i128>().ok().is_some_and(|n| n == *v as i128)
+            });
+            if result.is_none() && !safe.value(i) {
+                return Err(if is_number {
+                    "JSON number cannot be converted to FLOAT64"
+                } else {
+                    "JSON input is not a number"
+                }
+                .into());
+            }
+            output.push(result);
+        }
+        Ok(Arc::new(duckdb::arrow::array::Float64Array::from(output)))
     }
 }
 
@@ -1222,6 +1287,7 @@ pub(crate) fn install(db: &Connection) -> Result<(), duckdb::Error> {
     db.register_scalar_function::<JsonGeography>("bq_json_geography")?;
     db.register_scalar_function::<JsonQuoteNonfinite>("bq_json_quote_nonfinite")?;
     db.register_scalar_function::<JsonLaxNumber>("bq_json_lax_number")?;
+    db.register_scalar_function::<JsonFloat64>("bq_json_float64")?;
     db.register_scalar_function::<JsonStringify>("bq_json_stringify")
 }
 

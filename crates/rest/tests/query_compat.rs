@@ -934,3 +934,18 @@ async fn any_value_having_uses_extremal_keys_before_null_filtering() {
     assert_eq!(body["rows"], json!([{"f":[{"v":null},{"v":"low"}]}]));
     assert_eq!(body["schema"]["fields"][0]["type"], "STRING");
 }
+
+#[tokio::test]
+async fn grouping_sets_evaluate_expressions_from_grouped_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(&app, "SELECT a, a+1 AS next, COUNT(*) AS n FROM (SELECT 10 AS a UNION ALL SELECT 10) t GROUP BY GROUPING SETS(a,a+1) ORDER BY a, next").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["rows"],
+        json!([{"f":[{"v":null},{"v":null},{"v":"2"}]},{"f":[{"v":"10"},{"v":"11"},{"v":"2"}]}])
+    );
+}

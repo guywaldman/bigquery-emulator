@@ -50,6 +50,12 @@ def verified_error(expected, status, response):
         return False
     message = error.get("message", "")
     if re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*Unnested arrays under STRICT mode must have equal lengths\s*",
+        expected,
+        re.I,
+    ):
+        return message == "Unnested arrays under STRICT mode must have equal lengths"
+    if re.fullmatch(
         r"ERROR:\s*generic::out_of_range:\s*Illegal NULL separator in STRING_AGG\s*",
         expected,
         re.I,
@@ -61,6 +67,15 @@ def verified_error(expected, status, response):
         re.I,
     ):
         return message == "JSON input is not an integer"
+    json_type_error = re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*The provided JSON input is not an? (array|boolean|string|number)\s*",
+        expected,
+        re.I,
+    )
+    if json_type_error:
+        kind = json_type_error[1].lower()
+        article = "an" if kind == "array" else "a"
+        return message == f"JSON input is not {article} {kind}"
     if re.match(r"^ERROR:\s*generic::out_of_range:\s*division by zero\b", expected, re.I):
         return message.casefold() == "division by zero"
     if re.fullmatch(
