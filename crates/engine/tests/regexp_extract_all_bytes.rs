@@ -39,3 +39,16 @@ fn extract_all_supports_binary_and_existing_strings() {
         .is_err()
     );
 }
+
+#[test]
+fn regexp_array_works_in_correlated_like_quantifiers() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT x, x LIKE ANY UNNEST(REGEXP_EXTRACT_ALL('Value1','l')) AS a, x LIKE ALL UNNEST(REGEXP_EXTRACT_ALL('Value1','l')) AS b FROM UNNEST(['l','x']) x ORDER BY x";
+    assert_eq!(
+        e.query("p", sql, &json!({})).unwrap().rows,
+        vec![
+            json!({"x":"l","a":true,"b":true}),
+            json!({"x":"x","a":false,"b":false})
+        ]
+    );
+}

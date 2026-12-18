@@ -63,6 +63,7 @@ fn kind(value: &str) -> Option<Kind> {
             (" AS INT64)", Kind::Int),
             (" AS UINT32)", Kind::UInt),
             (" AS UINT64)", Kind::UInt),
+            (" AS STRING)", Kind::String),
             (" AS BOOL)", Kind::Bool),
             (" AS BOOLEAN)", Kind::Bool),
             (" AS FLOAT64)", Kind::Float),
@@ -133,9 +134,14 @@ fn promote(values: &mut [String]) -> Result<(), &'static str> {
         }
         return Ok(());
     }
-    let float = kinds.contains(&Kind::Float);
+    let float = values
+        .iter()
+        .zip(&kinds)
+        .any(|(value, kind)| *kind == Kind::Float && value.trim().parse::<f64>().is_err());
     for (value, kind) in values.iter_mut().zip(kinds) {
-        if float && kind == Kind::Big {
+        if !float && kind == Kind::Float {
+            *value = format!("CAST('{}' AS BIGNUMERIC)", value.trim());
+        } else if float && kind == Kind::Big {
             *value = format!("CAST({value} AS FLOAT64)");
         } else if !float && matches!(kind, Kind::Int | Kind::Numeric) {
             *value = format!("CAST({value} AS BIGNUMERIC)");
