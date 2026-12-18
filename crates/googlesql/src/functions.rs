@@ -284,7 +284,7 @@ pub(crate) fn text_format(args: &[String]) -> Option<String> {
     if width > 10_000 || precision.is_some_and(|p| p > 10_000) {
         return Some("error('FORMAT width or precision exceeds limit')".into());
     }
-    let mut result = format!("bq_format_text({value}, {})", rest == "T");
+    let mut result = format!("coalesce(bq_format_text({value}, {}), 'NULL')", rest == "T");
     if let Some(precision) = precision {
         result = format!("substr({result}, 1, {precision})");
     }

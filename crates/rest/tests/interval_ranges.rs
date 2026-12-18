@@ -173,3 +173,75 @@ async fn gap_fill_values_types_and_partition() {
         .collect();
     assert_eq!(types, ["DATETIME", "STRING", "INTEGER", "STRING"]);
 }
+
+#[tokio::test]
+async fn parsing_defaults_and_time_diff_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let sql = "SELECT PARSE_DATE('%m-%d', '02-15') AS d, UNIX_MICROS(PARSE_TIMESTAMP('%Y-%m-%d %H:%M:%E6S', '1970-01-01 00:00:00.123456')) AS us, TIME_DIFF(TIME '01:00:00', TIME '00:59:59.999999', HOUR) AS f, TIME_DIFF(TIME '00:59:59.999999', TIME '01:00:00', HOUR) AS r";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["rows"][0]["f"],
+        json!([{"v":"1970-02-15"},{"v":"123456"},{"v":"1"},{"v":"-1"}])
+    );
+    let types: Vec<_> = body["schema"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|field| field["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(types, ["DATE", "INTEGER", "INTEGER", "INTEGER"]);
+}
+
+#[tokio::test]
+async fn format_arrays_and_null_elements() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let sql = "SELECT FORMAT('%t', [1, NULL, 3]) AS a, FORMAT('%T', ['a', NULL, 'b']) AS b, FORMAT('%t', CAST(NULL AS ARRAY<INT64>)) AS n";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["rows"][0]["f"],
+        json!([{"v":"[1, NULL, 3]"},{"v":"[\"a\", NULL, \"b\"]"},{"v":"NULL"}])
+    );
+    assert!(
+        body["schema"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["type"] == "STRING")
+    );
+}

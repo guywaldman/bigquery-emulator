@@ -269,3 +269,13 @@ fn array_is_distinct_counts_nulls_and_grouped_nan() {
         serde_json::json!({"n":null,"one":true,"two":false,"structs":false,"nan":false})
     );
 }
+
+#[test]
+fn safe_array_first_and_last_empty_subquery() {
+    let e = bq_engine::Engine::open(None).unwrap();
+    let sql = "WITH t AS (SELECT x FROM UNNEST([1,2,3]) x) SELECT SAFE.ARRAY_FIRST(ARRAY(SELECT x FROM t WHERE FALSE)) AS a, SAFE.ARRAY_LAST(ARRAY(SELECT x FROM t WHERE FALSE)) AS b";
+    let r = e
+        .query("p", sql, &serde_json::json!({}))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(r.rows[0], serde_json::json!({"a":null,"b":null}));
+}

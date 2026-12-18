@@ -258,3 +258,63 @@ fn safe_math_with_volatile_arguments() {
         assert!(result.rows.iter().all(|row| !row["x"].is_null()), "{sql}");
     }
 }
+
+#[test]
+fn parse_defaults_fractional_seconds_and_signed_time_boundaries() {
+    let e = Engine::open(None).unwrap();
+    let q = "SELECT PARSE_DATE('%m-%d','02-15') AS d, UNIX_MICROS(PARSE_TIMESTAMP('%Y-%m-%d %H:%M:%E6S','1970-01-01 00:00:00.123456')) AS a, UNIX_MICROS(PARSE_TIMESTAMP('%Y-%m-%d %H:%M:%E*S','1970-01-01 00:00:00.123456')) AS b, UNIX_MICROS(PARSE_TIMESTAMP('%Y-%m-%d %H:%M:%E*S','1970-01-01 00:00:00')) AS c, TIME_DIFF(TIME '00:00:00',TIME '23:00:00',HOUR) AS h, TIME_DIFF(TIME '01:00:00',TIME '00:59:59.999999',HOUR) AS f, TIME_DIFF(TIME '00:59:59.999999',TIME '01:00:00',HOUR) AS r";
+    let result = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![json!({"d":"1970-02-15","a":123456,"b":123456,"c":0,"h":-23,"f":1,"r":-1})]
+    );
+    for query in [
+        "SELECT PARSE_DATE('%Y''x''%m''x''%d', '2024''x''02''x''15') AS d",
+        r#"SELECT PARSE_DATE("%Y-%m-%d", '2024-02-15') AS d"#,
+        "SELECT PARSE_DATE('%Y' || '-%m-%d', '2024-02-15') AS d",
+    ] {
+        assert_eq!(
+            e.query("p", query, &json!({})).unwrap().rows,
+            vec![json!({"d":"2024-02-15"})]
+        );
+    }
+    for (part, expected) in [
+        ("MICROSECOND", 1000001),
+        ("MILLISECOND", 1000),
+        ("SECOND", 1),
+        ("MINUTE", 0),
+        ("HOUR", 0),
+    ] {
+        let q = format!("SELECT TIME_DIFF(TIME '00:00:01.000001',TIME '00:00:00',{part}) AS v");
+        assert_eq!(
+            e.query("p", &q, &json!({})).unwrap().rows,
+            vec![json!({"v":expected})]
+        );
+    }
+}
+
+#[test]
+fn format_text_null_is_literal_null() {
+    let e = Engine::open(None).unwrap();
+    let result = e
+        .query(
+            "p",
+            "SELECT FORMAT('%t', CAST(NULL AS INT64)) AS a, FORMAT('%T', CAST(NULL AS INT64)) AS b",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(result.rows, vec![json!({"a":"NULL","b":"NULL"})]);
+}
+
+#[test]
+fn format_arrays_and_null_elements() {
+    let e = Engine::open(None).unwrap();
+    let q = "SELECT FORMAT('%t', [1, NULL, 3]) AS a, FORMAT('%T', [1, 2, 3]) AS b, FORMAT('%t', ['a', NULL, 'b']) AS c, FORMAT('%T', ['a', NULL, 'b']) AS d, FORMAT('%t', CAST(NULL AS ARRAY<INT64>)) AS n, FORMAT('%t', ARRAY<INT64>[]) AS empty";
+    let result = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![
+            json!({"a":"[1, NULL, 3]","b":"[1, 2, 3]","c":"[a, NULL, b]","d":"[\"a\", NULL, \"b\"]","n":"NULL","empty":"[]"})
+        ]
+    );
+}

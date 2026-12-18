@@ -1982,6 +1982,7 @@ fn rewrite_functions_mode(
                         | "STRUCT"
                         | "DATE_DIFF"
                         | "DATETIME_DIFF"
+                        | "TIME_DIFF"
                         | "TO_HEX"
                         | "FORMAT_DATE"
                         | "FORMAT_TIME"
@@ -2495,10 +2496,8 @@ fn rewrite_functions_mode(
                             "PARSE_TIME" => "TIME",
                             _ => "DATETIME",
                         };
-                        format!(
-                            "CAST({}({value}, bq_temporal_format({fmt})) AS {ty})",
-                            if safe { "try_strptime" } else { "strptime" }
-                        )
+                        let parsed = temporal_parse(fmt, value, kind != "PARSE_TIME", safe);
+                        format!("CAST({parsed} AS {ty})")
                     }
                     ("UNIX_DATE", [date]) => format!("date_diff('day', DATE '1970-01-01', {date})"),
                     ("DATE_FROM_UNIX_DATE", [days]) => {
@@ -2936,8 +2935,9 @@ fn rewrite_functions_mode(
                     }
                     ("ARRAY_FIRST" | "ARRAY_LAST", [value]) => {
                         let index = if upper == "ARRAY_FIRST" { 1 } else { -1 };
+                        let empty = if safe { "NULL" } else { "error('empty array')" };
                         format!(
-                            "(SELECT CASE WHEN bq_array IS NULL THEN NULL WHEN len(bq_array) = 0 THEN error('empty array') ELSE list_extract(bq_array, {index}) END FROM (SELECT {value} AS bq_array))"
+                            "(SELECT CASE WHEN bq_array IS NULL THEN NULL WHEN len(bq_array) = 0 THEN {empty} ELSE list_extract(bq_array, {index}) END FROM (SELECT {value} AS bq_array))"
                         )
                     }
                     ("ARRAY_CONCAT", [_, _, ..]) => format!("(({}))", args.join(") || (")),
@@ -2968,6 +2968,17 @@ fn rewrite_functions_mode(
                             let part = date_part(part)?;
                             format!("date_diff('{part}', {start}, {end})")
                         }
+                    }
+                    ("TIME_DIFF", [end, start, part]) => {
+                        let part = match part.trim().to_ascii_uppercase().as_str() {
+                            "MICROSECOND" => "microsecond",
+                            "MILLISECOND" => "millisecond",
+                            "SECOND" => "second",
+                            "MINUTE" => "minute",
+                            "HOUR" => "hour",
+                            _ => return Err("unsupported TIME_DIFF part"),
+                        };
+                        format!("date_diff('{part}', {start}, {end})")
                     }
                     ("TIMESTAMP_DIFF", [end, start, part]) => {
                         let divisor = match part.trim().to_ascii_uppercase().as_str() {
@@ -3529,6 +3540,8 @@ fn rewrite_functions_mode(
                     && !matches!(
                         upper.as_str(),
                         "ARRAY_ZIP"
+                            | "ARRAY_FIRST"
+                            | "ARRAY_LAST"
                             | "RANGE_INTERSECT"
                             | "REGEXP_EXTRACT"
                             | "REGEXP_SUBSTR"
@@ -3615,11 +3628,95 @@ fn last_day(value: &str, part: &str) -> Result<String, &'static str> {
         "CAST(date_trunc('{part}', {value}) + INTERVAL '1 {part}' - INTERVAL '1 day' AS DATE)"
     ))
 }
+fn temporal_parse(fmt: &str, value: &str, default_year: bool, safe: bool) -> String {
+    let function = if safe { "try_strptime" } else { "strptime" };
+    let trimmed = fmt.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let literal = if chars.first() == Some(&'\'') && skip_quoted(&chars, 0) == Some(chars.len()) {
+        literals::decode_string(&trimmed[1..trimmed.len() - 1], '\'', true).ok()
+    } else {
+        None
+    };
+    let Some(literal) = literal else {
+        return format!("{function}({value}, bq_temporal_format({fmt}))");
+    };
+    let mut primary = String::new();
+    let mut fallback = String::new();
+    let mut chars = literal.chars().peekable();
+    let mut has_year = false;
+    let mut variable_seconds = false;
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            primary.push(c);
+            fallback.push(c);
+            continue;
+        }
+        let Some(code) = chars.next() else {
+            return format!("{function}({value}, bq_temporal_format({fmt}))");
+        };
+        let (first, second) = match code {
+            '%' => ("%%".to_string(), "%%".to_string()),
+            'F' => {
+                has_year = true;
+                ("%Y-%m-%d".to_string(), "%Y-%m-%d".to_string())
+            }
+            'T' => ("%H:%M:%S".to_string(), "%H:%M:%S".to_string()),
+            'Y' | 'y' | 'C' | 'G' | 'g' | 'D' | 'x' | 'c' => {
+                has_year = true;
+                (format!("%{code}"), format!("%{code}"))
+            }
+            'E' => {
+                if chars.peek() == Some(&'z') {
+                    chars.next();
+                    ("%z".to_string(), "%z".to_string())
+                } else {
+                    let mut precision = String::new();
+                    while chars
+                        .peek()
+                        .is_some_and(|c| c.is_ascii_digit() || *c == '*')
+                    {
+                        precision.push(chars.next().unwrap());
+                    }
+                    let Some(end) = chars.next() else {
+                        return format!("{function}({value}, bq_temporal_format({fmt}))");
+                    };
+                    if precision == "4" && end == 'Y' {
+                        has_year = true;
+                        ("%Y".to_string(), "%Y".to_string())
+                    } else if end == 'S' && precision == "*" {
+                        variable_seconds = true;
+                        ("%S.%f".to_string(), "%S".to_string())
+                    } else if end == 'S' && precision.parse::<u8>().is_ok_and(|v| v <= 6) {
+                        let token = if precision == "0" { "%S" } else { "%S.%f" };
+                        (token.to_string(), token.to_string())
+                    } else {
+                        return format!("{function}({value}, bq_temporal_format({fmt}))");
+                    }
+                }
+            }
+            _ => (format!("%{code}"), format!("%{code}")),
+        };
+        primary.push_str(&first);
+        fallback.push_str(&second);
+    }
+    let value = if default_year && !has_year {
+        primary.insert_str(0, "%Y ");
+        fallback.insert_str(0, "%Y ");
+        format!("('1970 ' || {value})")
+    } else {
+        value.to_string()
+    };
+    let primary = format!("'{}'", primary.replace('\'', "''"));
+    if variable_seconds {
+        let fallback = format!("'{}'", fallback.replace('\'', "''"));
+        format!("{function}({value}, [{primary}, {fallback}])")
+    } else {
+        format!("{function}({value}, {primary})")
+    }
+}
+
 fn parse_timestamp(fmt: &str, value: &str, zone: &str, safe: bool) -> String {
-    let parsed = format!(
-        "{}({value}, bq_temporal_format({fmt}))",
-        if safe { "try_strptime" } else { "strptime" }
-    );
+    let parsed = temporal_parse(fmt, value, true, safe);
     let convert = if safe {
         "bq_timezone_utc_safe"
     } else {

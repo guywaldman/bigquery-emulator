@@ -347,16 +347,24 @@ struct FormatText;
 impl VArrowScalar for FormatText {
     type State = ();
     fn signatures() -> Vec<ArrowFunctionSignature> {
-        [
+        let types = [
             DataType::Utf8,
             DataType::Binary,
             DataType::Int64,
             DataType::Float64,
             DataType::Boolean,
-        ]
-        .into_iter()
-        .map(|t| ArrowFunctionSignature::exact(vec![t, DataType::Boolean], DataType::Utf8))
-        .collect()
+        ];
+        types
+            .iter()
+            .cloned()
+            .chain(
+                types
+                    .iter()
+                    .cloned()
+                    .map(|t| DataType::List(Arc::new(Field::new("item", t, true)))),
+            )
+            .map(|t| ArrowFunctionSignature::exact(vec![t, DataType::Boolean], DataType::Utf8))
+            .collect()
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
         let values = input.column(0);
@@ -371,40 +379,54 @@ impl VArrowScalar for FormatText {
                 out.push(None);
                 continue;
             }
-            if values.is_null(i) {
-                out.push(Some("NULL".to_owned()));
-                continue;
-            }
-            let quoted = literal.value(i);
-            let result = if let Some(v) = values.as_any().downcast_ref::<StringArray>() {
-                if quoted {
-                    quote_format_value(v.value(i), false)
-                } else {
-                    v.value(i).to_owned()
-                }
-            } else if let Some(v) = values.as_any().downcast_ref::<BinaryArray>() {
-                format_bytes(v.value(i), quoted)
-            } else if let Some(v) = values.as_any().downcast_ref::<Int64Array>() {
-                v.value(i).to_string()
-            } else if let Some(v) = values.as_any().downcast_ref::<Float64Array>() {
-                let mut s = v.value(i).to_string();
-                if v.value(i).is_finite() && !s.contains(['.', 'e', 'E']) {
-                    s.push_str(".0");
-                }
-                s
-            } else {
-                values
-                    .as_any()
-                    .downcast_ref::<BooleanArray>()
-                    .unwrap()
-                    .value(i)
-                    .to_string()
-            };
+            let result = format_text_value(values.as_ref(), i, literal.value(i));
             out.push(Some(result));
         }
         Ok(Arc::new(StringArray::from(out)))
     }
 }
+fn format_text_value(values: &dyn Array, i: usize, quoted: bool) -> String {
+    if values.is_null(i) {
+        return "NULL".to_owned();
+    }
+    if let Some(list) = values.as_any().downcast_ref::<ListArray>() {
+        let elements = list.value(i);
+        let mut rendered = String::from("[");
+        for index in 0..elements.len() {
+            if index > 0 {
+                rendered.push_str(", ");
+            }
+            rendered.push_str(&format_text_value(elements.as_ref(), index, quoted));
+        }
+        rendered.push(']');
+        return rendered;
+    }
+    if let Some(v) = values.as_any().downcast_ref::<StringArray>() {
+        if quoted {
+            quote_format_value(v.value(i), false)
+        } else {
+            v.value(i).to_owned()
+        }
+    } else if let Some(v) = values.as_any().downcast_ref::<BinaryArray>() {
+        format_bytes(v.value(i), quoted)
+    } else if let Some(v) = values.as_any().downcast_ref::<Int64Array>() {
+        v.value(i).to_string()
+    } else if let Some(v) = values.as_any().downcast_ref::<Float64Array>() {
+        let mut s = v.value(i).to_string();
+        if v.value(i).is_finite() && !s.contains(['.', 'e', 'E']) {
+            s.push_str(".0");
+        }
+        s
+    } else {
+        values
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap()
+            .value(i)
+            .to_string()
+    }
+}
+
 fn format_bytes(value: &[u8], quoted: bool) -> String {
     let quote = if value.contains(&b'"') && !value.contains(&b'\'') {
         '\''
