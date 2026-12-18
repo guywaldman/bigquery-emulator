@@ -217,6 +217,22 @@ class ExpectedValuesTest(unittest.TestCase):
         wrong_reason = error("JSON input is not an integer")
         wrong_reason["error"]["errors"][0]["reason"] = "notFound"
         self.assertFalse(verified_error(json_expected, 400, wrong_reason))
+        for kind, number in [("int32", "2147483648"), ("uint32", "-1"), ("uint64", "1e100")]:
+            expected = f"ERROR: generic::out_of_range: The provided JSON number: {number} cannot be converted to an {kind}"
+            self.assertTrue(verified_error(expected, 400, error(f"JSON number is out of {kind.upper()} range")))
+            self.assertFalse(verified_error(expected, 400, error("JSON number is out of INT64 range")))
+            self.assertFalse(verified_error(expected, 400, error("Invalid query")))
+            self.assertFalse(verified_error(expected, 500, error(f"JSON number is out of {kind.upper()} range")))
+        fractional_width = "ERROR: generic::out_of_range: The provided JSON number: 1.5 cannot be converted to an uint32"
+        self.assertTrue(verified_error(fractional_width, 400, error("JSON number has a fractional part")))
+        self.assertFalse(verified_error(fractional_width, 400, error("JSON number is out of UINT32 range")))
+        float_overflow = "ERROR: generic::out_of_range: JSON number: 1e100 cannot be converted to FLOAT"
+        float_inexact = "ERROR: generic::out_of_range: JSON number: 16777217 cannot be converted to FLOAT without loss of precision"
+        self.assertTrue(verified_error(float_overflow, 400, error("JSON number is out of FLOAT range")))
+        self.assertTrue(verified_error(float_inexact, 400, error("JSON number loses FLOAT precision")))
+        self.assertFalse(verified_error(float_overflow, 400, error("Invalid query")))
+        self.assertFalse(verified_error(float_inexact, 400, error("JSON number is out of FLOAT range")))
+        self.assertFalse(verified_error(float_overflow, 500, error("JSON number is out of FLOAT range")))
         fractional = "ERROR: generic::out_of_range: The provided JSON number: 1.1 cannot be converted to an int64"
         overflow = "ERROR: generic::out_of_range: The provided JSON number: 1e100 cannot be converted to an int64"
         self.assertTrue(verified_error(fractional, 400, error("JSON number has a fractional part")))

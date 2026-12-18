@@ -91,26 +91,41 @@ def verified_error(expected, status, response):
     ):
         return message == "JSON input is not an integer"
     json_int_error = re.fullmatch(
-        r"ERROR:\s*generic::out_of_range:\s*The provided JSON number:\s*([^\s]+)\s+cannot be converted to an int64\s*",
+        r"ERROR:\s*generic::out_of_range:\s*The provided JSON number:\s*([^\s]+)\s+cannot be converted to an? (int32|int64|uint32|uint64)\s*",
         expected,
         re.I,
     )
     if json_int_error:
         try:
             number = Decimal(json_int_error[1])
+            kind = json_int_error[2].upper()
+            bounds = {"INT32": (-(1 << 31), (1 << 31) - 1), "INT64": (-(1 << 63), (1 << 63) - 1), "UINT32": (0, (1 << 32) - 1), "UINT64": (0, (1 << 64) - 1)}
             if not number.is_finite():
                 return False
-            if number == number.to_integral_value() and (
-                number < -(1 << 63) or number > (1 << 63) - 1
-            ):
-                return message == "JSON number is out of INT64 range"
-            if (-(1 << 63) <= number <= (1 << 63) - 1
-                    and number != number.to_integral_value()
-                    and not float(number).is_integer()):
+            if number != number.to_integral_value() and not float(number).is_integer():
                 return message == "JSON number has a fractional part"
-        except (InvalidOperation, ValueError):
+            low, high = bounds[kind]
+            if number < low or number > high:
+                return message == f"JSON number is out of {kind} range"
+        except (InvalidOperation, ValueError, OverflowError):
             pass
         return False
+    json_float_error = re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*JSON number:\s*([^\s]+)\s+cannot be converted to FLOAT( without loss of precision)?\s*",
+        expected,
+        re.I,
+    )
+    if json_float_error:
+        try:
+            number = Decimal(json_float_error[1])
+            if not number.is_finite():
+                return False
+            if json_float_error[2]:
+                rounded = struct.unpack("!f", struct.pack("!f", float(number)))[0]
+                return Decimal.from_float(rounded) != number and message == "JSON number loses FLOAT precision"
+            return abs(number) > Decimal("3.4028234663852886e38") and message == "JSON number is out of FLOAT range"
+        except (InvalidOperation, OverflowError, ValueError):
+            return False
     json_type_error = re.fullmatch(
         r"ERROR:\s*generic::out_of_range:\s*The provided JSON input is not an? (array|boolean|string|number)\s*",
         expected,

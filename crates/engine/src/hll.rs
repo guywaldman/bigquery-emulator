@@ -9,9 +9,9 @@ use duckdb::{
 use std::{error::Error, sync::Arc};
 use zetasketch::HyperLogLogPlusPlus;
 
-struct Extract;
+struct Extract<const SAFE: bool>;
 
-impl VArrowScalar for Extract {
+impl<const SAFE: bool> VArrowScalar for Extract<SAFE> {
     type State = ();
 
     fn signatures() -> Vec<ArrowFunctionSignature> {
@@ -44,16 +44,19 @@ impl VArrowScalar for Extract {
             if bytes.len() > 32 * 1024 * 1024 {
                 return Err("HLL sketch exceeds size limit".into());
             }
-            let mut sketch =
-                HyperLogLogPlusPlus::from_bytes(bytes).map_err(|_| "invalid HLL sketch")?;
-            counts.push(Some(sketch.estimate()));
+            match HyperLogLogPlusPlus::from_bytes(bytes) {
+                Ok(mut sketch) => counts.push(Some(sketch.estimate())),
+                Err(_) if SAFE => counts.push(None),
+                Err(_) => return Err("invalid HLL sketch".into()),
+            }
         }
         Ok(Arc::new(Int64Array::from(counts)))
     }
 }
 
 pub fn install(db: &Connection) -> duckdb::Result<()> {
-    db.register_scalar_function::<Extract>("bq_hll_extract")
+    db.register_scalar_function::<Extract<false>>("bq_hll_extract")?;
+    db.register_scalar_function::<Extract<true>>("bq_hll_safe_extract")
 }
 
 #[derive(Default)]

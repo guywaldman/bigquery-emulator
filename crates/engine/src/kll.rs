@@ -51,6 +51,74 @@ impl Sketch {
     }
 }
 
+fn protobuf_varint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    for shift in (0..70).step_by(7) {
+        let byte = *bytes.get(*pos)?;
+        *pos += 1;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn protobuf_field<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<(u64, Option<&'a [u8]>)> {
+    let tag = protobuf_varint(bytes, pos)?;
+    let payload = match tag & 7 {
+        0 => {
+            protobuf_varint(bytes, pos)?;
+            None
+        }
+        1 => {
+            *pos = pos.checked_add(8)?;
+            None
+        }
+        2 => {
+            let length = usize::try_from(protobuf_varint(bytes, pos)?).ok()?;
+            let end = pos.checked_add(length)?;
+            let value = bytes.get(*pos..end)?;
+            *pos = end;
+            Some(value)
+        }
+        5 => {
+            *pos = pos.checked_add(4)?;
+            None
+        }
+        _ => return None,
+    };
+    if *pos > bytes.len() || tag >> 3 == 0 {
+        return None;
+    }
+    Some((tag, payload))
+}
+
+fn bounded_native_levels(bytes: &[u8]) -> Result<(), &'static str> {
+    let mut outer = 0;
+    let mut levels = 0usize;
+    while outer < bytes.len() {
+        let (tag, payload) = protobuf_field(bytes, &mut outer).ok_or("invalid KLL sketch")?;
+        if tag == (113 << 3 | 2) {
+            let state = payload.ok_or("invalid KLL sketch")?;
+            let mut pos = 0;
+            while pos < state.len() {
+                let (tag, _) = protobuf_field(state, &mut pos).ok_or("invalid KLL sketch")?;
+                if tag == (5 << 3 | 2) {
+                    levels += 1;
+                    if levels > 63 {
+                        return Err("KLL sketch has too many levels");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn decode(bytes: &[u8], floating: bool) -> Result<Sketch, Box<dyn Error>> {
     if bytes.len() > 2 * 1024 * 1024 {
         return Err("KLL sketch exceeds size limit".into());
@@ -62,6 +130,7 @@ fn decode(bytes: &[u8], floating: bool) -> Result<Sketch, Box<dyn Error>> {
         }
         return Ok(Sketch::Local(sketch));
     }
+    bounded_native_levels(bytes)?;
     let sketch = KllSketch::from_bytes(bytes).map_err(|_| "invalid KLL sketch")?;
     if matches!(sketch.min(), KllValue::Float64(_)) != floating {
         return Err("KLL sketch type does not match function".into());
@@ -191,4 +260,19 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<PointFloat>("bq_kll_extract_point_float64")?;
     db.register_scalar_function::<QuantilesInt>("bq_kll_extract_int64")?;
     db.register_scalar_function::<QuantilesFloat>("bq_kll_extract_float64")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_level_precheck_rejects_excess_and_malformed_protobuf() {
+        let state = [0x2a, 0].repeat(64);
+        let mut bytes = vec![0x8a, 0x07, 0x80, 0x01];
+        bytes.extend(state);
+        assert!(bounded_native_levels(&bytes).is_err());
+        assert!(bounded_native_levels(&[0x8a, 0x07, 0xff]).is_err());
+        assert!(bounded_native_levels(&[0x8a, 0x07, 0x02, 0x2a, 0]).is_ok());
+    }
 }

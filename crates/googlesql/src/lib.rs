@@ -2080,10 +2080,14 @@ fn rewrite_functions_mode(
                         | "LAX_BOOL_ARRAY"
                         | "LAX_STRING_ARRAY"
                         | "INT64_ARRAY"
+                        | "INT32_ARRAY"
+                        | "UINT32_ARRAY"
+                        | "UINT64_ARRAY"
                         | "BOOL_ARRAY"
                         | "STRING_ARRAY"
                         | "DOUBLE_ARRAY"
                         | "FLOAT64_ARRAY"
+                        | "FLOAT_ARRAY"
                         | "LAX_INT32_ARRAY"
                         | "LAX_INT64_ARRAY"
                         | "LAX_UINT32_ARRAY"
@@ -2092,6 +2096,10 @@ fn rewrite_functions_mode(
                         | "LAX_DOUBLE_ARRAY"
                         | "PARSE_JSON"
                         | "INT64"
+                        | "INT32"
+                        | "FLOAT"
+                        | "UINT32"
+                        | "UINT64"
                         | "BOOL"
                         | "STRING"
                         | "JSON_VALUE"
@@ -2241,7 +2249,7 @@ fn rewrite_functions_mode(
                         rewrite_functions_nested(s, depth + 1, names)
                     })
                     .collect::<Result<_, _>>()?;
-                let safe = out
+                let mut safe = out
                     .get(out.len().saturating_sub(5)..)
                     .is_some_and(|suffix| suffix.eq_ignore_ascii_case("SAFE."))
                     && out
@@ -2255,6 +2263,21 @@ fn rewrite_functions_mode(
                     upper.as_str(),
                     "EXTRACT" | "INIT" | "MERGE" | "MERGE_PARTIAL"
                 ) && take_function_namespace(&mut out, "HLL_COUNT");
+                if hll
+                    && out
+                        .get(out.len().saturating_sub(5)..)
+                        .is_some_and(|v| v.eq_ignore_ascii_case("SAFE."))
+                {
+                    let prefix = &out[..out.len() - 5];
+                    if prefix
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+                    {
+                        out.truncate(out.len() - 5);
+                        safe = true;
+                    }
+                }
                 let kll =
                     !hll && matches!(
                         upper.as_str(),
@@ -2272,7 +2295,14 @@ fn rewrite_functions_mode(
                     ) && take_function_namespace(&mut out, "KLL_QUANTILES");
                 let value = match (upper.as_str(), args.as_slice()) {
                     ("EXTRACT", [arg]) if hll => {
-                        format!("coalesce(bq_hll_extract({arg}), CAST(0 AS BIGINT))")
+                        if safe {
+                            safe = false;
+                            format!(
+                                "list_transform([{arg}], lambda v: CASE WHEN v IS NULL THEN CAST(0 AS BIGINT) ELSE bq_hll_safe_extract(v) END)[1]"
+                            )
+                        } else {
+                            format!("coalesce(bq_hll_extract({arg}), CAST(0 AS BIGINT))")
+                        }
                     }
                     ("INIT", [arg]) if hll => format!("bq_hll_init({arg}, 15)"),
                     ("INIT", [arg, precision]) if hll => format!("bq_hll_init({arg}, {precision})"),
@@ -2746,6 +2776,33 @@ fn rewrite_functions_mode(
                         )
                     }
                     ("TO_JSON", [value]) => format!("bq_internal.`to_json_value`({value})"),
+                    ("FLOAT", [value]) | ("FLOAT", [value, _]) => {
+                        let mode = if let Some(option) = args.get(1) {
+                            let (label, mode) =
+                                option.split_once("=>").ok_or("invalid FLOAT option")?;
+                            if !label.trim().eq_ignore_ascii_case("wide_number_mode")
+                                || !matches!(
+                                    mode.trim(),
+                                    "'round'" | "'exact'" | "\"round\"" | "\"exact\""
+                                )
+                            {
+                                return Err("invalid FLOAT option");
+                            }
+                            if mode.trim().contains("exact") {
+                                "'exact'"
+                            } else {
+                                "'round'"
+                            }
+                        } else {
+                            "'round'"
+                        };
+                        let value = if value.trim().eq_ignore_ascii_case("NULL") {
+                            "CAST(NULL AS JSON)"
+                        } else {
+                            value
+                        };
+                        format!("bq_internal.`json_float`({value}, {mode}, {safe})")
+                    }
                     ("FLOAT64", [value]) | ("FLOAT64", [value, _]) => {
                         let mode = if let Some(option) = args.get(1) {
                             let (name, mode) =
@@ -3612,12 +3669,13 @@ fn rewrite_functions_mode(
                         )
                     }
                     (
-                        name @ ("INT64_ARRAY" | "BOOL_ARRAY" | "STRING_ARRAY" | "DOUBLE_ARRAY"
+                        name @ ("INT64_ARRAY" | "INT32_ARRAY" | "UINT32_ARRAY" | "UINT64_ARRAY"
+                        | "BOOL_ARRAY" | "STRING_ARRAY" | "FLOAT_ARRAY" | "DOUBLE_ARRAY"
                         | "FLOAT64_ARRAY"),
                         [value, options @ ..],
                     ) if options.len() <= 1 => {
                         let mode = if let Some(option) = options.first() {
-                            if !matches!(name, "DOUBLE_ARRAY" | "FLOAT64_ARRAY") {
+                            if !matches!(name, "DOUBLE_ARRAY" | "FLOAT64_ARRAY" | "FLOAT_ARRAY") {
                                 return Err("invalid JSON array conversion argument");
                             }
                             let (key, mode) = option
@@ -3649,6 +3707,13 @@ fn rewrite_functions_mode(
                         let item = "__bq_json_array_element";
                         let scalar = match name {
                             "INT64_ARRAY" => format!("bq_internal.`json_int64`({item}, {safe})"),
+                            "INT32_ARRAY" | "UINT32_ARRAY" | "UINT64_ARRAY" => format!(
+                                "bq_internal.`json_{}`({item}, {safe})",
+                                name.strip_suffix("_ARRAY").unwrap().to_ascii_lowercase()
+                            ),
+                            "FLOAT_ARRAY" => {
+                                format!("bq_internal.`json_float`({item}, {mode}, {safe})")
+                            }
                             "BOOL_ARRAY" => format!("bq_internal.`json_bool`({item}, {safe})"),
                             "STRING_ARRAY" => format!("bq_internal.`json_string`({item}, {safe})"),
                             _ => {
@@ -3659,7 +3724,9 @@ fn rewrite_functions_mode(
                             "NULL"
                         } else {
                             match name {
-                                "INT64_ARRAY" => "error('JSON input is not an integer')",
+                                "INT64_ARRAY" | "INT32_ARRAY" | "UINT32_ARRAY" | "UINT64_ARRAY" => {
+                                    "error('JSON input is not an integer')"
+                                }
                                 "BOOL_ARRAY" => "error('JSON input is not a boolean')",
                                 "STRING_ARRAY" => "error('JSON input is not a string')",
                                 _ => "error('JSON input is not a number')",
@@ -3681,6 +3748,17 @@ fn rewrite_functions_mode(
                         };
                         format!(
                             "list_extract(list_transform([{value}], lambda {source}: CASE WHEN NOT main.`=`(typeof({source}), 'JSON') THEN error('JSON array conversion requires JSON') WHEN {source} IS NULL THEN NULL WHEN NOT main.`=`(json_type({source}), 'ARRAY') THEN {not_array} ELSE list_extract(list_transform([list_transform(CAST({source} AS JSON[]), lambda {item}: {scalar})], lambda {result}: {null_on_error}), 1) END), 1)"
+                        )
+                    }
+                    (name @ ("INT32" | "UINT32" | "UINT64"), [value]) => {
+                        let value = if value.trim().eq_ignore_ascii_case("NULL") {
+                            "CAST(NULL AS JSON)"
+                        } else {
+                            value
+                        };
+                        format!(
+                            "bq_internal.`json_{}`({value}, {safe})",
+                            name.to_ascii_lowercase()
                         )
                     }
                     ("STRING", [value]) => {
@@ -3985,6 +4063,14 @@ fn rewrite_functions_mode(
                             | "PARSE_BIGNUMERIC"
                             | "PARSE_JSON"
                             | "INT64"
+                            | "INT32"
+                            | "UINT32"
+                            | "UINT64"
+                            | "FLOAT"
+                            | "INT32_ARRAY"
+                            | "UINT32_ARRAY"
+                            | "UINT64_ARRAY"
+                            | "FLOAT_ARRAY"
                             | "FLOAT64"
                             | "INT64_ARRAY"
                             | "BOOL_ARRAY"

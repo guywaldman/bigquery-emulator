@@ -142,3 +142,56 @@ fn hll_rejects_incompatible_types() {
     );
     assert!(e.query("p", "SELECT HLL_COUNT.MERGE(sketch) FROM (SELECT HLL_COUNT.INIT(1) sketch UNION ALL SELECT HLL_COUNT.INIT('a'))", &json!({})).is_err());
 }
+
+#[test]
+fn hll_init_matches_google_documented_sketch_bytes() {
+    let e = Engine::open(None).unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT TO_BASE64(HLL_COUNT.INIT('customer_id_2', 10)) AS sketch",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows[0]["sketch"], "CHAQARgCIAuCBwsQARgKIA8yA/nkAQ==");
+}
+
+#[test]
+fn safe_hll_extract_handles_invalid_sketch() {
+    let e = Engine::open(None).unwrap();
+    assert_eq!(
+        e.query(
+            "p",
+            "SELECT SAFE.HLL_COUNT.EXTRACT(b'bad') AS n",
+            &json!({})
+        )
+        .unwrap()
+        .rows[0]["n"],
+        json!(null)
+    );
+    assert!(
+        e.query(
+            "p",
+            "SELECT SAFE.HLL_COUNT.EXTRACT(ERROR('boom'))",
+            &json!({})
+        )
+        .is_err()
+    );
+    assert_eq!(
+        e.query(
+            "p",
+            "SELECT SAFE.HLL_COUNT.EXTRACT(CAST(NULL AS BYTES)) AS n",
+            &json!({})
+        )
+        .unwrap()
+        .rows[0]["n"],
+        0
+    );
+    let parameters = json!({"parameterMode":"POSITIONAL","queryParameters":[{"parameterType":{"type":"BYTES"},"parameterValue":{"value":"CHAQAhgCIAiCBw0QAhgKIA8yBZ2FAe8z"}}]});
+    assert_eq!(
+        e.query("p", "SELECT SAFE.HLL_COUNT.EXTRACT(?) AS n", &parameters)
+            .unwrap()
+            .rows[0]["n"],
+        2
+    );
+}

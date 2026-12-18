@@ -89,6 +89,8 @@ provider "google" {
 
 All API and export features are enabled by default. Select a subset with `--no-default-features --features bundled,rest,csv,gzip`. Available features are `rest`, `grpc`, `storage-compression`, `csv`, `json`, `avro`, `parquet`, `gzip`, `gcs`, `geo` and `collation`. For dynamic linking, omit `bundled` from your feature list and point `DUCKDB_LIB_DIR` and `DUCKDB_INCLUDE_DIR` at DuckDB 2.0.0.
 
+HLL initialization supports INT64, STRING, and BYTES; NUMERIC and BIGNUMERIC are not supported. STRING and BYTES sketches share a type marker, so the emulator cannot reject merges between them. Some legacy sketches serialize differently after merging.
+
 KLL sketches created by the emulator use a tagged local DataSketches format and cannot be consumed by BigQuery. BigQuery sketches can be extracted locally, but cannot be merged with local sketches. Local initialization supports precision 1–20,993 and weighted INT64 and FLOAT64 inputs. Its precision mapping uses a 99% rank-error estimate, versus BigQuery’s 99.999% guarantee, and results may differ. Serialized inputs are limited to 2 MiB.
 
 Nonbinary collation requires the `collation` feature and an ICU library at runtime. The loader searches standard system library paths on Linux and Homebrew or system paths on macOS. Other platforms and installations without ICU report collation as unavailable.
