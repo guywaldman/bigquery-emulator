@@ -14,6 +14,7 @@ mod comparisons;
 mod functions;
 mod gap_fill;
 mod group_all;
+mod grouping_projection;
 mod lexer;
 mod literals;
 mod pipe;
@@ -84,7 +85,8 @@ pub fn translate_typed(
                 .get(..prefix.len())
                 .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
         });
-    let sql = group_all::rewrite(sql)?;
+    let sql = grouping_projection::rewrite(sql)?;
+    let sql = group_all::rewrite(&sql)?;
     let sql = gap_fill::rewrite(&sql)?;
     let sql = range_sessionize::rewrite(&sql)?;
     let sql = pipe::rewrite(&sql)?;
@@ -2632,6 +2634,57 @@ fn rewrite_functions_mode(
                         format!("bq_normalize_casefold({value}, 'NFC')")
                     }
                     ("CORR", [a, b])
+                        if window
+                            && [a, b].iter().all(|v| {
+                                !v.is_empty()
+                                    && v.chars()
+                                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+                            }) =>
+                    {
+                        let mut at = next + 4;
+                        while chars.get(at).is_some_and(|c| c.is_whitespace()) {
+                            at += 1;
+                        }
+                        let (spec, safe_spec) = if chars.get(at) == Some(&'(') {
+                            let (_, close) = function_args(&chars, at)?;
+                            let body: String = chars[at + 1..close - 1].iter().collect();
+                            i = close;
+                            let safe = !body.contains(['(', '?', '@']);
+                            (
+                                format!("({})", rewrite_functions_nested(&body, depth + 1, names)?),
+                                safe,
+                            )
+                        } else {
+                            let start = at;
+                            if chars.get(at) == Some(&'`') {
+                                at = skip_quoted(&chars, at).ok_or("unterminated window name")?;
+                            } else {
+                                while chars
+                                    .get(at)
+                                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                                {
+                                    at += 1;
+                                }
+                            }
+                            if at == start {
+                                return Err("invalid window name");
+                            }
+                            i = at;
+                            let name: String = chars[start..at].iter().collect();
+                            let safe =
+                                !sql.contains(['?', '@']) && safe_corr_named_window(sql, &name);
+                            (name, safe)
+                        };
+                        if safe_spec {
+                            format!(
+                                "CASE WHEN COUNT(CASE WHEN {a} IS NOT NULL AND {b} IS NOT NULL THEN 1 END) OVER {spec} < 2 THEN NULL ELSE corr({a}, {b}) OVER {spec} END"
+                            )
+                        } else {
+                            i = end;
+                            format!("corr({a}, {b})")
+                        }
+                    }
+                    ("CORR", [a, b])
                         if [a, b].iter().all(|v| {
                             v.chars()
                                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
@@ -3445,10 +3498,28 @@ fn rewrite_functions_mode(
                         }
                     }
                     ("ANY_VALUE", [arg]) => {
-                        if let Some((v, key)) = clause(arg, "HAVING MAX") {
-                            format!("arg_max({v}, {key})")
-                        } else if let Some((v, key)) = clause(arg, "HAVING MIN") {
-                            format!("arg_min({v}, {key})")
+                        let having = clause(arg, "HAVING MAX")
+                            .map(|(v, key)| (v, key, true))
+                            .or_else(|| clause(arg, "HAVING MIN").map(|(v, key)| (v, key, false)));
+                        if let Some((v, key, maximum)) = having {
+                            let simple = |value: &str| {
+                                value.trim().split('.').all(|part| {
+                                    let mut chars = part.chars();
+                                    chars
+                                        .next()
+                                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                                        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+                                })
+                            };
+                            let function = if maximum { "arg_max" } else { "arg_min" };
+                            if simple(v) && simple(key) {
+                                let preference = if maximum { "IS NOT NULL" } else { "IS NULL" };
+                                format!(
+                                    "CASE WHEN typeof(first({key})) IN ('FLOAT', 'DOUBLE') AND count_if(isnan(TRY_CAST({key} AS DOUBLE))) > 0 THEN NULL ELSE ({function}(struct_pack(v := {v}), struct_pack(k := bq_internal.`orderable`({key}, {key}), prefer := {v} {preference})) FILTER (WHERE {key} IS NOT NULL)).v END"
+                                )
+                            } else {
+                                format!("{function}({v}, {key})")
+                            }
                         } else {
                             format!("any_value({arg})")
                         }
@@ -3912,6 +3983,29 @@ fn starts_distinct(value: &str) -> bool {
             .get(8..)
             .is_some_and(|s| s.starts_with(char::is_whitespace))
 }
+fn safe_corr_named_window(sql: &str, name: &str) -> bool {
+    let Some((_, windows)) = clause(sql, "WINDOW") else {
+        return false;
+    };
+    let Some((declared, definition)) = clause(windows, "AS") else {
+        return false;
+    };
+    if !declared.eq_ignore_ascii_case(name) {
+        return false;
+    }
+    let chars: Vec<char> = definition.chars().collect();
+    if chars.first() != Some(&'(') {
+        return false;
+    }
+    let Ok(end) = lexer::parenthesis_end(&chars, 0) else {
+        return false;
+    };
+    !chars[1..end - 1]
+        .iter()
+        .any(|c| matches!(c, '(' | '?' | '@'))
+        && chars[end..].iter().find(|c| !c.is_whitespace()) != Some(&',')
+}
+
 fn clause<'a>(input: &'a str, words: &str) -> Option<(&'a str, &'a str)> {
     let chars: Vec<char> = input.chars().collect();
     let mut depth = 0usize;

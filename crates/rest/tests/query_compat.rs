@@ -921,3 +921,16 @@ async fn bytes_bit_aggregates_return_bytes_and_validate_lengths() {
         StatusCode::BAD_REQUEST
     );
 }
+
+#[tokio::test]
+async fn any_value_having_uses_extremal_keys_before_null_filtering() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(&app, "SELECT ANY_VALUE(v HAVING MAX k) AS hi, ANY_VALUE(v HAVING MIN k) AS lo FROM UNNEST([STRUCT(1 AS k, 'low' AS v), STRUCT(2 AS k, CAST(NULL AS STRING) AS v)])").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["rows"], json!([{"f":[{"v":null},{"v":"low"}]}]));
+    assert_eq!(body["schema"]["fields"][0]["type"], "STRING");
+}

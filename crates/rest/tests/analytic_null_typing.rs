@@ -15,6 +15,11 @@ async fn null_concat_and_numeric_window_keep_types() {
     for (sql, typ, expected) in [
         ("SELECT CONCAT('aaa', NULL) AS v", "STRING", Value::Null),
         (
+            "SELECT CORR(x,y) OVER () AS v FROM (SELECT 1 AS x, 1 AS y)",
+            "FLOAT",
+            Value::Null,
+        ),
+        (
             "SELECT MIN(v) OVER (ORDER BY i) AS v FROM (SELECT 1 i, CAST(NULL AS NUMERIC) v UNION ALL SELECT 2, 3.5 UNION ALL SELECT 3, -1.230000001) ORDER BY i DESC LIMIT 1",
             "NUMERIC",
             json!("-1.230000001"),
