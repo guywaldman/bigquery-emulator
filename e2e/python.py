@@ -10,11 +10,13 @@ import decimal
 import pathlib
 import uuid
 import grpc
+import pyarrow as pa
 
 from google.api_core.client_options import ClientOptions
+from google.api_core.exceptions import InvalidArgument
 from google.auth.credentials import AnonymousCredentials
 from google.cloud import bigquery, bigquery_storage_v1
-from google.cloud.bigquery_storage_v1.types import storage, stream, protobuf
+from google.cloud.bigquery_storage_v1.types import storage, stream, protobuf, arrow
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
 project = "e2e"
@@ -127,6 +129,52 @@ try:
     rows = read.read_rows(session.streams[0].name).rows(session).to_arrow().to_pylist()
     assert sorted((r["name"], r["count"]) for r in rows) == [("Ada", 1), ("Grace", 2)]
 
+    compressed_table = f"{project}.{dataset_id}.compressed"
+    bq.create_table(bigquery.Table(compressed_table, schema=[bigquery.SchemaField("value", "STRING")]))
+    assert not bq.insert_rows_json(compressed_table, [{"value": "repeated text " * 100} for _ in range(50)])
+    compressed_name = f"projects/{project}/datasets/{dataset_id}/tables/compressed"
+    read_options = stream.ReadSession.TableReadOptions
+    baseline = read.create_read_session(parent=f"projects/{project}", read_session=stream.ReadSession(table=compressed_name, data_format=stream.DataFormat.ARROW), max_stream_count=1)
+    baseline_size = sum(len(r.arrow_record_batch.serialized_record_batch) for r in read.read_rows(baseline.streams[0].name))
+    for codec in (arrow.ArrowSerializationOptions.CompressionCodec.LZ4_FRAME, arrow.ArrowSerializationOptions.CompressionCodec.ZSTD):
+        options = read_options(arrow_serialization_options=arrow.ArrowSerializationOptions(buffer_compression=codec))
+        session = read.create_read_session(parent=f"projects/{project}", read_session=stream.ReadSession(table=compressed_name, data_format=stream.DataFormat.ARROW, read_options=options), max_stream_count=1)
+        responses = list(read.read_rows(session.streams[0].name))
+        assert sum(len(r.arrow_record_batch.serialized_record_batch) for r in responses) < baseline_size
+        rows = read.read_rows(session.streams[0].name).rows(session).to_arrow().to_pylist()
+        assert len(rows) == 50 and all(row["value"] == "repeated text " * 100 for row in rows)
+    for fmt in (stream.DataFormat.ARROW, stream.DataFormat.AVRO):
+        options = read_options(response_compression_codec=read_options.ResponseCompressionCodec.RESPONSE_COMPRESSION_CODEC_LZ4)
+        session = read.create_read_session(parent=f"projects/{project}", read_session=stream.ReadSession(table=compressed_name, data_format=fmt, read_options=options), max_stream_count=1)
+        responses = list(read.read_rows(session.streams[0].name))
+        assert responses and all(response.uncompressed_byte_size > 0 for response in responses)
+        rows = []
+        for response in responses:
+            data = response.arrow_record_batch.serialized_record_batch if fmt == stream.DataFormat.ARROW else response.avro_rows.serialized_binary_rows
+            data = pa.decompress(data, decompressed_size=response.uncompressed_byte_size, codec="lz4_raw")
+            if fmt == stream.DataFormat.ARROW:
+                schema = pa.ipc.read_schema(pa.BufferReader(session.arrow_schema.serialized_schema))
+                rows.extend(pa.ipc.read_record_batch(pa.BufferReader(data), schema).to_pylist())
+            else:
+                buf = io.BytesIO(data.to_pybytes())
+                rows.extend(fastavro.schemaless_reader(buf, json.loads(session.avro_schema.schema)) for _ in range(response.row_count))
+        assert len(rows) == 50 and all(row["value"] == "repeated text " * 100 for row in rows)
+    small_options = read_options(response_compression_codec=2, row_restriction="name = 'Ada'")
+    small = read.create_read_session(parent=f"projects/{project}", read_session=stream.ReadSession(table=name, data_format=stream.DataFormat.AVRO, read_options=small_options), max_stream_count=1)
+    response = next(iter(read.read_rows(small.streams[0].name)))
+    assert response.uncompressed_byte_size == -1
+    assert fastavro.schemaless_reader(io.BytesIO(response.avro_rows.serialized_binary_rows), json.loads(small.avro_schema.schema))["name"] == "Ada"
+    for options in (
+        read_options(response_compression_codec=99),
+        read_options(arrow_serialization_options=arrow.ArrowSerializationOptions(buffer_compression=99)),
+        read_options(response_compression_codec=2, arrow_serialization_options=arrow.ArrowSerializationOptions(buffer_compression=1)),
+        read_options(avro_serialization_options={}),
+    ):
+        try:
+            read.create_read_session(parent=f"projects/{project}", read_session=stream.ReadSession(table=compressed_name, data_format=stream.DataFormat.ARROW, read_options=options), max_stream_count=1)
+            raise AssertionError("invalid compression options accepted")
+        except InvalidArgument:
+            pass
     job = bq.extract_table(table_id, "gs://e2e-bucket/items.csv", job_config=bigquery.ExtractJobConfig(destination_format="CSV"))
     job.result()
     export = pathlib.Path(os.environ.get("EXPORT_DIR", "exports")) / "e2e-bucket" / "items.csv"

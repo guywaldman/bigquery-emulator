@@ -9,7 +9,7 @@ edition = "2024"
 license = "MIT"
 
 [features]
-default = ["bundled", "rest", "grpc", "csv", "json", "avro", "parquet", "gzip", "gcs", "geo"]
+default = ["bundled", "rest", "grpc", "storage-compression", "csv", "json", "avro", "parquet", "gzip", "gcs", "geo"]
 geo = ["bq-engine/geo"]
 rest = ["dep:bq-api", "dep:bq-rest", "dep:bq-export", "dep:axum"]
 csv = ["rest", "bq-rest/csv"]
@@ -19,6 +19,7 @@ parquet = ["rest", "bq-rest/parquet"]
 gzip = ["rest", "bq-rest/gzip"]
 gcs = ["rest", "bq-rest/gcs"]
 grpc = ["dep:bq-storage"]
+storage-compression = ["grpc", "bq-storage/compression"]
 bundled = ["bq-engine/bundled"]
 
 [dependencies]

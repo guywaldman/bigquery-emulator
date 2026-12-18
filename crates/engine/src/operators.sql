@@ -185,7 +185,8 @@ CREATE OR REPLACE MACRO bq_internal.big_div
     (a BIGINT, b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(CAST(a AS VARCHAR),b.__bq_bignumeric,'div'),
     (a DECIMAL(38,9), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(CAST(a AS VARCHAR),b.__bq_bignumeric,'div'),
     (a STRUCT(__bq_bignumeric VARCHAR), b DECIMAL(38,9)) AS bq_big_arithmetic(a.__bq_bignumeric,CAST(b AS VARCHAR),'div'),
-    (a,b) AS CAST(trunc(main."/"(a,b)) AS BIGINT);
+    (a BIGINT, b BIGINT) AS CASE WHEN b = 0 THEN error('division by zero') ELSE main."//"(a,b) END,
+    (a,b) AS CASE WHEN b = 0 THEN error('division by zero') ELSE CAST(trunc(main."/"(a,b)) AS BIGINT) END;
 
 CREATE OR REPLACE MACRO bq_internal.big_mod
     (a STRUCT(__bq_bignumeric VARCHAR), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(a.__bq_bignumeric,b.__bq_bignumeric,'mod'),

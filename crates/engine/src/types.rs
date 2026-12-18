@@ -192,40 +192,44 @@ fn parameter_inner(typ: &Value, value: &Value, depth: usize) -> Result<duckdb::t
     if raw.is_null() {
         return Ok(V::Null);
     }
-    let value = raw
-        .as_str()
-        .ok_or_else(|| Error::Invalid("invalid parameter value".into()))?;
+    let invalid = || Error::Invalid(format!("Invalid {name} parameter value"));
+    let value = raw.as_str().ok_or_else(invalid)?;
     match name.as_str() {
-        "INT64" | "INTEGER" => value
-            .parse::<i64>()
-            .map(Into::into)
-            .map_err(|e| Error::Invalid(e.to_string())),
-        "FLOAT64" | "FLOAT" => value
-            .parse::<f64>()
-            .map(Into::into)
-            .map_err(|e| Error::Invalid(e.to_string())),
-        "BOOL" | "BOOLEAN" => value
-            .parse::<bool>()
-            .map(Into::into)
-            .map_err(|e| Error::Invalid(e.to_string())),
+        "INT64" | "INTEGER" => value.parse::<i64>().map(Into::into).map_err(|_| invalid()),
+        "FLOAT64" | "FLOAT" => value.parse::<f64>().map(Into::into).map_err(|_| invalid()),
+        "BOOL" | "BOOLEAN" => {
+            if value.eq_ignore_ascii_case("true") {
+                Ok(true.into())
+            } else if value.eq_ignore_ascii_case("false") {
+                Ok(false.into())
+            } else {
+                Err(invalid())
+            }
+        }
         "BYTES" => {
             use base64::Engine as _;
             Ok(V::Blob(
                 base64::engine::general_purpose::STANDARD
                     .decode(value)
-                    .map_err(|e| Error::Invalid(format!("invalid base64: {e}")))?,
+                    .map_err(|_| invalid())?,
             ))
         }
         "DATE" => {
-            let date = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
-                .map_err(|e| Error::Invalid(e.to_string()))?;
+            let date =
+                chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").map_err(|_| invalid())?;
+            if !(1..=9999).contains(&chrono::Datelike::year(&date)) {
+                return Err(invalid());
+            }
             let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
             Ok(V::Date32((date - epoch).num_days() as i32))
         }
         "TIME" => {
             use chrono::Timelike;
-            let time = chrono::NaiveTime::parse_from_str(value, "%H:%M:%S%.f")
-                .map_err(|e| Error::Invalid(e.to_string()))?;
+            if !crate::temporal::microsecond_precision(value) {
+                return Err(invalid());
+            }
+            let time =
+                chrono::NaiveTime::parse_from_str(value, "%H:%M:%S%.f").map_err(|_| invalid())?;
             Ok(V::Time64(
                 duckdb::types::TimeUnit::Microsecond,
                 i64::from(time.num_seconds_from_midnight()) * 1_000_000
@@ -233,20 +237,23 @@ fn parameter_inner(typ: &Value, value: &Value, depth: usize) -> Result<duckdb::t
             ))
         }
         "TIMESTAMP" => {
-            let timestamp = chrono::DateTime::parse_from_rfc3339(value)
-                .map_err(|e| Error::Invalid(e.to_string()))?;
-            Ok(V::Timestamp(
-                duckdb::types::TimeUnit::Microsecond,
-                timestamp.timestamp_micros(),
-            ))
+            let micros = crate::temporal::parse_timestamp(value).ok_or_else(invalid)?;
+            Ok(V::Timestamp(duckdb::types::TimeUnit::Microsecond, micros))
         }
         "DATETIME" => {
-            let micros = chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f")
+            if !crate::temporal::microsecond_precision(value) {
+                return Err(invalid());
+            }
+            let datetime = chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f")
                 .or_else(|_| chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f"))
-                .map_err(|e| Error::Invalid(e.to_string()))?
-                .and_utc()
-                .timestamp_micros();
-            Ok(V::Timestamp(duckdb::types::TimeUnit::Microsecond, micros))
+                .map_err(|_| invalid())?;
+            if !(1..=9999).contains(&chrono::Datelike::year(&datetime)) {
+                return Err(invalid());
+            }
+            Ok(V::Timestamp(
+                duckdb::types::TimeUnit::Microsecond,
+                datetime.and_utc().timestamp_micros(),
+            ))
         }
         "INTERVAL" => interval_parameter(value),
         "BIGNUMERIC" | "BIGDECIMAL" => Ok(V::Struct(

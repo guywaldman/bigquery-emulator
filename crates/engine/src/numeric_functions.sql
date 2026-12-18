@@ -52,3 +52,16 @@ CREATE OR REPLACE MACRO bq_internal.big_avg_distinct
     (n) AS main.avg(DISTINCT n);
 CREATE OR REPLACE MACRO bq_internal.rand() AS main.random();
 CREATE OR REPLACE MACRO bq_internal.generate_uuid() AS CAST(main.uuid() AS VARCHAR);
+
+CREATE OR REPLACE MACRO bq_internal.range_bucket(point, boundaries) AS
+    list_extract(list_transform([point], lambda p:
+        CASE
+            WHEN p IS NULL OR boundaries IS NULL OR
+                (typeof(p) IN ('FLOAT', 'DOUBLE') AND isnan(try_cast(p AS DOUBLE))) THEN NULL
+            WHEN list_position(boundaries, NULL) IS NOT NULL OR
+                (typeof(boundaries) IN ('FLOAT[]', 'DOUBLE[]') AND
+                 isnan(try_cast(list_max(boundaries) AS DOUBLE))) OR
+                boundaries <> list_sort(boundaries)
+                THEN error('Invalid RANGE_BUCKET boundaries')
+            ELSE list_count(list_filter(boundaries, lambda b: b <= p))
+        END), 1);

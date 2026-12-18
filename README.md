@@ -23,7 +23,7 @@ docker run --rm -p 127.0.0.1:9050:9050 -p 127.0.0.1:9060:9060 bigquery-emulator
 - Insert nested and repeated data with `tabledata.insertAll`, page through rows, run queries and manage query, load, copy and extract jobs. Loads accept multipart and resumable uploads or `gs://` objects.
 - Query with typed parameters, arrays, structs, CTEs, joins, window functions and common DDL and DML including `MERGE`. Wildcard queries support `_TABLE_SUFFIX` and up to 1,000 matching tables. `CREATE TABLE` supports time and integer-range partitioning and up to four clustering columns. `CREATE TABLE AS SELECT` sorts by partition and clustering keys for DuckDB row-group pruning. Later inserts do not recluster the table.
 - Inspect selected `INFORMATION_SCHEMA` columns for `TABLES`, `COLUMNS`, `SCHEMATA` and `INDEXES`.
-- Storage v1 supports Arrow and Avro reads with nested field projection, filters, sampling, offsets and stream splitting. Sessions that fit the shared 64 MiB snapshot budget support up to 32 parallel streams. Larger reads fall back to one stream over current data. Sampled reads require a snapshot. Write protobuf or Arrow batches to default, committed, pending or buffered streams.
+- Storage v1 supports Arrow and Avro reads with nested field projection, filters, sampling, offsets and stream splitting. Reads support LZ4 response compression or LZ4 and ZSTD compression of Arrow buffers. Sessions that fit the shared 64 MiB snapshot budget support up to 32 parallel streams. Larger reads fall back to one stream over current data. Sampled reads require a snapshot. Write protobuf or Arrow batches to default, committed, pending or buffered streams.
 
 Parameters include `BIGNUMERIC`, `INTERVAL` and ranges of `DATE`, `DATETIME` or `TIMESTAMP`. Exact `BIGNUMERIC` operations include `+`, `-`, `*`, `/`, `DIV`, `MOD`, safe arithmetic, rounding and basic `SUM`, `AVG`, `MIN` and `MAX`. Decimal aggregates support `DISTINCT`. Windowed `BIGNUMERIC` aggregates are unsupported. Numeric ordering of `BIGNUMERIC` is limited to simple projected identifiers. Deeply nested arithmetic involving columns can be slow to bind. Struct equality compares fields by position with SQL null semantics. JSON is not comparable. Structured `IN` lists of up to 16 items and `BETWEEN` support explicit constructors and literals. Other complex expressions can still follow DuckDB semantics. Queries are limited to 1,024 CTEs and 512 levels of parenthesis nesting.
 
@@ -73,7 +73,7 @@ provider "google" {
 
 ## Build and test
 
-All API and export features are enabled by default. Select a subset with `--no-default-features --features bundled,rest,csv,gzip`. Available features are `rest`, `grpc`, `csv`, `json`, `avro`, `parquet`, `gzip`, `gcs` and `geo`. For dynamic linking, omit `bundled` from your feature list and point `DUCKDB_LIB_DIR` and `DUCKDB_INCLUDE_DIR` at DuckDB 2.0.0.
+All API and export features are enabled by default. Select a subset with `--no-default-features --features bundled,rest,csv,gzip`. Available features are `rest`, `grpc`, `storage-compression`, `csv`, `json`, `avro`, `parquet`, `gzip`, `gcs` and `geo`. For dynamic linking, omit `bundled` from your feature list and point `DUCKDB_LIB_DIR` and `DUCKDB_INCLUDE_DIR` at DuckDB 2.0.0.
 
 ```sh
 cargo test --locked --workspace

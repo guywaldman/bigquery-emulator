@@ -25,7 +25,7 @@ tools = (
 )
 features = []
 if args.system_duckdb:
-    features = ["--no-default-features", "--features", "rest,grpc,csv,json,avro,parquet,gzip,gcs,geo"]
+    features = ["--no-default-features", "--features", "rest,grpc,storage-compression,csv,json,avro,parquet,gzip,gcs,geo"]
 
 objects = []
 with tempfile.TemporaryDirectory(dir=target) as profiles:

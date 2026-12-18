@@ -235,6 +235,14 @@ pub fn router(engine: bq_engine::Engine, exports: bq_export::Destinations) -> Ro
             "/upload/bigquery/v2/projects/{projectId}/jobs/{uploadId}",
             axum::routing::put(jobs::upload_chunk),
         )
+        .fallback(async || ApiError::new(StatusCode::NOT_FOUND, "notFound", "Not found"))
+        .method_not_allowed_fallback(async || {
+            ApiError::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "httpMethodNotAllowed",
+                "Method not allowed",
+            )
+        })
         .layer(axum::extract::DefaultBodyLimit::max(65 * 1024 * 1024))
         .layer(axum::middleware::from_fn(normalize_rejection))
         .with_state(app)
@@ -251,7 +259,9 @@ async fn normalize_rejection(
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("text/plain"));
-    if plain
+    if plain && status == StatusCode::PAYLOAD_TOO_LARGE {
+        ApiError::new(status, "invalid", "Request payload size exceeds the limit").into_response()
+    } else if plain
         && matches!(
             status,
             StatusCode::BAD_REQUEST
@@ -428,11 +438,20 @@ async fn insert(
         if ignore {
             let table = a.engine.get_table(&p, &d, &t)?;
             let fields = table["schema"]["fields"].as_array().unwrap();
-            for row in &mut rows {
+            fn remove_unknown(row: &mut Value, fields: &[Value]) {
                 if let Some(object) = row.as_object_mut() {
-                    object.retain(|name, _| fields.iter().any(|f| f["name"] == *name));
+                    object.retain(|name, _| fields.iter().any(|field| field["name"] == *name));
+                    for field in fields {
+                        if let (Some(name), Some(children)) = (field["name"].as_str(), field["fields"].as_array())
+                            && let Some(value) = object.get_mut(name) {
+                            if let Some(items) = value.as_array_mut() {
+                                for item in items { remove_unknown(item, children); }
+                            } else { remove_unknown(value, children); }
+                        }
+                    }
                 }
             }
+            for row in &mut rows { remove_unknown(row, fields); }
         }
         let invalid = |index: usize, message: &str| {
             json!({"index": index, "errors": [{"reason":"invalid","message":message}]})
@@ -440,8 +459,13 @@ async fn insert(
         let mut errors = Vec::new();
         match a.engine.insert(&p, &d, &t, &rows) {
             Ok(()) => {}
-            Err(bq_engine::Error::Invalid(message)) if !skip => {
-                errors.extend((0..rows.len()).map(|i| invalid(i, &message)));
+            Err(bq_engine::Error::Invalid(_)) if !skip => {
+                for (index, message) in a.engine.validate_insert_rows(&p, &d, &t, &rows)?.into_iter().enumerate() {
+                    errors.push(match message {
+                        Some(message) => invalid(index, &message),
+                        None => json!({"index": index, "errors": [{"reason":"stopped","message":"Row not inserted due to errors in other rows"}]}),
+                    });
+                }
             }
             Err(bq_engine::Error::Invalid(_)) => {
                 for (index, row) in rows.iter().enumerate() {

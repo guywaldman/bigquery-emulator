@@ -17,6 +17,11 @@ arrow-json = "60"
 arrow-schema = "60"
 base64 = "0.23"
 chrono = "0.4"
+chrono-tz = "0.10"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.11"
+farmhash = "1.1.5"
 
 [dev-dependencies]
 proptest = "1"

@@ -427,3 +427,51 @@ fn nested_bignumeric_arithmetic() {
         "1.16666666666666666666666666666666666667"
     );
 }
+
+#[test]
+fn scalar_parameter_formats_and_safe_errors() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let config = |typ: &str, value: &str| json!({"queryParameters":[{"name":"n","parameterType":{"type":typ},"parameterValue":{"value":value}}]});
+    for value in ["TRUE", "True", "true"] {
+        assert_eq!(
+            engine
+                .query("p", "SELECT @n AS n", &config("BOOL", value))
+                .unwrap()
+                .rows[0]["n"],
+            true
+        );
+    }
+    for value in [
+        "2016-12-07 08:00:00",
+        "2016-12-07 08:00:00 UTC",
+        "2016-12-07T08:00:00Z",
+        "2016-12-07 03:00:00-05:00",
+        "2016-12-07 03:00:00 America/New_York",
+    ] {
+        let result = engine
+            .query(
+                "p",
+                "SELECT @n = TIMESTAMP '2016-12-07 08:00:00+00' AS ok",
+                &config("TIMESTAMP", value),
+            )
+            .unwrap_or_else(|e| panic!("{value}: {e}"));
+        assert_eq!(result.rows[0]["ok"], true, "{value}");
+    }
+    for (typ, value) in [
+        ("INT64", "bad"),
+        ("FLOAT64", "bad"),
+        ("BOOL", "maybe"),
+        ("BYTES", "!"),
+        ("DATE", "bad"),
+        ("TIME", "bad"),
+        ("TIMESTAMP", "bad"),
+        ("DATETIME", "bad"),
+        ("TIMESTAMP", "2020-01-01 00:00:00.1234567 UTC"),
+    ] {
+        let error = engine
+            .query("p", "SELECT @n", &config(typ, value))
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), format!("Invalid {typ} parameter value"));
+    }
+}

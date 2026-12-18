@@ -329,3 +329,66 @@ fn rand_is_volatile_per_row_and_preserves_the_input() {
     keys.sort_unstable();
     assert_eq!(keys, (1..=128).collect::<Vec<_>>());
 }
+
+#[test]
+fn generated_labels_and_null_semantics() {
+    let db = bq_engine::Engine::open(None).unwrap();
+    let query = "
+        SELECT FORMAT('user_%06d', 123) AS label,
+               SPLIT('a,b,c') AS parts,
+               CONCAT('x', 2, 'y') AS joined,
+               CONCAT('x', NULL) AS missing,
+               LPAD('a',3) AS padded,
+               RPAD('b',3,'0') AS filled,
+               GREATEST(1,NULL,3) AS unknown,
+               LEAST(3,2,4) AS smallest,
+               ARRAY_TO_STRING(['a',NULL,'b'], ',', '_') AS labels,
+               DIV(9007199254740993,1) AS exact,
+               LOGICAL_AND(x) AS every_x, LOGICAL_OR(x) AS any_x
+        FROM UNNEST([TRUE, FALSE, NULL]) AS x";
+    let result = db.query("p", query, &json!({})).unwrap();
+    assert_eq!(
+        result.rows[0],
+        json!({
+            "label":"user_000123", "parts":["a","b","c"], "joined":"x2y", "missing":null,
+            "padded":"  a", "filled":"b00", "unknown":null, "smallest":2, "labels":"a,_,b",
+            "exact":9007199254740993_i64,"every_x":false,"any_x":true
+        })
+    );
+    assert!(matches!(db.query("p", "SELECT DIV(1,0)", &json!({})),
+        Err(bq_engine::Error::InvalidQuery(message)) if message == "Division by zero"));
+}
+
+#[test]
+fn range_bucket_handles_duplicates_and_rejects_invalid_boundaries() {
+    let db = bq_engine::Engine::open(None).unwrap();
+    let result = db
+        .query(
+            "p",
+            "SELECT RANGE_BUCKET(x,[1,2,2,4]) AS bucket FROM UNNEST([NULL,0,1,2,5]) x",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|r| r["bucket"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!(null), json!(0), json!(1), json!(3), json!(4)]
+    );
+    let result = db
+        .query(
+            "p",
+            "SELECT RANGE_BUCKET('b',['a','c']) AS s, RANGE_BUCKET(1,[]) AS z",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(result.rows[0], json!({"s":1,"z":0}));
+    for bounds in ["[2,1]", "[NULL,2]", "[1.0,CAST('NaN' AS FLOAT64)]"] {
+        assert!(
+            db.query("p", &format!("SELECT RANGE_BUCKET(1,{bounds})"), &json!({}))
+                .is_err()
+        );
+    }
+}

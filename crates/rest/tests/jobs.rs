@@ -27,12 +27,31 @@ async fn call(app: &axum::Router, method: &str, path: &str, body: Value) -> (Sta
 }
 
 #[tokio::test]
-async fn malformed_json_has_api_error_envelope() {
+async fn rejected_requests_have_api_error_envelopes() {
     let root = tempfile::tempdir().unwrap();
     let app = bq_rest::router(
         bq_engine::Engine::open(None).unwrap(),
         bq_export::Destinations::new(root.path().to_owned(), None),
     );
+    for (method, path, code, reason) in [
+        (
+            "GET",
+            "/bigquery/v2/projects/p/unknown",
+            StatusCode::NOT_FOUND,
+            "notFound",
+        ),
+        (
+            "PUT",
+            "/bigquery/v2/projects/p/queries",
+            StatusCode::METHOD_NOT_ALLOWED,
+            "httpMethodNotAllowed",
+        ),
+    ] {
+        let (status, body) = call(&app, method, path, Value::Null).await;
+        assert_eq!(status, code);
+        assert_eq!(body["error"]["code"], code.as_u16());
+        assert_eq!(body["error"]["errors"][0]["reason"], reason);
+    }
     let response = app
         .oneshot(
             Request::builder()
@@ -1042,4 +1061,50 @@ async fn invalid_job_configurations_report_errors() {
     }
     let (status, _) = call(&app, "POST", "/bigquery/v2/projects/p/jobs", json!({})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn insert_all_reports_stopped_rows_and_nested_errors() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let base = "/bigquery/v2/projects/p/datasets";
+    call(
+        &app,
+        "POST",
+        base,
+        json!({"datasetReference":{"datasetId":"d"}}),
+    )
+    .await;
+    call(&app, "POST", &format!("{base}/d/tables"), json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"r","type":"RECORD","fields":[{"name":"required","type":"STRING","mode":"REQUIRED"}]}]}})).await;
+    let path = format!("{base}/d/tables/t/insertAll");
+    let rows = json!([{"json":{"r":{"required":"ok"}}},{"json":{"r":{}}},{"json":{"r":{"required":"ok","extra":1}}}]);
+    let (_, response) = call(&app, "POST", &path, json!({"rows":rows})).await;
+    assert_eq!(
+        response["insertErrors"][0]["errors"][0]["reason"],
+        "stopped"
+    );
+    assert_eq!(
+        response["insertErrors"][1]["errors"][0]["message"],
+        "Required field r.required cannot be null"
+    );
+    assert_eq!(
+        response["insertErrors"][2]["errors"][0]["message"],
+        "unknown field r.extra"
+    );
+    let (_, data) = call(&app, "GET", &format!("{base}/d/tables/t/data"), Value::Null).await;
+    assert_eq!(data["totalRows"], "0");
+    let (_, response) = call(
+        &app,
+        "POST",
+        &path,
+        json!({"rows":rows,"skipInvalidRows":true,"ignoreUnknownValues":true}),
+    )
+    .await;
+    assert_eq!(response["insertErrors"].as_array().unwrap().len(), 1);
+    assert_eq!(response["insertErrors"][0]["index"], 1);
+    let (_, data) = call(&app, "GET", &format!("{base}/d/tables/t/data"), Value::Null).await;
+    assert_eq!(data["totalRows"], "2");
 }

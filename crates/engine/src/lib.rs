@@ -6,12 +6,15 @@ mod ddl;
 mod diagnostics;
 #[cfg(feature = "geo")]
 mod geo;
+mod hashes;
 mod jobs;
 mod lex;
 mod numeric_functions;
+mod regex_extract;
 mod result_names;
 mod rows;
 mod struct_eq;
+mod temporal;
 pub use jobs::schema_from_arrow;
 mod types;
 mod wildcard;
@@ -92,6 +95,9 @@ impl Engine {
         db.execute_batch("SET enable_external_access=false; SET GLOBAL default_null_order='NULLS_FIRST_ON_ASC_LAST_ON_DESC'; SET lock_configuration=true; CREATE TABLE IF NOT EXISTS bq_datasets (project VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,name)); CREATE TABLE IF NOT EXISTS bq_routines (project VARCHAR, dataset VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,dataset,name))")?;
         bignumeric::install(&db)?;
         numeric_functions::install(&db)?;
+        regex_extract::install(&db)?;
+        hashes::install(&db)?;
+        temporal::install(&db)?;
         struct_eq::install(&db)?;
         db.execute_batch(include_str!("bignumeric.sql"))?;
         db.execute_batch(include_str!("operators.sql"))?;
@@ -158,6 +164,44 @@ impl Engine {
         let db = self.lock()?;
         transaction(&db, || Self::append_rows(&db, &ns(p, d), t, fields, rows))
     }
+    pub fn validate_insert_rows(
+        &self,
+        p: &str,
+        d: &str,
+        t: &str,
+        rows: &[Value],
+    ) -> Result<Vec<Option<String>>> {
+        let meta = self.get_table(p, d, t)?;
+        let fields = meta["schema"]["fields"].as_array().unwrap();
+        let db = self.lock()?;
+        let mut errors = vec![None; rows.len()];
+        let mut pending = if rows.len() > 1 {
+            let middle = rows.len() / 2;
+            vec![(middle, rows.len()), (0, middle)]
+        } else {
+            vec![(0, rows.len())]
+        };
+        let schema = ns(p, d);
+        while let Some((start, end)) = pending.pop() {
+            if start == end {
+                continue;
+            }
+            db.execute_batch("BEGIN")?;
+            let result = Self::append_rows(&db, &schema, t, fields, rows[start..end].iter());
+            db.execute_batch("ROLLBACK")?;
+            match result {
+                Ok(()) => {}
+                Err(Error::Invalid(message)) if end - start == 1 => errors[start] = Some(message),
+                Err(Error::Invalid(_)) => {
+                    let middle = start + (end - start) / 2;
+                    pending.push((middle, end));
+                    pending.push((start, middle));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(errors)
+    }
     fn append_rows<'a>(
         db: &Connection,
         schema: &str,
@@ -194,12 +238,7 @@ impl Engine {
             };
             for (index, row) in batch.iter().enumerate() {
                 let row = normalized.as_ref().map_or(*row, |rows| &rows[index]);
-                let object = row
-                    .as_object()
-                    .ok_or_else(|| Error::Invalid("row must be an object".into()))?;
-                if let Some(name) = object.keys().find(|name| !names.contains(&name.as_str())) {
-                    return Err(Error::Invalid(format!("unknown field {name}")));
-                }
+                rows::validate_record(row, fields, "")?;
                 let vals: Vec<duckdb::types::Value> = names
                     .iter()
                     .zip(fields)
@@ -207,11 +246,6 @@ impl Engine {
                     .map(
                         |((n, field), has_bignumeric)| -> Result<duckdb::types::Value> {
                             let mut value = std::borrow::Cow::Borrowed(&row[*n]);
-                            if field["mode"] == "REQUIRED" && value.is_null() {
-                                return Err(Error::Invalid(format!(
-                                    "Required field {n} cannot be null"
-                                )));
-                            }
                             if *has_bignumeric && !value.is_null() {
                                 rows::normalize_bignumeric(value.to_mut(), field)?;
                             }
@@ -241,9 +275,13 @@ impl Engine {
                                     }
                                 }
                                 Value::String(x) if field["type"] == "BYTES" => {
-                                    duckdb::types::Value::Blob(STANDARD.decode(x).map_err(|e| {
-                                        Error::Invalid(format!("invalid base64: {e}"))
-                                    })?)
+                                    duckdb::types::Value::Blob(STANDARD.decode(x).map_err(
+                                        |_| {
+                                            Error::Invalid(format!(
+                                                "Invalid base64 value for field {n}"
+                                            ))
+                                        },
+                                    )?)
                                 }
                                 Value::String(x) => x.clone().into(),
                                 x => x.to_string().into(),

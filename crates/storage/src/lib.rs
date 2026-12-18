@@ -33,6 +33,8 @@ struct ReadStream {
     sql: String,
     created: Instant,
     avro_schema: Option<String>,
+    arrow_compression: Option<arrow_ipc::CompressionType>,
+    response_compression: bool,
     snapshot: Option<Arc<Snapshot>>,
     start: usize,
     end: usize,
@@ -83,8 +85,31 @@ fn ipc_schema(batch: &arrow_array::RecordBatch) -> std::result::Result<Vec<u8>, 
     .map_err(|_| Status::internal("Internal error"))?;
     Ok(bytes)
 }
-fn ipc_batch(batch: &arrow_array::RecordBatch) -> std::result::Result<Vec<u8>, Status> {
-    let options = IpcWriteOptions::default();
+fn compress_rows(rows: &mut api::read_rows_response::Rows) -> i64 {
+    let bytes = match rows {
+        api::read_rows_response::Rows::AvroRows(rows) => &mut rows.serialized_binary_rows,
+        api::read_rows_response::Rows::ArrowRecordBatch(rows) => &mut rows.serialized_record_batch,
+    };
+    #[cfg(feature = "compression")]
+    {
+        let compressed = lz4_flex::block::compress(bytes);
+        if compressed.len() < bytes.len() {
+            let size = bytes.len() as i64;
+            *bytes = compressed;
+            return size;
+        }
+    }
+    let _ = bytes;
+    -1
+}
+
+fn ipc_batch(
+    batch: &arrow_array::RecordBatch,
+    compression: Option<arrow_ipc::CompressionType>,
+) -> std::result::Result<Vec<u8>, Status> {
+    let options = IpcWriteOptions::default()
+        .try_with_compression(compression)
+        .map_err(|_| Status::internal("Internal error"))?;
     let generator = IpcDataGenerator::default();
     let mut tracker = DictionaryTracker::new(false);
     let mut bytes = Vec::new();
@@ -191,13 +216,71 @@ impl api::big_query_read_server::BigQueryRead for Storage {
         };
         let mut sql = bq_engine::table_sql(p, d, t).map_err(status)?;
         let mut sampled = false;
+        let mut arrow_compression = None;
+        let mut response_compression = false;
         let mut anonymous_sample = None;
         let mut anonymous_projection = None;
         if let Some(o) = &session.read_options {
-            if o.response_compression_codec.unwrap_or_default() != 0
-                || o.output_format_serialization_options.is_some()
+            response_compression = match o.response_compression_codec.unwrap_or_default() {
+                0 => false,
+                2 => true,
+                _ => {
+                    return Err(Status::invalid_argument(
+                        "invalid response compression codec",
+                    ));
+                }
+            };
+            use api::read_session::table_read_options::OutputFormatSerializationOptions;
+            match o.output_format_serialization_options {
+                Some(OutputFormatSerializationOptions::ArrowSerializationOptions(options))
+                    if !avro_format =>
+                {
+                    arrow_compression = match options.buffer_compression {
+                        0 => None,
+                        1 => Some(arrow_ipc::CompressionType::LZ4_FRAME),
+                        2 => Some(arrow_ipc::CompressionType::ZSTD),
+                        _ => {
+                            return Err(Status::invalid_argument(
+                                "invalid Arrow compression codec",
+                            ));
+                        }
+                    };
+                    match options.picos_timestamp_precision {
+                        0 | 1 => {}
+                        2 | 3 => return Err(Status::unimplemented("timestamp precision")),
+                        _ => return Err(Status::invalid_argument("invalid timestamp precision")),
+                    }
+                }
+                Some(OutputFormatSerializationOptions::AvroSerializationOptions(options))
+                    if avro_format =>
+                {
+                    if options.enable_display_name_attribute {
+                        return Err(Status::unimplemented("Avro serialization options"));
+                    }
+                    match options.picos_timestamp_precision {
+                        0 | 1 => {}
+                        2 | 3 => return Err(Status::unimplemented("timestamp precision")),
+                        _ => return Err(Status::invalid_argument("invalid timestamp precision")),
+                    }
+                }
+                Some(_) => {
+                    return Err(Status::invalid_argument(
+                        "serialization options do not match read format",
+                    ));
+                }
+                None => {}
+            }
+            if response_compression && arrow_compression.is_some() {
+                return Err(Status::invalid_argument(
+                    "cannot combine response and Arrow compression",
+                ));
+            }
+            if !cfg!(feature = "compression")
+                && (response_compression || arrow_compression.is_some())
             {
-                return Err(Status::unimplemented("read options"));
+                return Err(Status::unimplemented(
+                    "Storage Read compression is disabled",
+                ));
             }
             if !o.selected_fields.is_empty() {
                 let fields = resource["schema"]["fields"]
@@ -452,6 +535,8 @@ impl api::big_query_read_server::BigQueryRead for Storage {
                         sql: sql.clone(),
                         created,
                         avro_schema: avro_schema.clone(),
+                        arrow_compression,
+                        response_compression,
                         snapshot: snapshot.clone(),
                         start: total * index / count,
                         end: total * (index + 1) / count,
@@ -523,7 +608,7 @@ impl api::big_query_read_server::BigQueryRead for Storage {
                 if batch.num_rows() == 0 {
                     return Ok(());
                 }
-                let rows = if let Some(ref schema) = avro_schema {
+                let mut rows = if let Some(ref schema) = avro_schema {
                     #[cfg(feature = "avro")]
                     {
                         api::read_rows_response::Rows::AvroRows(api::AvroRows {
@@ -538,16 +623,20 @@ impl api::big_query_read_server::BigQueryRead for Storage {
                     }
                 } else {
                     let batch = bq_engine::external_arrow_batch(&batch)?;
-                    let bytes =
-                        ipc_batch(&batch).map_err(|e| bq_engine::Error::Internal(e.to_string()))?;
+                    let bytes = ipc_batch(&batch, stream.arrow_compression)
+                        .map_err(|e| bq_engine::Error::Internal(e.to_string()))?;
                     #[allow(deprecated)]
                     api::read_rows_response::Rows::ArrowRecordBatch(api::ArrowRecordBatch {
                         serialized_record_batch: bytes,
                         row_count: batch.num_rows() as i64,
                     })
                 };
+                let uncompressed_byte_size = stream
+                    .response_compression
+                    .then(|| compress_rows(&mut rows));
                 let response = api::ReadRowsResponse {
                     rows: Some(rows),
+                    uncompressed_byte_size,
                     row_count: batch.num_rows() as i64,
                     ..Default::default()
                 };
@@ -1137,6 +1226,8 @@ mod tests {
                 sql: bq_engine::table_sql("p", "d", "t").unwrap(),
                 created: Instant::now(),
                 avro_schema: None,
+                arrow_compression: None,
+                response_compression: false,
                 snapshot: None,
                 start: 0,
                 end: 0,

@@ -288,13 +288,8 @@ fn parse_body(body: &[u8]) -> Result<Value, ApiError> {
     if body.is_empty() {
         return Ok(json!({}));
     }
-    serde_json::from_slice(body).map_err(|e| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid",
-            format!("invalid JSON: {e}"),
-        )
-    })
+    serde_json::from_slice(body)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid", "Invalid JSON payload"))
 }
 
 fn is_patch_override(headers: &axum::http::HeaderMap) -> bool {

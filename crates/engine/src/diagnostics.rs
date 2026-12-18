@@ -76,6 +76,8 @@ pub(crate) fn query(
         "Syntax error in query".into()
     } else if text.starts_with("Invalid Input Error: division by zero") {
         "Division by zero".into()
+    } else if text.starts_with("Invalid Input Error: Invalid RANGE_BUCKET boundaries") {
+        "RANGE_BUCKET boundaries must be sorted and cannot contain NULL or NaN".into()
     } else if text.starts_with("Invalid Input Error: JSON is not comparable") {
         "JSON values are not comparable".into()
     } else if text.starts_with("Invalid Input Error: array index out of bounds") {

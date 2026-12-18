@@ -46,7 +46,7 @@ pub fn external_arrow_batch(batch: &RecordBatch) -> Result<RecordBatch> {
         columns,
         &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
     )
-    .map_err(|e| Error::Internal(e.to_string()))
+    .map_err(|_| Error::Internal("Failed to convert result values".into()))
 }
 
 fn contains_bignumeric(data_type: &DataType) -> bool {
@@ -90,14 +90,14 @@ fn convert(array: &ArrayRef) -> Result<ArrayRef> {
                         "BIGNUMERIC exceeds Arrow Decimal256 precision 76".into(),
                     ));
                 }
-                result.push(Some(
-                    n.parse::<i256>()
-                        .map_err(|e| Error::Invalid(e.to_string()))?,
-                ));
+                result
+                    .push(Some(n.parse::<i256>().map_err(|_| {
+                        Error::Invalid("invalid BIGNUMERIC value".into())
+                    })?));
             }
             let out = Decimal256Array::from(result)
                 .with_precision_and_scale(76, 38)
-                .map_err(|e| Error::Internal(e.to_string()))?;
+                .map_err(|_| Error::Internal("Failed to convert decimal values".into()))?;
             Ok(Arc::new(out))
         }
         DataType::Struct(fields) => {

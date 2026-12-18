@@ -845,6 +845,23 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
             }
             if matches!(upper.as_str(), "CAST" | "SAFE_CAST") && chars.get(open) == Some(&'(') {
                 let (args, end) = function_args(&chars, open)?;
+                if upper == "CAST"
+                    && let [arg] = args.as_slice()
+                    && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
+                    && (typ.eq_ignore_ascii_case("TIMESTAMP")
+                        || typ.eq_ignore_ascii_case("TIMESTAMPTZ"))
+                    && let Some((value, keyword)) =
+                        before_type.trim_end().rsplit_once(char::is_whitespace)
+                    && keyword.eq_ignore_ascii_case("AS")
+                    && value.trim().starts_with('\'')
+                {
+                    let value = rewrite_functions(value.trim(), depth + 1)?;
+                    out.push_str(&timestamp_from_micros(&format!(
+                        "bq_parse_timestamp({value})"
+                    )));
+                    i = end;
+                    continue;
+                }
                 if let [arg] = args.as_slice()
                     && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
                     && let Some(target) = match typ.to_ascii_uppercase().as_str() {
@@ -943,6 +960,19 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                         | "SAFE_DIVIDE"
                         | "ST_ASGEOJSON"
                         | "REGEXP_CONTAINS"
+                        | "REGEXP_EXTRACT"
+                        | "REGEXP_EXTRACT_ALL"
+                        | "REGEXP_SUBSTR"
+                        | "LOGICAL_AND"
+                        | "LOGICAL_OR"
+                        | "FORMAT"
+                        | "SPLIT"
+                        | "LPAD"
+                        | "RPAD"
+                        | "CONCAT"
+                        | "ARRAY_TO_STRING"
+                        | "GREATEST"
+                        | "LEAST"
                         | "STRUCT"
                         | "DATE_DIFF"
                         | "DATETIME_DIFF"
@@ -959,6 +989,17 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                         | "DATE_ADD"
                         | "DATE_SUB"
                         | "DATE_TRUNC"
+                        | "DATETIME_ADD"
+                        | "DATETIME_SUB"
+                        | "DATETIME_TRUNC"
+                        | "TIME_ADD"
+                        | "TIME_SUB"
+                        | "TIME_TRUNC"
+                        | "TIMESTAMP_ADD"
+                        | "TIMESTAMP_SUB"
+                        | "TIMESTAMP_TRUNC"
+                        | "GENERATE_DATE_ARRAY"
+                        | "GENERATE_TIMESTAMP_ARRAY"
                         | "PARSE_DATE"
                         | "UNIX_DATE"
                         | "DATE_FROM_UNIX_DATE"
@@ -1015,16 +1056,42 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                     ("CURRENT_TIME", []) => "CAST(make_timestamp(epoch_us(now())) AS TIME)".into(),
                     ("CURRENT_DATETIME", []) => "make_timestamp(epoch_us(now()))".into(),
                     ("CURRENT_TIMESTAMP", []) => "now()".into(),
+                    ("CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_DATETIME", [zone]) => {
+                        let value =
+                            format!("make_timestamp(bq_timezone_local(epoch_us(now()), {zone}))");
+                        match upper.as_str() {
+                            "CURRENT_DATE" => format!("CAST({value} AS DATE)"),
+                            "CURRENT_TIME" => format!("CAST({value} AS TIME)"),
+                            _ => value,
+                        }
+                    }
                     ("DATE", [value]) => format!("CAST({value} AS DATE)"),
                     ("TIME", [value]) => format!("CAST({value} AS TIME)"),
                     ("DATETIME", [value]) => format!("CAST({value} AS DATETIME)"),
-                    ("TIMESTAMP", [value]) => format!("CAST({value} AS TIMESTAMPTZ)"),
+                    ("TIMESTAMP", [value]) => {
+                        let parsed = timestamp_from_micros(&format!(
+                            "bq_parse_timestamp(CAST({value} AS VARCHAR))"
+                        ));
+                        format!(
+                            "CASE WHEN typeof({value}) = 'VARCHAR' THEN {parsed} ELSE CAST({value} AS TIMESTAMPTZ) END"
+                        )
+                    }
                     ("DATE", [year, month, day]) => format!("make_date({year}, {month}, {day})"),
                     ("TIME", [hour, minute, second]) => {
                         format!("make_time({hour}, {minute}, {second})")
                     }
+                    ("DATE" | "TIME", [value, zone]) => {
+                        format!(
+                            "CAST(make_timestamp(bq_timezone_local(epoch_us(CAST({value} AS TIMESTAMPTZ)), {zone})) AS {upper})"
+                        )
+                    }
+                    ("TIMESTAMP", [value, zone]) => timestamp_from_micros(&format!(
+                        "bq_timezone_utc(epoch_us(CAST({value} AS DATETIME)), {zone})"
+                    )),
                     ("DATETIME", [date, time]) => {
-                        format!("(CAST({date} AS DATE) + CAST({time} AS TIME))")
+                        format!(
+                            "CASE WHEN typeof({time}) = 'TIME' THEN CAST({date} AS DATE) + CAST({time} AS TIME) ELSE make_timestamp(bq_timezone_local(epoch_us(CAST({date} AS TIMESTAMPTZ)), CAST({time} AS VARCHAR))) END"
+                        )
                     }
                     ("DATETIME", [year, month, day, hour, minute, second]) => format!(
                         "make_timestamp({year}, {month}, {day}, {hour}, {minute}, {second})"
@@ -1120,6 +1187,42 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                     }
                     ("TO_JSON_STRING", [value]) => format!("CAST(to_json({value}) AS VARCHAR)"),
                     ("REGEXP_CONTAINS", [a, b]) => format!("regexp_matches({a}, {b})"),
+                    ("REGEXP_EXTRACT_ALL", [value, pattern]) => format!(
+                        "(SELECT CASE WHEN _bq_v IS NULL OR _bq_r IS NULL THEN NULL WHEN bq_regex_capture_count(_bq_r) = 0 THEN regexp_extract_all(_bq_v, _bq_r, 0) ELSE regexp_extract_all(_bq_v, _bq_r, 1) END FROM (SELECT {value} AS _bq_v, {pattern} AS _bq_r))"
+                    ),
+                    ("REGEXP_EXTRACT" | "REGEXP_SUBSTR", [value, pattern]) => {
+                        regex_extract(value, pattern, "1", "1")
+                    }
+                    ("REGEXP_EXTRACT" | "REGEXP_SUBSTR", [value, pattern, position]) => {
+                        regex_extract(value, pattern, position, "1")
+                    }
+                    (
+                        "REGEXP_EXTRACT" | "REGEXP_SUBSTR",
+                        [value, pattern, position, occurrence],
+                    ) => regex_extract(value, pattern, position, occurrence),
+                    ("LOGICAL_AND", [value]) => format!("bool_and({value})"),
+                    ("LOGICAL_OR", [value]) => format!("bool_or({value})"),
+                    ("FORMAT", [_, ..]) => format!("printf({})", args.join(", ")),
+                    ("SPLIT", [value]) => format!("string_split({value}, ',')"),
+                    ("SPLIT", [value, delimiter]) => format!("string_split({value}, {delimiter})"),
+                    ("LPAD" | "RPAD", [value, length]) => {
+                        format!("{upper}({value}, {length}, ' ')")
+                    }
+                    ("LPAD" | "RPAD", [_, _, _]) => format!("{upper}({})", args.join(", ")),
+                    ("CONCAT", [_]) => format!("concat({})", args[0]),
+                    ("CONCAT", [_, _, ..]) => format!("(({}))", args.join(") || (")),
+                    ("ARRAY_TO_STRING", [values, delimiter]) => {
+                        format!("array_to_string({values}, {delimiter})")
+                    }
+                    ("ARRAY_TO_STRING", [values, delimiter, null_text]) => {
+                        format!(
+                            "array_to_string(list_transform({values}, lambda item: coalesce(item, {null_text})), {delimiter})"
+                        )
+                    }
+                    ("GREATEST" | "LEAST", [_, ..]) => format!(
+                        "list_reduce([{}], lambda a,b: if(a IS NULL OR b IS NULL, NULL, {upper}(a,b)))",
+                        args.join(", ")
+                    ),
                     ("FORMAT_DATE", [fmt, date]) => format!("strftime({date}, {fmt})"),
                     ("DATE_DIFF" | "DATETIME_DIFF", [end, start, part]) => {
                         if let Some(offset) = week_offset(part) {
@@ -1149,6 +1252,45 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                     ("DATE_SUB", [date, interval]) => {
                         format!("CAST(({date} - {interval}) AS DATE)")
                     }
+                    (
+                        function @ ("DATETIME_ADD" | "DATETIME_SUB" | "TIME_ADD" | "TIME_SUB"
+                        | "TIMESTAMP_ADD" | "TIMESTAMP_SUB"),
+                        [value, interval],
+                    ) => {
+                        let op = if function.ends_with("_ADD") { "+" } else { "-" };
+                        let typ = function.split('_').next().unwrap();
+                        let typ = if typ == "TIMESTAMP" {
+                            "TIMESTAMPTZ"
+                        } else {
+                            typ
+                        };
+                        format!("CAST(({value} {op} {interval}) AS {typ})")
+                    }
+                    ("GENERATE_DATE_ARRAY", [start, end]) => format!(
+                        "list_transform(generate_series({start}, {end}, INTERVAL 1 DAY), lambda x: CAST(x AS DATE))"
+                    ),
+                    ("GENERATE_DATE_ARRAY", [start, end, step]) => format!(
+                        "list_transform(generate_series({start}, {end}, {step}), lambda x: CAST(x AS DATE))"
+                    ),
+                    ("GENERATE_TIMESTAMP_ARRAY", [start, end, step]) => format!(
+                        "list_transform(generate_series(make_timestamp(epoch_us({start})), make_timestamp(epoch_us({end})), {step}), lambda x: {})",
+                        timestamp_from_micros("epoch_us(x)")
+                    ),
+                    (function @ ("DATETIME_TRUNC" | "TIME_TRUNC"), [value, part]) => {
+                        if function == "TIME_TRUNC" {
+                            let part = date_part(part)?;
+                            format!(
+                                "CAST(date_trunc('{part}', DATE '1970-01-01' + CAST({value} AS TIME)) AS TIME)"
+                            )
+                        } else if let Some(offset) = week_offset(part) {
+                            format!("CAST({} AS DATETIME)", week_start(value, offset))
+                        } else {
+                            let part = date_part(part)?;
+                            format!("CAST(date_trunc('{part}', {value}) AS DATETIME)")
+                        }
+                    }
+                    ("TIMESTAMP_TRUNC", [value, part]) => timestamp_trunc(value, part, "'UTC'")?,
+                    ("TIMESTAMP_TRUNC", [value, part, zone]) => timestamp_trunc(value, part, zone)?,
                     ("DATE_TRUNC", [date, part]) => {
                         if let Some(offset) = week_offset(part) {
                             week_start(date, offset)
@@ -1299,6 +1441,26 @@ fn week_start(value: &str, offset: u8) -> String {
     format!(
         "CAST(date_trunc('week', CAST({value} AS DATE) - INTERVAL '{offset} days') + INTERVAL '{offset} days' AS DATE)"
     )
+}
+fn timestamp_trunc(value: &str, part: &str, zone: &str) -> Result<String, &'static str> {
+    let local = format!("make_timestamp(bq_timezone_local(epoch_us({value}), {zone}))");
+    let truncated = if let Some(offset) = week_offset(part) {
+        week_start(&local, offset)
+    } else {
+        format!("date_trunc('{}', {local})", date_part(part)?)
+    };
+    if matches!(part.trim().to_ascii_uppercase().as_str(), "HOUR" | "MINUTE") {
+        Ok(timestamp_from_micros(&format!(
+            "epoch_us({value}) - (epoch_us({local}) - epoch_us({truncated}))"
+        )))
+    } else {
+        Ok(timestamp_from_micros(&format!(
+            "bq_timezone_utc(epoch_us(CAST({truncated} AS DATETIME)), {zone})"
+        )))
+    }
+}
+fn timestamp_from_micros(value: &str) -> String {
+    format!("CAST(CAST(make_timestamp({value}) AS VARCHAR) || '+00' AS TIMESTAMPTZ)")
 }
 fn starts_distinct(value: &str) -> bool {
     let value = value.trim_start();
@@ -1689,6 +1851,12 @@ fn flush_bitwise(
     ops.clear();
     Ok(())
 }
+fn regex_extract(value: &str, pattern: &str, position: &str, occurrence: &str) -> String {
+    format!(
+        "(SELECT CASE WHEN _bq_v IS NULL OR _bq_r IS NULL OR _bq_p IS NULL OR _bq_n IS NULL THEN NULL WHEN _bq_p < 1 OR _bq_n < 1 THEN error('Position and occurrence must be positive') WHEN bq_regex_capture_count(_bq_r) = 0 THEN CASE WHEN _bq_p > length(_bq_v) THEN NULL ELSE list_extract(regexp_extract_all(substring(_bq_v, _bq_p), _bq_r, 0), _bq_n) END WHEN _bq_p > length(_bq_v) THEN NULL ELSE list_extract(regexp_extract_all(substring(_bq_v, _bq_p), _bq_r, 1), _bq_n) END FROM (SELECT {value} AS _bq_v, {pattern} AS _bq_r, {position} AS _bq_p, {occurrence} AS _bq_n))"
+    )
+}
+
 fn function_args(chars: &[char], open: usize) -> Result<(Vec<String>, usize), &'static str> {
     let mut args = Vec::new();
     let mut start = open + 1;

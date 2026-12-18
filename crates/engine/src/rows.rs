@@ -103,3 +103,41 @@ fn repeated(field: &Value) -> bool {
         .as_str()
         .is_some_and(|mode| mode.eq_ignore_ascii_case("REPEATED"))
 }
+
+pub(crate) fn validate_record(row: &Value, fields: &[Value], prefix: &str) -> Result<()> {
+    let object = row
+        .as_object()
+        .ok_or_else(|| Error::Invalid("expected record".into()))?;
+    for name in object.keys() {
+        if !fields.iter().any(|field| field["name"] == *name) {
+            return Err(Error::Invalid(format!("unknown field {prefix}{name}")));
+        }
+    }
+    for field in fields {
+        let Some(name) = field["name"].as_str() else {
+            continue;
+        };
+        let value = &row[name];
+        if field["mode"] == "REQUIRED" && value.is_null() {
+            return Err(Error::Invalid(format!(
+                "Required field {prefix}{name} cannot be null"
+            )));
+        }
+        if let Some(children) = field["fields"].as_array()
+            && !value.is_null()
+        {
+            let child_prefix = format!("{prefix}{name}.");
+            if repeated(field) {
+                let values = value.as_array().ok_or_else(|| {
+                    Error::Invalid(format!("Expected array for field {prefix}{name}"))
+                })?;
+                for item in values {
+                    validate_record(item, children, &child_prefix)?;
+                }
+            } else {
+                validate_record(value, children, &child_prefix)?;
+            }
+        }
+    }
+    Ok(())
+}

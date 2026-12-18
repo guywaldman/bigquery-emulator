@@ -1,8 +1,9 @@
 use arrow_schema::Schema;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) fn names(schema: &Schema, sql: &str) -> Vec<String> {
     let mut quoted = None;
+    let has_quoted_names = sql.contains('`');
     let base: Vec<String> = schema
         .fields()
         .iter()
@@ -17,7 +18,7 @@ pub(crate) fn names(schema: &Schema, sql: &str) -> Vec<String> {
                     "NULL" | "TRUE" | "FALSE"
                 );
             let quoted_name = !identifier
-                && sql.contains('`')
+                && has_quoted_names
                 && quoted
                     .get_or_insert_with(|| {
                         crate::lex::tokens(sql, true)
@@ -35,20 +36,21 @@ pub(crate) fn names(schema: &Schema, sql: &str) -> Vec<String> {
         })
         .collect();
     let reserved: HashSet<_> = base.iter().map(|s| s.to_ascii_lowercase()).collect();
-    let mut used = HashSet::new();
+    let mut suffixes = HashMap::new();
     base.into_iter()
         .map(|name| {
-            if used.insert(name.to_ascii_lowercase()) {
+            let next = suffixes.entry(name.to_ascii_lowercase()).or_insert(0usize);
+            if *next == 0 {
+                *next = 1;
                 return name;
             }
-            for n in 1usize.. {
-                let candidate = format!("{name}_{n}");
-                let key = candidate.to_ascii_lowercase();
-                if !reserved.contains(&key) && used.insert(key) {
+            loop {
+                let candidate = format!("{name}_{next}");
+                *next += 1;
+                if !reserved.contains(&candidate.to_ascii_lowercase()) {
                     return candidate;
                 }
             }
-            unreachable!()
         })
         .collect()
 }

@@ -5,6 +5,7 @@ edition = "2024"
 
 [features]
 default = []
+compression = ["dep:lz4_flex", "arrow-ipc/lz4", "arrow-ipc/zstd"]
 avro = ["dep:bq-export"]
 
 [dependencies]
@@ -16,6 +17,7 @@ arrow-ipc = "60"
 arrow-select = "60"
 bq-export = { path = "../export", default-features = false, features = ["avro"], optional = true }
 futures-core = "0.3"
+lz4_flex = { optional = true, version = "0.14", default-features = false, features = ["std"] }
 prost = "0.13"
 prost-reflect = { version = "0.14", features = ["serde"] }
 prost-types = "0.13"
