@@ -570,7 +570,10 @@ fn execute_query(
             vec![],
         ));
     }
-    if statement_type == "SELECT" && !(write_destination && q.get("destinationTable").is_some()) {
+    if statement_type == "SELECT"
+        && !bq_engine::is_script_query(sql)
+        && !(write_destination && q.get("destinationTable").is_some())
+    {
         let mut batches = Vec::new();
         let mut bytes = 0usize;
         engine.stream(project, sql, q, |batch| {

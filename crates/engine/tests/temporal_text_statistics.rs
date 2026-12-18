@@ -108,3 +108,11 @@ fn exact_decimal_population_variance() {
         .unwrap();
     assert!(result.rows[0]["v"].is_null());
 }
+
+#[test]
+fn having_comparison_on_null_avg() {
+    let engine = Engine::open(None).unwrap();
+    let sql = "SELECT AVG(double_val) double_avg, AVG(uint64_val) uint64_avg, AVG(int64_val) int64_avg FROM (SELECT CAST(NULL AS FLOAT64) double_val, CAST(NULL AS INT64) uint64_val, CAST(NULL AS INT64) int64_val) HAVING double_avg > 0.5";
+    let result = engine.query("p", sql, &json!({})).unwrap();
+    assert!(result.rows.is_empty());
+}

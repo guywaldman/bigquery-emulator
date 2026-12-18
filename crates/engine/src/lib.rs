@@ -7,6 +7,7 @@ pub use catalog::validate_external_config;
 mod collation;
 mod ddl;
 mod diagnostics;
+mod distance;
 #[cfg(feature = "geo")]
 mod geo;
 mod hashes;
@@ -19,6 +20,7 @@ mod partition;
 mod regex_extract;
 mod result_names;
 mod rows;
+mod script;
 mod string_functions;
 mod struct_eq;
 mod temporal;
@@ -37,6 +39,10 @@ use std::{
 };
 
 pub mod ipc;
+
+pub fn is_script_query(sql: &str) -> bool {
+    script::is_script(sql)
+}
 
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
@@ -247,6 +253,7 @@ impl Engine {
         let partitions_present = partition::initialize(&db)?;
         bignumeric::install(&db)?;
         numeric_functions::install(&db)?;
+        distance::install(&db)?;
         regex_extract::install(&db)?;
         hashes::install(&db)?;
         temporal::install(&db)?;
@@ -1256,6 +1263,9 @@ impl Engine {
         result
     }
     pub fn query(&self, p: &str, sql: &str, config: &Value) -> Result<QueryResult> {
+        if script::is_script(sql) {
+            return script::execute(self, p, sql, config);
+        }
         self.query_mode(p, sql, config, QueryMode::GoogleSql)
     }
     fn query_mode(

@@ -1,0 +1,1110 @@
+use super::*;
+
+#[derive(Debug)]
+enum Statement {
+    Sql(String),
+    Declare {
+        names: Vec<String>,
+        typ: Option<String>,
+        default: Option<String>,
+    },
+    Set {
+        names: Vec<String>,
+        values: Vec<String>,
+    },
+    If {
+        branches: Vec<(String, Vec<Statement>)>,
+        otherwise: Vec<Statement>,
+    },
+    Case {
+        value: Option<String>,
+        branches: Vec<(String, Vec<Statement>)>,
+        otherwise: Option<Vec<Statement>>,
+    },
+    While(String, Vec<Statement>),
+    Loop(Vec<Statement>),
+    Repeat(Vec<Statement>, String),
+    For(String, String, Vec<Statement>),
+    Block(Vec<Statement>, Vec<Statement>),
+    Break,
+    Continue,
+    Execute {
+        expression: String,
+        into: Vec<String>,
+        using: Vec<(String, Option<String>)>,
+    },
+}
+
+struct Parser<'a> {
+    sql: &'a str,
+    tokens: Vec<lex::Token>,
+    pos: usize,
+    depth: usize,
+}
+impl<'a> Parser<'a> {
+    fn new(sql: &'a str) -> Self {
+        Self {
+            sql,
+            tokens: lex::tokens(sql, true),
+            pos: 0,
+            depth: 0,
+        }
+    }
+    fn is(&self, word: &str) -> bool {
+        self.tokens
+            .get(self.pos)
+            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
+    }
+    fn eat(&mut self, word: &str) -> Result<()> {
+        if self.is(word) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(Error::InvalidQuery(format!("Expected {word}")))
+        }
+    }
+    fn text(&self, start: usize, end: usize) -> String {
+        if start == end {
+            String::new()
+        } else {
+            self.sql[self.tokens[start].start..self.tokens[end - 1].end]
+                .trim()
+                .to_owned()
+        }
+    }
+    fn name(&mut self) -> Result<String> {
+        let token = self
+            .tokens
+            .get(self.pos)
+            .ok_or_else(|| Error::InvalidQuery("Expected identifier".into()))?;
+        if token.text.is_empty()
+            || !token
+                .text
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            || !token
+                .text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(Error::InvalidQuery("Invalid identifier".into()));
+        }
+        self.pos += 1;
+        Ok(token.text.clone())
+    }
+    fn until(&mut self, stop: &[&str]) -> Result<String> {
+        let start = self.pos;
+        let mut depth = 0usize;
+        while let Some(token) = self.tokens.get(self.pos) {
+            if !token.quoted {
+                if depth == 0
+                    && stop
+                        .iter()
+                        .any(|word| token.text.eq_ignore_ascii_case(word))
+                {
+                    break;
+                }
+                if token.text == "(" || token.text == "[" {
+                    depth += 1;
+                } else if token.text == ")" || token.text == "]" {
+                    depth = depth.saturating_sub(1);
+                }
+            }
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(Error::InvalidQuery("Expected expression".into()));
+        }
+        Ok(self.text(start, self.pos))
+    }
+    fn sequence(&mut self, stop: &[&str]) -> Result<Vec<Statement>> {
+        if self.depth >= 50 {
+            return Err(Error::InvalidQuery("Script nesting limit exceeded".into()));
+        }
+        self.depth += 1;
+        let parsed = (|| {
+            let mut result = Vec::new();
+            while self.pos < self.tokens.len() && !stop.iter().any(|word| self.is(word)) {
+                if self.is(";") {
+                    self.pos += 1;
+                    continue;
+                }
+                result.push(self.statement()?);
+                if result.len() > 10_000 {
+                    return Err(Error::InvalidQuery("Script is too large".into()));
+                }
+            }
+            Ok(result)
+        })();
+        self.depth -= 1;
+        parsed
+    }
+    fn statement(&mut self) -> Result<Statement> {
+        if self.is("DECLARE") {
+            self.pos += 1;
+            let mut names = vec![self.name()?];
+            while self.is(",") {
+                self.pos += 1;
+                names.push(self.name()?);
+            }
+            let start = self.pos;
+            while self.pos < self.tokens.len() && !self.is("DEFAULT") && !self.is(";") {
+                self.pos += 1;
+            }
+            let typ = (start != self.pos).then(|| self.text(start, self.pos));
+            let default = if self.is("DEFAULT") {
+                self.pos += 1;
+                Some(self.until(&[";"])?)
+            } else {
+                None
+            };
+            if typ.is_none() && default.is_none() {
+                return Err(Error::InvalidQuery(
+                    "DECLARE requires a type or default".into(),
+                ));
+            }
+            self.eat(";")?;
+            return Ok(Statement::Declare {
+                names,
+                typ,
+                default,
+            });
+        }
+        if self.is("SET") {
+            self.pos += 1;
+            let tuple = self.is("(");
+            if tuple {
+                self.pos += 1;
+            }
+            let mut names = vec![self.name()?];
+            while self.is(",") {
+                self.pos += 1;
+                names.push(self.name()?);
+            }
+            if tuple {
+                self.eat(")")?;
+            }
+            self.eat("=")?;
+            let mut values = Vec::new();
+            if tuple {
+                self.eat("(")?;
+                loop {
+                    values.push(self.until(&[",", ")"])?);
+                    if self.is(",") {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                self.eat(")")?;
+            } else {
+                values.push(self.until(&[";"])?);
+            }
+            self.eat(";")?;
+            if names.len() != values.len() {
+                return Err(Error::InvalidQuery("Assignment arity mismatch".into()));
+            }
+            return Ok(Statement::Set { names, values });
+        }
+        if self.is("IF") {
+            self.pos += 1;
+            let mut branches = Vec::new();
+            loop {
+                let cond = self.until(&["THEN"])?;
+                self.eat("THEN")?;
+                let body = self.sequence(&["ELSEIF", "ELSE", "END"])?;
+                branches.push((cond, body));
+                if self.is("ELSEIF") {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            let otherwise = if self.is("ELSE") {
+                self.pos += 1;
+                self.sequence(&["END"])?
+            } else {
+                Vec::new()
+            };
+            self.eat("END")?;
+            self.eat("IF")?;
+            self.eat(";")?;
+            return Ok(Statement::If {
+                branches,
+                otherwise,
+            });
+        }
+        if self.is("CASE") {
+            self.pos += 1;
+            let value = if self.is("WHEN") {
+                None
+            } else {
+                Some(self.until(&["WHEN"])?)
+            };
+            let mut branches = Vec::new();
+            while self.is("WHEN") {
+                self.pos += 1;
+                let expr = self.until(&["THEN"])?;
+                self.eat("THEN")?;
+                let body = self.sequence(&["WHEN", "ELSE", "END"])?;
+                branches.push((expr, body));
+            }
+            let otherwise = if self.is("ELSE") {
+                self.pos += 1;
+                Some(self.sequence(&["END"])?)
+            } else {
+                None
+            };
+            self.eat("END")?;
+            self.eat("CASE")?;
+            self.eat(";")?;
+            return Ok(Statement::Case {
+                value,
+                branches,
+                otherwise,
+            });
+        }
+        if self.is("WHILE") {
+            self.pos += 1;
+            let condition = self.until(&["DO"])?;
+            self.eat("DO")?;
+            let body = self.sequence(&["END"])?;
+            self.eat("END")?;
+            self.eat("WHILE")?;
+            self.eat(";")?;
+            return Ok(Statement::While(condition, body));
+        }
+        if self.is("LOOP") {
+            self.pos += 1;
+            let body = self.sequence(&["END"])?;
+            self.eat("END")?;
+            self.eat("LOOP")?;
+            self.eat(";")?;
+            return Ok(Statement::Loop(body));
+        }
+        if self.is("REPEAT") {
+            self.pos += 1;
+            let body = self.sequence(&["UNTIL"])?;
+            self.eat("UNTIL")?;
+            let condition = self.until(&["END"])?;
+            self.eat("END")?;
+            self.eat("REPEAT")?;
+            self.eat(";")?;
+            return Ok(Statement::Repeat(body, condition));
+        }
+        if self.is("FOR") {
+            self.pos += 1;
+            let name = self.name()?;
+            self.eat("IN")?;
+            self.eat("(")?;
+            let query = self.until(&[")"])?;
+            self.eat(")")?;
+            self.eat("DO")?;
+            let body = self.sequence(&["END"])?;
+            self.eat("END")?;
+            self.eat("FOR")?;
+            self.eat(";")?;
+            return Ok(Statement::For(name, query, body));
+        }
+        if self.is("BEGIN")
+            && !self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| t.text.eq_ignore_ascii_case("TRANSACTION"))
+        {
+            self.pos += 1;
+            let body = self.sequence(&["EXCEPTION", "END"])?;
+            let handler = if self.is("EXCEPTION") {
+                self.pos += 1;
+                self.eat("WHEN")?;
+                self.eat("ERROR")?;
+                self.eat("THEN")?;
+                self.sequence(&["END"])?
+            } else {
+                Vec::new()
+            };
+            self.eat("END")?;
+            self.eat(";")?;
+            return Ok(Statement::Block(body, handler));
+        }
+        if self.is("BREAK") || self.is("LEAVE") {
+            self.pos += 1;
+            self.eat(";")?;
+            return Ok(Statement::Break);
+        }
+        if self.is("CONTINUE") || self.is("ITERATE") {
+            self.pos += 1;
+            self.eat(";")?;
+            return Ok(Statement::Continue);
+        }
+        if self.is("EXECUTE") {
+            self.pos += 1;
+            self.eat("IMMEDIATE")?;
+            let expression = self.until(&["INTO", "USING", ";"])?;
+            let mut into = Vec::new();
+            if self.is("INTO") {
+                self.pos += 1;
+                into.push(self.name()?);
+                while self.is(",") {
+                    self.pos += 1;
+                    into.push(self.name()?);
+                }
+            }
+            let mut using = Vec::new();
+            if self.is("USING") {
+                self.pos += 1;
+                loop {
+                    let expr = self.until(&["AS", ",", ";"])?;
+                    let alias = if self.is("AS") {
+                        self.pos += 1;
+                        Some(self.name()?)
+                    } else {
+                        None
+                    };
+                    using.push((expr, alias));
+                    if self.is(",") {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            self.eat(";")?;
+            return Ok(Statement::Execute {
+                expression,
+                into,
+                using,
+            });
+        }
+        let sql = self.until(&[";"])?;
+        if self.is(";") {
+            self.pos += 1;
+        }
+        Ok(Statement::Sql(sql))
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Flow {
+    Normal,
+    Break,
+    Continue,
+}
+struct Runner<'a> {
+    db: &'a Connection,
+    project: &'a str,
+    default: Option<&'a str>,
+    config: &'a Value,
+    variables: std::collections::HashMap<String, String>,
+    scopes: Vec<Vec<String>>,
+    steps: usize,
+    next_id: u64,
+    script_id: u64,
+    cleanup_ids: Vec<String>,
+    output: Option<QueryResult>,
+}
+impl Runner<'_> {
+    fn unique(&mut self) -> String {
+        self.next_id += 1;
+        format!("__bq_script_{}_{}", self.script_id, self.next_id)
+    }
+    fn rewrite(&self, sql: &str) -> String {
+        let tokens = lex::tokens(sql, true);
+        let mut shadowed = std::collections::HashSet::new();
+        for (i, token) in tokens.iter().enumerate() {
+            if token.quoted
+                || !token.text.eq_ignore_ascii_case("UNNEST")
+                || !tokens.get(i + 1).is_some_and(|t| t.text == "(")
+            {
+                continue;
+            }
+            let mut depth = 0usize;
+            for (end, item) in tokens.iter().enumerate().skip(i + 1) {
+                if !item.quoted && item.text == "(" {
+                    depth += 1;
+                }
+                if !item.quoted && item.text == ")" {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let mut alias = end + 1;
+                        if tokens
+                            .get(alias)
+                            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("AS"))
+                        {
+                            alias += 1;
+                        }
+                        if let Some(alias) = tokens.get(alias).filter(|t| {
+                            !t.quoted
+                                && t.text
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        }) {
+                            shadowed.insert(alias.text.to_ascii_lowercase());
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        let mut output = sql.to_owned();
+        let mut replacements = Vec::new();
+        for (i, token) in tokens.iter().enumerate() {
+            if !token.quoted
+                && token.text.eq_ignore_ascii_case("_SESSION")
+                && tokens.get(i + 1).is_some_and(|t| t.text == ".")
+            {
+                replacements.push((token.start, tokens[i + 1].end, String::new()));
+                continue;
+            }
+            if token.quoted
+                || tokens.get(i.wrapping_sub(1)).is_some_and(|t| t.text == ".")
+                || tokens.get(i + 1).is_some_and(|t| t.text == "(")
+            {
+                continue;
+            }
+            if !shadowed.contains(&token.text.to_ascii_lowercase())
+                && let Some(name) = self.variables.get(&token.text.to_ascii_lowercase())
+            {
+                replacements.push((
+                    token.start,
+                    token.end,
+                    format!("getvariable('{}')", name.replace('\'', "''")),
+                ));
+            }
+        }
+        for (start, end, value) in replacements.into_iter().rev() {
+            output.replace_range(start..end, &value);
+        }
+        output
+    }
+    fn bind(&self, sql: &str, config: &Value) -> Result<(String, Vec<duckdb::types::Value>)> {
+        let source = self.rewrite(sql);
+        let (sql, values) = bind_sql(self.project, self.default, &source, config)?;
+        Ok((wildcard::expand(self.db, sql)?, values))
+    }
+    fn execute_query(&self, sql: &str, config: &Value) -> Result<QueryResult> {
+        self.execute_query_inner(sql, config, true)
+    }
+    fn execute_query_inner(
+        &self,
+        source: &str,
+        config: &Value,
+        rewrite: bool,
+    ) -> Result<QueryResult> {
+        let (sql, values) = if rewrite {
+            self.bind(source, config)?
+        } else {
+            let (sql, values) = bind_sql(self.project, self.default, source, config)?;
+            (wildcard::expand(self.db, sql)?, values)
+        };
+        let mut stmt = self
+            .db
+            .prepare(&sql)
+            .map_err(|e| diagnostics::query(e, Some(source), self.project, self.default, "US"))?;
+        let stream = stmt
+            .stream_arrow(duckdb::params_from_iter(values.iter()))
+            .map_err(|e| diagnostics::query(e, Some(source), self.project, self.default, "US"))?;
+        let original = stream.get_schema();
+        let names = result_names::names(&original, source);
+        let fields = original
+            .fields()
+            .iter()
+            .zip(names)
+            .map(|(field, name)| field.as_ref().clone().with_name(name))
+            .collect::<Vec<_>>();
+        let renamed = std::sync::Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields,
+            original.metadata().clone(),
+        ));
+        let schema = schema_from_arrow(&renamed);
+        let mut rows = Vec::new();
+        let mut bytes = 0usize;
+        for batch in stream {
+            let batch = batch?;
+            let batch =
+                arrow_array::RecordBatch::try_new(renamed.clone(), batch.columns().to_vec())
+                    .map_err(|e| Error::Internal(e.to_string()))?;
+            let data = encode_json_rows(&batch)?;
+            bytes = bytes.saturating_add(data.len());
+            if bytes > 10 * 1024 * 1024 {
+                return Err(Error::Invalid("query result exceeds 10 MiB".into()));
+            }
+            rows.extend(
+                serde_json::from_slice::<Vec<Value>>(&data)
+                    .map_err(|e| Error::Internal(e.to_string()))?,
+            );
+        }
+        Ok(QueryResult {
+            schema,
+            total_rows: rows.len() as u64,
+            rows,
+            dml_affected_rows: None,
+        })
+    }
+    fn temporary_query(
+        &mut self,
+        expressions: &[String],
+        casts: &[Option<String>],
+    ) -> Result<String> {
+        let name = self.unique();
+        let fields = expressions
+            .iter()
+            .zip(casts)
+            .enumerate()
+            .map(|(i, (value, typ))| match typ {
+                Some(typ) => format!("CAST(({value}) AS {typ}) AS v{i}"),
+                None => format!("({value}) AS v{i}"),
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let (query, values) = self.bind(&format!("SELECT {fields}"), self.config)?;
+        self.db.execute(
+            &format!("CREATE TEMP TABLE {} AS {query}", googlesql::ident(&name)),
+            duckdb::params_from_iter(values.iter()),
+        )?;
+        Ok(name)
+    }
+    fn declare(
+        &mut self,
+        names: &[String],
+        typ: &Option<String>,
+        default: &Option<String>,
+    ) -> Result<()> {
+        for name in names {
+            if self.variables.contains_key(&name.to_ascii_lowercase()) {
+                return Err(Error::InvalidQuery("Variable already declared".into()));
+            }
+        }
+        let expression = default.clone().unwrap_or_else(|| "NULL".into());
+        let temp = self.temporary_query(&[expression], std::slice::from_ref(typ))?;
+        let result = (|| -> Result<()> {
+            for name in names {
+                let id = self.unique();
+                self.db.execute_batch(&format!(
+                    "SET VARIABLE {} = (SELECT v0 FROM {})",
+                    googlesql::ident(&id),
+                    googlesql::ident(&temp)
+                ))?;
+                self.cleanup_ids.push(id.clone());
+                self.variables.insert(name.to_ascii_lowercase(), id);
+                self.scopes
+                    .last_mut()
+                    .unwrap()
+                    .push(name.to_ascii_lowercase());
+            }
+            Ok(())
+        })();
+        self.db
+            .execute_batch(&format!("DROP TABLE {}", googlesql::ident(&temp)))?;
+        result
+    }
+    fn assign(&mut self, names: &[String], values: &[String]) -> Result<()> {
+        let mut ids = Vec::new();
+        let mut types = Vec::new();
+        for name in names {
+            let id = self
+                .variables
+                .get(&name.to_ascii_lowercase())
+                .ok_or_else(|| Error::InvalidQuery("Undeclared variable".into()))?
+                .clone();
+            let typ: String = self.db.query_row(
+                &format!("SELECT typeof(getvariable('{}'))", id.replace('\'', "''")),
+                [],
+                |row| row.get(0),
+            )?;
+            ids.push(id);
+            types.push(Some(typ));
+        }
+        let temp = self.temporary_query(values, &types)?;
+        let result = (|| -> Result<()> {
+            for (index, id) in ids.iter().enumerate() {
+                self.db.execute_batch(&format!(
+                    "SET VARIABLE {} = (SELECT v{index} FROM {})",
+                    googlesql::ident(id),
+                    googlesql::ident(&temp)
+                ))?;
+            }
+            Ok(())
+        })();
+        self.db
+            .execute_batch(&format!("DROP TABLE {}", googlesql::ident(&temp)))?;
+        result
+    }
+    fn boolean(&self, expression: &str) -> Result<bool> {
+        let (query, values) = self.bind(&format!("SELECT ({expression})"), self.config)?;
+        Ok(self
+            .db
+            .query_row(&query, duckdb::params_from_iter(values.iter()), |row| {
+                row.get::<_, Option<bool>>(0)
+            })?
+            .unwrap_or(false))
+    }
+    fn string(&self, expression: &str) -> Result<String> {
+        let (query, values) = self.bind(&format!("SELECT ({expression})"), self.config)?;
+        self.db
+            .query_row(&query, duckdb::params_from_iter(values.iter()), |row| {
+                row.get(0)
+            })
+            .map_err(Into::into)
+    }
+    fn scoped(&mut self, statements: &[Statement]) -> Result<Flow> {
+        self.scopes.push(Vec::new());
+        let result = self.run(statements);
+        for name in self.scopes.pop().unwrap().into_iter().rev() {
+            if let Some(id) = self.variables.remove(&name) {
+                let _ = self
+                    .db
+                    .execute_batch(&format!("RESET VARIABLE {}", googlesql::ident(&id)));
+            }
+        }
+        result
+    }
+    fn dynamic(
+        &mut self,
+        expression: &str,
+        into: &[String],
+        using: &[(String, Option<String>)],
+    ) -> Result<()> {
+        let sql = self.string(expression)?;
+        let tokens = lex::tokens(&sql, true);
+        if tokens
+            .iter()
+            .enumerate()
+            .any(|(i, t)| !t.quoted && t.text == ";" && i + 1 != tokens.len())
+            || !googlesql::first_keyword(&sql).eq_ignore_ascii_case("SELECT")
+        {
+            return Err(Error::InvalidQuery("Unsupported dynamic statement".into()));
+        }
+        let named = using.iter().any(|(_, name)| name.is_some());
+        if named && using.iter().any(|(_, name)| name.is_none()) {
+            return Err(Error::InvalidQuery("Mixed parameter modes".into()));
+        }
+        let mut params = Vec::new();
+        for (expression, name) in using {
+            let result = self.execute_query(&format!("SELECT {expression} AS v"), self.config)?;
+            let field = &result.schema["fields"][0];
+            let typ = field["type"]
+                .as_str()
+                .ok_or_else(|| Error::InvalidQuery("Invalid parameter type".into()))?;
+            if !matches!(typ, "INTEGER" | "FLOAT" | "STRING" | "BOOLEAN") {
+                return Err(Error::InvalidQuery(
+                    "Unsupported dynamic parameter type".into(),
+                ));
+            }
+            let value = result
+                .rows
+                .first()
+                .and_then(|row| row.get("v"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let value = match value {
+                Value::Null => Value::Null,
+                Value::String(value) => json!(value),
+                value => json!(value.to_string()),
+            };
+            let mut parameter =
+                json!({"parameterType":{"type":typ},"parameterValue":{"value":value}});
+            if let Some(name) = name {
+                parameter["name"] = json!(name);
+            }
+            params.push(parameter);
+        }
+        let config = json!({"queryParameters":params,"parameterMode":if named {"NAMED"} else {"POSITIONAL"}});
+        if into.is_empty() {
+            self.output = Some(self.execute_query_inner(&sql, &config, false)?);
+            return Ok(());
+        }
+        let (native, values) = bind_sql(self.project, self.default, &sql, &config)?;
+        let native = wildcard::expand(self.db, native)?;
+        let temp = self.unique();
+        self.db.execute(
+            &format!("CREATE TEMP TABLE {} AS {native}", googlesql::ident(&temp)),
+            duckdb::params_from_iter(values.iter()),
+        )?;
+        let result = (|| -> Result<()> {
+            let count: u64 = self.db.query_row(
+                &format!("SELECT count(*) FROM {}", googlesql::ident(&temp)),
+                [],
+                |r| r.get(0),
+            )?;
+            if count > 1 {
+                return Err(Error::InvalidQuery(
+                    "EXECUTE IMMEDIATE INTO returned more than one row".into(),
+                ));
+            }
+            let mut statement = self.db.prepare(&format!(
+                "SELECT * FROM {} LIMIT 0",
+                googlesql::ident(&temp)
+            ))?;
+            let stream = statement.stream_arrow([])?;
+            let columns: Vec<String> = stream
+                .get_schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().clone())
+                .collect();
+            drop(stream);
+            drop(statement);
+            if columns.len() != into.len() {
+                return Err(Error::InvalidQuery(
+                    "EXECUTE IMMEDIATE INTO arity mismatch".into(),
+                ));
+            }
+            let assignments = columns
+                .iter()
+                .map(|name| format!("(SELECT `{}` FROM `{}`)", name.replace('`', "\\`"), temp))
+                .collect::<Vec<_>>();
+            self.assign(into, &assignments)
+        })();
+        self.db
+            .execute_batch(&format!("DROP TABLE {}", googlesql::ident(&temp)))?;
+        result
+    }
+    fn tick(&mut self) -> Result<()> {
+        self.steps += 1;
+        if self.steps > 100_000 {
+            return Err(Error::InvalidQuery(
+                "Script execution limit exceeded".into(),
+            ));
+        }
+        Ok(())
+    }
+    fn run(&mut self, statements: &[Statement]) -> Result<Flow> {
+        for statement in statements {
+            self.tick()?;
+            match statement {
+                Statement::Declare {
+                    names,
+                    typ,
+                    default,
+                } => self.declare(names, typ, default)?,
+                Statement::Set { names, values } => self.assign(names, values)?,
+                Statement::If {
+                    branches,
+                    otherwise,
+                } => {
+                    let mut selected = otherwise.as_slice();
+                    for (condition, body) in branches {
+                        if self.boolean(condition)? {
+                            selected = body;
+                            break;
+                        }
+                    }
+                    let flow = self.scoped(selected)?;
+                    if flow != Flow::Normal {
+                        return Ok(flow);
+                    }
+                }
+                Statement::Case {
+                    value,
+                    branches,
+                    otherwise,
+                } => {
+                    self.scopes.push(Vec::new());
+                    let hidden = self.unique();
+                    let result = (|| -> Result<Flow> {
+                        if let Some(value) = value {
+                            self.declare(
+                                std::slice::from_ref(&hidden),
+                                &None,
+                                &Some(value.clone()),
+                            )?;
+                        }
+                        let mut selected = otherwise.as_deref();
+                        for (condition, body) in branches {
+                            let condition = if value.is_some() {
+                                format!("{hidden} = ({condition})")
+                            } else {
+                                condition.clone()
+                            };
+                            if self.boolean(&condition)? {
+                                selected = Some(body);
+                                break;
+                            }
+                        }
+                        self.scoped(selected.ok_or_else(|| {
+                            Error::InvalidQuery("CASE has no matching branch".into())
+                        })?)
+                    })();
+                    for name in self.scopes.pop().unwrap().into_iter().rev() {
+                        if let Some(id) = self.variables.remove(&name) {
+                            let _ = self.db.execute_batch(&format!(
+                                "RESET VARIABLE {}",
+                                googlesql::ident(&id)
+                            ));
+                        }
+                    }
+                    let flow = result?;
+                    if flow != Flow::Normal {
+                        return Ok(flow);
+                    }
+                }
+                Statement::While(condition, body) => loop {
+                    self.tick()?;
+                    if !self.boolean(condition)? {
+                        break;
+                    }
+                    match self.scoped(body)? {
+                        Flow::Break => break,
+                        Flow::Normal | Flow::Continue => {}
+                    }
+                },
+                Statement::Loop(body) => loop {
+                    self.tick()?;
+                    match self.scoped(body)? {
+                        Flow::Break => break,
+                        Flow::Normal | Flow::Continue => {}
+                    }
+                },
+                Statement::Repeat(body, condition) => loop {
+                    self.tick()?;
+                    if self.scoped(body)? == Flow::Break || self.boolean(condition)? {
+                        break;
+                    }
+                },
+                Statement::For(name, query, body) => {
+                    if self.variables.contains_key(&name.to_ascii_lowercase()) {
+                        return Err(Error::InvalidQuery("Variable already declared".into()));
+                    }
+                    let (query, values) = self.bind(query, self.config)?;
+                    let temp = self.unique();
+                    self.db.execute(
+                        &format!("CREATE TEMP TABLE {} AS {query}", googlesql::ident(&temp)),
+                        duckdb::params_from_iter(values.iter()),
+                    )?;
+                    let result = (|| -> Result<()> {
+                        let count: u64 = self.db.query_row(
+                            &format!("SELECT count(*) FROM {}", googlesql::ident(&temp)),
+                            [],
+                            |r| r.get(0),
+                        )?;
+                        let id = self.unique();
+                        self.cleanup_ids.push(id.clone());
+                        self.variables.insert(name.to_ascii_lowercase(), id.clone());
+                        let result = (|| -> Result<()> {
+                            for index in 0..count {
+                                self.tick()?;
+                                self.db.execute_batch(&format!("SET VARIABLE {} = (SELECT item FROM {} item LIMIT 1 OFFSET {index})", googlesql::ident(&id), googlesql::ident(&temp)))?;
+                                match self.scoped(body)? {
+                                    Flow::Break => break,
+                                    Flow::Normal | Flow::Continue => {}
+                                }
+                            }
+                            Ok(())
+                        })();
+                        self.variables.remove(&name.to_ascii_lowercase());
+                        let _ = self
+                            .db
+                            .execute_batch(&format!("RESET VARIABLE {}", googlesql::ident(&id)));
+                        result
+                    })();
+                    self.db
+                        .execute_batch(&format!("DROP TABLE {}", googlesql::ident(&temp)))?;
+                    result?;
+                }
+                Statement::Block(body, handler) => match self.scoped(body) {
+                    Ok(flow) if flow != Flow::Normal => return Ok(flow),
+                    Ok(_) => {}
+                    Err(_) if !handler.is_empty() => {
+                        let flow = self.scoped(handler)?;
+                        if flow != Flow::Normal {
+                            return Ok(flow);
+                        }
+                    }
+                    Err(error) => return Err(error),
+                },
+                Statement::Break => return Ok(Flow::Break),
+                Statement::Continue => return Ok(Flow::Continue),
+                Statement::Execute {
+                    expression,
+                    into,
+                    using,
+                } => self.dynamic(expression, into, using)?,
+                Statement::Sql(sql) => {
+                    let tokens = lex::tokens(sql, true);
+                    let is = |i: usize, word: &str| {
+                        tokens
+                            .get(i)
+                            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
+                    };
+                    if is(0, "CREATE") && (is(1, "TEMP") || is(1, "TEMPORARY")) && is(2, "FUNCTION")
+                    {
+                        let name = tokens
+                            .get(3)
+                            .ok_or_else(|| Error::InvalidQuery("Missing function name".into()))?;
+                        if !is(4, "(") {
+                            return Err(Error::InvalidQuery("Invalid function arguments".into()));
+                        }
+                        let mut index = 5;
+                        let mut arguments = Vec::new();
+                        while !is(index, ")") {
+                            let argument = tokens.get(index).ok_or_else(|| {
+                                Error::InvalidQuery("Invalid function argument".into())
+                            })?;
+                            if argument.quoted || !is(index + 1, "ANY") || !is(index + 2, "TYPE") {
+                                return Err(Error::InvalidQuery(
+                                    "Only ANY TYPE temporary function arguments are supported"
+                                        .into(),
+                                ));
+                            }
+                            arguments.push(googlesql::ident(&argument.text));
+                            index += 3;
+                            if is(index, ",") {
+                                index += 1;
+                            } else if !is(index, ")") {
+                                return Err(Error::InvalidQuery(
+                                    "Invalid function arguments".into(),
+                                ));
+                            }
+                        }
+                        if !is(index + 1, "AS")
+                            || !is(index + 2, "(")
+                            || !tokens.last().is_some_and(|t| !t.quoted && t.text == ")")
+                        {
+                            return Err(Error::InvalidQuery("Invalid function body".into()));
+                        }
+                        let body = &sql[tokens[index + 2].end..tokens.last().unwrap().start];
+                        let (mut body, values) = bind_sql(self.project, None, body, &json!({}))?;
+                        if !values.is_empty() {
+                            return Err(Error::InvalidQuery(
+                                "Temporary function parameters are unsupported".into(),
+                            ));
+                        }
+                        for argument in arguments.iter().rev() {
+                            body = format!(
+                                "list_extract(list_transform([{argument}], lambda {argument}: {body}), 1)"
+                            );
+                        }
+                        self.db.execute_batch(&format!(
+                            "CREATE TEMP MACRO {}({}) AS ({body})",
+                            googlesql::ident(&name.text),
+                            arguments.join(",")
+                        ))?;
+                    } else if matches!(
+                        googlesql::first_keyword(sql).to_ascii_uppercase().as_str(),
+                        "SELECT" | "WITH"
+                    ) {
+                        self.output = Some(self.execute_query(sql, self.config)?);
+                    } else {
+                        let temporary_table = is(0, "CREATE")
+                            && (is(1, "TEMP") || is(1, "TEMPORARY"))
+                            && is(2, "TABLE");
+                        let transaction = (is(0, "BEGIN") || is(0, "COMMIT") || is(0, "ROLLBACK"))
+                            && (tokens.len() == 1 || is(1, "TRANSACTION"));
+                        let dml =
+                            is(0, "INSERT") || is(0, "UPDATE") || is(0, "DELETE") || is(0, "MERGE");
+                        if !temporary_table && !transaction && !dml {
+                            return Err(Error::InvalidQuery("Unsupported script statement".into()));
+                        }
+                        let (native, values) = self.bind(sql, self.config)?;
+                        if values.is_empty() {
+                            self.db.execute_batch(&native)?;
+                        } else {
+                            self.db
+                                .execute(&native, duckdb::params_from_iter(values.iter()))?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Flow::Normal)
+    }
+}
+
+pub(super) fn is_script(sql: &str) -> bool {
+    let first = googlesql::first_keyword(sql).to_ascii_uppercase();
+    if matches!(
+        first.as_str(),
+        "DECLARE" | "EXECUTE" | "IF" | "WHILE" | "LOOP" | "REPEAT" | "FOR"
+    ) {
+        return true;
+    }
+    if !sql.contains(';') {
+        return false;
+    }
+    let tokens = lex::tokens(sql, true);
+    tokens
+        .iter()
+        .enumerate()
+        .any(|(i, t)| !t.quoted && t.text == ";" && i + 1 < tokens.len())
+}
+
+pub(super) fn execute(
+    engine: &Engine,
+    project: &str,
+    sql: &str,
+    config: &Value,
+) -> Result<QueryResult> {
+    let mut parser = Parser::new(sql);
+    let mutating = parser.tokens.iter().any(|token| {
+        !token.quoted
+            && ["INSERT", "UPDATE", "DELETE", "MERGE"]
+                .iter()
+                .any(|word| token.text.eq_ignore_ascii_case(word))
+    });
+    let statements = parser.sequence(&[])?;
+    let _history_mutation = if mutating {
+        Some(engine.history_scope(history::Scope::All)?)
+    } else {
+        None
+    };
+    let session = config["__sessionId"]
+        .as_str()
+        .map(|id| engine.session(project, id))
+        .transpose()?;
+    let guard = session
+        .as_ref()
+        .map(|connection| {
+            connection
+                .lock()
+                .map_err(|_| Error::Internal("session unavailable".into()))
+        })
+        .transpose()?;
+    let owned = if guard.is_none() {
+        Some(engine.lock()?.try_clone()?)
+    } else {
+        None
+    };
+    let db = guard
+        .as_deref()
+        .or(owned.as_ref())
+        .ok_or_else(|| Error::Internal("connection unavailable".into()))?;
+    #[cfg(feature = "geo")]
+    geo::configure(db)?;
+    #[cfg(not(feature = "geo"))]
+    db.execute_batch("SET search_path='bq_internal,main'")?;
+    let default = config["defaultDataset"]["datasetId"].as_str();
+    static NEXT_SCRIPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut runner = Runner {
+        db,
+        project,
+        default,
+        config,
+        variables: Default::default(),
+        scopes: Vec::new(),
+        steps: 0,
+        next_id: 0,
+        script_id: NEXT_SCRIPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        cleanup_ids: Vec::new(),
+        output: None,
+    };
+    let result = runner.scoped(&statements);
+    if result.is_err() {
+        let _ = runner.db.execute_batch("ROLLBACK");
+    }
+    for id in &runner.cleanup_ids {
+        let _ = runner
+            .db
+            .execute_batch(&format!("RESET VARIABLE {}", googlesql::ident(id)));
+    }
+    if result? != Flow::Normal {
+        return Err(Error::InvalidQuery("Loop control outside loop".into()));
+    }
+    Ok(runner.output.unwrap_or(QueryResult {
+        schema: json!({"fields":[]}),
+        rows: Vec::new(),
+        total_rows: 0,
+        dml_affected_rows: None,
+    }))
+}

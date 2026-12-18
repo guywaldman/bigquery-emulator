@@ -1,0 +1,133 @@
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+#[tokio::test]
+async fn supplied_procedural_scripts_execute_through_rest() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let cases = [
+        (r#"DECLARE x INT64 DEFAULT 42; SELECT x;"#, "42"),
+        (r#"DECLARE x DEFAULT 42; SELECT TYPEOF(x);"#, "INT64"),
+        (r#"DECLARE x INT64; SELECT IF(x IS NULL,1,0);"#, "1"),
+        (r#"DECLARE x INT64 DEFAULT 1; SET x=42; SELECT x;"#, "42"),
+        (r#"DECLARE x,y INT64 DEFAULT 5; SELECT x+y;"#, "10"),
+        (
+            r#"DECLARE x INT64; DECLARE y INT64; SET (x,y)=(10,20); SELECT x+y;"#,
+            "30",
+        ),
+        (
+            r#"DECLARE x INT64; SET x=(SELECT SUM(v) FROM UNNEST([1,2,3]) v); SELECT x;"#,
+            "6",
+        ),
+        (
+            r#"DECLARE a ARRAY<INT64> DEFAULT [1,2,3]; SELECT SUM(x) FROM UNNEST(a) x;"#,
+            "6",
+        ),
+        (
+            r#"DECLARE s STRUCT<a INT64,b STRING> DEFAULT STRUCT(42,"hello"); SELECT s.a;"#,
+            "42",
+        ),
+        (
+            r#"DECLARE x INT64 DEFAULT 0; IF TRUE THEN SET x=42; ELSE SET x=99; END IF; SELECT x;"#,
+            "42",
+        ),
+        (
+            r#"DECLARE x INT64 DEFAULT 0; IF FALSE THEN SET x=1; ELSEIF TRUE THEN SET x=2; ELSE SET x=3; END IF; SELECT x;"#,
+            "2",
+        ),
+        (
+            r#"DECLARE x INT64 DEFAULT 0; CASE 2 WHEN 1 THEN SET x=10; WHEN 2 THEN SET x=20; ELSE SET x=30; END CASE; SELECT x;"#,
+            "20",
+        ),
+        (
+            r#"DECLARE x INT64 DEFAULT 0; WHILE x<10 DO SET x=x+1; END WHILE; SELECT x;"#,
+            "10",
+        ),
+        (
+            r#"DECLARE x INT64 DEFAULT 0; LOOP SET x=x+1; IF x=5 THEN BREAK; END IF; END LOOP; SELECT x;"#,
+            "5",
+        ),
+        (
+            r#"DECLARE x INT64 DEFAULT 0; REPEAT SET x=x+1; UNTIL x=5 END REPEAT; SELECT x;"#,
+            "5",
+        ),
+        (
+            r#"DECLARE s INT64 DEFAULT 0; FOR r IN (SELECT x FROM UNNEST([1,2,3]) x) DO SET s=s+r.x; END FOR; SELECT s;"#,
+            "6",
+        ),
+        (
+            r#"DECLARE x INT64 DEFAULT 0; DECLARE s INT64 DEFAULT 0; WHILE x<5 DO SET x=x+1; IF MOD(x,2)=0 THEN CONTINUE; END IF; SET s=s+x; END WHILE; SELECT s;"#,
+            "9",
+        ),
+        (
+            r#"DECLARE x INT64 DEFAULT 10; BEGIN DECLARE y INT64 DEFAULT 20; SET x=x+y; END; SELECT x;"#,
+            "30",
+        ),
+        (r#"EXECUTE IMMEDIATE "SELECT 42";"#, "42"),
+        (
+            r#"DECLARE x INT64; EXECUTE IMMEDIATE "SELECT 42" INTO x; SELECT x;"#,
+            "42",
+        ),
+        (
+            r#"DECLARE x INT64; EXECUTE IMMEDIATE "SELECT @v*2" INTO x USING 21 AS v; SELECT x;"#,
+            "42",
+        ),
+        (
+            r#"DECLARE x INT64; EXECUTE IMMEDIATE "SELECT ?+?" INTO x USING 10,20; SELECT x;"#,
+            "30",
+        ),
+        (
+            r#"CREATE TEMP TABLE t AS SELECT 42 AS x; SELECT x FROM _SESSION.t;"#,
+            "42",
+        ),
+        (
+            r#"CREATE TEMP FUNCTION twice(x ANY TYPE) AS (x+x); SELECT twice(21);"#,
+            "42",
+        ),
+        (
+            r#"DECLARE x INT64 DEFAULT 0; BEGIN SELECT ERROR("test"); EXCEPTION WHEN ERROR THEN SET x=42; END; SELECT x;"#,
+            "42",
+        ),
+    ];
+    for (index, (sql, expected)) in cases.iter().enumerate() {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/bigquery/v2/projects/test-project/queries")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"query":sql}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let result: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "case {}: {sql}: {result}",
+            index + 1
+        );
+        assert_eq!(
+            result["rows"][0]["f"][0]["v"],
+            *expected,
+            "case {}: {sql}: {result}",
+            index + 1
+        );
+        assert_eq!(
+            result["schema"]["fields"][0]["type"],
+            if index == 1 { "STRING" } else { "INTEGER" },
+            "case {}: {sql}: {result}",
+            index + 1
+        );
+    }
+}

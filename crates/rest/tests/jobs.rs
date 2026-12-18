@@ -683,6 +683,19 @@ async fn sessions_are_isolated_and_internal_configuration_cannot_be_injected() {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
+    let (status, _) = call(&app, "POST", &format!("{base}/queries"), json!({"query":"CREATE SCHEMA should_not_exist", "connectionProperties":[{"key":"session_id","value":"unknown"}]})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            &format!("{base}/datasets/should_not_exist"),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
 }
 
 #[tokio::test]

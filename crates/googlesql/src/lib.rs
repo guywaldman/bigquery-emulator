@@ -1718,6 +1718,8 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         | "CORR"
                         | "VAR_POP"
                         | "TO_CODE_POINTS"
+                        | "EUCLIDEAN_DISTANCE"
+                        | "COSINE_DISTANCE"
                         | "CODE_POINTS_TO_STRING"
                         | "CODE_POINTS_TO_BYTES"
                         | "CHR"
@@ -2293,6 +2295,9 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         )
                     }
                     ("CORR", [a, b]) => format!("corr({a}, {b})"),
+                    ("EUCLIDEAN_DISTANCE" | "COSINE_DISTANCE", [a, b]) => {
+                        format!("bq_{}({a}, {b})", upper.to_ascii_lowercase())
+                    }
                     ("VAR_POP", [value])
                         if !value
                             .trim_start()
