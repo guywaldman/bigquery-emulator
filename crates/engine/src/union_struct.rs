@@ -4,6 +4,67 @@ use duckdb::{
     core::{LogicalTypeHandle, LogicalTypeId},
 };
 
+fn has_untyped_null(ty: &LogicalTypeHandle, depth: usize) -> bool {
+    if depth > 50 {
+        return false;
+    }
+    match ty.id() {
+        LogicalTypeId::SqlNull => true,
+        LogicalTypeId::Struct => {
+            (0..ty.num_children()).any(|i| has_untyped_null(&ty.child(i), depth + 1))
+        }
+        LogicalTypeId::List => has_untyped_null(&ty.child(0), depth + 1),
+        _ => false,
+    }
+}
+
+fn fill_untyped_nulls(
+    left: LogicalTypeHandle,
+    right: LogicalTypeHandle,
+    depth: usize,
+) -> LogicalTypeHandle {
+    if depth > 50 {
+        return left;
+    }
+    if left.id() == LogicalTypeId::SqlNull {
+        return right;
+    }
+    match (left.id(), right.id()) {
+        (LogicalTypeId::Struct, LogicalTypeId::Struct)
+            if left.num_children() == right.num_children() =>
+        {
+            let names = (0..left.num_children())
+                .map(|i| left.child_name(i))
+                .collect::<Vec<_>>();
+            let fields = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    (
+                        name.as_str(),
+                        fill_untyped_nulls(left.child(i), right.child(i), depth + 1),
+                    )
+                })
+                .collect::<Vec<_>>();
+            LogicalTypeHandle::struct_type(&fields)
+        }
+        (LogicalTypeId::List, LogicalTypeId::List) => LogicalTypeHandle::list(&fill_untyped_nulls(
+            left.child(0),
+            right.child(0),
+            depth + 1,
+        )),
+        _ => left,
+    }
+}
+
+pub(super) fn refine_baseline(first: &mut Option<LogicalTypeHandle>, current: LogicalTypeHandle) {
+    if first.is_none() && current.id() != LogicalTypeId::SqlNull {
+        *first = Some(current);
+    } else if first.as_ref().is_some_and(|ty| has_untyped_null(ty, 0)) {
+        *first = Some(fill_untyped_nulls(first.take().unwrap(), current, 0));
+    }
+}
+
 pub(super) fn projection(
     value: &str,
     left: &LogicalTypeHandle,
@@ -201,6 +262,7 @@ pub(super) fn rewrite(
     }
     let check = || cancellation.map_or(Ok(()), |control| control.check());
     let mut first = None;
+    let mut types: Vec<Option<LogicalTypeHandle>> = Vec::new();
     let mut changed = false;
     let mut queries = Vec::with_capacity(branches.len());
     for (branch_index, branch) in branches.iter().enumerate() {
@@ -234,12 +296,15 @@ pub(super) fn rewrite(
         if stmt.column_count() != column_count {
             return Ok(None);
         }
+        if types.is_empty() {
+            types = (0..column_count).map(|_| None).collect();
+        }
         let columns = (0..column_count)
             .map(|i| format!("__bq_union_col_{i}"))
             .collect::<Vec<_>>()
             .join(", ");
         let mut projected = Vec::with_capacity(column_count);
-        for i in 0..column_count {
+        for (i, first_type) in types.iter_mut().enumerate() {
             if i.is_multiple_of(256) {
                 check()?;
             }
@@ -250,15 +315,14 @@ pub(super) fn rewrite(
                     .map_err(|_| Error::InvalidQuery("Invalid UNION column".into()))?,
             );
             let bound = format!("__bq_union_value_{i}");
+            let current = stmt.column_logical_type(i);
+            refine_baseline(first_type, stmt.column_logical_type(i));
             let expression = if branch_index == 0 {
                 None
+            } else if let Some(first_type) = first_type {
+                projection(&bound, first_type, &current, 0)?
             } else {
-                projection(
-                    &bound,
-                    &baseline.column_logical_type(i),
-                    &stmt.column_logical_type(i),
-                    0,
-                )?
+                None
             };
             changed |= expression.is_some();
             let value = expression.map_or_else(

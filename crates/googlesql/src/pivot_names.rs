@@ -23,6 +23,24 @@ fn identifier(value: &str) -> Option<&str> {
     .then_some(value)
 }
 
+fn source_column(value: &str) -> Option<&str> {
+    let value = value.trim();
+    if let Some(name) = identifier(value) {
+        return Some(name);
+    }
+    if let Some((expr, alias)) = super::clause(value, "AS")
+        && !expr.trim().is_empty()
+    {
+        return identifier(alias);
+    }
+    let (expr, alias) = value.rsplit_once(char::is_whitespace)?;
+    let last = expr.trim_end().chars().last()?;
+    if !(last.is_ascii_alphanumeric() || matches!(last, '_' | '\'' | '"' | '`' | ')' | ']')) {
+        return None;
+    }
+    identifier(alias)
+}
+
 pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     rewrite_nested(sql, 0)
 }
@@ -97,12 +115,11 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     if !prefix.trim().is_empty() {
         return Ok(Cow::Borrowed(sql));
     }
-    let Some((columns, _)) = super::clause(select, "FROM") else {
-        return Ok(Cow::Borrowed(sql));
-    };
+    let columns = super::clause(select, "FROM").map_or(select, |(columns, _)| columns);
     let column_chars: Vec<char> = format!("({columns})").chars().collect();
     let (column_items, _) = super::function_args(&column_chars, 0)?;
-    let Some(columns): Option<Vec<_>> = column_items.iter().map(|s| identifier(s)).collect() else {
+    let Some(columns): Option<Vec<_>> = column_items.iter().map(|s| source_column(s)).collect()
+    else {
         return Ok(Cow::Borrowed(sql));
     };
     let open = skip_trivia(&chars, pivot.end)?;
@@ -200,10 +217,13 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
             ("null".to_string(), "NULL".to_string())
         } else if let Ok(n) = value.parse::<u64>() {
             (format!("n{n}"), n.to_string())
-        } else if let Some(literal) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\''))
+        } else if let Some(literal) = value
+            .strip_prefix('\'')
+            .and_then(|v| v.strip_suffix('\''))
+            .or_else(|| value.strip_prefix('"').and_then(|v| v.strip_suffix('"')))
             && identifier(literal) == Some(literal)
         {
-            (format!("s{value}"), literal.to_string())
+            (format!("s{literal}"), literal.to_string())
         } else {
             return Ok(Cow::Borrowed(sql));
         };

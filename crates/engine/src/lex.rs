@@ -102,7 +102,9 @@ pub(super) fn retry_correlated_generated_array(sql: &str) -> Option<String> {
             .windows(word.len())
             .any(|part| part.eq_ignore_ascii_case(word))
     };
-    if !contains(b"UNNEST") || !(contains(b"GENERATE_ARRAY") || contains(b"JSON_QUERY_ARRAY")) {
+    if !contains(b"UNNEST")
+        || !(contains(b"GENERATE_ARRAY") || contains(b"JSON_QUERY_ARRAY") || contains(b"ARRAY"))
+    {
         return None;
     }
     let tokens = tokens(sql, false);
@@ -231,7 +233,16 @@ pub(super) fn retry_correlated_generated_array(sql: &str) -> Option<String> {
     }
     let expression = sql[tokens[unnest + 1].end..tokens[close].start].trim();
     let upper = expression.to_ascii_uppercase();
-    if !upper.contains("GENERATE_ARRAY") && !upper.contains("JSON_QUERY_ARRAY") {
+    if !upper.contains("GENERATE_ARRAY")
+        && !upper.contains("JSON_QUERY_ARRAY")
+        && !(tokens
+            .get(unnest + 2)
+            .is_some_and(|t| t.text.eq_ignore_ascii_case("ARRAY"))
+            && tokens.get(unnest + 3).is_some_and(|t| t.text == "(")
+            && tokens
+                .get(unnest + 4)
+                .is_some_and(|t| t.text.eq_ignore_ascii_case("SELECT")))
+    {
         return None;
     }
     let last = join_start - 1;

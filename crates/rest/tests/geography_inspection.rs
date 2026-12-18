@@ -168,3 +168,59 @@ async fn point_aggregates_preserve_duplicates_for_centroid() {
     assert_eq!(body["schema"]["fields"][0]["type"], "GEOGRAPHY");
     assert_eq!(body["schema"]["fields"][1]["type"], "FLOAT");
 }
+
+#[tokio::test]
+async fn composed_topology_and_centroid_distance() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let query = "WITH q AS (SELECT ST_GEOGFROMTEXT('POLYGON((0 0,4 0,4 4,0 4,0 0))') p, ST_GEOGPOINT(0,1) edge, ST_GEOGPOINT(8,8) outside) SELECT ST_EQUALS(ST_INTERSECTION(p,edge),edge) eq, ST_COVERS(p,edge) covers, ST_INTERSECTS(p,edge) intersects, ST_INTERSECTS(p,outside) disjoint FROM q";
+    let r = app
+        .clone()
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":query,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = r.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(r.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["schema"]["fields"][0]["type"], "BOOLEAN");
+    assert_eq!(
+        body["rows"][0]["f"],
+        json!([{"v":"true"},{"v":"true"},{"v":"true"},{"v":"false"}])
+    );
+    let query = "SELECT ST_DISTANCE(ST_CENTROID_AGG(g),ST_GEOGPOINT(180,0)) d, TYPEOF(ST_CENTROID_AGG(g)) typ FROM UNNEST([ST_GEOGPOINT(179,0),ST_GEOGPOINT(-179,0)]) g";
+    let r = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":query,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = r.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(r.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["rows"][0]["f"][0]["v"]
+            .as_str()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+            < 0.01
+    );
+    assert_eq!(body["rows"][0]["f"][1]["v"], "GEOGRAPHY");
+}

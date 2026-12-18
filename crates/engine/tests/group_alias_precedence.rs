@@ -60,4 +60,44 @@ fn grouping_uses_select_alias_before_input_name() {
     let r = e.query("p", "SELECT -x AS x,COUNT(*) n FROM UNNEST([CAST('NaN' AS FLOAT64),1.0,2.0]) x GROUP BY x ORDER BY x", &json!({})).unwrap();
     assert_eq!(r.rows[1]["x"], -2.0);
     assert_eq!(r.rows[2]["x"], -1.0);
+    let r = e.query("p", "SELECT x AS orig,ROW_NUMBER() OVER(ORDER BY x DESC) AS x FROM UNNEST([10,20,30]) x QUALIFY x=2", &json!({})).unwrap();
+    assert_eq!(r.rows, vec![json!({"orig":20,"x":2})]);
+    let r = e
+        .query(
+            "p",
+            "SELECT COUNT(*) AS x FROM UNNEST([1,1,2]) x HAVING x=3",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows, vec![json!({"x":3})]);
+    let r = e
+        .query(
+            "p",
+            "SELECT MOD(x,2) AS x,COUNT(*) n FROM UNNEST([1,2,3,4]) x GROUP BY x HAVING x=0",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows, vec![json!({"x":0,"n":2})]);
+    let r = e
+        .query(
+            "p",
+            "SELECT MOD(x,2) k,COUNT(*) x FROM UNNEST([1,2,3]) x GROUP BY k HAVING x=2",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows, vec![json!({"k":1,"x":2})]);
+    let r = e.query("p", "SELECT MOD(t.x,2) AS x,COUNT(*) n FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) t GROUP BY t.x", &json!({})).unwrap();
+    assert_eq!(r.rows.len(), 4);
+    assert!(r.rows.iter().all(|row| row["n"] == 1));
+    let r = e
+        .query(
+            "p",
+            "SELECT MOD(x,2) AS x,COUNT(*) n FROM UNNEST([1,2,3,4]) x WHERE x>2 GROUP BY x",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows.len(), 2);
+    assert!(r.rows.iter().all(|row| row["n"] == 1));
+    let r = e.query("p", "SELECT t.x AS orig,ROW_NUMBER() OVER(ORDER BY t.x DESC) AS x FROM (SELECT 10 AS x UNION ALL SELECT 20 UNION ALL SELECT 30) t QUALIFY x=2 ORDER BY orig", &json!({})).unwrap();
+    assert_eq!(r.rows, vec![json!({"orig":20,"x":2})]);
 }

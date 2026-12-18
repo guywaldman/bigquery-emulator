@@ -238,7 +238,8 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
     if expr.len() > 65536 {
         return None;
     }
-    let (expr, alias) = super::clause(expr, "AS").map_or((expr, None), |(a, b)| (a, Some(b)));
+    let (expr, mut alias) =
+        super::clause(expr, "AS").map_or((expr, None), |(a, b)| (a, Some(String::from(b))));
     let chars: Vec<char> = expr.chars().collect();
     let mut values = Vec::new();
     let mut operators = Vec::new();
@@ -312,6 +313,21 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
             break;
         }
         if !matches!(chars[i], '+' | '-' | '*' | '/') {
+            let name: String = chars[i..].iter().collect();
+            let name = name.trim();
+            if alias.is_none()
+                && i > after_function
+                && !operators.is_empty()
+                && !name.is_empty()
+                && name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                alias = Some(String::from(name));
+                break;
+            }
             return None;
         }
         operators.push(chars[i]);
@@ -402,6 +418,8 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
             || v.contains("VARIANCE_POP")
             || v.contains("VARIANCE_SAMP_CHECKED")
             || v.starts_with("CORR(")
+            || v.contains("COVAR_POP(")
+            || v.contains("COVAR_SAMP(")
             || (approximate && v.ends_with(" AS DOUBLE)"))
     }) || (approximate && operators.contains(&'/'));
     let integer_grouping = grouping
@@ -443,6 +461,17 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
     Some(result)
 }
 
+fn order_direction(order: &str) -> (&str, &str) {
+    let order = order.trim();
+    if let Some((value, direction)) = order.rsplit_once(' ')
+        && (direction.eq_ignore_ascii_case("ASC") || direction.eq_ignore_ascii_case("DESC"))
+    {
+        (value.trim_end(), direction)
+    } else {
+        (order, "")
+    }
+}
+
 fn rewrite_aggregate_arithmetic(sql: &str) -> Option<String> {
     if !has_aggregate(sql) {
         return None;
@@ -474,13 +503,18 @@ fn rewrite_aggregate_arithmetic(sql: &str) -> Option<String> {
         })
         .collect::<Vec<_>>();
     let mut from = from.to_string();
-    if let Some((before, order)) = super::clause(&from, "ORDER BY")
-        && let Some((_, alias)) = aliases
+    if let Some((before, order)) = super::clause(&from, "ORDER BY") {
+        let (order, direction) = order_direction(order);
+        if let Some((_, alias)) = aliases
             .iter()
             .find(|(expr, _)| expr.eq_ignore_ascii_case(order.trim()))
-    {
-        from = format!("{before} ORDER BY {alias}");
-        changed = true;
+        {
+            from = format!("{before} ORDER BY {alias} {direction}");
+            changed = true;
+        } else if let Some(order) = aggregate_expression(order) {
+            from = format!("{before} ORDER BY {order} {direction}");
+            changed = true;
+        }
     }
     if let Some((before, having)) = super::clause(&from, "HAVING") {
         let (predicate, suffix) =
@@ -518,6 +552,34 @@ fn rewrite_aggregate_arithmetic(sql: &str) -> Option<String> {
                     suffix.map_or_else(String::new, |s| format!(" ORDER BY {s}"))
                 );
                 changed = true;
+            } else if prefix.trim().is_empty()
+                && !sql.to_ascii_uppercase().contains(" OVER")
+                && !has_aggregate(&right)
+                && let Some(left) = aggregate_expression(&left)
+            {
+                let mut alias = String::from("__bq_having_value");
+                while sql.to_ascii_lowercase().contains(&alias) {
+                    alias.push('_');
+                }
+                let order = if let Some(order) = suffix {
+                    let (order, direction) = order_direction(order);
+                    if order.eq_ignore_ascii_case(&left) {
+                        format!(" ORDER BY {alias} {direction}")
+                    } else if aliases
+                        .iter()
+                        .any(|(_, name)| name.eq_ignore_ascii_case(order))
+                    {
+                        format!(" ORDER BY {order} {direction}")
+                    } else {
+                        return None;
+                    }
+                } else {
+                    String::new()
+                };
+                return Some(format!(
+                    "SELECT * EXCLUDE ({alias}) FROM (SELECT {}, {left} AS {alias} FROM {before}) AS __bq_having WHERE {alias} {right}{order}",
+                    items.join(", ")
+                ));
             }
         }
     }
@@ -586,6 +648,18 @@ pub(crate) fn rewrite(sql: String) -> String {
     }
 }
 
+fn wrap_window_value(value: &str, function: &str) -> Option<String> {
+    if !value.starts_with("list_transform([struct_pack(") {
+        return None;
+    }
+    let (head, tail) = value.split_once(", lambda bq_values: ")?;
+    let body = tail.strip_suffix(")[1]")?;
+    if head.matches("list_transform(").count() != 1 {
+        return None;
+    }
+    Some(format!("{head}, lambda bq_values: {function}({body}))[1]"))
+}
+
 fn rewrite_window_groups(sql: &str, depth: usize) -> Option<String> {
     crate::cancellation::check().ok()?;
     if depth > 64 || !sql.to_ascii_uppercase().contains("OVER") {
@@ -626,9 +700,28 @@ fn rewrite_window_groups(sql: &str, depth: usize) -> Option<String> {
                             .any(|k| word.eq_ignore_ascii_case(k))
                     })
             });
-            if unary && rewritten != inner {
+            let abs_name = ["bq_internal.`big_abs`", "bq_internal.\"big_abs\""]
+                .into_iter()
+                .find(|name| {
+                    out.strip_suffix(name).is_some_and(|before| {
+                        before
+                            .chars()
+                            .next_back()
+                            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
+                    })
+                });
+            let wrapped_abs =
+                abs_name.and_then(|_| wrap_window_value(&rewritten, "bq_internal.`big_abs`"));
+            if rewritten != inner
+                && let (Some(abs_name), Some(wrapped)) = (abs_name, wrapped_abs)
+            {
+                out.truncate(out.len() - abs_name.len());
+                out.push_str(&wrapped);
+            } else if unary && rewritten != inner {
                 out.pop();
-                out.push_str(&format!("list_transform([({rewritten})], lambda v: -v)[1]"));
+                out.push_str(&wrap_window_value(&rewritten, "-").unwrap_or_else(|| {
+                    format!("list_transform([({rewritten})], lambda v: -v)[1]")
+                }));
             } else {
                 out.push('(');
                 out.push_str(&rewritten);

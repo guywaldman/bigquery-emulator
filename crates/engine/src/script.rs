@@ -424,6 +424,141 @@ struct Runner<'a> {
     cleanup_ids: Vec<String>,
     output: Option<QueryResult>,
 }
+type TempTableMapping = Vec<(String, String, bool)>;
+
+fn cte_scopes(tokens: &[lex::Token], depths: &[usize]) -> Vec<(String, usize, usize)> {
+    let mut ctes = Vec::new();
+    for (start, token) in tokens.iter().enumerate() {
+        if token.quoted || !token.text.eq_ignore_ascii_case("WITH") {
+            continue;
+        }
+        let level = depths[start];
+        let end = (start + 1..tokens.len())
+            .find(|&i| {
+                depths[i] < level
+                    || (depths[i] == level && !tokens[i].quoted && tokens[i].text == ";")
+            })
+            .unwrap_or(tokens.len());
+        let mut cursor = start + 1;
+        let recursive = tokens
+            .get(cursor)
+            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("RECURSIVE"));
+        if recursive {
+            cursor += 1;
+        }
+        while cursor < end {
+            let name = &tokens[cursor];
+            if !name.quoted
+                && !name
+                    .text
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            {
+                break;
+            }
+            cursor += 1;
+            if cursor < end && !tokens[cursor].quoted && tokens[cursor].text == "(" {
+                cursor += 1;
+                while cursor < end && !(tokens[cursor].text == ")" && depths[cursor] == level) {
+                    cursor += 1;
+                }
+                cursor += 1;
+            }
+            if cursor + 1 >= end
+                || tokens[cursor].quoted
+                || !tokens[cursor].text.eq_ignore_ascii_case("AS")
+                || tokens[cursor + 1].text != "("
+            {
+                break;
+            }
+            cursor += 2;
+            while cursor < end && !(tokens[cursor].text == ")" && depths[cursor] == level) {
+                cursor += 1;
+            }
+            if cursor >= end {
+                break;
+            }
+            let visible = if recursive { start } else { cursor + 1 };
+            ctes.push((name.text.to_ascii_lowercase(), visible, end));
+            cursor += 1;
+            if cursor >= end || tokens[cursor].quoted || tokens[cursor].text != "," {
+                break;
+            }
+            cursor += 1;
+        }
+    }
+    ctes
+}
+
+fn relation_has_alias(
+    tokens: &[lex::Token],
+    depths: &[usize],
+    start: usize,
+    end: usize,
+    level: usize,
+    name: &str,
+) -> bool {
+    for i in start..end {
+        if depths[i] != level
+            || tokens[i].quoted
+            || !["FROM", "JOIN"]
+                .iter()
+                .any(|word| tokens[i].text.eq_ignore_ascii_case(word))
+        {
+            continue;
+        }
+        let mut j = i + 1;
+        let mut base = None;
+        if tokens.get(j).is_some_and(|t| t.text == "(") {
+            j += 1;
+            while j < end && !(tokens[j].text == ")" && depths[j] == level) {
+                j += 1;
+            }
+            j += 1;
+        } else if let Some(token) = tokens.get(j) {
+            base = token.text.rsplit('.').next();
+            j += 1;
+            if tokens.get(j).is_some_and(|t| t.text == "(") {
+                j += 1;
+                while j < end && !(tokens[j].text == ")" && depths[j] == level) {
+                    j += 1;
+                }
+                j += 1;
+                base = None;
+            } else {
+                while j + 1 < end && tokens[j].text == "." {
+                    base = Some(tokens[j + 1].text.as_str());
+                    j += 2;
+                }
+            }
+        }
+        if tokens
+            .get(j)
+            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("AS"))
+        {
+            j += 1;
+        }
+        let alias = tokens
+            .get(j)
+            .filter(|t| {
+                t.quoted
+                    || ![
+                        "WHERE", "JOIN", "CROSS", "LEFT", "RIGHT", "FULL", "INNER", "ON", "GROUP",
+                        "ORDER", "LIMIT", "HAVING", "QUALIFY", "UNION", ",", ")", ";",
+                    ]
+                    .iter()
+                    .any(|word| t.text.eq_ignore_ascii_case(word))
+            })
+            .map(|t| t.text.as_str())
+            .or(base);
+        if alias.is_some_and(|alias| alias.eq_ignore_ascii_case(name)) {
+            return true;
+        }
+    }
+    false
+}
+
 fn temp_struct_update(db: &duckdb::Connection, sql: &str) -> Result<Option<String>> {
     let tokens = lex::tokens(sql, false);
     if tokens.len() < 7 || !tokens[0].text.eq_ignore_ascii_case("UPDATE") {
@@ -444,10 +579,20 @@ fn temp_struct_update(db: &duckdb::Connection, sql: &str) -> Result<Option<Strin
     {
         return Ok(None);
     }
-    let target = &tokens[1];
-    if tokens.get(2).is_some_and(|t| !t.quoted && t.text == ".") {
-        return Ok(None);
-    }
+    let target = if tokens.get(2).is_some_and(|t| !t.quoted && t.text == ".") {
+        if tokens[1].text.eq_ignore_ascii_case("temp")
+            && tokens
+                .get(3)
+                .is_some_and(|t| t.text.eq_ignore_ascii_case("main"))
+            && tokens.get(4).is_some_and(|t| !t.quoted && t.text == ".")
+        {
+            &tokens[5]
+        } else {
+            return Ok(None);
+        }
+    } else {
+        &tokens[1]
+    };
     let temporary: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM duckdb_tables() WHERE temporary AND lower(table_name)=lower(?))",
         [&target.text], |row| row.get(0),
@@ -608,14 +753,188 @@ impl Runner<'_> {
         self.next_id += 1;
         format!("__bq_script_{}_{}", self.script_id, self.next_id)
     }
+    fn mark_temp_tables(&self, sql: &str) -> Result<(String, TempTableMapping)> {
+        if self.default.is_none()
+            && !sql
+                .as_bytes()
+                .windows(8)
+                .any(|word| word.eq_ignore_ascii_case(b"_SESSION"))
+        {
+            return Ok((sql.to_owned(), Vec::new()));
+        }
+        let tokens = lex::tokens(sql, true);
+        let mut depths = Vec::with_capacity(tokens.len());
+        let mut depth = 0usize;
+        for token in &tokens {
+            if !token.quoted && token.text == ")" {
+                depth = depth.saturating_sub(1);
+            }
+            depths.push(depth);
+            if !token.quoted && token.text == "(" {
+                depth += 1;
+            }
+        }
+        let relation = |i: usize| {
+            !tokens[i].text.eq_ignore_ascii_case("FROM")
+                || (0..i)
+                    .rev()
+                    .take_while(|&j| depths[j] >= depths[i])
+                    .any(|j| {
+                        depths[j] == depths[i]
+                            && !tokens[j].quoted
+                            && ["SELECT", "UPDATE", "DELETE", "MERGE"]
+                                .iter()
+                                .any(|w| tokens[j].text.eq_ignore_ascii_case(w))
+                    })
+        };
+        if !tokens.iter().enumerate().any(|(i, t)| {
+            !t.quoted
+                && relation(i)
+                && ["FROM", "JOIN", "INTO", "UPDATE", "TABLE", "MERGE"]
+                    .iter()
+                    .any(|w| t.text.eq_ignore_ascii_case(w))
+                && tokens.get(i + 1).is_some_and(|next| {
+                    next.quoted
+                        || next
+                            .text
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                })
+        }) {
+            return Ok((sql.to_owned(), Vec::new()));
+        }
+        let mut stmt = self
+            .db
+            .prepare("SELECT table_name FROM duckdb_tables() WHERE temporary")?;
+        let mut rows = stmt.query([])?;
+        let mut tables = std::collections::HashSet::new();
+        while let Some(row) = rows.next()? {
+            tables.insert(row.get::<_, String>(0)?.to_ascii_lowercase());
+        }
+        let ctes = cte_scopes(&tokens, &depths);
+        let is_create = tokens
+            .first()
+            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("CREATE"))
+            && tokens.get(1).is_some_and(|t| {
+                !t.quoted
+                    && ["TEMP", "TEMPORARY"]
+                        .iter()
+                        .any(|w| t.text.eq_ignore_ascii_case(w))
+            })
+            && tokens
+                .get(2)
+                .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("TABLE"));
+        let mut replacements = Vec::new();
+        let mut mapping = Vec::new();
+        for (i, keyword) in tokens.iter().enumerate() {
+            if keyword.quoted
+                || !relation(i)
+                || !["FROM", "JOIN", "INTO", "UPDATE", "TABLE", "MERGE"]
+                    .iter()
+                    .any(|w| keyword.text.eq_ignore_ascii_case(w))
+            {
+                continue;
+            }
+            let mut index = i + 1;
+            if is_create
+                && i == 2
+                && tokens
+                    .get(index)
+                    .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("IF"))
+                && tokens
+                    .get(index + 1)
+                    .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("NOT"))
+                && tokens
+                    .get(index + 2)
+                    .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("EXISTS"))
+            {
+                index += 3;
+            }
+            if keyword.text.eq_ignore_ascii_case("MERGE")
+                && tokens
+                    .get(index)
+                    .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("INTO"))
+            {
+                continue;
+            }
+            let session = tokens
+                .get(index)
+                .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("_SESSION"))
+                && tokens
+                    .get(index + 1)
+                    .is_some_and(|t| !t.quoted && t.text == ".");
+            if session {
+                index += 2;
+            }
+            let Some(target) = tokens.get(index) else {
+                continue;
+            };
+            if tokens
+                .get(index + 1)
+                .is_some_and(|t| !t.quoted && (t.text == "." || t.text == "("))
+            {
+                continue;
+            }
+            let create_target = is_create && i == 2;
+            let key = target.text.to_ascii_lowercase();
+            if (!create_target && !tables.contains(&key))
+                || (!session
+                    && !create_target
+                    && ctes
+                        .iter()
+                        .any(|(name, start, end)| name == &key && *start <= index && index < *end))
+            {
+                continue;
+            }
+            let mut marker = format!("__bq_temp_ref_{}_{}", self.script_id, mapping.len());
+            while sql.to_ascii_lowercase().contains(&marker) {
+                marker.push('_');
+            }
+            replacements.push((target.start, target.end, marker.clone()));
+            mapping.push((marker, target.text.clone(), session));
+        }
+        let mut marked = sql.to_owned();
+        for (start, end, marker) in replacements.into_iter().rev() {
+            marked.replace_range(start..end, &marker);
+        }
+        Ok((marked, mapping))
+    }
+    fn bind_marked(
+        &self,
+        sql: &str,
+        config: &Value,
+        inspect_columns: bool,
+    ) -> Result<(String, Vec<duckdb::types::Value>)> {
+        let (marked, mapping) = self.mark_temp_tables(sql)?;
+        let source = self.rewrite_inner(&marked, inspect_columns)?;
+        let project = config["defaultDataset"]["projectId"]
+            .as_str()
+            .unwrap_or(self.project);
+        let (mut native, values) = bind_sql(project, self.default, &source, config)?;
+        for (marker, name, session) in mapping {
+            let name = if session {
+                format!("temp.main.{}", googlesql::ident(&name))
+            } else {
+                googlesql::ident(&name)
+            };
+            let translated = self.default.map_or_else(
+                || googlesql::ident(&marker),
+                |default| googlesql::tbl(project, default, &marker),
+            );
+            native = native.replace(&translated, &name);
+        }
+        Ok((native, values))
+    }
     fn source_columns(
         &self,
         prefix: &str,
         source: &str,
     ) -> Result<std::collections::HashSet<String>> {
-        let query = self.rewrite_inner(&format!("{prefix} SELECT * FROM {source}"), false)?;
+        let query = format!("{prefix} SELECT * FROM {source}");
         let invalid_scope = || Error::InvalidQuery("Cannot resolve script variable scope".into());
-        let (native, values) = bind_sql(self.project, self.default, &query, self.config)
+        let (native, values) = self
+            .bind_marked(&query, self.config, false)
             .map_err(|_| invalid_scope())?;
         let mut stmt = self
             .db
@@ -633,9 +952,6 @@ impl Runner<'_> {
             );
         }
         Ok(columns)
-    }
-    fn rewrite(&self, sql: &str) -> Result<String> {
-        self.rewrite_inner(sql, true)
     }
     fn rewrite_inner(&self, sql: &str, inspect_columns: bool) -> Result<String> {
         let tokens = lex::tokens(sql, true);
@@ -699,6 +1015,22 @@ impl Runner<'_> {
                 let source = &sql[tokens[0].end..tokens[set].start];
                 scopes.push((0, tokens.len(), 0, self.source_columns("", source)?));
             }
+            if tokens
+                .first()
+                .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("DELETE"))
+                && tokens
+                    .get(1)
+                    .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("FROM"))
+                && let Some(where_index) = tokens
+                    .iter()
+                    .position(|t| !t.quoted && t.text.eq_ignore_ascii_case("WHERE"))
+                && tokens[where_index + 1..]
+                    .iter()
+                    .any(|t| !t.quoted && self.variables.contains_key(&t.text.to_ascii_lowercase()))
+            {
+                let source = &sql[tokens[1].end..tokens[where_index].start];
+                scopes.push((0, tokens.len(), 0, self.source_columns("", source)?));
+            }
             for (start, token) in tokens.iter().enumerate() {
                 if token.quoted || !token.text.eq_ignore_ascii_case("SELECT") {
                     continue;
@@ -744,6 +1076,8 @@ impl Runner<'_> {
                                         || p.text.eq_ignore_ascii_case("AS"))
                             })
                             && !tokens.get(i + 1).is_some_and(|n| n.text == "(")
+                            && !(tokens.get(i + 1).is_some_and(|n| n.text == ".")
+                                && relation_has_alias(&tokens, &depths, start, end, level, &t.text))
                     });
                     if candidate {
                         let end_byte = tokens.get(source_end).map_or(sql.len(), |t| t.start);
@@ -881,6 +1215,13 @@ impl Runner<'_> {
                 .filter(|(start, end, _, _)| *start <= i && i < *end)
                 .max_by_key(|(start, _, level, _)| (*level, *start));
             let key = token.text.to_ascii_lowercase();
+            if next.is_some_and(|n| n.text == ".")
+                && scope.is_some_and(|(start, end, level, _)| {
+                    relation_has_alias(&tokens, &depths, *start, *end, *level, &key)
+                })
+            {
+                continue;
+            }
             let in_own_unnest = unnests.iter().any(|(start, end, _, alias, owner)| {
                 *start < i
                     && i < *end
@@ -908,8 +1249,7 @@ impl Runner<'_> {
         Ok(output)
     }
     fn bind(&self, sql: &str, config: &Value) -> Result<(String, Vec<duckdb::types::Value>)> {
-        let source = self.rewrite(sql)?;
-        let (sql, values) = bind_sql(self.project, self.default, &source, config)?;
+        let (sql, values) = self.bind_marked(sql, config, true)?;
         Ok((wildcard::expand(self.db, sql)?, values))
     }
     fn execute_query(&self, sql: &str, config: &Value) -> Result<QueryResult> {

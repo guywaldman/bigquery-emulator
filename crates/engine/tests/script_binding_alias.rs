@@ -63,4 +63,16 @@ fn script_variables_do_not_replace_aliases() {
         )
         .unwrap();
     assert_eq!(r.rows, vec![json!({"x":1})]);
+    let r = e.query("p", "DECLARE x INT64 DEFAULT 99; CREATE TEMP TABLE t (x INT64); INSERT INTO t VALUES(7),(8); DELETE FROM t WHERE x=7; SELECT t.x AS v FROM t;", &json!({})).unwrap();
+    assert_eq!(r.rows, vec![json!({"v":8})]);
+    let r = e.query("p", "DECLARE t INT64 DEFAULT 99; CREATE TEMP TABLE t(x INT64); INSERT INTO t VALUES(7); SELECT t.x AS v FROM t;", &json!({})).unwrap();
+    assert_eq!(r.rows, vec![json!({"v":7})]);
+    let r = e
+        .query(
+            "p",
+            "DECLARE s STRUCT<a INT64> DEFAULT STRUCT(42 AS a); SELECT s.a AS v;",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows, vec![json!({"v":42})]);
 }

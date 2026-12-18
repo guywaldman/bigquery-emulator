@@ -1954,6 +1954,7 @@ fn rewrite_functions_mode(
                         | "NORMALIZE"
                         | "NORMALIZE_AND_CASEFOLD"
                         | "CORR"
+                        | "COVAR_POP"
                         | "VAR_POP"
                         | "VAR_SAMP"
                         | "VARIANCE"
@@ -3052,6 +3053,18 @@ fn rewrite_function_dispatch(
         ("NORMALIZE_AND_CASEFOLD", [value]) => {
             format!("bq_normalize_casefold({value}, 'NFC')")
         }
+        ("COVAR_POP", [a, b])
+            if !window
+                && [a, b].iter().all(|v| stat_aggregation::safe_operand(v))
+                && !sql.to_ascii_uppercase().contains("PIVOT")
+                && !offset_word(chars, end, false)
+                    .is_some_and(|(word, _)| word.eq_ignore_ascii_case("FILTER")) =>
+        {
+            format!(
+                "(CASE WHEN COUNT(CASE WHEN {a} IS NOT NULL AND {b} IS NOT NULL AND (NOT isfinite(TRY_CAST({a} AS DOUBLE)) OR NOT isfinite(TRY_CAST({b} AS DOUBLE))) THEN 1 END) > 0 THEN CAST('NaN' AS DOUBLE) ELSE covar_pop({a}, {b}) END)"
+            )
+        }
+        ("COVAR_POP", [a, b]) => format!("covar_pop({a}, {b})"),
         ("CORR", [a, b])
             if window
                 && [a, b].iter().all(|v| {
@@ -3550,10 +3563,16 @@ fn rewrite_function_dispatch(
                 "array_to_string(list_transform({values}, lambda item: coalesce(item, {null_text})), {delimiter})"
             )
         }
-        ("GREATEST" | "LEAST", [_, ..]) => format!(
-            "list_reduce([{}], lambda a,b: CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN typeof(a) IN ('DOUBLE','FLOAT') AND (isnan(TRY_CAST(a AS DOUBLE)) OR isnan(TRY_CAST(b AS DOUBLE))) THEN cast_to_type(CAST('NaN' AS DOUBLE), a) ELSE {upper}(a,b) END)",
-            args.join(", ")
-        ),
+        ("GREATEST" | "LEAST", [first, rest @ ..]) => {
+            let function = upper.to_ascii_lowercase();
+            let mut value = first.clone();
+            for arg in rest {
+                value = format!(
+                    "list_extract(list_transform([struct_pack(a:=({value}),b:=({arg}))], lambda v: bq_internal.`{function}_value`(v.a,v.b)),1)"
+                );
+            }
+            value
+        }
         ("FORMAT_DATE" | "FORMAT_DATETIME", [fmt, value]) => {
             format!("strftime({value}, bq_temporal_format({fmt}))")
         }
@@ -4124,7 +4143,50 @@ fn rewrite_function_dispatch(
                 } else {
                     "quantile_disc"
                 };
-                format!("{function}({value}, {q})")
+                if window && stat_aggregation::safe_operand(value) && !q.contains('?') {
+                    let mut open = next + 4;
+                    while chars.get(open).is_some_and(|c| c.is_whitespace()) {
+                        open += 1;
+                    }
+                    let finish = if chars.get(open) == Some(&'(') {
+                        function_args(chars, open)?.1
+                    } else if chars.get(open).is_some_and(|c| *c == '`' || *c == '"') {
+                        skip_quoted(chars, open).ok_or("unterminated window name")?
+                    } else {
+                        let mut end = open;
+                        while chars
+                            .get(end)
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        {
+                            end += 1;
+                        }
+                        if end == open {
+                            return Err("invalid window clause");
+                        }
+                        end
+                    };
+                    let over: String = chars[next..finish].iter().collect();
+                    let over = rewrite_functions_nested(&over, depth + 1, names)?;
+                    *i = finish;
+                    let count = format!("COUNT({value}) {over}");
+                    let nans = format!(
+                        "COUNT(CASE WHEN typeof({value}) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST({value} AS DOUBLE)) THEN 1 END) {over}"
+                    );
+                    let rank = if upper == "PERCENTILE_CONT" {
+                        format!(
+                            "bq_internal.`stat_lt`(CAST(floor(({q}) * ({count} - 1)) AS DOUBLE), CAST({nans} AS DOUBLE))"
+                        )
+                    } else {
+                        format!(
+                            "bq_internal.`stat_le`(CAST(greatest(1, ceil(CAST(({q}) AS DOUBLE) * CAST({count} AS DOUBLE))) AS DOUBLE), CAST({nans} AS DOUBLE))"
+                        )
+                    };
+                    format!(
+                        "bq_internal.`percentile_order_result`({value}, {function}(bq_internal.`percentile_order_input`({value}), {q}) {over}, {rank})"
+                    )
+                } else {
+                    format!("{function}({value}, {q})")
+                }
             }
         }
         ("ARRAY_AGG", [arg]) => {

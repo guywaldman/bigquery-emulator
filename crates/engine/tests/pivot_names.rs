@@ -158,3 +158,18 @@ fn pivot_sum_preserves_numeric_and_float_types_and_overflow() {
         .is_err()
     );
 }
+
+#[test]
+fn pivot_multiple_aggregates_on_literal_subquery() {
+    let e = Engine::open(None).unwrap();
+    for query in [
+        "SELECT total_a+n_a AS v FROM (SELECT \"a\" k,42 v) PIVOT(SUM(v) AS total,COUNT(*) AS n FOR k IN (\"a\"))",
+        "SELECT total_a+n_a AS v FROM (SELECT 'a' AS k,42 AS v) PIVOT(SUM(v) AS total,COUNT(*) AS n FOR k IN ('a'))",
+    ] {
+        let r = e.query("p", query, &json!({})).unwrap();
+        assert_eq!(r.rows, vec![json!({"v":43})]);
+        assert_eq!(r.schema["fields"][0]["type"], "INTEGER");
+    }
+    let r = e.query("p", "SELECT TYPEOF(total_a) typ, total_a+n_a v FROM (SELECT 'a' k,42 v) PIVOT(SUM(v) AS total,COUNT(*) AS n FOR k IN ('a'))", &json!({})).unwrap();
+    assert_eq!(r.rows, vec![json!({"typ":"INT64","v":43})]);
+}

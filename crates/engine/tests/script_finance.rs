@@ -23,7 +23,7 @@ fn numeric_updates_and_audit_use_script_variables() {
 #[test]
 fn dynamic_date_interval_in_grouped_projection() {
     let e = Engine::open(None).unwrap();
-    for interval in ["(MOD(id,100))", "MOD(id,100)"] {
+    for interval in ["(MOD(id,100))", "MOD(id,100)", "MOD (id,100)"] {
         let sql = format!(
             "SELECT DATE_ADD(DATE '2024-01-01', INTERVAL {interval} DAY) AS d,COUNT(*) AS n FROM UNNEST([1,1,2]) id GROUP BY d ORDER BY d"
         );

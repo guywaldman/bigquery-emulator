@@ -141,3 +141,47 @@ fn temporal_and_json_arrays_are_correlated_per_row() {
         ]
     );
 }
+
+#[test]
+fn correlated_array_subquery_in_unnest() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT n,x FROM UNNEST([2,3]) n CROSS JOIN UNNEST(ARRAY(SELECT n+x FROM UNNEST([1,2]) x)) x ORDER BY n,x";
+    assert_eq!(
+        e.query("p", sql, &json!({})).unwrap().rows,
+        vec![
+            json!({"n":2,"x":3}),
+            json!({"n":2,"x":4}),
+            json!({"n":3,"x":4}),
+            json!({"n":3,"x":5})
+        ]
+    );
+    let sql = "SELECT n, x.v FROM UNNEST([1,2]) n CROSS JOIN UNNEST(ARRAY(SELECT STRUCT(n+x AS v) FROM UNNEST([1,2]) x WHERE x<=n)) x ORDER BY n,x.v";
+    assert_eq!(
+        e.query("p", sql, &json!({})).unwrap().rows,
+        vec![
+            json!({"n":1,"v":2}),
+            json!({"n":2,"v":3}),
+            json!({"n":2,"v":4})
+        ]
+    );
+    let sql = "SELECT n,x FROM UNNEST([0,2]) n LEFT JOIN UNNEST(ARRAY(SELECT n+x FROM UNNEST([1,2]) x WHERE x<=n)) x ON TRUE ORDER BY n,x";
+    assert_eq!(
+        e.query("p", sql, &json!({})).unwrap().rows,
+        vec![
+            json!({"n":0,"x":null}),
+            json!({"n":2,"x":3}),
+            json!({"n":2,"x":4})
+        ]
+    );
+    let sql = "SELECT n,x FROM UNNEST([2,3]) n CROSS JOIN UNNEST(ARRAY(SELECT n+x FROM UNNEST([?,?]) x)) x ORDER BY n,x";
+    let params = json!({"parameterMode":"POSITIONAL","queryParameters":[{"parameterType":{"type":"INT64"},"parameterValue":{"value":"1"}},{"parameterType":{"type":"INT64"},"parameterValue":{"value":"2"}}]});
+    assert_eq!(
+        e.query("p", sql, &params).unwrap().rows,
+        vec![
+            json!({"n":2,"x":3}),
+            json!({"n":2,"x":4}),
+            json!({"n":3,"x":4}),
+            json!({"n":3,"x":5})
+        ]
+    );
+}

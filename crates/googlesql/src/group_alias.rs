@@ -106,7 +106,69 @@ pub(super) fn qualify(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     if condition.to_ascii_uppercase().contains("SELECT") {
         return Ok(Cow::Borrowed(sql));
     }
-    let aliases: Vec<_> = aliases(projection)?
+    let declared = aliases(projection)?;
+    if declared
+        .iter()
+        .any(|(_, expr, _)| expr.to_ascii_uppercase().contains("OVER"))
+    {
+        let chars: Vec<char> = format!("({projection})").chars().collect();
+        let (items, _) = super::function_args(&chars, 0)?;
+        let names: Option<Vec<String>> = items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                declared
+                    .iter()
+                    .find(|(_, _, index)| *index == i + 1)
+                    .map(|(name, _, _)| name.clone())
+                    .or_else(|| identifier(item.trim()).then(|| item.trim().to_string()))
+            })
+            .collect();
+        if let Some(names) = names
+            && !names.iter().enumerate().any(|(i, name)| {
+                names[..i]
+                    .iter()
+                    .any(|other| other.eq_ignore_ascii_case(name))
+            })
+        {
+            let condition_chars: Vec<char> = condition.chars().collect();
+            let tokens = crate::recursive_sets::tokens(&condition_chars)?;
+            let only_output = tokens.iter().all(|token| {
+                names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&token.word))
+                    || [
+                        "AND", "OR", "NOT", "IS", "NULL", "TRUE", "FALSE", "BETWEEN", "IN", "LIKE",
+                    ]
+                    .contains(&token.word.as_str())
+                    || condition_chars[..token.start]
+                        .iter()
+                        .rev()
+                        .find(|c| !c.is_whitespace())
+                        == Some(&'.')
+                    || condition_chars[token.end..]
+                        .iter()
+                        .find(|c| !c.is_whitespace())
+                        == Some(&'(')
+            });
+            let uses_window = tokens.iter().any(|token| {
+                declared.iter().any(|(name, expr, _)| {
+                    name.eq_ignore_ascii_case(&token.word)
+                        && expr.to_ascii_uppercase().contains("OVER")
+                })
+            });
+            if only_output && uses_window {
+                let trimmed = condition.trim_end();
+                let (predicate, semicolon) = trimmed
+                    .strip_suffix(';')
+                    .map_or((trimmed, ""), |p| (p.trim_end(), ";"));
+                return Ok(Cow::Owned(format!(
+                    "SELECT * FROM ({prefix}) AS __bq_qualify WHERE {predicate} {suffix}{semicolon}"
+                )));
+            }
+        }
+    }
+    let aliases: Vec<_> = declared
         .into_iter()
         .filter(|(name, expr, _)| {
             expr.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')

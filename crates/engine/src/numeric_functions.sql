@@ -195,6 +195,18 @@ CREATE OR REPLACE MACRO bq_internal.top_weight
 CREATE OR REPLACE MACRO bq_internal.percentile_respect_disc(values, q) AS
     CASE WHEN q IS NULL THEN NULL WHEN q < 0 OR q > 1 OR isnan(q) THEN error('invalid percentile')
     ELSE list_extract(values, greatest(1, CAST(ceil(main."*"(q, len(values))) AS BIGINT))) END;
+CREATE OR REPLACE MACRO bq_internal.percentile_order_input
+    (n BIGINT) AS n,
+    (n DECIMAL(38,9)) AS n,
+    (n STRUCT(__bq_bignumeric VARCHAR)) AS n,
+    (n DOUBLE) AS CASE WHEN isnan(n) THEN CAST('-Infinity' AS DOUBLE) ELSE n END,
+    (n) AS n;
+CREATE OR REPLACE MACRO bq_internal.percentile_order_result
+    (n BIGINT, result, nan_rank) AS result,
+    (n DECIMAL(38,9), result, nan_rank) AS result,
+    (n STRUCT(__bq_bignumeric VARCHAR), result, nan_rank) AS result,
+    (n DOUBLE, result, nan_rank) AS CASE WHEN nan_rank THEN CAST('NaN' AS DOUBLE) ELSE result END,
+    (n, result, nan_rank) AS result;
 CREATE OR REPLACE MACRO bq_internal.percentile_respect_cont(values, q) AS
     list_extract(list_transform([values], lambda a:
         CASE WHEN q IS NULL THEN NULL WHEN q < 0 OR q > 1 OR isnan(q) THEN error('invalid percentile')

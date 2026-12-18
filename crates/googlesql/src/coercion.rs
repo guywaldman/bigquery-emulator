@@ -344,11 +344,73 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                         continue;
                     }
                 }
+                if word.eq_ignore_ascii_case("CASE") {
+                    let rest = &chars[start..];
+                    let tokens = crate::recursive_sets::tokens(rest)?;
+                    let mut case_depth = 0usize;
+                    let mut branch = None;
+                    let mut ranges = Vec::new();
+                    let mut finish = None;
+                    for token in tokens.iter().filter(|t| t.depth == 0) {
+                        match token.word.as_str() {
+                            "CASE" => case_depth += 1,
+                            "END" => {
+                                if case_depth == 1 {
+                                    if let Some(begin) = branch.take() {
+                                        ranges.push((begin, token.start));
+                                    }
+                                    finish = Some(token.end);
+                                    break;
+                                }
+                                case_depth = case_depth.saturating_sub(1);
+                            }
+                            "WHEN" if case_depth == 1 => {
+                                if let Some(begin) = branch.take() {
+                                    ranges.push((begin, token.start));
+                                }
+                            }
+                            "THEN" if case_depth == 1 => branch = Some(token.end),
+                            "ELSE" if case_depth == 1 => {
+                                if let Some(begin) = branch.take() {
+                                    ranges.push((begin, token.start));
+                                }
+                                branch = Some(token.end);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(finish) = finish {
+                        let mut values: Vec<String> = ranges
+                            .iter()
+                            .map(|(a, b)| {
+                                rest[*a..*b].iter().collect::<String>().trim().to_string()
+                            })
+                            .collect();
+                        if values.iter().any(|v| kind(v) == Some(Kind::Big))
+                            && values.iter().all(|v| kind(v).is_some())
+                        {
+                            promote(&mut values, false)?;
+                            let mut cursor = 0;
+                            for ((a, b), value) in ranges.iter().zip(values) {
+                                out.extend(rest[cursor..*a].iter());
+                                out.push(' ');
+                                out.push_str(&value);
+                                out.push(' ');
+                                cursor = *b;
+                            }
+                            out.extend(rest[cursor..finish].iter());
+                            i = start + finish;
+                            continue;
+                        }
+                    }
+                }
                 let conditional = word.eq_ignore_ascii_case("IF");
                 if (conditional
                     || word.eq_ignore_ascii_case("COALESCE")
                     || word.eq_ignore_ascii_case("IFNULL")
-                    || word.eq_ignore_ascii_case("NULLIF"))
+                    || word.eq_ignore_ascii_case("NULLIF")
+                    || word.eq_ignore_ascii_case("LEAST")
+                    || word.eq_ignore_ascii_case("GREATEST"))
                     && chars.get(open) == Some(&'(')
                 {
                     let (args, end) = super::function_args(&chars, open)?;

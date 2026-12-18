@@ -25,4 +25,39 @@ fn script_alters_temporary_table_columns() {
         )
         .is_err()
     );
+    e.query("p", "CREATE TABLE p.d.shadow (a INT64)", &json!({}))
+        .unwrap();
+    e.query("p", "INSERT INTO p.d.shadow VALUES(99)", &json!({}))
+        .unwrap();
+    let config = json!({"defaultDataset":{"projectId":"p","datasetId":"d"}});
+    let sql = "CREATE TEMP TABLE shadow(a INT64); INSERT INTO shadow VALUES(3); ALTER TABLE _SESSION.shadow ADD COLUMN b INT64; SELECT s.a,p.a AS persistent,s.b FROM shadow s CROSS JOIN p.d.shadow p;";
+    let r = e.query("p", sql, &config).unwrap();
+    assert_eq!(r.rows, vec![json!({"a":3,"persistent":99,"b":null})]);
+    let sql = "CREATE TEMP TABLE test(a INT64); INSERT INTO test VALUES(7); SELECT a, 'literal __bq_temp_ref_1_0' AS text FROM test;";
+    let r = e.query("p", sql, &config).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![json!({"a":7,"text":"literal __bq_temp_ref_1_0"})]
+    );
+    e.create_dataset("other", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.query("other", "CREATE TABLE other.d.base (a INT64)", &json!({}))
+        .unwrap();
+    e.query("other", "INSERT INTO other.d.base VALUES(11)", &json!({}))
+        .unwrap();
+    let config = json!({"defaultDataset":{"projectId":"other","datasetId":"d"}});
+    let r = e.query("p", "CREATE TEMP TABLE test(a INT64); INSERT INTO test VALUES(7); SELECT t.a AS temp_value,b.a AS persistent_value FROM test t CROSS JOIN base b;", &config).unwrap();
+    assert_eq!(r.rows, vec![json!({"temp_value":7,"persistent_value":11})]);
+    let config = json!({"defaultDataset":{"projectId":"p","datasetId":"d"}});
+    let r = e.query("p", "DECLARE d DATE DEFAULT DATE '2024-02-17'; CREATE TEMP TABLE d(x INT64); SELECT EXTRACT(DAY FROM d) AS v;", &config).unwrap();
+    assert_eq!(r.rows, vec![json!({"v":17})]);
+    let r = e.query("p", "CREATE TEMP TABLE shadow(a INT64); INSERT INTO shadow VALUES(3); WITH shadow AS (SELECT 8 AS a) SELECT a FROM shadow;", &config).unwrap();
+    assert_eq!(r.rows, vec![json!({"a":8})]);
+    let r = e.query("p", "CREATE TEMP TABLE shadow(a INT64); INSERT INTO shadow VALUES(3); WITH shadow AS (SELECT 8 AS a) SELECT a FROM _SESSION.shadow;", &config).unwrap();
+    assert_eq!(r.rows, vec![json!({"a":3})]);
+    let r = e.query("p", "CREATE TEMP TABLE shadow(a INT64); INSERT INTO shadow VALUES(3); WITH shadow AS (SELECT 8 AS a) SELECT a FROM _SESSION.shadow;", &json!({})).unwrap();
+    assert_eq!(r.rows, vec![json!({"a":3})]);
+    let config = json!({"defaultDataset":{"projectId":"p","datasetId":"d"}});
+    let r = e.query("p", "CREATE TEMP TABLE shadow(a INT64); INSERT INTO shadow VALUES(3); WITH outer_cte AS (WITH shadow AS (SELECT 8 AS a) SELECT a FROM shadow) SELECT a FROM shadow;", &config).unwrap();
+    assert_eq!(r.rows, vec![json!({"a":3})]);
 }

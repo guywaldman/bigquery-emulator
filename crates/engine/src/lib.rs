@@ -9,6 +9,7 @@ pub use temporal::{format_pico_timestamp, parse_pico_timestamp};
 mod catalog;
 pub use catalog::validate_external_config;
 mod collation;
+mod conditional_struct;
 mod count_having;
 mod ddl;
 mod diagnostics;
@@ -1658,6 +1659,16 @@ impl Engine {
             if !internal
                 && let Some(rewritten) =
                     union_struct::rewrite(db, &prepared_sql, &values, self.cancellation.as_deref())?
+            {
+                prepared_sql = rewritten;
+            }
+            if !internal
+                && let Some(rewritten) = conditional_struct::rewrite(
+                    db,
+                    &prepared_sql,
+                    &values,
+                    self.cancellation.as_deref(),
+                )?
             {
                 prepared_sql = rewritten;
             }

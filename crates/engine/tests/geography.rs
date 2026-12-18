@@ -502,3 +502,19 @@ fn geography_point_aggregates_handle_groups_empty_and_dateline() {
     assert!(r.rows[0]["c"].is_null());
     assert_eq!(r.schema["fields"][0]["type"], "GEOGRAPHY");
 }
+
+#[test]
+fn geography_composed_topology_and_symmetric_centroid() {
+    let e = Engine::open(None).unwrap();
+    let sql = "WITH q AS (SELECT ST_GEOGFROMTEXT('POLYGON((0 0,4 0,4 4,0 4,0 0))') p, ST_GEOGPOINT(0,1) edge, ST_GEOGPOINT(8,8) outside) SELECT ST_EQUALS(ST_INTERSECTION(p,edge),edge) eq, ST_COVERS(p,edge) covers, ST_INTERSECTS(p,edge) intersects, ST_INTERSECTS(p,outside) disjoint FROM q";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![json!({"eq":true,"covers":true,"intersects":true,"disjoint":false})]
+    );
+    assert_eq!(r.schema["fields"][0]["type"], "BOOLEAN");
+    let sql = "SELECT ST_DISTANCE(ST_CENTROID_AGG(g),ST_GEOGPOINT(180,0)) d, TYPEOF(ST_CENTROID_AGG(g)) typ FROM UNNEST([ST_GEOGPOINT(179,0),ST_GEOGPOINT(-179,0)]) g";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert!(r.rows[0]["d"].as_f64().unwrap() < 0.01);
+    assert_eq!(r.rows[0]["typ"], "GEOGRAPHY");
+}

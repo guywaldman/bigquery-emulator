@@ -128,3 +128,39 @@ async fn integer_pivot_unpivot_keeps_type_and_json() {
         json!([{"f":[{"v":"total_a"},{"v":"5050000"},{"v":"INT64"},{"v":"{\"v\":5050000}"}]},{"f":[{"v":"total_b"},{"v":"7"},{"v":"INT64"},{"v":"{\"v\":7}"}]}])
     );
 }
+
+#[tokio::test]
+async fn pivot_literal_source_exposes_multiple_aggregate_aliases() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    for query in [
+        "SELECT total_a+n_a AS v FROM (SELECT \"a\" k,42 v) PIVOT(SUM(v) AS total,COUNT(*) AS n FOR k IN (\"a\"))",
+        "SELECT TYPEOF(total_a) typ, total_a+n_a v FROM (SELECT 'a' k,42 v) PIVOT(SUM(v) AS total,COUNT(*) AS n FOR k IN ('a'))",
+    ] {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::post("/bigquery/v2/projects/p/queries")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"query":query,"useLegacySql":false}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = r.status();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(r.into_body(), 1_000_000).await.unwrap()).unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let index = usize::from(query.contains("TYPEOF"));
+        assert_eq!(body["rows"][0]["f"][index]["v"], "43");
+        assert_eq!(body["schema"]["fields"][index]["type"], "INTEGER");
+        if index == 1 {
+            assert_eq!(body["rows"][0]["f"][0]["v"], "INT64");
+        }
+    }
+}

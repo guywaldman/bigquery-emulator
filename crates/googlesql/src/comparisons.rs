@@ -718,28 +718,38 @@ fn rewrite_inner(sql: String, depth: usize) -> Result<String, &'static str> {
             i += width;
             continue;
         }
-        let typed_stat = |value: &str| {
-            value.contains("lambda bq_values")
-                && [
-                    "STDDEV_SAMP(",
-                    "STDDEV_SAMP_CHECKED",
-                    "STDDEV_POP_CHECKED",
-                    "CORR(",
-                    "APPROX_COUNT_DISTINCT(",
-                    "VARIANCE_POP",
-                    "VARIANCE_SAMP_CHECKED",
-                ]
-                .iter()
-                .any(|name| value.to_ascii_uppercase().contains(name))
+        let stat_kind = |value: &str| {
+            let upper = value.to_ascii_uppercase();
+            let covariance = upper.contains("COVAR_POP(") || upper.contains("COVAR_SAMP(");
+            let typed = covariance
+                || value.contains("lambda bq_values")
+                    && [
+                        "STDDEV_SAMP(",
+                        "STDDEV_SAMP_CHECKED",
+                        "STDDEV_POP_CHECKED",
+                        "CORR(",
+                        "APPROX_COUNT_DISTINCT(",
+                        "VARIANCE_POP",
+                        "VARIANCE_SAMP_CHECKED",
+                    ]
+                    .iter()
+                    .any(|name| upper.contains(name));
+            (typed, covariance)
         };
-        if (typed_stat(&lhs) && numeric_literal(&rhs))
-            || (typed_stat(&rhs) && numeric_literal(&lhs))
-        {
+        let (left_stat, left_covariance) = stat_kind(&lhs);
+        let (right_stat, right_covariance) = stat_kind(&rhs);
+        if (left_stat && numeric_literal(&rhs)) || (right_stat && numeric_literal(&lhs)) {
             out.truncate(start);
             if negate {
                 out.push_str("NOT ");
             }
-            out.push_str(&format!("bq_internal.`stat_{op}`({lhs}, {rhs})"));
+            if left_covariance || right_covariance {
+                out.push_str(&format!(
+                    "bq_internal.`stat_{op}`(CAST({lhs} AS DOUBLE), CAST({rhs} AS DOUBLE))"
+                ));
+            } else {
+                out.push_str(&format!("bq_internal.`stat_{op}`({lhs}, {rhs})"));
+            }
             i = end;
             continue;
         }
