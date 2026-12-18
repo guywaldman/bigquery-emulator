@@ -340,6 +340,7 @@ fn decode_literal(
                 '\'' => b'\'',
                 '"' => b'"',
                 '?' => b'?',
+                '`' => b'`',
                 'x' | 'X' => {
                     let mut value = 0;
                     for _ in 0..2 {

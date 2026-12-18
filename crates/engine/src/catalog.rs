@@ -443,8 +443,11 @@ impl Engine {
         let missing = matched.iter().any(Option::is_none);
         let inferred = if missing {
             let mut stmt = db.prepare(&format!("SELECT * FROM {} LIMIT 0", tbl(p, d, t)))?;
+            let types: Vec<_> = (0..stmt.column_count())
+                .map(|index| stmt.column_logical_type(index))
+                .collect();
             let stream = stmt.stream_arrow([])?;
-            Some(stream.get_schema())
+            Some((stream.get_schema(), types))
         } else {
             None
         };
@@ -455,7 +458,9 @@ impl Engine {
                 if let Some(field) = matched[index] {
                     return field.clone();
                 }
-                let mut field = crate::types::arrow_field(inferred.as_ref().unwrap().field(index));
+                let (schema, types) = inferred.as_ref().unwrap();
+                let logical = crate::json_schema::annotate(schema.field(index), &types[index]);
+                let mut field = crate::types::arrow_field(&logical);
                 if typ == "JSON" {
                     field["type"] = json!("JSON");
                 }

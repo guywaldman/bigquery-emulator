@@ -1,5 +1,10 @@
 use crate::lexer::{function_args, skip_comment, skip_quoted};
-use alloc::{borrow::Cow, format, string::String, vec::Vec};
+use alloc::{
+    borrow::Cow,
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
 
 pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     crate::cancellation::check()?;
@@ -149,7 +154,18 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                     unwrap(arg)?;
                 }
             }
-            let contents = if tuple && has_collation {
+            let mut literal_contents = None;
+            if !op.contains("LIKE")
+                && let Some((plain_lhs, plain_contents, spec)) =
+                    collated_literals(&lhs, &contents, tuple, unnest)?
+            {
+                lhs = Cow::Owned(plain_lhs);
+                literal_contents = Some(plain_contents);
+                collation = Some(spec);
+            }
+            let contents = if let Some(contents) = literal_contents {
+                contents
+            } else if tuple && has_collation {
                 tuple_args.join(", ")
             } else {
                 contents
@@ -183,6 +199,10 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                     "{}{predicate}",
                     if op.starts_with("NOT") { "NOT " } else { "" }
                 )
+            } else if let Some(spec) = collation {
+                format!(
+                    "bq_collation_key(__bq_left, {spec}) {op} bq_collation_key(__bq_value, {spec})"
+                )
             } else if matches!(op, "<" | ">" | "<=" | ">=") {
                 format!("bq_internal.`quantified_order`(__bq_left, __bq_value, '{op}')")
             } else {
@@ -212,4 +232,99 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     } else {
         Ok(Cow::Borrowed(sql))
     }
+}
+
+fn collated_literals(
+    lhs: &str,
+    contents: &str,
+    tuple: bool,
+    unnest: bool,
+) -> Result<Option<(String, String, String)>, &'static str> {
+    let has_collate = |value: &str| {
+        value
+            .as_bytes()
+            .windows(7)
+            .any(|word| word.eq_ignore_ascii_case(b"COLLATE"))
+    };
+    if !has_collate(lhs) && !has_collate(contents) {
+        return Ok(None);
+    }
+    let (items, prefix, suffix) = if tuple {
+        let chars: Vec<char> = format!("({contents})").chars().collect();
+        let (items, end) = function_args(&chars, 0)?;
+        if end != chars.len() {
+            return Ok(None);
+        }
+        (items, "", "")
+    } else if unnest {
+        let text = contents.trim();
+        let Some(open) = text.find('[') else {
+            return Ok(None);
+        };
+        let prefix = &text[..open];
+        if !prefix.trim().is_empty() && !prefix.trim().eq_ignore_ascii_case("ARRAY<STRING>") {
+            return Ok(None);
+        }
+        let chars: Vec<char> = text[open..].chars().collect();
+        let (items, end) = function_args(&chars, 0)?;
+        if end != chars.len() {
+            return Ok(None);
+        }
+        (items, prefix, "]")
+    } else {
+        return Ok(None);
+    };
+    let mut spec: Option<String> = None;
+    let mut unwrap = |value: &str| -> Result<Option<String>, &'static str> {
+        let (plain, current) =
+            if let Some((plain, current)) = crate::functions::unwrap_collation(value) {
+                if !string_literal(&current) {
+                    return Ok(None);
+                }
+                (plain, Some(current))
+            } else {
+                (value.trim().to_string(), None)
+            };
+        if !string_literal(&plain) && !plain.eq_ignore_ascii_case("NULL") {
+            return Ok(None);
+        }
+        if let Some(current) = current {
+            if current.trim().trim_matches(['\'', '"']).is_empty() {
+                return Ok(Some(plain));
+            }
+            if spec.as_ref().is_some_and(|old| {
+                !old.trim()
+                    .trim_matches(['\'', '"'])
+                    .eq_ignore_ascii_case(current.trim().trim_matches(['\'', '"']))
+            }) {
+                return Err("Conflicting collations");
+            }
+            spec = Some(current);
+        }
+        Ok(Some(plain))
+    };
+    let Some(lhs) = unwrap(lhs)? else {
+        return Ok(None);
+    };
+    let mut result = Vec::with_capacity(items.len());
+    for item in &items {
+        let Some(item) = unwrap(item)? else {
+            return Ok(None);
+        };
+        result.push(item);
+    }
+    let Some(spec) = spec else {
+        return Ok(None);
+    };
+    let contents = if tuple {
+        result.join(", ")
+    } else {
+        format!("{prefix}[{}{suffix}", result.join(", "))
+    };
+    Ok(Some((lhs, contents, spec)))
+}
+
+fn string_literal(value: &str) -> bool {
+    let chars: Vec<char> = value.trim().chars().collect();
+    matches!(chars.first(), Some('\'' | '"')) && skip_quoted(&chars, 0) == Some(chars.len())
 }

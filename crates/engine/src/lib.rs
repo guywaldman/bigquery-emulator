@@ -44,6 +44,7 @@ mod temporal;
 mod type_names;
 mod union_struct;
 mod update_fields;
+mod update_from;
 pub use jobs::schema_from_arrow;
 mod types;
 mod wildcard;
@@ -1417,7 +1418,13 @@ impl Engine {
             } else {
                 None
             };
-            (rewritten.unwrap_or(translated), values)
+            let sql = rewritten.unwrap_or(translated);
+            let sql = if keyword == "UPDATE" && returning.is_none() {
+                update_from::rewrite(&sql).unwrap_or(sql)
+            } else {
+                sql
+            };
+            (sql, values)
         };
         if let Some(control) = &self.cancellation {
             control.check()?;

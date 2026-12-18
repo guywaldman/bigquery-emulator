@@ -17,7 +17,7 @@ impl Part {
 struct Assignment {
     path: Vec<Part>,
     value: String,
-    json_root: bool,
+    json_depth: Option<usize>,
     path_parameters: Vec<usize>,
 }
 
@@ -26,7 +26,9 @@ fn expression(base: &str, assignments: &[&Assignment], depth: usize) -> String {
     for group in assignments.chunk_by(|a, b| a.path[depth] == b.path[depth]) {
         let name = group[0].path[depth].field();
         let field = format!("{base}.{}", googlesql::ident(name));
-        let value = if group[0].path.len() == depth + 1 {
+        let value = if group[0].json_depth == Some(depth) {
+            json_expression(&field, group, depth + 1)
+        } else if group[0].path.len() == depth + 1 {
             format!(
                 "list_extract(list_transform([({})], lambda __bq_value: CASE WHEN __bq_value IS NULL OR (can_cast_implicitly(__bq_value, {field}) AND (typeof({field}) NOT LIKE 'STRUCT(%' OR typeof(__bq_value) = typeof({field}))) THEN cast_to_type(__bq_value, {field}) ELSE ERROR('Incompatible STRUCT field value') END), 1)",
                 group[0].value
@@ -40,6 +42,36 @@ fn expression(base: &str, assignments: &[&Assignment], depth: usize) -> String {
         "CASE WHEN {base} IS NULL THEN ERROR('Cannot set field of NULL STRUCT') ELSE struct_update({base}, {}) END",
         updates.join(", ")
     )
+}
+
+fn json_expression(base: &str, group: &[&Assignment], depth: usize) -> String {
+    let mut result = base.to_owned();
+    for assignment in group.iter().rev() {
+        let path: Vec<Value> = assignment.path[depth..]
+            .iter()
+            .map(|part| match part {
+                Part::Field(v) => Value::String(v.clone()),
+                Part::Index(v) => Value::from(*v),
+            })
+            .collect();
+        let path = serde_json::to_string(&path).unwrap().replace('\'', "''");
+        let path = if assignment.path_parameters.is_empty() {
+            format!("'{path}'")
+        } else {
+            let checks = assignment
+                .path_parameters
+                .iter()
+                .map(|n| format!("${n} IS NULL"))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            format!("CASE WHEN {checks} THEN ERROR('Invalid JSON index') ELSE '{path}' END")
+        };
+        result = format!(
+            "CAST(NULLIF(bq_json_dml_set(COALESCE(CAST(({result}) AS VARCHAR), '__bq_sql_null__'), {path}, COALESCE(CAST(to_json(({})) AS VARCHAR), '__bq_sql_null__')), '__bq_sql_null__') AS JSON)",
+            assignment.value
+        );
+    }
+    result
 }
 
 pub(super) fn rewrite(
@@ -277,7 +309,7 @@ pub(super) fn rewrite(
         }
         assignments.push(Assignment {
             path: path.clone(),
-            json_root: false,
+            json_depth: None,
             path_parameters,
             value: if path.len() > 1 && value.eq_ignore_ascii_case("DEFAULT") {
                 "NULL".into()
@@ -323,13 +355,12 @@ pub(super) fn rewrite(
                     "Array update paths are unsupported".into(),
                 ));
             }
-            if depth == 0
-                && path_len > 1
+            if depth + 1 < path_len
                 && field["type"]
                     .as_str()
                     .is_some_and(|t| t.eq_ignore_ascii_case("JSON"))
             {
-                assignment.json_root = true;
+                assignment.json_depth = Some(depth);
                 break;
             }
             if depth + 1 < path_len {
@@ -353,18 +384,8 @@ pub(super) fn rewrite(
             let name = googlesql::ident(group[0].path[0].field());
             if group[0].path.len() == 1 {
                 format!("{name} = {}", group[0].value)
-            } else if group[0].json_root {
-                let mut result = name.clone();
-                for assignment in group.iter().rev() {
-                    let path: Vec<Value> = assignment.path[1..].iter().map(|part| match part { Part::Field(v) => Value::String(v.clone()), Part::Index(v) => Value::from(*v) }).collect();
-                    let path = serde_json::to_string(&path).unwrap().replace('\'', "''");
-                    let path = if assignment.path_parameters.is_empty() { format!("'{path}'") } else {
-                        let checks = assignment.path_parameters.iter().map(|n| format!("${n} IS NULL")).collect::<Vec<_>>().join(" OR ");
-                        format!("CASE WHEN {checks} THEN ERROR('Invalid JSON index') ELSE '{path}' END")
-                    };
-                    result = format!("CAST(NULLIF(bq_json_dml_set(COALESCE(CAST(({result}) AS VARCHAR), '__bq_sql_null__'), {path}, COALESCE(CAST(to_json(({})) AS VARCHAR), '__bq_sql_null__')), '__bq_sql_null__') AS JSON)", assignment.value);
-                }
-                format!("{name} = {result}")
+            } else if group[0].json_depth == Some(0) {
+                format!("{name} = {}", json_expression(&name, group, 1))
             } else {
                 format!("{name} = {}", expression(&name, group, 1))
             }

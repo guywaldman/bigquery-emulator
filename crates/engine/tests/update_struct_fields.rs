@@ -612,3 +612,64 @@ fn nested_scalar_insert_appends_in_order_and_is_atomic() {
         .is_err()
     );
 }
+
+#[test]
+fn updates_json_inside_struct_atomically() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.query(
+        "p",
+        "CREATE TABLE `p.d.ctas` AS SELECT STRUCT(JSON '{\"x\":1}' AS j, 2 AS n) AS s",
+        &json!({}),
+    )
+    .unwrap();
+    assert_eq!(
+        e.get_table("p", "d", "ctas").unwrap()["schema"]["fields"][0]["fields"][0]["type"],
+        "JSON"
+    );
+    e.query("p", "UPDATE `p.d.ctas` SET s.j.x=3 WHERE TRUE", &json!({}))
+        .unwrap();
+    e.create_table("p", "d", json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"id","type":"INTEGER"},{"name":"s","type":"RECORD","fields":[{"name":"j","type":"JSON"},{"name":"n","type":"INTEGER"}]}]}})).unwrap();
+    e.insert(
+        "p",
+        "d",
+        "t",
+        &[
+            json!({"id":1,"s":{"j":{"x":1,"keep":9007199254740993_i64},"n":2}}),
+            json!({"id":2,"s":null}),
+        ],
+    )
+    .unwrap();
+    e.query(
+        "p",
+        "UPDATE `p.d.t` SET s.j.x=3, s.j.y=4, s.n=5 WHERE id=1",
+        &json!({}),
+    )
+    .unwrap();
+    let row = e
+        .query(
+            "p",
+            "SELECT TO_JSON_STRING(s.j) AS j, s.n AS n FROM `p.d.t` WHERE id=1",
+            &json!({}),
+        )
+        .unwrap()
+        .rows
+        .remove(0);
+    assert_eq!(row["j"], "{\"keep\":9007199254740993,\"x\":3,\"y\":4}");
+    assert_eq!(row["n"], 5);
+    assert!(
+        e.query(
+            "p",
+            "UPDATE `p.d.t` SET s.j.x=9 WHERE id IN (1,2)",
+            &json!({})
+        )
+        .is_err()
+    );
+    assert_eq!(
+        e.query("p", "SELECT s.n AS n FROM `p.d.t` WHERE id=1", &json!({}))
+            .unwrap()
+            .rows[0]["n"],
+        5
+    );
+}
