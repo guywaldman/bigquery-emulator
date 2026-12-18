@@ -61,6 +61,55 @@ pub(crate) fn has_repeated(field: &Value) -> bool {
             .is_some_and(|fields| fields.iter().any(has_repeated))
 }
 
+pub(crate) fn is_pico_timestamp(field: &Value) -> bool {
+    field["type"] == "TIMESTAMP"
+        && (field["timestampPrecision"].as_str() == Some("12") || field["timestampPrecision"] == 12)
+}
+
+pub(crate) fn has_pico_timestamp(field: &Value) -> bool {
+    is_pico_timestamp(field)
+        || field["fields"]
+            .as_array()
+            .is_some_and(|fields| fields.iter().any(has_pico_timestamp))
+}
+
+pub(crate) fn normalize_pico_timestamp(
+    value: &mut Value,
+    field: &Value,
+    is_repeated: bool,
+) -> Result<()> {
+    if value.is_null() {
+        return Ok(());
+    }
+    if is_repeated {
+        for item in value
+            .as_array_mut()
+            .ok_or_else(|| Error::Invalid("expected array".into()))?
+        {
+            normalize_pico_timestamp(item, field, false)?;
+        }
+    } else if is_pico_timestamp(field) {
+        let text = match value {
+            Value::String(text) => text.clone(),
+            Value::Number(number) => number.to_string(),
+            _ => return Err(Error::Invalid("Invalid timestamp value".into())),
+        };
+        let timestamp = crate::temporal::parse_pico_timestamp(&text)
+            .ok_or_else(|| Error::Invalid("Invalid timestamp value".into()))?;
+        *value = serde_json::json!({"__bq_timestamp_picos":timestamp.to_string()});
+    } else if let Some(fields) = field["fields"].as_array() {
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| Error::Invalid("expected record".into()))?;
+        for child in fields {
+            if let Some(value) = child["name"].as_str().and_then(|name| object.get_mut(name)) {
+                normalize_pico_timestamp(value, child, repeated(child))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn has_nested_bytes(field: &Value) -> bool {
     (repeated(field) && field["type"] == "BYTES")
         || field["fields"].as_array().is_some_and(|fields| {

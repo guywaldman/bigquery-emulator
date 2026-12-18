@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef, Decimal256Array, LargeListArray, ListArray, RecordBatch, RecordBatchOptions,
-    StringArray, StructArray,
+    Array, ArrayRef, Decimal128Array, Decimal256Array, LargeListArray, ListArray, RecordBatch,
+    RecordBatchOptions, StringArray, StructArray, TimestampMicrosecondArray,
 };
 use arrow_schema::{DataType, Schema};
 use duckdb::arrow::datatypes::i256;
@@ -10,7 +10,49 @@ use duckdb::arrow::datatypes::i256;
 use crate::{Error, Result, bignumeric::parse_scaled};
 
 pub fn external_arrow_batch(batch: &RecordBatch) -> Result<RecordBatch> {
+    external_arrow_batch_with_precision(batch, false)
+}
+
+pub fn external_arrow_batch_with_precision(
+    batch: &RecordBatch,
+    picoseconds: bool,
+) -> Result<RecordBatch> {
     let renamed = anonymous_names_batch(batch)?;
+    let renamed = if renamed.schema().fields().iter().any(|field| {
+        field
+            .metadata()
+            .get("bq.logical_type")
+            .is_some_and(|value| value == "JSON")
+    }) {
+        let fields = renamed
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| {
+                let mut metadata = field.metadata().clone();
+                if metadata
+                    .get("bq.logical_type")
+                    .is_some_and(|value| value == "JSON")
+                {
+                    metadata.remove("bq.logical_type");
+                    metadata.insert("ARROW:extension:name", "google:sqlType:json");
+                }
+                Arc::new(field.as_ref().clone().with_metadata(metadata))
+            })
+            .collect::<Vec<_>>();
+        let schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            renamed.schema().metadata().clone(),
+        ));
+        RecordBatch::try_new_with_options(
+            schema,
+            renamed.columns().to_vec(),
+            &RecordBatchOptions::new().with_row_count(Some(renamed.num_rows())),
+        )
+        .map_err(|_| Error::Internal("Failed to convert result values".into()))?
+    } else {
+        renamed
+    };
     let batch = &renamed;
     if !batch
         .schema()
@@ -23,7 +65,7 @@ pub fn external_arrow_batch(batch: &RecordBatch) -> Result<RecordBatch> {
     let columns = batch
         .columns()
         .iter()
-        .map(convert)
+        .map(|column| convert(column, picoseconds))
         .collect::<Result<Vec<_>>>()?;
     let fields = batch
         .schema()
@@ -54,9 +96,10 @@ pub fn external_arrow_batch(batch: &RecordBatch) -> Result<RecordBatch> {
 fn contains_conversion(data_type: &DataType) -> bool {
     match data_type {
         DataType::Struct(fields) => {
-            fields.len() == 1
-                && fields[0].name() == "__bq_bignumeric"
-                && fields[0].data_type() == &DataType::Utf8
+            (fields.len() == 1 && fields[0].name() == "__bq_timestamp_picos")
+                || fields.len() == 1
+                    && fields[0].name() == "__bq_bignumeric"
+                    && fields[0].data_type() == &DataType::Utf8
                 || (fields.len() == 2
                     && fields[0].name() == "__bq_range_start"
                     && fields[1].name() == "__bq_range_end")
@@ -69,11 +112,50 @@ fn contains_conversion(data_type: &DataType) -> bool {
     }
 }
 
-fn convert(array: &ArrayRef) -> Result<ArrayRef> {
+fn convert(array: &ArrayRef, picoseconds: bool) -> Result<ArrayRef> {
     if !contains_conversion(array.data_type()) {
         return Ok(array.clone());
     }
     match array.data_type() {
+        DataType::Struct(fields)
+            if fields.len() == 1 && fields[0].name() == "__bq_timestamp_picos" =>
+        {
+            let input = array.as_any().downcast_ref::<StructArray>().unwrap();
+            let values = input
+                .column(0)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .ok_or_else(|| Error::Internal("Invalid timestamp storage".into()))?;
+            if picoseconds {
+                let strings = (0..input.len())
+                    .map(|i| {
+                        if input.is_null(i) || values.is_null(i) {
+                            Ok(None)
+                        } else {
+                            crate::temporal::format_pico_timestamp(values.value(i))
+                                .map(Some)
+                                .ok_or_else(|| Error::Invalid("Invalid timestamp value".into()))
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Arc::new(StringArray::from(strings)))
+            } else {
+                let micros = (0..input.len())
+                    .map(|i| {
+                        if input.is_null(i) || values.is_null(i) {
+                            Ok(None)
+                        } else {
+                            i64::try_from(values.value(i).div_euclid(1_000_000))
+                                .map(Some)
+                                .map_err(|_| Error::Invalid("Invalid timestamp value".into()))
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Arc::new(
+                    TimestampMicrosecondArray::from(micros).with_timezone("UTC"),
+                ))
+            }
+        }
         DataType::Struct(fields)
             if fields.len() == 1
                 && fields[0].name() == "__bq_bignumeric"
@@ -110,7 +192,7 @@ fn convert(array: &ArrayRef) -> Result<ArrayRef> {
             let cols = s
                 .columns()
                 .iter()
-                .map(convert)
+                .map(|column| convert(column, picoseconds))
                 .collect::<Result<Vec<_>>>()?;
             let is_range = fields.len() == 2
                 && fields[0].name() == "__bq_range_start"
@@ -136,7 +218,7 @@ fn convert(array: &ArrayRef) -> Result<ArrayRef> {
         }
         DataType::List(field) => {
             let list = array.as_any().downcast_ref::<ListArray>().unwrap();
-            let values = convert(list.values())?;
+            let values = convert(list.values(), picoseconds)?;
             let field = Arc::new(
                 field
                     .as_ref()
@@ -152,7 +234,7 @@ fn convert(array: &ArrayRef) -> Result<ArrayRef> {
         }
         DataType::LargeList(field) => {
             let list = array.as_any().downcast_ref::<LargeListArray>().unwrap();
-            let values = convert(list.values())?;
+            let values = convert(list.values(), picoseconds)?;
             let field = Arc::new(
                 field
                     .as_ref()

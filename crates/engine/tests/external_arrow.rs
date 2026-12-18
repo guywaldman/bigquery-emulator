@@ -114,3 +114,28 @@ fn exports_range_field_names() {
         )
         .unwrap();
 }
+
+#[test]
+fn exports_json_extension_metadata() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .stream(
+            "p",
+            "SELECT JSON '{\"a\":1}' AS value",
+            &json!({}),
+            |batch| {
+                let batch = bq_engine::external_arrow_batch(&batch)?;
+                assert_eq!(
+                    batch
+                        .schema()
+                        .field(0)
+                        .metadata()
+                        .get("ARROW:extension:name")
+                        .map(String::as_str),
+                    Some("google:sqlType:json")
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
+}

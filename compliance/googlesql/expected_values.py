@@ -4,6 +4,7 @@ import ast
 import base64
 import datetime
 import re
+import struct
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
@@ -179,8 +180,13 @@ def parse_value(text, typ):
 
 def parse_expected(text):
     text = text.strip()
-    if "\nNOTE:" in text or "\nERROR:" in text:
-        raise Unsupported("conditional or nondeterministic expectation")
+    if "\nERROR:" in text:
+        raise Unsupported("conditional expectation")
+    note = "NOTE: Reference implementation reports non-determinism."
+    if text.endswith(note):
+        text = text[: -len(note)].rstrip()
+    elif "\nNOTE:" in text:
+        raise Unsupported("unrecognized note")
     unordered = text.startswith("unknown order:")
     if unordered:
         text = text[len("unknown order:") :].strip()
@@ -307,6 +313,22 @@ def value_matches(actual, expected, typ, field):
     }:
         try:
             value = Decimal(str(actual))
+            if typ.kind == "FLOAT" and expected.is_finite():
+                try:
+                    expected = Decimal(
+                        str(struct.unpack("!f", struct.pack("!f", float(expected)))[0])
+                    )
+                except (OverflowError, ValueError):
+                    raise Unsupported("float32 representation")
+            bounds = {
+                "INT32": (-(2**31), 2**31 - 1),
+                "UINT32": (0, 2**32 - 1),
+                "UINT64": (0, 2**64 - 1),
+            }
+            if typ.kind in bounds and not (
+                bounds[typ.kind][0] <= value <= bounds[typ.kind][1]
+            ):
+                return False
             if value.is_nan() or expected.is_nan():
                 return value.is_nan() and expected.is_nan()
             if (
@@ -346,6 +368,22 @@ def sequence_matches(actual, expected, equals):
         else:
             return False
     return True
+
+
+def type_mapped(typ, values):
+    if typ.kind in {"INT32", "UINT32", "UINT64", "FLOAT"}:
+        return True
+    if any(type_mapped(child, ()) for child in typ.children):
+        return True
+    if isinstance(values, Sequence):
+        return (
+            values.element_type is not None and type_mapped(values.element_type, ())
+        ) or any(type_mapped(typ, value) for value in values.values)
+    if isinstance(values, tuple):
+        return any(
+            type_mapped(child, value) for child, value in zip(typ.children, values)
+        )
+    return False
 
 
 def explicit_names(typ, aliases):

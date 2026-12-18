@@ -58,7 +58,7 @@ pub(super) async fn query(
             if let Some(batch) = snapshot.batches.first() {
                 use base64::{Engine as _, engine::general_purpose::STANDARD};
                 let count = batch.num_rows().min(limit.unwrap_or(100).min(10000));
-                let batch = bq_engine::external_arrow_batch(&batch.slice(0, count))?;
+                let batch = bq_engine::external_arrow_batch_with_precision(&batch.slice(0, count), job.resource["configuration"]["query"]["arrowSerializationOptions"]["picosTimestampPrecision"] == "TIMESTAMP_PRECISION_PICOS")?;
                 let mut out = json!({"schema":snapshot.schema,"totalRows":snapshot.total_rows.to_string(),"jobComplete":true});
                 out["arrowSchema"] =
                     json!({"serializedSchema":STANDARD.encode(bq_engine::ipc::schema(&batch)?)});
@@ -75,7 +75,7 @@ pub(super) async fn query(
         }
     } else {
         None
-    }.map_or_else(|| paged_result(&job, &Params { max_results: limit, ..Default::default() }), Ok)?;
+    }.map_or_else(|| paged_result(&job, &Params { max_results: limit, timestamp_output_format: job.resource["configuration"]["query"]["formatOptions"]["timestampOutputFormat"].as_str().map(str::to_owned), ..Default::default() }), Ok)?;
     if use_int64 && !arrow {
         use_int64_timestamps(&mut out);
     }
@@ -279,7 +279,11 @@ pub(super) fn snapshot_page(
                     "Internal error",
                 )
             })?;
-            rows.extend(encode_rows(&batch_rows, &schema));
+            rows.extend(encode_rows(
+                &batch_rows,
+                &schema,
+                q.timestamp_output_format.as_deref() == Some("ISO8601_STRING"),
+            ));
         }
         offset = batch_end;
         if offset >= end {
@@ -426,7 +430,7 @@ fn execute_query(
             });
         }
     }
-    Ok((result_json(result), stats, vec![]))
+    Ok((result_json(result, false), stats, vec![]))
 }
 
 pub(super) async fn execute_job(

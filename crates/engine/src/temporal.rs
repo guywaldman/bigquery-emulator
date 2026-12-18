@@ -4,7 +4,7 @@ use chrono::{
 use duckdb::{
     Connection,
     arrow::{
-        array::{Array, Int64Array, RecordBatch, StringArray},
+        array::{Array, BooleanArray, Decimal128Array, Int64Array, RecordBatch, StringArray},
         datatypes::DataType,
     },
     vscalar::arrow::{ArrowFunctionSignature, VArrowScalar},
@@ -130,6 +130,93 @@ pub(crate) fn parse_timestamp(value: &str) -> Option<i64> {
         .then_some(micros)
 }
 
+pub fn parse_pico_timestamp(value: &str) -> Option<i128> {
+    let value = value.trim();
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E'))
+        && (value.contains(['e', 'E']) || !value[1..].contains(['-', '+']))
+    {
+        let (mantissa, exponent) = value
+            .split_once(['e', 'E'])
+            .map_or(Some((value, 0i32)), |(m, e)| Some((m, e.parse().ok()?)))?;
+        let negative = mantissa.starts_with('-');
+        let mantissa = mantissa.strip_prefix(['-', '+']).unwrap_or(mantissa);
+        let (whole, fractional) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        if whole.is_empty()
+            || !whole
+                .bytes()
+                .chain(fractional.bytes())
+                .all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let digits = format!("{whole}{fractional}").parse::<i128>().ok()?;
+        let scale = 12i32
+            .checked_add(exponent)?
+            .checked_sub(i32::try_from(fractional.len()).ok()?)?;
+        let picos = if scale >= 0 {
+            digits.checked_mul(10_i128.checked_pow(scale as u32)?)?
+        } else {
+            let divisor = 10_i128.checked_pow(scale.unsigned_abs())?;
+            if digits % divisor != 0 {
+                return None;
+            }
+            digits / divisor
+        };
+        let picos = if negative {
+            picos.checked_neg()?
+        } else {
+            picos
+        };
+        format_pico_timestamp(picos)?;
+        return Some(picos);
+    }
+    let fraction = value
+        .char_indices()
+        .skip(10)
+        .find_map(|(i, c)| (c == '.').then_some(i));
+    let (micros_text, extra) = if let Some(start) = fraction {
+        let end = value[start + 1..]
+            .find(|c: char| !c.is_ascii_digit())
+            .map_or(value.len(), |i| start + 1 + i);
+        let digits = &value[start + 1..end];
+        if digits.is_empty() || digits.len() > 12 {
+            return None;
+        }
+        let micro = &digits[..digits.len().min(6)];
+        let sub = digits.get(6..).unwrap_or("");
+        let extra = if sub.is_empty() {
+            0
+        } else {
+            sub.parse::<i128>().ok()? * 10_i128.pow((6 - sub.len()) as u32)
+        };
+        (
+            format!("{}.{micro}{}", &value[..start], &value[end..]),
+            extra,
+        )
+    } else {
+        (value.to_owned(), 0)
+    };
+    i128::from(parse_timestamp(&micros_text)?)
+        .checked_mul(1_000_000)?
+        .checked_add(extra)
+}
+
+pub fn format_pico_timestamp(value: i128) -> Option<String> {
+    let seconds = i64::try_from(value.div_euclid(1_000_000_000_000)).ok()?;
+    let fraction = value.rem_euclid(1_000_000_000_000);
+    let time = chrono::DateTime::from_timestamp(seconds, 0)?;
+    if !(1..=9999).contains(&time.year()) {
+        return None;
+    }
+    Some(format!(
+        "{}.{fraction:012}Z",
+        time.format("%Y-%m-%dT%H:%M:%S")
+    ))
+}
+
 struct Parse;
 impl VArrowScalar for Parse {
     type State = ();
@@ -154,6 +241,44 @@ impl VArrowScalar for Parse {
             });
         }
         Ok(Arc::new(Int64Array::from(result)))
+    }
+}
+
+struct ParsePicos;
+impl VArrowScalar for ParsePicos {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8, DataType::Boolean],
+            DataType::Decimal128(38, 0),
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let safe = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        let mut result = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if values.is_null(i) {
+                result.push(None);
+                continue;
+            }
+            match parse_pico_timestamp(values.value(i)) {
+                Some(value) => result.push(Some(value)),
+                None if safe.value(i) => result.push(None),
+                None => return Err("Invalid TIMESTAMP value".into()),
+            }
+        }
+        Ok(Arc::new(
+            Decimal128Array::from(result).with_precision_and_scale(38, 0)?,
+        ))
     }
 }
 
@@ -259,6 +384,7 @@ scalar!(Absolute, false, false);
 scalar!(SafeAbsolute, false, true);
 pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<Parse>("bq_parse_timestamp")?;
+    db.register_scalar_function::<ParsePicos>("bq_parse_pico_timestamp")?;
     db.register_scalar_function::<Format>("bq_temporal_format")?;
     db.register_scalar_function::<Local>("bq_timezone_local")?;
     db.register_scalar_function::<Absolute>("bq_timezone_utc")?;

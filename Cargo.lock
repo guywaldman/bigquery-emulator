@@ -725,6 +725,7 @@ version = "0.1.0"
 dependencies = [
  "apache-avro",
  "arrow-array",
+ "arrow-schema",
  "axum 0.8.9",
  "base64 0.23.1",
  "bq-api",

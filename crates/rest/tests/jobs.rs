@@ -1495,3 +1495,56 @@ async fn range_tabledata_preserves_bounds() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(result["rows"][0]["f"][0]["v"], "[2020-01-01, 2020-02-01)");
 }
+
+#[tokio::test]
+async fn picosecond_timestamps_preserve_values_and_wire_precision() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let base = "/bigquery/v2/projects/p";
+    call(
+        &app,
+        "POST",
+        &format!("{base}/datasets"),
+        json!({"datasetReference":{"datasetId":"d"}}),
+    )
+    .await;
+    call(&app, "POST", &format!("{base}/datasets/d/tables"), json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"ts","type":"TIMESTAMP","timestampPrecision":"12"}]}})).await;
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("{base}/datasets/d/tables/t/insertAll"),
+        json!({"rows":[{"json":{"ts":"1969-12-31T23:59:59.999999000001Z"}}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("insertErrors").is_none(), "{body}");
+    let (_, full) = call(
+        &app,
+        "GET",
+        &format!(
+            "{base}/datasets/d/tables/t/data?formatOptions.timestampOutputFormat=ISO8601_STRING"
+        ),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        full["rows"][0]["f"][0]["v"],
+        "1969-12-31T23:59:59.999999000001Z"
+    );
+    let (_, micros) = call(
+        &app,
+        "GET",
+        &format!("{base}/datasets/d/tables/t/data?formatOptions.useInt64Timestamp=true"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(micros["rows"][0]["f"][0]["v"], "-1");
+    let (_, query) = call(&app, "POST", &format!("{base}/queries"), json!({"query":"SELECT CAST('1969-12-31T23:59:59.999999000001Z' AS TIMESTAMP(12)) AS ts", "formatOptions":{"timestampOutputFormat":"ISO8601_STRING"}})).await;
+    assert_eq!(
+        query["rows"][0]["f"][0]["v"],
+        "1969-12-31T23:59:59.999999000001Z"
+    );
+}

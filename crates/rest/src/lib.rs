@@ -495,6 +495,8 @@ struct Params {
         deserialize_with = "query_bool"
     )]
     use_int64_timestamp: bool,
+    #[serde(default, rename = "formatOptions.timestampOutputFormat")]
+    timestamp_output_format: Option<String>,
 }
 fn query_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     String::deserialize(d)?
@@ -589,27 +591,47 @@ async fn insert(
     }
     Ok(Json(response))
 }
-fn cell(v: &Value, field: &Value) -> Value {
+fn cell(v: &Value, field: &Value, picoseconds: bool) -> Value {
     if field["mode"] == "REPEATED" {
         return Value::Array(
             v.as_array()
                 .into_iter()
                 .flatten()
-                .map(|x| json!({"v":cell_scalar(x,field)}))
+                .map(|x| json!({"v":cell_scalar(x,field,picoseconds)}))
                 .collect(),
         );
     }
     if v.is_null() {
         return Value::Null;
     }
-    cell_scalar(v, field)
+    cell_scalar(v, field, picoseconds)
 }
-fn cell_scalar(v: &Value, field: &Value) -> Value {
+fn cell_scalar(v: &Value, field: &Value, picoseconds: bool) -> Value {
     if v.is_null() {
         return Value::Null;
     }
     if field["type"] == "BIGNUMERIC" && v.is_object() {
         return v["__bq_bignumeric"].clone();
+    }
+    if field["type"] == "TIMESTAMP"
+        && let Some(value) = v["__bq_timestamp_picos"]
+            .as_str()
+            .and_then(|s| s.parse::<i128>().ok())
+    {
+        if picoseconds {
+            return bq_engine::format_pico_timestamp(value)
+                .map(Value::String)
+                .unwrap_or(Value::Null);
+        }
+        let micros = value.div_euclid(1_000_000);
+        let negative = micros < 0;
+        let absolute = micros.unsigned_abs();
+        return json!(format!(
+            "{}{}.{:06}",
+            if negative { "-" } else { "" },
+            absolute / 1_000_000,
+            absolute % 1_000_000
+        ));
     }
     if field["type"] == "RANGE" {
         let bound = |key: &str, external: &str| {
@@ -618,6 +640,7 @@ fn cell_scalar(v: &Value, field: &Value) -> Value {
                     .or_else(|| v.get(external))
                     .unwrap_or(&Value::Null),
                 &field["rangeElementType"],
+                picoseconds,
             );
             value.as_str().unwrap_or("UNBOUNDED").to_owned()
         };
@@ -628,7 +651,7 @@ fn cell_scalar(v: &Value, field: &Value) -> Value {
         ));
     }
     if let Some(fields) = field["fields"].as_array() {
-        return json!({"f": fields.iter().map(|f| json!({"v":cell(&v[f["name"].as_str().unwrap_or("")],f)})).collect::<Vec<_>>()});
+        return json!({"f": fields.iter().map(|f| json!({"v":cell(&v[f["name"].as_str().unwrap_or("")],f,picoseconds)})).collect::<Vec<_>>()});
     }
     if field["type"] == "TIMESTAMP"
         && let Some(value) = v.as_str()
@@ -649,20 +672,20 @@ fn cell_scalar(v: &Value, field: &Value) -> Value {
         _ => v.clone(),
     }
 }
-fn result_json(r: bq_engine::QueryResult) -> Value {
-    let rows = encode_rows(&r.rows, &r.schema);
+fn result_json(r: bq_engine::QueryResult, picoseconds: bool) -> Value {
+    let rows = encode_rows(&r.rows, &r.schema, picoseconds);
     let mut value = json!({"schema":r.schema,"rows":rows,"totalRows":r.total_rows.to_string(),"jobComplete":true});
     if let Some(count) = r.dml_affected_rows {
         value["numDmlAffectedRows"] = json!(count.to_string());
     }
     value
 }
-fn encode_rows(rows: &[Value], schema: &Value) -> Vec<Value> {
+fn encode_rows(rows: &[Value], schema: &Value, picoseconds: bool) -> Vec<Value> {
     let fields = schema["fields"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    rows.iter().map(|row| json!({"f":fields.iter().map(|f|json!({"v":cell(&row[f["name"].as_str().unwrap_or("")],f)})).collect::<Vec<_>>()})).collect()
+    rows.iter().map(|row| json!({"f":fields.iter().map(|f|json!({"v":cell(&row[f["name"].as_str().unwrap_or("")],f,picoseconds)})).collect::<Vec<_>>()})).collect()
 }
 fn timestamp_micros(value: &str) -> Option<String> {
     if value.contains('T') {
@@ -780,7 +803,10 @@ async fn table_data(
     }
     let next = offset + r.rows.len() as u64;
     let more = next < r.total_rows;
-    let mut v = result_json(r);
+    let mut v = result_json(
+        r,
+        q.timestamp_output_format.as_deref() == Some("ISO8601_STRING"),
+    );
     if q.use_int64_timestamp {
         use_int64_timestamps(&mut v);
     }

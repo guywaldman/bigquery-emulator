@@ -72,6 +72,15 @@ class ExpectedValuesTest(unittest.TestCase):
         )
         self.assertFalse(compare_response(actual, parsed))
 
+    def test_float32_and_nondeterministic_golden(self):
+        parsed = parse_expected(
+            "ARRAY<STRUCT<FLOAT>>[{0.1}]\nNOTE: Reference implementation reports non-determinism."
+        )
+        actual = response([{"type": "FLOAT"}], [{"f": [{"v": "0.10000000149011612"}]}])
+        self.assertTrue(compare_response(actual, parsed))
+        actual["rows"][0]["f"][0]["v"] = "0.1001"
+        self.assertFalse(compare_response(actual, parsed))
+
     def test_incomplete_and_ambiguous(self):
         parsed = parse_expected("ARRAY<STRUCT<INT64>>[{1}]")
         with self.assertRaises(Unsupported):

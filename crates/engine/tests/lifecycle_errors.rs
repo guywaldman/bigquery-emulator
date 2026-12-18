@@ -182,6 +182,12 @@ fn invalid_rows_roll_back_batch() {
     e.insert("p", "d", "t", &[json!({"n":2,"bytes":"aGk="})])
         .unwrap();
     assert_eq!(e.table_row_count("p", "d", "t").unwrap(), 1);
+    e.insert("p", "d", "t", &[json!({"n":3,"bytes":"abc"})])
+        .unwrap();
+    assert_eq!(
+        e.read_table("p", "d", "t", 1, 1).unwrap().rows[0]["bytes"],
+        "abc="
+    );
 }
 
 #[test]

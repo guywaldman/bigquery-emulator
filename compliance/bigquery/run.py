@@ -1,7 +1,7 @@
 """Run Google's pinned system tests against a loopback-only emulator on macOS."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import importlib.util
 import os
 from pathlib import Path
@@ -13,6 +13,28 @@ import threading
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 REVISION = "d5b2d83c7f7401c01184ee3498a842055424bc33"
+
+
+@contextmanager
+def fault_proxy_process(endpoint, abort_after):
+    process = subprocess.Popen(
+        [sys.executable, str(HERE / "fault_proxy.py"), endpoint, str(abort_after)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        address = process.stdout.readline().strip()
+        if not address:
+            raise RuntimeError("Fault proxy failed to start")
+        yield address
+    finally:
+        process.stdin.close()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
 
 def main():
@@ -61,10 +83,8 @@ def main():
     with ExitStack() as stack:
         env, server = stack.enter_context(module.server(log_level="info"))
         if args.abort_append_after is not None:
-            from fault_proxy import append_fault_proxy
-
             env["BIGQUERY_STORAGE_WRITE_ENDPOINT"] = stack.enter_context(
-                append_fault_proxy(
+                fault_proxy_process(
                     env["BIGQUERY_STORAGE_ENDPOINT"], args.abort_append_after
                 )
             )

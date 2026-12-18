@@ -36,6 +36,7 @@ struct ReadStream {
     created: Instant,
     avro_schema: Option<String>,
     arrow_compression: Option<arrow_ipc::CompressionType>,
+    picos: bool,
     response_compression: bool,
     job_schema: Option<api::read_rows_response::Schema>,
     snapshot: Option<Arc<Snapshot>>,
@@ -208,15 +209,29 @@ impl Storage {
         if avro_format && !cfg!(feature = "avro") {
             return Err(Status::unimplemented("Avro reads are disabled"));
         }
-        if session
+        let (p, d, t) = table(&session.table)?;
+        let historical = session
             .table_modifiers
             .as_ref()
-            .is_some_and(|m| m.snapshot_time.is_some())
-        {
-            return Err(Status::unimplemented("historical snapshots"));
-        }
-        let (p, d, t) = table(&session.table)?;
-        let anonymous = self.engine.anonymous(p, d, t).map_err(status)?;
+            .and_then(|m| m.snapshot_time.as_ref());
+        let anonymous = if let Some(timestamp) = historical {
+            if !(0..1_000_000_000).contains(&timestamp.nanos) {
+                return Err(Status::invalid_argument("invalid snapshot timestamp"));
+            }
+            let nanos = timestamp
+                .seconds
+                .checked_mul(1_000_000_000)
+                .and_then(|s| s.checked_add(i64::from(timestamp.nanos)))
+                .ok_or_else(|| Status::invalid_argument("invalid snapshot timestamp"))?;
+            Some(
+                self.engine
+                    .historical_snapshot(p, d, t, nanos)
+                    .map_err(status)?
+                    .ok_or_else(|| Status::unimplemented("historical snapshot unavailable"))?,
+            )
+        } else {
+            self.engine.anonymous(p, d, t).map_err(status)?
+        };
         let engine = self.engine.clone();
         let (project, dataset, table_name) = (p.to_owned(), d.to_owned(), t.to_owned());
         let resource = if let Some(result) = &anonymous {
@@ -231,8 +246,26 @@ impl Storage {
             .map_err(|_| Status::internal("Internal error"))??
         };
         let mut sql = bq_engine::table_sql(p, d, t).map_err(status)?;
+        let partition_restriction = session.read_options.as_ref().is_some_and(|options| {
+            bq_engine::Engine::uses_ingestion_partition(&options.row_restriction)
+        });
+        if partition_restriction {
+            if anonymous.is_some()
+                || !resource["timePartitioning"].is_object()
+                || !resource["timePartitioning"]["field"].is_null()
+            {
+                return Err(Status::invalid_argument(
+                    "ingestion partition pseudocolumn requires an ingestion-time partitioned table",
+                ));
+            }
+            sql = self
+                .engine
+                .ingestion_partition_source(p, d, t)
+                .map_err(status)?;
+        }
         let mut sampled = false;
         let mut arrow_compression = None;
+        let mut picos = false;
         let mut response_compression = false;
         let mut anonymous_sample = None;
         let mut anonymous_projection = None;
@@ -263,7 +296,8 @@ impl Storage {
                     };
                     match options.picos_timestamp_precision {
                         0 | 1 => {}
-                        2 | 3 => return Err(Status::unimplemented("timestamp precision")),
+                        2 => return Err(Status::unimplemented("nanosecond timestamp precision")),
+                        3 => picos = true,
                         _ => {
                             return Err(Status::invalid_argument("invalid timestamp precision"));
                         }
@@ -333,7 +367,12 @@ impl Storage {
                             .collect::<Vec<_>>(),
                     );
                 }
-                sql = sql.replacen("SELECT *", &format!("SELECT {columns}"), 1);
+                let prefix = if partition_restriction {
+                    "SELECT * EXCLUDE (_PARTITIONTIME, _PARTITIONDATE)"
+                } else {
+                    "SELECT *"
+                };
+                sql = sql.replacen(prefix, &format!("SELECT {columns}"), 1);
             }
             if let Some(percent) = o.sample_percentage {
                 if !(0.0..=100.0).contains(&percent) {
@@ -426,7 +465,7 @@ impl Storage {
                 let schema_batch = if avro_format {
                     first.clone()
                 } else {
-                    bq_engine::external_arrow_batch(first).map_err(status)?
+                    bq_engine::external_arrow_batch_with_precision(first, picos).map_err(status)?
                 };
                 let schema = bq_engine::ipc::schema(&schema_batch)
                     .map_err(|_| Status::internal("Internal error"))?;
@@ -470,7 +509,7 @@ impl Storage {
                             let schema_batch = if avro_format {
                                 batch.clone()
                             } else {
-                                bq_engine::external_arrow_batch(&batch)?
+                                bq_engine::external_arrow_batch_with_precision(&batch, picos)?
                             };
                             schema = Some(
                                 bq_engine::ipc::schema(&schema_batch)
@@ -558,6 +597,7 @@ impl Storage {
                         created,
                         avro_schema: avro_schema.clone(),
                         arrow_compression,
+                        picos,
                         response_compression,
                         job_schema: Some(if let Some(schema) = &avro_schema {
                             api::read_rows_response::Schema::AvroSchema(api::AvroSchema {
@@ -622,18 +662,26 @@ impl Storage {
                     .anonymous(project, &format!("_anon_{job}"), "result")
                     .map_err(status)?
                     .ok_or_else(|| Status::not_found("stream not found"))?;
-                let compression = match req.output_format_serialization_options {
-                    Some(api::read_rows_request::OutputFormatSerializationOptions::ArrowSerializationOptions(o)) => match o.buffer_compression {
-                        0 => None, 1 => Some(arrow_ipc::CompressionType::LZ4_FRAME), 2 => Some(arrow_ipc::CompressionType::ZSTD),
-                        _ => return Err(Status::invalid_argument("invalid Arrow compression codec")),
+                let (compression, picos) = match req.output_format_serialization_options {
+                    Some(api::read_rows_request::OutputFormatSerializationOptions::ArrowSerializationOptions(o)) => {
+                        let compression = match o.buffer_compression {
+                            0 => None, 1 => Some(arrow_ipc::CompressionType::LZ4_FRAME), 2 => Some(arrow_ipc::CompressionType::ZSTD),
+                            _ => return Err(Status::invalid_argument("invalid Arrow compression codec")),
+                        };
+                        let picos = match o.picos_timestamp_precision {
+                            0 | 1 => false, 2 => return Err(Status::unimplemented("nanosecond timestamp precision")), 3 => true,
+                            _ => return Err(Status::invalid_argument("invalid timestamp precision")),
+                        };
+                        (compression, picos)
                     },
-                    None => None,
+                    None => (None, false),
                 };
                 let batch = result
                     .batches
                     .first()
                     .ok_or_else(|| Status::not_found("empty query result"))?;
-                let batch = bq_engine::external_arrow_batch(batch).map_err(status)?;
+                let batch =
+                    bq_engine::external_arrow_batch_with_precision(batch, picos).map_err(status)?;
                 let schema = bq_engine::ipc::schema(&batch).map_err(status)?;
                 return Ok(ReadStream {
                     project: project.to_string(),
@@ -641,6 +689,7 @@ impl Storage {
                     created: Instant::now(),
                     avro_schema: None,
                     arrow_compression: compression,
+                    picos,
                     response_compression: false,
                     job_schema: Some(api::read_rows_response::Schema::ArrowSchema(
                         api::ArrowSchema {
@@ -715,7 +764,8 @@ impl Storage {
                         return Err(bq_engine::Error::Internal("Avro disabled".into()));
                     }
                 } else {
-                    let batch = bq_engine::external_arrow_batch(&batch)?;
+                    let batch =
+                        bq_engine::external_arrow_batch_with_precision(&batch, stream.picos)?;
                     let bytes = bq_engine::ipc::batch(&batch, stream.arrow_compression)
                         .map_err(|_| Status::internal("Internal error"))
                         .map_err(|e| bq_engine::Error::Internal(e.to_string()))?;
@@ -1541,6 +1591,7 @@ mod tests {
                 created: Instant::now(),
                 avro_schema: None,
                 arrow_compression: None,
+                picos: false,
                 response_compression: false,
                 job_schema: None,
                 snapshot: None,

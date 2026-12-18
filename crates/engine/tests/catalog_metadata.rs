@@ -236,3 +236,34 @@ fn iam_policy_survives_reopen_and_resource_updates() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn case_insensitive_dataset_resolves_table_names() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset(
+            "p",
+            json!({"datasetReference":{"datasetId":"ci"},"isCaseInsensitive":true}),
+        )
+        .unwrap();
+    engine.create_table("p", "ci", json!({"tableReference":{"tableId":"MyTable"},"schema":{"fields":[{"name":"n","type":"INTEGER"}]}})).unwrap();
+    assert_eq!(
+        engine.get_table("p", "ci", "mytable").unwrap()["tableReference"]["tableId"],
+        "MyTable"
+    );
+    engine
+        .update_table(
+            "p",
+            "ci",
+            "MYTABLE",
+            json!({"description":"updated"}),
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        engine.get_table("p", "ci", "MyTable").unwrap()["description"],
+        "updated"
+    );
+    engine.delete_table("p", "ci", "myTABLE").unwrap();
+    assert!(engine.get_table("p", "ci", "MyTable").is_err());
+}

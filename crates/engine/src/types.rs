@@ -12,7 +12,26 @@ fn sql_type_inner(field: &Value, depth: usize) -> Result<String> {
         .as_str()
         .unwrap_or("STRING")
         .to_ascii_uppercase();
+    if !field["timestampPrecision"].is_null() {
+        let precision = field["timestampPrecision"]
+            .as_str()
+            .and_then(|v| v.parse::<u8>().ok())
+            .or_else(|| {
+                field["timestampPrecision"]
+                    .as_u64()
+                    .and_then(|v| u8::try_from(v).ok())
+            });
+        if name != "TIMESTAMP" || !matches!(precision, Some(6 | 12)) {
+            return Err(Error::Invalid("invalid timestamp precision".into()));
+        }
+    }
     let typ = match name.as_str() {
+        "TIMESTAMP"
+            if field["timestampPrecision"].as_str() == Some("12")
+                || field["timestampPrecision"] == 12 =>
+        {
+            "STRUCT(__bq_timestamp_picos HUGEINT)".into()
+        }
         "RANGE" => parameter_sql_type(field, depth).map_err(|e| Error::Invalid(e.into()))?,
         "RECORD" | "STRUCT" => {
             let fields = field["fields"]
@@ -64,6 +83,12 @@ fn arrow_field_inner(field: &arrow_schema::Field, nested: bool) -> Value {
         DataType::List(child) | DataType::LargeList(child) => (child.data_type(), "REPEATED"),
         other => (other, "NULLABLE"),
     };
+    if let DataType::Struct(fields) = typ
+        && fields.len() == 1
+        && fields[0].name() == "__bq_timestamp_picos"
+    {
+        return serde_json::json!({"name":field.name(),"type":"TIMESTAMP","mode":mode,"timestampPrecision":"12"});
+    }
     if let DataType::Struct(fields) = typ
         && fields.len() == 1
         && fields[0].name() == "__bq_bignumeric"

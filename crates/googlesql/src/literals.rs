@@ -62,7 +62,13 @@ pub(super) fn type_numbers(sql: &str) -> Result<(String, bool), &'static str> {
             type_depth.push(
                 matches!(
                     last_word.as_str(),
-                    "NUMERIC" | "DECIMAL" | "BIGNUMERIC" | "BIGDECIMAL" | "STRING" | "BYTES"
+                    "NUMERIC"
+                        | "DECIMAL"
+                        | "BIGNUMERIC"
+                        | "BIGDECIMAL"
+                        | "STRING"
+                        | "BYTES"
+                        | "TIMESTAMP"
                 ) || type_depth.last().copied().unwrap_or(false),
             );
             order_stack.push(order_by);

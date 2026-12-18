@@ -92,6 +92,8 @@ impl Engine {
             .collect()
     }
     pub fn delete_dataset(&self, p: &str, d: &str, cascade: bool) -> Result<()> {
+        let _history_mutation =
+            self.history_scope(super::history::Scope::Dataset(p.into(), d.into()))?;
         validate_dataset_id(d)?;
         self.get_dataset(p, d)?;
         let db = self.lock()?;
@@ -101,6 +103,7 @@ impl Engine {
                 ident(&ns(p, d)),
                 if cascade { "CASCADE" } else { "RESTRICT" }
             ))?;
+            super::partition::remove_dataset(&db, p, d)?;
             db.execute(
                 "DELETE FROM bq_routines WHERE project=? AND dataset=?",
                 params![p, d],
@@ -278,14 +281,19 @@ impl Engine {
                     "US",
                 )
             })?;
+            super::partition::remove(&db, p, d, &t)?;
             set_resource(&db, p, d, &t, view, &v)?;
             Ok(())
         })?;
         Ok(v)
     }
     pub fn get_table(&self, p: &str, d: &str, t: &str) -> Result<Value> {
+        let insensitive = self.get_dataset(p, d)?["isCaseInsensitive"]
+            .as_bool()
+            .unwrap_or(false);
         let db = self.lock()?;
-        let kind: String = db.query_row("SELECT table_type FROM information_schema.tables WHERE table_schema=? AND table_name=?", params![ns(p,d),t], |r| r.get(0)).map_err(|_| Error::NotFound(format!("Not found: Table {p}:{d}.{t}")))?;
+        let (actual, kind): (String, String) = db.query_row("SELECT table_name, table_type FROM information_schema.tables WHERE table_schema=? AND (table_name=? OR (? AND lower(table_name)=lower(?)))", params![ns(p,d),t,insensitive,t], |r| Ok((r.get(0)?,r.get(1)?))).map_err(|_| Error::NotFound(format!("Not found: Table {p}:{d}.{t}")))?;
+        let t = actual.as_str();
         let columns: Vec<(String, String, String)> = {
             let mut stmt = db.prepare("SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema=? AND table_name=? ORDER BY ordinal_position")?;
             let rows = stmt.query_map(params![ns(p, d), t], |r| {
@@ -371,6 +379,12 @@ impl Engine {
         replace: bool,
     ) -> Result<Value> {
         let current = self.get_table(p, d, t)?;
+        let _history_mutation = self.history_table_mutation(p, d, t)?;
+        let t = current["tableReference"]["tableId"]
+            .as_str()
+            .ok_or_else(|| Error::Internal("missing table reference".into()))?
+            .to_owned();
+        let t = t.as_str();
         let mut updated = if replace { json!({}) } else { current.clone() };
         merge(&mut updated, patch)?;
         fn remove_empty_policy_tags(fields: &mut [Value]) {
@@ -489,9 +503,11 @@ impl Engine {
         rows.map(|row| { let (t,kind)=row?; Ok(json!({"kind":"bigquery#table","id":format!("{p}:{d}.{t}"),"type":if kind == "VIEW" {"VIEW"} else {"TABLE"},"tableReference":{"projectId":p,"datasetId":d,"tableId":t}})) }).collect()
     }
     pub fn delete_table(&self, p: &str, d: &str, t: &str) -> Result<()> {
+        let _history_mutation = self.history_table_mutation(p, d, t)?;
         let table = self.get_table(p, d, t)?;
         let db = self.lock()?;
         transaction(&db, || {
+            super::partition::remove(&db, p, d, t)?;
             db.execute_batch(&format!(
                 "DROP {} {}",
                 if table["type"] == "VIEW" {

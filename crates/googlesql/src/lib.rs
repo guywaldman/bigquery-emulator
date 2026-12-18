@@ -1,12 +1,14 @@
 #![no_std]
 extern crate alloc;
 mod arithmetic;
+mod array_search;
 mod bitwise;
 mod coercion;
 mod comparisons;
 mod functions;
 mod lexer;
 mod literals;
+mod recursive_sets;
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     format,
@@ -66,7 +68,8 @@ pub fn translate_typed(
                 .get(..prefix.len())
                 .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
         });
-    let sql = coercion::rewrite(sql)?;
+    let sql = recursive_sets::rewrite(sql)?;
+    let sql = coercion::rewrite(&sql)?;
     let (sql, numbered_parameters) = literals::type_numbers(&sql)?;
     let rewritten = rewrite_functions(&sql, 0)?;
     let rewritten = comparisons::rewrite(rewritten)?;
@@ -90,7 +93,12 @@ pub fn translate_typed(
     while i < chars.len() {
         let c = chars[i];
         if let Some(end) = skip_comment(&chars, i)? {
-            out.extend(chars[i..end].iter());
+            if c == '#' {
+                out.push_str("--");
+                out.extend(chars[i + 1..end].iter());
+            } else {
+                out.extend(chars[i..end].iter());
+            }
             i = end;
             continue;
         }
@@ -363,6 +371,22 @@ pub fn translate_typed(
                     }
                     "INT64" => out.push_str("BIGINT"),
                     "FLOAT64" => out.push_str("DOUBLE"),
+                    "TIMESTAMP"
+                        if create_table
+                            && prior != "AS"
+                            && chars[i..]
+                                .iter()
+                                .copied()
+                                .skip_while(|c| c.is_whitespace())
+                                .take(4)
+                                .eq(['(', '1', '2', ')']) =>
+                    {
+                        while chars.get(i).is_some_and(|c| c.is_whitespace()) {
+                            i += 1;
+                        }
+                        i += 4;
+                        out.push_str("STRUCT(__bq_timestamp_picos HUGEINT)")
+                    }
                     "TIMESTAMP"
                         if (create_table && prior != "AS")
                             || (prior == "AS"
@@ -1114,8 +1138,35 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     continue;
                 }
             }
+            if upper == "TIMESTAMP"
+                && sql
+                    .trim_start()
+                    .to_ascii_uppercase()
+                    .starts_with("CREATE TABLE ")
+                && chars.get(open) == Some(&'(')
+            {
+                let (args, end) = function_args(&chars, open)?;
+                if args.len() == 1 && args[0].trim() == "12" {
+                    out.push_str("STRUCT(__bq_timestamp_picos HUGEINT)");
+                    i = end;
+                    continue;
+                }
+            }
             if matches!(upper.as_str(), "CAST" | "SAFE_CAST") && chars.get(open) == Some(&'(') {
                 let (args, end) = function_args(&chars, open)?;
+                if let [arg] = args.as_slice()
+                    && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
+                    && typ.eq_ignore_ascii_case("TIMESTAMP(12)")
+                    && let Some((value, keyword)) =
+                        before_type.trim_end().rsplit_once(char::is_whitespace)
+                    && keyword.eq_ignore_ascii_case("AS")
+                {
+                    let value = rewrite_functions(value.trim(), depth + 1)?;
+                    let safe = upper == "SAFE_CAST";
+                    out.push_str(&format!("(SELECT CASE WHEN v IS NULL THEN NULL ELSE struct_pack(__bq_timestamp_picos := CAST(v AS HUGEINT)) END FROM (SELECT bq_parse_pico_timestamp(CAST({value} AS VARCHAR), {safe}) AS v))"));
+                    i = end;
+                    continue;
+                }
                 if upper == "CAST"
                     && let [arg] = args.as_slice()
                     && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
@@ -1362,6 +1413,10 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         | "RPAD"
                         | "CONCAT"
                         | "ARRAY_TO_STRING"
+                        | "ARRAY_FIND"
+                        | "ARRAY_FIND_ALL"
+                        | "ARRAY_OFFSET"
+                        | "ARRAY_OFFSETS"
                         | "ARRAY_FIRST"
                         | "ARRAY_LAST"
                         | "ARRAY_CONCAT"
@@ -1835,6 +1890,9 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     ("SPLIT", [value, delimiter]) => format!("string_split({value}, {delimiter})"),
                     ("CONCAT", [value]) => format!("bq_internal.`concat_one`({value})"),
                     ("CONCAT", [_, _, ..]) => format!("(({}))", args.join(") || (")),
+                    ("ARRAY_FIND" | "ARRAY_FIND_ALL" | "ARRAY_OFFSET" | "ARRAY_OFFSETS", _) => {
+                        array_search::render(&upper, &args)?
+                    }
                     ("ARRAY_FIRST" | "ARRAY_LAST", [value]) => {
                         let index = if upper == "ARRAY_FIRST" { 1 } else { -1 };
                         format!(
@@ -2815,6 +2873,10 @@ fn struct_scalar_type(ty: &str) -> Option<&'static str> {
     }
     match upper.as_str() {
         "INT64" | "BIGINT" => Some("BIGINT"),
+        "INT32" => Some("INTEGER"),
+        "UINT32" => Some("UINTEGER"),
+        "UINT64" => Some("UBIGINT"),
+        "FLOAT" => Some("FLOAT"),
         "FLOAT64" | "DOUBLE" => Some("DOUBLE"),
         "STRING" | "VARCHAR" => Some("VARCHAR"),
         "BOOL" | "BOOLEAN" => Some("BOOLEAN"),

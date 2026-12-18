@@ -88,3 +88,11 @@ def append_fault_proxy(endpoint, abort_after):
     finally:
         server.stop(0).wait()
         channel.close()
+
+
+if __name__ == "__main__":
+    import sys
+
+    with append_fault_proxy(sys.argv[1], int(sys.argv[2])) as address:
+        print(address, flush=True)
+        sys.stdin.read()

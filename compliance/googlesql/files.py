@@ -10,7 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from expected_values import Unsupported, compare_response, parse_expected
+from expected_values import Unsupported, compare_response, parse_expected, type_mapped
 
 parser = argparse.ArgumentParser()
 parser.add_argument("checkout", type=pathlib.Path)
@@ -221,6 +221,7 @@ try:
         raise RuntimeError("startup timeout")
     url = m[1] + "/bigquery/v2/projects/p/queries"
     counts = collections.Counter()
+    verification_flags = collections.Counter()
     per = {}
     examples = collections.defaultdict(list)
     with open(base / "final-cases.jsonl", "w") as out:
@@ -277,6 +278,8 @@ try:
                 c["extracted"] += 1
                 counts["extracted"] += 1
 
+                flags = {}
+
                 def record(k, detail=""):
                     c[k] += 1
                     counts[k] += 1
@@ -285,7 +288,12 @@ try:
                         "name": n[1],
                         "category": k,
                         "detail": detail,
+                        **flags,
                     }
+                    if k == "pass":
+                        for flag, present in flags.items():
+                            if present:
+                                verification_flags[flag + "_pass"] += 1
                     out.write(json.dumps(row) + "\n")
                     if len(examples[k]) < 4:
                         examples[k].append(row)
@@ -405,6 +413,10 @@ try:
                     continue
                 try:
                     parsed = parse_expected(ex)
+                    flags["mapped_numeric_type"] = type_mapped(*parsed)
+                    flags["nondeterministic_golden"] = (
+                        "NOTE: Reference implementation reports non-determinism." in ex
+                    )
                     aliases = re.findall(
                         r"\bAS\s+`?([A-Za-z_][A-Za-z_0-9]*)`?", sql, re.I
                     )
@@ -426,6 +438,7 @@ try:
             {
                 "files": len(files),
                 "counts": counts,
+                "verification_flags": verification_flags,
                 "per_file": per,
                 "examples": examples,
             },

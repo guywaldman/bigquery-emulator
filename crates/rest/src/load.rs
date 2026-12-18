@@ -46,13 +46,52 @@ pub(super) fn load(
     let mut decoded_total = 0u64;
     let mut schema = config["schema"].clone();
     if schema.is_null() {
-        match engine.get_table(p, d, t) {
+        match engine.get_table(p, d, t.split_once('$').map_or(t, |(base, _)| base)) {
             Ok(table) => schema = table["schema"].clone(),
             Err(Error::NotFound(_)) => {}
             Err(error) => return Err(error),
         }
     }
     let format = config["sourceFormat"].as_str().unwrap_or("CSV");
+    if schema.is_null()
+        && let Some(uri) = config["referenceFileSchemaUri"].as_str()
+    {
+        let mut reference = Vec::new();
+        sources
+            .open_source(uri)?
+            .take(MAX_INPUT + 1)
+            .read_to_end(&mut reference)
+            .map_err(|_| Error::Invalid("Error while reading reference schema".into()))?;
+        if reference.len() as u64 > MAX_INPUT {
+            return Err(Error::Invalid("reference input exceeds 64 MiB".into()));
+        }
+        if format.eq_ignore_ascii_case("AVRO") {
+            #[cfg(feature = "avro")]
+            {
+                let reader = apache_avro::Reader::new(reference.as_slice())
+                    .map_err(|_| Error::Invalid("Invalid Avro reference schema".into()))?;
+                schema = avro_schema(reader.writer_schema())?;
+            }
+            #[cfg(not(feature = "avro"))]
+            return Err(Error::Invalid("Avro support is disabled".into()));
+        } else if format.eq_ignore_ascii_case("PARQUET") {
+            #[cfg(feature = "parquet")]
+            {
+                let reader =
+                    parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                        axum::body::Bytes::from(reference),
+                    )
+                    .map_err(|_| Error::Invalid("Invalid Parquet reference schema".into()))?;
+                schema = bq_engine::schema_from_arrow(reader.schema());
+            }
+            #[cfg(not(feature = "parquet"))]
+            return Err(Error::Invalid("Parquet support is disabled".into()));
+        } else {
+            return Err(Error::Invalid(
+                "Reference schema requires Avro or Parquet".into(),
+            ));
+        }
+    }
     for uri in uris {
         let mut input: Box<dyn Read + Send> = if let Some(uri) = uri {
             sources.open_source(uri)?
@@ -345,7 +384,7 @@ pub(super) fn load(
                     .map_err(|_| Error::Invalid("Invalid Parquet data".into()))?;
                 for batch in reader {
                     let batch = batch.map_err(|_| Error::Invalid("Invalid Parquet data".into()))?;
-                    let mut writer = bq_engine::json_rows_writer();
+                    let mut writer = bq_engine::json_load_writer();
                     writer
                         .write(&batch)
                         .map_err(|_| Error::Invalid("Invalid Parquet data".into()))?;
@@ -355,6 +394,46 @@ pub(super) fn load(
                     let mut batch_rows: Vec<Value> =
                         serde_json::from_slice(&writer.into_inner())
                             .map_err(|_| Error::Invalid("Invalid Parquet data".into()))?;
+                    if let Some(fields) = schema["fields"].as_array() {
+                        use base64::Engine as _;
+                        for field in fields.iter().filter(|field| field["type"] == "GEOGRAPHY") {
+                            let Some(name) = field["name"].as_str() else {
+                                continue;
+                            };
+                            let Some(column) = batch
+                                .schema()
+                                .fields()
+                                .iter()
+                                .position(|f| f.name() == name)
+                            else {
+                                continue;
+                            };
+                            if !matches!(
+                                batch.column(column).data_type(),
+                                arrow_schema::DataType::Binary
+                                    | arrow_schema::DataType::LargeBinary
+                                    | arrow_schema::DataType::BinaryView
+                            ) {
+                                continue;
+                            }
+                            for row in &mut batch_rows {
+                                if let Some(encoded) = row[name].as_str() {
+                                    let bytes = base64::engine::general_purpose::STANDARD
+                                        .decode(encoded)
+                                        .map_err(|_| {
+                                            Error::Invalid("Invalid Parquet geography".into())
+                                        })?;
+                                    let mut hex = String::with_capacity(bytes.len() * 2);
+                                    for byte in bytes {
+                                        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+                                        hex.push(DIGITS[(byte >> 4) as usize] as char);
+                                        hex.push(DIGITS[(byte & 15) as usize] as char);
+                                    }
+                                    row[name] = json!(hex);
+                                }
+                            }
+                        }
+                    }
                     if rows.len().saturating_add(batch_rows.len()) > 100_000 {
                         return Err(Error::Invalid("load exceeds 100000 rows".into()));
                     }
@@ -826,6 +905,7 @@ mod tests {
             .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
             .unwrap();
         engine.create_table("p", "d", json!({"tableReference":{"tableId":"src"},"schema":{"fields":[{"name":"n","type":"NUMERIC"},{"name":"b","type":"BIGNUMERIC"}]}})).unwrap();
+        engine.create_table("p", "d", json!({"tableReference":{"tableId":"ref_src"},"schema":{"fields":[{"name":"n","type":"NUMERIC"},{"name":"b","type":"BIGNUMERIC"},{"name":"extra","type":"STRING"}]}})).unwrap();
         engine.insert("p", "d", "src", &[json!({"n":"12345678901234567890.123456789","b":"123456789012345678901234567890.12345678901234567890123456789012345678"})]).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let sources = bq_export::Destinations::new(dir.path().to_owned(), None);
@@ -844,6 +924,13 @@ mod tests {
                 .unwrap();
             let result = engine.query("p", &query, &json!({})).unwrap();
             assert_eq!(result.rows, source.rows);
+            let reference = format!("gs://bucket/ref-{format}");
+            sources.extract(&engine, "p", &json!({"sourceTable":{"datasetId":"d","tableId":"ref_src"},"destinationUris":[reference],"destinationFormat":format})).unwrap();
+            let table_ref = format!("{table}_ref");
+            let config_ref = json!({"destinationTable":{"datasetId":"d","tableId":table_ref},"sourceFormat":format,"sourceUris":[path],"referenceFileSchemaUri":reference});
+            load(&engine, &sources, "p", &config_ref, None).unwrap();
+            let result = engine.get_table("p", "d", &table_ref).unwrap();
+            assert_eq!(result["schema"]["fields"][2]["name"], "extra");
             let error = load(&engine, &sources, "p", &config, Some(b"invalid".to_vec()))
                 .unwrap_err()
                 .to_string();

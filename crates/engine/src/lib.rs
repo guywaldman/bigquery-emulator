@@ -1,16 +1,19 @@
 mod bignumeric;
 mod external_arrow;
-pub use external_arrow::external_arrow_batch;
+pub use external_arrow::{external_arrow_batch, external_arrow_batch_with_precision};
+pub use temporal::{format_pico_timestamp, parse_pico_timestamp};
 mod catalog;
 mod ddl;
 mod diagnostics;
 #[cfg(feature = "geo")]
 mod geo;
 mod hashes;
+mod history;
 mod jobs;
 mod json_mutation;
 mod lex;
 mod numeric_functions;
+mod partition;
 mod regex_extract;
 mod result_names;
 mod rows;
@@ -73,6 +76,8 @@ enum QueryMode {
 pub struct Engine {
     db: Arc<Mutex<Connection>>,
     anonymous_results: Arc<Mutex<AnonymousResults>>,
+    history: Arc<Mutex<history::History>>,
+    partitions_present: Arc<std::sync::atomic::AtomicBool>,
 }
 /// Immutable result batches shared by REST pages and Storage Read sessions.
 pub struct AnonymousResult {
@@ -105,6 +110,7 @@ impl Engine {
             db.execute_batch("SET GLOBAL TimeZone='UTC'")?;
         }
         db.execute_batch("SET enable_external_access=false; SET GLOBAL default_null_order='NULLS_FIRST_ON_ASC_LAST_ON_DESC'; SET lock_configuration=true; CREATE TABLE IF NOT EXISTS bq_datasets (project VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,name)); CREATE TABLE IF NOT EXISTS bq_routines (project VARCHAR, dataset VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,dataset,name))")?;
+        let partitions_present = partition::initialize(&db)?;
         bignumeric::install(&db)?;
         numeric_functions::install(&db)?;
         regex_extract::install(&db)?;
@@ -127,6 +133,8 @@ impl Engine {
         Ok(Self {
             db: Arc::new(Mutex::new(db)),
             anonymous_results: Arc::default(),
+            history: Arc::default(),
+            partitions_present: Arc::new(std::sync::atomic::AtomicBool::new(partitions_present)),
         })
     }
     /// The job owns its snapshot. Eviction releases it without a second cache policy.
@@ -177,6 +185,7 @@ impl Engine {
     ) -> Result<()> {
         let meta = self.get_table(p, d, t)?;
         let fields = meta["schema"]["fields"].as_array().unwrap();
+        let _history_mutation = self.history_table_mutation(p, d, t)?;
         let db = self.lock()?;
         transaction(&db, || Self::append_rows(&db, &ns(p, d), t, fields, rows))
     }
@@ -228,6 +237,7 @@ impl Engine {
         let names: Vec<&str> = fields.iter().map(|f| f["name"].as_str().unwrap()).collect();
         let repeated = fields.iter().any(rows::has_repeated);
         let nested_bytes = fields.iter().any(rows::has_nested_bytes);
+        let pico_timestamps = fields.iter().any(rows::has_pico_timestamp);
         let bignumeric_fields: Vec<bool> = fields.iter().map(rows::has_bignumeric).collect();
         #[cfg(feature = "geo")]
         let geography = fields.iter().any(geo::contains_geography);
@@ -240,7 +250,7 @@ impl Engine {
             if batch.is_empty() {
                 break;
             }
-            let normalized = if repeated || geography || nested_bytes {
+            let normalized = if repeated || geography || nested_bytes || pico_timestamps {
                 let mut normalized: Vec<Value> = batch.iter().map(|row| (*row).clone()).collect();
                 if repeated {
                     rows::normalize_repeated(&mut normalized, fields)?;
@@ -252,6 +262,24 @@ impl Engine {
                                 field["name"].as_str().and_then(|name| row.get_mut(name))
                             {
                                 rows::normalize_nested_bytes(
+                                    value,
+                                    field,
+                                    field["mode"] == "REPEATED",
+                                )?;
+                            }
+                        }
+                    }
+                }
+                if pico_timestamps {
+                    for row in &mut normalized {
+                        for field in fields
+                            .iter()
+                            .filter(|field| rows::has_pico_timestamp(field))
+                        {
+                            if let Some(value) =
+                                field["name"].as_str().and_then(|name| row.get_mut(name))
+                            {
+                                rows::normalize_pico_timestamp(
                                     value,
                                     field,
                                     field["mode"] == "REPEATED",
@@ -331,13 +359,18 @@ impl Engine {
                                     } else {
                                         std::borrow::Cow::Borrowed(x.as_str())
                                     };
+                                    let decoder = base64::engine::GeneralPurpose::new(&base64::alphabet::STANDARD, base64::engine::GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true).with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent));
                                     duckdb::types::Value::Blob(
-                                        STANDARD.decode(text.as_bytes()).map_err(|_| {
+                                        decoder.decode(text.as_bytes()).map_err(|_| {
                                             Error::Invalid(format!(
                                                 "Invalid base64 value for field {n}"
                                             ))
                                         })?,
                                     )
+                                }
+                                Value::Object(object) if rows::is_pico_timestamp(field) => {
+                                    let value = object["__bq_timestamp_picos"].as_str().and_then(|s| s.parse().ok()).ok_or_else(|| Error::Invalid("Invalid timestamp value".into()))?;
+                                    duckdb::types::Value::Struct(vec![("__bq_timestamp_picos".into(), duckdb::types::Value::HugeInt(value))].into())
                                 }
                                 Value::String(x)
                                     if field["type"] == "INTERVAL" && x.starts_with('P') =>
@@ -553,6 +586,81 @@ impl Engine {
         }
         location
     }
+    fn history_scope(&self, scope: history::Scope) -> Result<history::MutationGuard> {
+        if self
+            .partitions_present
+            .load(std::sync::atomic::Ordering::Acquire)
+            && !matches!(scope, history::Scope::Track(_))
+        {
+            let db = self.lock()?;
+            match &scope {
+                history::Scope::Track(_) => {}
+                history::Scope::All => partition::invalidate(&db, None)?,
+                history::Scope::Table((p, d, t)) => partition::invalidate(&db, Some((p, d, t)))?,
+                history::Scope::Dataset(p, d) => partition::invalidate_dataset(&db, p, d)?,
+            }
+        }
+        self.history
+            .lock()
+            .map_err(|_| Error::Internal("history unavailable".into()))?
+            .begin(&scope);
+        Ok(history::MutationGuard {
+            history: self.history.clone(),
+            scope,
+        })
+    }
+    fn history_table_mutation(&self, p: &str, d: &str, t: &str) -> Result<history::MutationGuard> {
+        self.history_scope(history::Scope::Table((p.into(), d.into(), t.into())))
+    }
+
+    pub fn ingestion_partition_source(&self, p: &str, d: &str, t: &str) -> Result<String> {
+        let db = self.lock()?;
+        let (generation, epoch) = partition::spans(&db, p, d, t)?;
+        let quote = |value: &str| format!("'{}'", value.replace('\'', "''"));
+        let keys = format!(
+            "s.project={} AND s.dataset={} AND s.table_name={}",
+            quote(p),
+            quote(d),
+            quote(t)
+        );
+        let valid = format!(
+            "COALESCE((SELECT valid AND generation={generation} AND epoch=CAST({} AS UUID) FROM bq_partition_state WHERE project={} AND dataset={} AND table_name={}),false)",
+            quote(&epoch),
+            quote(p),
+            quote(d),
+            quote(t)
+        );
+        let timestamp = format!(
+            "CASE WHEN {valid} AND s.first_row IS NOT NULL THEN CAST(s.day AS TIMESTAMP) ELSE error('ingestion partition metadata unavailable') END"
+        );
+        Ok(format!(
+            "SELECT * EXCLUDE (_PARTITIONTIME, _PARTITIONDATE) FROM (SELECT b.*, {timestamp} AS _PARTITIONTIME, CAST(({timestamp}) AS DATE) AS _PARTITIONDATE FROM {} AS b LEFT JOIN bq_partition_spans AS s ON {keys} AND b.rowid BETWEEN s.first_row AND s.last_row)",
+            tbl(p, d, t)
+        ))
+    }
+
+    pub fn uses_ingestion_partition(sql: &str) -> bool {
+        lex::tokens(sql, true).iter().any(|token| {
+            !token.quoted
+                && (token.text.eq_ignore_ascii_case("_PARTITIONTIME")
+                    || token.text.eq_ignore_ascii_case("_PARTITIONDATE"))
+        })
+    }
+
+    pub fn historical_snapshot(
+        &self,
+        p: &str,
+        d: &str,
+        t: &str,
+        nanos: i64,
+    ) -> Result<Option<Arc<AnonymousResult>>> {
+        Ok(self
+            .history
+            .lock()
+            .map_err(|_| Error::Internal("history unavailable".into()))?
+            .get(p, d, t, nanos))
+    }
+
     fn stream_mode(
         &self,
         p: &str,
@@ -568,6 +676,40 @@ impl Engine {
             .pointer("/defaultDataset/projectId")
             .and_then(Value::as_str)
             .unwrap_or(p);
+        let keyword = googlesql::first_keyword(sql).to_ascii_uppercase();
+        let _history_mutation = if mode == QueryMode::GoogleSql
+            && (googlesql::is_dml(sql)
+                || matches!(
+                    keyword.as_str(),
+                    "CREATE" | "DROP" | "ALTER" | "TRUNCATE" | "CHECKPOINT" | "VACUUM"
+                )) {
+            let tokens = lex::tokens(sql, true);
+            let is = |index: usize, word: &str| {
+                tokens
+                    .get(index)
+                    .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
+            };
+            let mut index = match keyword.as_str() {
+                "UPDATE" => Some(1),
+                "INSERT" | "MERGE" if is(1, "INTO") => Some(2),
+                "DELETE" if is(1, "FROM") => Some(2),
+                "CREATE" if is(1, "OR") && is(2, "REPLACE") && is(3, "TABLE") => Some(4),
+                "CREATE" | "DROP" | "ALTER" | "TRUNCATE" if is(1, "TABLE") => Some(2),
+                _ => None,
+            };
+            if let Some(position) = index.as_mut()
+                && is(*position, "IF")
+            {
+                *position += if is(*position + 1, "NOT") { 3 } else { 2 };
+            }
+            let scope = index
+                .and_then(|index| lex::table_reference(&tokens, index, default_project, default))
+                .map(|((p, d, t), _)| history::Scope::Table((p.into(), d.into(), t.into())))
+                .unwrap_or(history::Scope::All);
+            Some(self.history_scope(scope)?)
+        } else {
+            None
+        };
         let internal = mode == QueryMode::Native;
         if mode == QueryMode::GoogleSql
             && ddl::execute(self, default_project, default, sql, config)?
@@ -917,6 +1059,9 @@ fn transaction(db: &Connection, operation: impl FnOnce() -> Result<()>) -> Resul
 /// Preserve decimal precision and non-finite floating-point values in JSON.
 pub fn json_rows_writer() -> arrow_json::ArrayWriter<Vec<u8>> {
     json_rows_writer_impl(false)
+}
+pub fn json_load_writer() -> arrow_json::ArrayWriter<Vec<u8>> {
+    json_rows_writer_impl(true)
 }
 
 fn json_rows_writer_impl(base64_binary: bool) -> arrow_json::ArrayWriter<Vec<u8>> {
