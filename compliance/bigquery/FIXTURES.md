@@ -11,3 +11,7 @@ Fixtures are populated through ordinary BigQuery API calls. They are public-data
 Fetch the inputs before entering the sandbox with `python compliance/bigquery/fetch_fixtures.py /path/to/fixtures`. Install `pycountry`, `shapely`, and `pyarrow` in the test environment.
 
 - `ssa-DE.csv` is the 29,958 Delaware SSA state-name records from 1910 through 2013 from the pinned [public mirror](https://huggingface.co/datasets/snad-space/us-names-by-state/tree/e60f3ca36aa4108a04b5317d4161c01be622c452). The source is the SSA state baby-name dataset.
+- `ncbirths.csv` is the 1,000-record North Carolina birth sample from [OpenIntro](https://www.openintro.org/data/index.php?data=ncbirths). It substitutes for `samples.natality`; the source does not provide years, so both year fields are NULL.
+- `gsod.csv` is one station's 2004 [NOAA GSOD daily records](https://www.ncei.noaa.gov/data/global-summary-of-the-day/access/2004/72306013722.csv), a subset substitute for `samples.gsod`.
+- `cloud-samples-data/bigquery/federated-formats-reference-file-schema/` contains the public Avro and Parquet samples from the matching Google Cloud Storage bucket. The runner copies these files into its temporary local export directory before starting tests.
+- `births14.csv` is a 1,000-record [2014 U.S. birth sample](https://www.openintro.org/data/index.php?data=births14). The source has no state field; that value is NULL. `gsod2014.csv` contains [2014 NOAA GSOD records](https://www.ncei.noaa.gov/data/global-summary-of-the-day/access/2014/72306013722.csv) for the same weather station.

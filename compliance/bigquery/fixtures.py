@@ -71,6 +71,61 @@ def seed(rest_endpoint):
             ],
             rows,
         )
+
+    def birth_rows():
+        for filename, year, state, sex_field in (
+            ("ncbirths.csv", None, "NC", "gender"),
+            ("births14.csv", 2014, None, "sex"),
+        ):
+            path = source / filename
+            if not path.exists():
+                continue
+            with path.open(newline="") as f:
+                for row in csv.DictReader(f):
+                    sex = row[sex_field]
+                    yield {
+                        "state": state,
+                        "gender": sex if sex in ("male", "female") else None,
+                        "is_male": sex == "male" if sex in ("male", "female") else None,
+                        "year": year,
+                        "source_year": year,
+                    }
+
+    if (source / "ncbirths.csv").exists() or (source / "births14.csv").exists():
+        table(
+            "bigquery-public-data",
+            "samples",
+            "natality",
+            [
+                ("state", "STRING"),
+                ("gender", "STRING"),
+                ("is_male", "BOOLEAN"),
+                ("year", "INTEGER"),
+                ("source_year", "INTEGER"),
+            ],
+            birth_rows(),
+        )
+
+    def weather_rows():
+        for filename in ("gsod.csv", "gsod2014.csv"):
+            path = source / filename
+            if not path.exists():
+                continue
+            with path.open(newline="") as f:
+                for row in csv.DictReader(f):
+                    yield {
+                        "year": int(row["DATE"][:4]),
+                        "wban_number": int(row["STATION"][-5:]),
+                    }
+
+    if (source / "gsod.csv").exists() or (source / "gsod2014.csv").exists():
+        table(
+            "bigquery-public-data",
+            "samples",
+            "gsod",
+            [("year", "INTEGER"), ("wban_number", "INTEGER")],
+            weather_rows(),
+        )
     dataset("local-test-project", "public_samples_copy")
     client.query(
         "CREATE TABLE public_samples_copy.shakespeare AS SELECT * FROM `bigquery-public-data.samples.shakespeare`"

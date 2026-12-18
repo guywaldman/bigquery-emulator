@@ -1,9 +1,11 @@
 """Run Google's pinned system tests against a loopback-only emulator on macOS."""
 
 import argparse
+from contextlib import ExitStack
 import importlib.util
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import threading
@@ -29,6 +31,11 @@ def main():
         "--fixtures", type=Path, help="directory containing the public fixture data"
     )
     parser.add_argument("--suite", choices=("bigquery", "storage"), default="bigquery")
+    parser.add_argument(
+        "--abort-append-after",
+        type=int,
+        help="inject a reconnect fault after N successful append requests per stream",
+    )
     args = parser.parse_args()
     if sys.platform != "darwin" or os.environ.get("BQ_COMPLIANCE_SANDBOX") != "1":
         raise SystemExit("Run through sandbox-exec as documented in README.md")
@@ -51,7 +58,16 @@ def main():
     spec = importlib.util.spec_from_file_location("e2e_run", ROOT / "e2e" / "run.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    with module.server(log_level="info") as (env, server):
+    with ExitStack() as stack:
+        env, server = stack.enter_context(module.server(log_level="info"))
+        if args.abort_append_after is not None:
+            from fault_proxy import append_fault_proxy
+
+            env["BIGQUERY_STORAGE_WRITE_ENDPOINT"] = stack.enter_context(
+                append_fault_proxy(
+                    env["BIGQUERY_STORAGE_ENDPOINT"], args.abort_append_after
+                )
+            )
 
         def drain():
             with (output / "server.log").open("w") as log:
@@ -64,6 +80,11 @@ def main():
         env.update(PYTHONPATH=str(HERE), PROJECT_ID="local-test-project")
         if args.fixtures:
             env["BQ_FIXTURE_DIR"] = str(args.fixtures.resolve())
+            public_objects = args.fixtures / "cloud-samples-data"
+            if public_objects.is_dir():
+                shutil.copytree(
+                    public_objects, Path(env["EXPORT_DIR"]) / "cloud-samples-data"
+                )
             subprocess.run(
                 [
                     sys.executable,

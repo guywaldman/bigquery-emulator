@@ -55,6 +55,26 @@ def main():
         "https://huggingface.co/datasets/snad-space/us-names-by-state/resolve/e60f3ca36aa4108a04b5317d4161c01be622c452/DE.csv",
         target / "ssa-DE.csv",
     )
+    fetch("https://www.openintro.org/data/csv/ncbirths.csv", target / "ncbirths.csv")
+    fetch("https://www.openintro.org/data/csv/births14.csv", target / "births14.csv")
+    fetch(
+        "https://www.ncei.noaa.gov/data/global-summary-of-the-day/access/2004/72306013722.csv",
+        target / "gsod.csv",
+    )
+    fetch(
+        "https://www.ncei.noaa.gov/data/global-summary-of-the-day/access/2014/72306013722.csv",
+        target / "gsod2014.csv",
+    )
+    sample_url = "https://storage.googleapis.com/cloud-samples-data/bigquery/federated-formats-reference-file-schema"
+    for extension in ("avro", "parquet"):
+        for prefix in ("a", "b", "c"):
+            name = f"{prefix}-twitter.{extension}"
+            fetch(
+                f"{sample_url}/{name}",
+                target
+                / "cloud-samples-data/bigquery/federated-formats-reference-file-schema"
+                / name,
+            )
     base = "https://huggingface.co/datasets/open-index/hacker-news/resolve/c54ced5973b95d80cd934b8921f44ec8d87c3cd1/data"
     for year, months in (
         (2006, range(10, 13)),

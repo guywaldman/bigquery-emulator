@@ -1,0 +1,84 @@
+import unittest
+
+from expected_values import Unsupported, compare_response, parse_expected
+
+
+def response(fields, rows):
+    return {
+        "jobComplete": True,
+        "schema": {"fields": fields},
+        "totalRows": str(len(rows)),
+        "rows": rows,
+    }
+
+
+class ExpectedValuesTest(unittest.TestCase):
+    def test_scalar_and_type(self):
+        parsed = parse_expected('ARRAY<STRUCT<INT64, STRING>>[{2, "a"}]')
+        actual = response(
+            [{"type": "INTEGER"}, {"type": "STRING"}], [{"f": [{"v": "2"}, {"v": "a"}]}]
+        )
+        self.assertTrue(compare_response(actual, parsed))
+        actual["schema"]["fields"][0]["type"] = "FLOAT"
+        self.assertFalse(compare_response(actual, parsed))
+
+    def test_unordered_array_and_nested_struct(self):
+        parsed = parse_expected(
+            'ARRAY<STRUCT<STRUCT<a INT64, b ARRAY<>>>>[{{7, ARRAY<STRING>[unknown order:"x", "y"]}}]'
+        )
+        actual = response(
+            [
+                {
+                    "type": "RECORD",
+                    "fields": [
+                        {"name": "a", "type": "INTEGER"},
+                        {"name": "b", "type": "STRING", "mode": "REPEATED"},
+                    ],
+                }
+            ],
+            [{"f": [{"v": {"f": [{"v": "7"}, {"v": [{"v": "y"}, {"v": "x"}]}]}}]}],
+        )
+        self.assertTrue(compare_response(actual, parsed))
+        actual["rows"][0]["f"][0]["v"]["f"][1]["v"][0]["v"] = "z"
+        self.assertFalse(compare_response(actual, parsed))
+
+    def test_bytes_and_null_type(self):
+        parsed = parse_expected('ARRAY<STRUCT<BYTES, INT64>>[{b"\\xff", NULL}]')
+        actual = response(
+            [{"type": "BYTES"}, {"type": "INTEGER"}],
+            [{"f": [{"v": "/w=="}, {"v": None}]}],
+        )
+        self.assertTrue(compare_response(actual, parsed))
+        actual["schema"]["fields"][1]["type"] = "STRING"
+        self.assertFalse(compare_response(actual, parsed))
+
+    def test_multiline_result_envelope(self):
+        parsed = parse_expected("ARRAY<STRUCT<INT64>>\n[unknown order: {1}]")
+        self.assertTrue(
+            compare_response(
+                response([{"type": "INTEGER"}], [{"f": [{"v": "1"}]}]), parsed
+            )
+        )
+        with self.assertRaises(Unsupported):
+            parse_expected("ARRAY<STRUCT<INT64>>[{1}]\n[feature=condition]")
+
+    def test_empty_results_check_schema(self):
+        parsed = parse_expected("ARRAY<STRUCT<INT64>>[]")
+        self.assertTrue(compare_response(response([{"type": "INTEGER"}], []), parsed))
+        self.assertFalse(compare_response(response([{"type": "STRING"}], []), parsed))
+        parsed = parse_expected("ARRAY<STRUCT<ARRAY<>>>[{ARRAY<INT64>[]}] ")
+        actual = response(
+            [{"type": "STRING", "mode": "REPEATED"}], [{"f": [{"v": []}]}]
+        )
+        self.assertFalse(compare_response(actual, parsed))
+
+    def test_incomplete_and_ambiguous(self):
+        parsed = parse_expected("ARRAY<STRUCT<INT64>>[{1}]")
+        with self.assertRaises(Unsupported):
+            compare_response({"jobComplete": False}, parsed)
+        with self.assertRaises(Unsupported):
+            parse_expected("ARRAY<STRUCT<ARRAY<>>>[{ARRAY<INT64>(NULL)}]")
+
+
+if __name__ == "__main__":
+    unittest.main()

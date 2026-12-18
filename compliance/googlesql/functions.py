@@ -12,6 +12,11 @@ parser.add_argument(
     action="store_true",
     help="reproduce the original baseline literal encoding",
 )
+parser.add_argument(
+    "--upstream-aliases",
+    action="store_true",
+    help="adapt documented testlib-only names to their SQL overloads",
+)
 options = parser.parse_args()
 revision = subprocess.check_output(
     ["git", "-C", str(options.checkout), "rev-parse", "HEAD"], text=True
@@ -134,6 +139,7 @@ def literal(tv):
 
 
 cases = []
+parse_failures = []
 for f in files:
     src = remove_comments(open(f).read())
     for match in pat.finditer(src):
@@ -149,8 +155,14 @@ for f in files:
                     expected=want,
                 )
             )
-        except (ValueError, OverflowError):
-            pass
+        except (ValueError, OverflowError) as exc:
+            parse_failures.append(
+                {
+                    "file": f.split("/")[-1],
+                    "line": src.count("\n", 0, match.start()) + 1,
+                    "error": str(exc),
+                }
+            )
 print(
     "files",
     len(files),
@@ -163,8 +175,20 @@ print(
 counts = collections.Counter()
 with m.server(log_level="info") as (env, proc):
     for c in cases:
+        aliases = {
+            "lpad_string": "lpad",
+            "lpad_bytes": "lpad",
+            "rpad_string": "rpad",
+            "rpad_bytes": "rpad",
+        }
+        sql_function = (
+            aliases.get(c["function"], c["function"])
+            if options.upstream_aliases
+            else c["function"]
+        )
+        c["sql_function"] = sql_function
         c["sql"] = "SELECT %s(%s) AS x" % (
-            c["function"],
+            sql_function,
             ",".join(map(literal, c["args"])),
         )
         req = urllib.request.Request(
@@ -203,6 +227,8 @@ options.output.write_text(
     json.dumps(
         {
             "counts": counts,
+            "parse_failures": parse_failures,
+            "upstream_aliases": options.upstream_aliases,
             "represented_files": sorted({c["file"] for c in cases}),
             "cases": cases,
         },

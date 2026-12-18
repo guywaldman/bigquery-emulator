@@ -47,12 +47,23 @@ if endpoint := os.environ.get("BIGQUERY_STORAGE_ENDPOINT"):
     ):
         original_init = client.__init__
         transport = client.get_transport_class("grpc")
+        target = (
+            os.environ.get("BIGQUERY_STORAGE_WRITE_ENDPOINT", endpoint)
+            if client is bigquery_storage_v1.BigQueryWriteClient
+            else endpoint
+        )
 
         def local_init(
-            self, *args, _original=original_init, _transport=transport, **kwargs
+            self,
+            *args,
+            _original=original_init,
+            _transport=transport,
+            _target=target,
+            **kwargs,
         ):
-            kwargs.pop("credentials", None)
-            kwargs["transport"] = _transport(channel=grpc.insecure_channel(endpoint))
+            if kwargs.get("transport") is None:
+                kwargs.pop("credentials", None)
+                kwargs["transport"] = _transport(channel=grpc.insecure_channel(_target))
             _original(self, *args, **kwargs)
 
         client.__init__ = local_init

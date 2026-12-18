@@ -1,0 +1,389 @@
+"""Conservative parser for the scalar, array and struct compliance result syntax."""
+
+import ast
+import base64
+import datetime
+import re
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+
+
+@dataclass(frozen=True)
+class Type:
+    kind: str
+    children: tuple = ()
+    name: str | None = None
+
+
+@dataclass(frozen=True)
+class Sequence:
+    values: tuple
+    unordered: bool = False
+    element_type: Type | None = None
+
+
+class Unsupported(ValueError):
+    pass
+
+
+def split_items(text):
+    pieces = []
+    stack = []
+    quote = None
+    escaped = False
+    start = 0
+    pairs = {"<": ">", "[": "]", "{": "}", "(": ")"}
+    for i, c in enumerate(text):
+        if quote:
+            if escaped:
+                escaped = False
+            elif c == "\\":
+                escaped = True
+            elif c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c
+        elif c in pairs:
+            stack.append(pairs[c])
+        elif c in ">]})":
+            if not stack or c != stack.pop():
+                raise Unsupported("unbalanced value")
+        elif c == "," and not stack:
+            pieces.append(text[start:i].strip())
+            start = i + 1
+    if quote or stack:
+        raise Unsupported("unbalanced value")
+    rest = text[start:].strip()
+    if rest:
+        pieces.append(rest)
+    elif pieces:
+        raise Unsupported("trailing comma")
+    return pieces
+
+
+def parse_type(text):
+    text = text.strip()
+    # Field names precede the type; nested type expressions never contain a
+    # top-level space before their own closing angle bracket.
+    m = re.match(r"^(?:`[^`]+`|[A-Za-z_][\w]*)\s+(.+)$", text, re.S)
+    name = None
+    if m:
+        name = text[: m.start(1)].strip().strip("`")
+        text = m[1].strip()
+    m = re.fullmatch(r"([A-Za-z0-9_]+)(?:<(.*)>)?", text, re.S)
+    if not m:
+        raise Unsupported("type syntax")
+    kind, inner = m[1].upper(), m[2]
+    if kind == "STRUCT" and inner is not None:
+        return Type(kind, tuple(parse_type(x) for x in split_items(inner)), name)
+    if kind == "ARRAY" and inner is not None:
+        return Type(kind, (parse_type(inner),) if inner.strip() else (), name)
+    if inner is not None:
+        raise Unsupported("unsupported composite type")
+    if kind not in {
+        "BOOL",
+        "INT32",
+        "INT64",
+        "UINT32",
+        "UINT64",
+        "FLOAT",
+        "DOUBLE",
+        "STRING",
+        "BYTES",
+        "NUMERIC",
+        "BIGNUMERIC",
+        "DATE",
+        "TIME",
+        "DATETIME",
+        "TIMESTAMP",
+    }:
+        raise Unsupported("unsupported scalar type")
+    return Type(kind, name=name)
+
+
+def parse_scalar(text, typ):
+    if text == "NULL":
+        return None
+    if typ.kind == "BOOL":
+        if text.lower() not in ("true", "false"):
+            raise Unsupported("boolean")
+        return text.lower() == "true"
+    if typ.kind in {
+        "INT32",
+        "INT64",
+        "UINT32",
+        "UINT64",
+        "FLOAT",
+        "DOUBLE",
+        "NUMERIC",
+        "BIGNUMERIC",
+    }:
+        try:
+            return Decimal(text)
+        except InvalidOperation as e:
+            raise Unsupported("number") from e
+    if typ.kind in {"STRING", "BYTES"}:
+        try:
+            literal = text
+            if not literal.startswith(('"', "'", 'b"', "b'")):
+                raise Unsupported("string")
+            value = ast.literal_eval(literal)
+            if typ.kind == "BYTES":
+                return value if isinstance(value, bytes) else value.encode("utf-8")
+            if not isinstance(value, str):
+                raise Unsupported("string")
+            return value
+        except (ValueError, SyntaxError) as e:
+            raise Unsupported("string") from e
+    if typ.kind in {"DATE", "TIME", "DATETIME", "TIMESTAMP"}:
+        return text.strip("\"'")
+    raise Unsupported("scalar")
+
+
+def parse_value(text, typ):
+    text = text.strip()
+    if text == "NULL":
+        return None
+    if typ.kind == "STRUCT":
+        if not text.startswith("{") or not text.endswith("}"):
+            raise Unsupported("struct")
+        cells = split_items(text[1:-1])
+        if len(cells) != len(typ.children):
+            raise Unsupported("struct arity")
+        return tuple(parse_value(v, t) for v, t in zip(cells, typ.children))
+    if typ.kind == "ARRAY":
+        m = re.fullmatch(r"ARRAY<(.*?)>\s*(\[.*\]|\(NULL\))", text, re.S)
+        if not m or m[2] == "(NULL)":
+            # REST normalizes null arrays; they cannot be distinguished reliably.
+            raise Unsupported("null or untyped array")
+        actual_type = (
+            parse_type(m[1])
+            if m[1].strip()
+            else (typ.children[0] if typ.children else None)
+        )
+        if actual_type is None:
+            raise Unsupported("unknown array type")
+        body = m[2][1:-1].strip()
+        unordered = body.startswith("unknown order:")
+        for prefix in ("unknown order:", "known order:"):
+            if body.startswith(prefix):
+                body = body[len(prefix) :].strip()
+                break
+        return Sequence(
+            tuple(parse_value(v, actual_type) for v in split_items(body)),
+            unordered,
+            actual_type,
+        )
+    return parse_scalar(text, typ)
+
+
+def parse_expected(text):
+    text = text.strip()
+    if "\nNOTE:" in text or "\nERROR:" in text:
+        raise Unsupported("conditional or nondeterministic expectation")
+    unordered = text.startswith("unknown order:")
+    if unordered:
+        text = text[len("unknown order:") :].strip()
+    elif text.startswith("known order:"):
+        text = text[len("known order:") :].strip()
+    if not text.startswith("ARRAY<STRUCT<"):
+        raise Unsupported("result envelope")
+    # The result type may itself contain nested angle brackets.
+    depth = 0
+    end = None
+    for i, c in enumerate(text):
+        if c == "<":
+            depth += 1
+        elif c == ">":
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                break
+    if end is None:
+        raise Unsupported("result type")
+    envelope = parse_type(text[:end])
+    if (
+        envelope.kind != "ARRAY"
+        or len(envelope.children) != 1
+        or envelope.children[0].kind != "STRUCT"
+    ):
+        raise Unsupported("result type")
+    body = text[end:].strip()
+    if not body.startswith("[") or not body.endswith("]"):
+        raise Unsupported("result rows")
+    body = body[1:-1].strip()
+    for prefix in ("unknown order:", "known order:"):
+        if body.startswith(prefix):
+            unordered |= prefix.startswith("unknown")
+            body = body[len(prefix) :].strip()
+            break
+    row_type = envelope.children[0]
+    rows = Sequence(
+        tuple(parse_value(v, row_type) for v in split_items(body)), unordered
+    )
+    return row_type, rows
+
+
+def schema_matches(typ, field):
+    aliases = {
+        "INT64": {"INTEGER", "INT64"},
+        "INT32": {"INTEGER", "INT64"},
+        "UINT32": {"INTEGER", "INT64"},
+        "UINT64": {"INTEGER", "INT64"},
+        "DOUBLE": {"FLOAT", "FLOAT64"},
+        "FLOAT": {"FLOAT", "FLOAT64"},
+        "BOOL": {"BOOLEAN", "BOOL"},
+        "STRUCT": {"RECORD", "STRUCT"},
+    }
+    if typ.name is not None and field.get("name", "").casefold() != typ.name.casefold():
+        return False
+    if typ.kind == "ARRAY":
+        if field.get("mode") != "REPEATED":
+            return False
+        return not typ.children or schema_matches(
+            typ.children[0],
+            {**field, "mode": "NULLABLE", "name": typ.children[0].name or ""},
+        )
+    if field.get("type", "").upper() not in aliases.get(typ.kind, {typ.kind}):
+        return False
+    if typ.kind == "STRUCT":
+        fields = field.get("fields", [])
+        return len(fields) == len(typ.children) and all(
+            schema_matches(t, f) for t, f in zip(typ.children, fields)
+        )
+    return True
+
+
+def value_matches(actual, expected, typ, field):
+    if not schema_matches(typ, field):
+        return False
+    if expected is None:
+        return actual is None
+    if actual is None:
+        return False
+    if typ.kind == "STRUCT":
+        fields = field.get("fields", [])
+        values = actual.get("f", []) if isinstance(actual, dict) else []
+        return len(fields) == len(expected) == len(values) and all(
+            value_matches(v.get("v"), e, t, f)
+            for v, e, t, f in zip(values, expected, typ.children, fields)
+        )
+    if typ.kind == "ARRAY":
+        if not isinstance(actual, list):
+            return False
+        vals = [v.get("v") for v in actual if isinstance(v, dict)]
+        if len(vals) != len(actual) or len(vals) != len(expected.values):
+            return False
+        child = typ.children[0] if typ.children else expected.element_type
+        if child is None:
+            raise Unsupported("array element type")
+        if not schema_matches(
+            child, {**field, "mode": "NULLABLE", "name": child.name or ""}
+        ):
+            return False
+        return sequence_matches(
+            vals,
+            expected,
+            lambda a, e: value_matches(
+                a, e, child, {**field, "mode": "NULLABLE", "name": child.name or ""}
+            ),
+        )
+    if typ.kind == "BYTES":
+        try:
+            return base64.b64decode(actual, validate=True) == expected
+        except (ValueError, TypeError):
+            return False
+    if typ.kind == "BOOL":
+        return str(actual).lower() == str(expected).lower()
+    if typ.kind in {
+        "INT32",
+        "INT64",
+        "UINT32",
+        "UINT64",
+        "FLOAT",
+        "DOUBLE",
+        "NUMERIC",
+        "BIGNUMERIC",
+    }:
+        try:
+            value = Decimal(str(actual))
+            if value.is_nan() or expected.is_nan():
+                return value.is_nan() and expected.is_nan()
+            if (
+                typ.kind in {"FLOAT", "DOUBLE"}
+                and value.is_finite()
+                and expected.is_finite()
+            ):
+                return abs(value - expected) <= max(
+                    Decimal("1e-12"), abs(expected) * Decimal("1e-12")
+                )
+            return value == expected
+        except InvalidOperation:
+            return False
+    if typ.kind == "TIMESTAMP":
+        try:
+            a = datetime.datetime.fromtimestamp(float(actual), datetime.timezone.utc)
+            b = datetime.datetime.fromisoformat(expected.replace("Z", "+00:00"))
+            if b.tzinfo is None:
+                raise Unsupported("timestamp timezone")
+            return a == b.astimezone(datetime.timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            raise Unsupported("timestamp representation")
+    return str(actual) == expected
+
+
+def sequence_matches(actual, expected, equals):
+    if len(actual) != len(expected.values):
+        return False
+    if not expected.unordered:
+        return all(equals(a, b) for a, b in zip(actual, expected.values))
+    remaining = list(actual)
+    for value in expected.values:
+        for i, candidate in enumerate(remaining):
+            if equals(candidate, value):
+                remaining.pop(i)
+                break
+        else:
+            return False
+    return True
+
+
+def explicit_names(typ, aliases):
+    counts = {}
+    for child in typ.children:
+        if child.name:
+            key = child.name.casefold()
+            counts[key] = counts.get(key, 0) + 1
+    children = []
+    for child in typ.children:
+        value = explicit_names(child, aliases)
+        if child.name and counts[child.name.casefold()] > 1:
+            value = Type(value.kind, value.children)
+        children.append(value)
+    name = typ.name if typ.name and typ.name.casefold() in aliases else None
+    return Type(typ.kind, tuple(children), name)
+
+
+def compare_response(response, parsed, aliases=None):
+    row_type, expected = parsed
+    if aliases is not None:
+        row_type = explicit_names(row_type, {name.casefold() for name in aliases})
+    fields = response.get("schema", {}).get("fields", [])
+    actual = response.get("rows", [])
+    if not response.get("jobComplete", True) or int(
+        response.get("totalRows", len(actual))
+    ) != len(actual):
+        raise Unsupported("incomplete response")
+    if len(fields) != len(row_type.children) or not all(
+        schema_matches(typ, field) for typ, field in zip(row_type.children, fields)
+    ):
+        return False
+
+    def row_matches(row, values):
+        cells = row.get("f", [])
+        return len(cells) == len(values) and all(
+            value_matches(cell.get("v"), value, typ, field)
+            for cell, value, typ, field in zip(cells, values, row_type.children, fields)
+        )
+
+    return sequence_matches(actual, expected, row_matches)

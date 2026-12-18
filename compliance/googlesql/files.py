@@ -1,5 +1,4 @@
 import argparse
-import ast
 import collections
 import json
 import pathlib
@@ -8,8 +7,10 @@ import signal
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
-from decimal import Decimal
+
+from expected_values import Unsupported, compare_response, parse_expected
 
 parser = argparse.ArgumentParser()
 parser.add_argument("checkout", type=pathlib.Path)
@@ -45,167 +46,37 @@ def req(url, body):
         return 0, {"transport": str(e)}
 
 
-def split_csv(s):
-    parts = []
-    start = 0
-    quote = None
-    esc = False
-    for i, c in enumerate(s):
-        if quote:
-            if esc:
-                esc = False
-            elif c == "\\":
-                esc = True
-            elif c == quote:
-                quote = None
-        elif c in "'\"":
-            quote = c
-        elif c == ",":
-            parts.append(s[start:i].strip())
-            start = i + 1
-    if quote:
-        raise ValueError("quote")
-    parts.append(s[start:].strip())
-    return parts
-
-
-def expected(s):
-    outer_unordered = bool(re.match(r"unknown order:\s*ARRAY<", s.strip(), re.I))
-    m = re.fullmatch(
-        r"ARRAY<STRUCT<([^<>]+)>>\s*\[(.*?)\]",
-        re.sub(r"^(?:unknown|known) order:\s*", "", s.strip(), flags=re.I),
-        re.S,
-    )
-    if not m:
-        return None
-    typ = []
-    for t in split_csv(m[1]):
-        t = t.split()[-1].upper()
-        if t not in {
-            "INT64",
-            "UINT64",
-            "INT32",
-            "UINT32",
-            "DOUBLE",
-            "FLOAT",
-            "BOOL",
-            "STRING",
-            "NUMERIC",
-            "BIGNUMERIC",
-            "DATE",
-            "TIME",
-            "DATETIME",
-            "TIMESTAMP",
-        }:
-            return None
-        typ.append(t)
-    body = m[2].strip()
-    inner_unordered = body.startswith("unknown order:")
-    unordered = outer_unordered or inner_unordered
-    if inner_unordered:
-        body = body[len("unknown order:") :].strip()
-    elif body.startswith("known order:"):
-        body = body[len("known order:") :].strip()
-    rows = []
-    if body:
-        matches = list(re.finditer(r"\{([^{}]*)\}", body))
-        if re.sub(r"\{[^{}]*\}|[,\s]", "", body):
-            return None
-        for match in matches:
-            cells = split_csv(match[1])
-            if len(cells) != len(typ):
-                return None
-            row = []
-            for t, x in zip(typ, cells):
-                if x == "NULL":
-                    row.append(None)
-                elif t in ("STRING", "DATE", "TIME", "DATETIME", "TIMESTAMP"):
-                    try:
-                        if x.startswith(('"', "'")):
-                            row.append(ast.literal_eval(x))
-                        elif t != "STRING":
-                            row.append(x)
-                        else:
-                            return None
-                    except:
-                        return None
-                elif t == "BOOL":
-                    if x.lower() not in ("true", "false"):
-                        return None
-                    row.append(x.lower() == "true")
-                else:
-                    try:
-                        row.append(Decimal(x))
-                    except:
-                        return None
-            rows.append(row)
-    return typ, rows, unordered
-
-
-def compare(j, e):
-    types, rows, unordered = e
-    fields = j.get("schema", {}).get("fields", [])
-    if len(fields) != len(types):
-        return False
-    aliases = {
-        "INT64": {"INTEGER", "INT64"},
-        "INT32": {"INTEGER", "INT64"},
-        "UINT32": {"INTEGER", "INT64"},
-        "UINT64": {"INTEGER", "INT64"},
-        "DOUBLE": {"FLOAT", "FLOAT64"},
-        "FLOAT": {"FLOAT", "FLOAT64"},
-        "BOOL": {"BOOLEAN", "BOOL"},
-    }
-    if any(
-        f.get("type", "").upper() not in aliases.get(t, {t})
-        for f, t in zip(fields, types)
-    ):
-        return False
-    got = []
-    for r in j.get("rows", []):
-        cells = r.get("f", [])
-        if len(cells) != len(types):
-            return False
-        row = []
-        for t, c in zip(types, cells):
-            x = c.get("v")
-            if x is None:
-                row.append(None)
-            elif t in ("STRING", "DATE", "TIME", "DATETIME", "TIMESTAMP"):
-                row.append(x)
-            elif t == "BOOL":
-                row.append(str(x).lower() == "true")
-            else:
-                try:
-                    row.append(Decimal(str(x)))
-                except:
-                    return False
-        got.append(row)
-    if len(rows) != len(got):
-        return False
-
-    def eq(a, b):
-        for x, y, t in zip(a, b, types):
-            if t in ("FLOAT", "DOUBLE") and x is not None and y is not None:
-                if not x.is_finite() or not y.is_finite():
-                    if x != y:
-                        return False
-                elif abs(x - y) > max(Decimal("1e-12"), abs(y) * Decimal("1e-12")):
-                    return False
-            elif x != y:
-                return False
-        return True
-
-    if unordered:
-        for row in rows:
-            for i, r in enumerate(got):
-                if eq(r, row):
-                    got.pop(i)
-                    break
-            else:
-                return False
-        return True
-    return all(eq(a, b) for a, b in zip(got, rows))
+def fetch_pages(url, response):
+    total = int(response.get("totalRows", len(response.get("rows", []))))
+    if total > 10000:
+        raise Unsupported("result exceeds pagination bound")
+    rows = list(response.get("rows", []))
+    token = response.get("pageToken")
+    seen = set()
+    job_id = response.get("jobReference", {}).get("jobId")
+    while token:
+        if not job_id or token in seen:
+            raise Unsupported("invalid pagination token")
+        seen.add(token)
+        page_url = (
+            url
+            + "/"
+            + urllib.parse.quote(job_id, safe="")
+            + "?"
+            + urllib.parse.urlencode({"pageToken": token, "maxResults": 100})
+        )
+        try:
+            with urllib.request.urlopen(page_url, timeout=4) as page:
+                data = json.load(page)
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            raise Unsupported("pagination request failed") from exc
+        rows.extend(data.get("rows", []))
+        if len(rows) > total:
+            raise Unsupported("pagination row count mismatch")
+        token = data.get("pageToken")
+    if len(rows) != total:
+        raise Unsupported("incomplete response")
+    return {**response, "rows": rows}
 
 
 def parse(block):
@@ -263,6 +134,64 @@ def safety(sql):
     return None
 
 
+def fixture_name(sql):
+    match = re.match(
+        r"\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(?:AGGREGATE\s+)?(?:TABLE\s+FUNCTION|TABLE|VIEW|FUNCTION)\s+(?:IF\s+NOT\s+EXISTS\s+)?(`[^`]+`|[\w.]+)",
+        sql,
+        re.I,
+    )
+    return match.group(1).strip("`").split(".")[-1] if match else None
+
+
+def depends_on_failed_fixture(sql, fixtures):
+    failed = [
+        f
+        for f in fixtures
+        if f["status"] == "skip"
+        or f["status"] == 0
+        or isinstance(f["status"], int)
+        and f["status"] >= 400
+    ]
+    names = {f["name"] for f in failed if f.get("name")}
+    if any(
+        re.search(r"(?<![\w])" + re.escape(name) + r"(?![\w])", sql, re.I)
+        for name in names
+    ):
+        return True
+    # An unnamed failed setup cannot be attributed to a specific referenced object.
+    return any(not f.get("name") for f in failed) and bool(
+        re.search(r"\b(?:FROM|JOIN|UPDATE|INTO|TABLE)\b", sql, re.I)
+    )
+
+
+def prepare_fixture(url, dataset, setup_ok, sql):
+    reason = safety(sql)
+    entry = {"sql": sql[:200], "name": fixture_name(sql)}
+    if not setup_ok or reason or not sql:
+        return {**entry, "status": "skip", "reason": reason or "schema"}
+    status, result = req(
+        url,
+        {
+            "query": sql,
+            "useLegacySql": False,
+            "defaultDataset": {"projectId": "p", "datasetId": dataset},
+            "timeoutMs": 2000,
+            "maxResults": 100,
+        },
+    )
+    return {**entry, "status": status, "error": str(result.get("error", ""))[:200]}
+
+
+def may_mutate(sql):
+    return bool(
+        re.search(
+            r"\b(?:CREATE|INSERT|UPDATE|DELETE|MERGE|ALTER|DROP|TRUNCATE|CALL|EXECUTE|BEGIN)\b",
+            sql,
+            re.I,
+        )
+    )
+
+
 log = open(base / "final-server.log", "w+")
 p = subprocess.Popen(
     [
@@ -299,6 +228,10 @@ try:
             ds = "f" + str(idx)
             c = collections.Counter()
             fixture = []
+            fixture_sql = []
+            fixture_history = []
+            reset_count = 0
+            dirty = False
             setup_status, _ = req(
                 url, {"query": "CREATE SCHEMA " + ds, "useLegacySql": False}
             )
@@ -308,6 +241,19 @@ try:
                 dirs, sql, ex = parse(block)
                 prep = any(d.startswith("[prepare_database]") for d in dirs)
                 n = name_re.search(block)
+                if dirty and (prep or n):
+                    fixture_history.append({"dataset": ds, "fixtures": fixture})
+                    reset_count += 1
+                    ds = f"f{idx}_{reset_count}"
+                    setup_status, _ = req(
+                        url, {"query": "CREATE SCHEMA " + ds, "useLegacySql": False}
+                    )
+                    setup_ok = setup_status < 400 and setup_status != 0
+                    fixture = [
+                        prepare_fixture(url, ds, setup_ok, statement)
+                        for statement in fixture_sql
+                    ]
+                    dirty = False
                 if prep:
                     if n:
                         c["named_prepare_database"] += 1
@@ -323,33 +269,8 @@ try:
                             )
                             + "\n"
                         )
-                    reason = safety(sql)
-                    if not setup_ok or reason or not sql:
-                        fixture.append(
-                            {
-                                "sql": sql[:200],
-                                "status": "skip",
-                                "reason": reason or "schema",
-                            }
-                        )
-                        continue
-                    status, j = req(
-                        url,
-                        {
-                            "query": sql,
-                            "useLegacySql": False,
-                            "defaultDataset": {"projectId": "p", "datasetId": ds},
-                            "timeoutMs": 2000,
-                            "maxResults": 100,
-                        },
-                    )
-                    fixture.append(
-                        {
-                            "sql": sql[:200],
-                            "status": status,
-                            "error": str(j.get("error", ""))[:200],
-                        }
-                    )
+                    fixture_sql.append(sql)
+                    fixture.append(prepare_fixture(url, ds, setup_ok, sql))
                     continue
                 if not n:
                     continue
@@ -462,23 +383,13 @@ try:
                         "queryParameters": params,
                     },
                 )
+                dirty = may_mutate(sql)
                 if status == 0 or status >= 500:
                     record("failure_runtime", str((status, j))[:300])
                     continue
                 negative = ex.startswith("ERROR:")
                 error = status >= 400 or bool(j.get("errors"))
-                failed_setup = any(
-                    x["status"] == "skip"
-                    or x["status"] == 0
-                    or isinstance(x["status"], int)
-                    and x["status"] >= 400
-                    for x in fixture
-                )
-                if (
-                    error
-                    and failed_setup
-                    and re.search(r"\b(?:FROM|JOIN|UPDATE|INTO|TABLE)\b", sql, re.I)
-                ):
+                if error and depends_on_failed_fixture(sql, fixture):
                     record("unverified_failed_fixture", str((status, j))[:300])
                     continue
                 if negative:
@@ -492,15 +403,22 @@ try:
                 if error:
                     record("failure_query_error", str((status, j))[:300])
                     continue
-                parsed = expected(ex)
-                if parsed is None:
-                    record("unverified_complex_expected", ex[:150])
+                try:
+                    parsed = parse_expected(ex)
+                    aliases = re.findall(
+                        r"\bAS\s+`?([A-Za-z_][A-Za-z_0-9]*)`?", sql, re.I
+                    )
+                    matches = compare_response(fetch_pages(url, j), parsed, aliases)
+                except Unsupported as exc:
+                    record("unverified_complex_expected", str(exc))
                     continue
-                record("pass" if compare(j, parsed) else "failure_result", str(j)[:300])
+                record("pass" if matches else "failure_result", str(j)[:300])
             per[str(f.relative_to(root))] = {
                 "counts": dict(c),
                 "schema_ok": setup_ok,
                 "fixtures": fixture,
+                "fixture_history": fixture_history,
+                "dataset_resets": reset_count,
             }
             print(f.name, dict(c), "fixtures", len(fixture), flush=True)
     (base / "final-report.json").write_text(

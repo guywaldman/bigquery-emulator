@@ -42,3 +42,8 @@ Count unique outcomes, including tests with both a failure and a teardown error:
 ```sh
 python3 compliance/bigquery/count.py /tmp/bq-compliance-results/results.xml
 ```
+
+For the upstream reconnect test, run a separate Storage report with
+`--abort-append-after 10`. This opt-in loopback gRPC proxy forwards writes to
+the real emulator and aborts each append stream on its eleventh request. Keep
+the default report as well, since it represents ordinary server behavior.
