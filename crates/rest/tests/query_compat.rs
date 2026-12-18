@@ -987,3 +987,20 @@ async fn numeric_window_over_union_with_boolean_columns_is_exact() {
         "-99999999999999999999999999999.999999999"
     );
 }
+
+#[tokio::test]
+async fn elementwise_decimal_averages_preserve_type_and_precision() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(&app, "WITH t AS (SELECT [BIGNUMERIC '1.00000000000000000000000000000000000001'] a UNION ALL SELECT [BIGNUMERIC '2']) SELECT ELEMENTWISE_AVG(a) AS v FROM t").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["schema"]["fields"][0]["type"], "BIGNUMERIC");
+    assert_eq!(body["schema"]["fields"][0]["mode"], "REPEATED");
+    assert_eq!(
+        body["rows"][0]["f"][0]["v"][0]["v"],
+        "1.50000000000000000000000000000000000001"
+    );
+}

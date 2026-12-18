@@ -126,6 +126,11 @@ def verified_error(expected, status, response):
             return abs(number) > Decimal("3.4028234663852886e38") and message == "JSON number is out of FLOAT range"
         except (InvalidOperation, OverflowError, ValueError):
             return False
+    nonfinite_json = re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*(NaN|-?Infinity) is not a valid JSON number\s*", expected
+    )
+    if nonfinite_json:
+        return message == f"{nonfinite_json[1]} is not a valid JSON number"
     json_type_error = re.fullmatch(
         r"ERROR:\s*generic::out_of_range:\s*The provided JSON input is not an? (array|boolean|string|number)\s*",
         expected,

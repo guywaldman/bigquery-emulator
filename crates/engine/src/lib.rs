@@ -19,8 +19,10 @@ mod geo_info;
 mod hashes;
 mod history;
 mod hll;
+mod interval_functions;
 mod jobs;
 mod json_flatten;
+mod json_interval;
 mod json_mutation;
 mod kll;
 mod kll_local;
@@ -399,6 +401,7 @@ impl Engine {
         regex_extract::install(&db)?;
         hashes::install(&db)?;
         temporal::install(&db)?;
+        interval_functions::install(&db)?;
         hll::install(&db)?;
         kll::install(&db)?;
         string_functions::install(&db)?;
@@ -2310,7 +2313,7 @@ pub fn json_batch(batch: &arrow_array::RecordBatch) -> Result<arrow_array::Recor
             field.name().clone(),
             match values {
                 Some(v) => std::sync::Arc::new(StringArray::from(v)) as ArrayRef,
-                None => array.clone(),
+                None => json_interval::convert(array).unwrap_or_else(|| array.clone()),
             },
         ));
     }

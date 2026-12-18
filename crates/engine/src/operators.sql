@@ -117,6 +117,7 @@ CREATE OR REPLACE MACRO bq_internal.checked_float(lhs, rhs, result, safe) AS
          THEN CASE WHEN safe THEN NULL ELSE cast_to_type(bq_arithmetic_error('floating point overflow'), result) END
          ELSE result END;
 CREATE OR REPLACE MACRO bq_internal."/"
+    (a INTERVAL, b BIGINT) AS bq_divide_interval(a, b),
     (a DECIMAL(38,9), b BIGINT) AS CAST(bq_numeric_arithmetic(CAST(a AS VARCHAR), CAST(b AS VARCHAR), 'divide') AS DECIMAL(38,9)),
     (a BIGINT, b DECIMAL(38,9)) AS CAST(bq_numeric_arithmetic(CAST(a AS VARCHAR), CAST(b AS VARCHAR), 'divide') AS DECIMAL(38,9)),
     (a BIGINT, b BIGINT) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN b = 0 THEN bq_arithmetic_error('division by zero') ELSE main."/"(a,b) END,
@@ -327,6 +328,8 @@ CREATE OR REPLACE MACRO bq_internal.elementwise_transpose(a) AS
         [list_filter(a, lambda row: row IS NOT NULL)],
         lambda rows: CASE
             WHEN rows IS NULL OR len(rows) = 0 THEN NULL
+            WHEN len(rows) > 10000000 / greatest(1, len(list_extract(rows, 1)))
+                THEN error('Elementwise aggregate exceeds work limit')
             WHEN list_min(list_transform(rows, lambda row: len(row))) <>
                  list_max(list_transform(rows, lambda row: len(row)))
                 THEN error('Unequal array lengths')
@@ -356,6 +359,23 @@ CREATE OR REPLACE MACRO bq_internal.elem_avg_float_matrix(a) AS
     list_transform(bq_internal.elementwise_transpose(a), lambda elem: CAST(list_avg(elem) AS DOUBLE));
 CREATE OR REPLACE MACRO bq_internal.elem_avg_float(a) AS bq_internal.elem_avg_float_matrix(list(a));
 CREATE OR REPLACE MACRO bq_internal.elem_avg_float_distinct(a) AS bq_internal.elem_avg_float_matrix(list(DISTINCT a));
+CREATE OR REPLACE MACRO bq_internal.elem_avg_numeric_matrix(a) AS
+    list_transform(bq_internal.elementwise_transpose(a), lambda elem:
+        CAST((bq_internal.big_result(bq_big_average(CAST(list_sum(list_transform(elem, lambda value: bq_internal.big_scaled(value))) AS VARCHAR), CAST(len(list_filter(elem, lambda value: value IS NOT NULL)) AS BIGINT)))).__bq_bignumeric AS DECIMAL(38,9)));
+CREATE OR REPLACE MACRO bq_internal.elem_sum_big_matrix(a) AS
+    list_transform(bq_internal.elementwise_transpose(a), lambda elem:
+        bq_internal.big_result(list_sum(list_transform(elem, lambda value: bq_internal.big_scaled(value)))));
+CREATE OR REPLACE MACRO bq_internal.elem_avg_big_matrix(a) AS
+    list_transform(bq_internal.elementwise_transpose(a), lambda elem:
+        bq_internal.big_result(bq_big_average(CAST(list_sum(list_transform(elem, lambda value: bq_internal.big_scaled(value))) AS VARCHAR), CAST(len(list_filter(elem, lambda value: value IS NOT NULL)) AS BIGINT))));
+CREATE OR REPLACE MACRO bq_internal.elem_sum_interval_matrix(a) AS
+    list_transform(bq_internal.elementwise_transpose(a), lambda elem:
+        list_extract(list_transform([list_filter(elem, lambda value: value IS NOT NULL)], lambda vals:
+            CASE WHEN len(vals) = 0 THEN NULL ELSE list_reduce(vals, lambda x, y: main."+"(x, y)) END), 1));
+CREATE OR REPLACE MACRO bq_internal.elem_avg_interval_matrix(a) AS
+    list_transform(bq_internal.elementwise_transpose(a), lambda elem:
+        list_extract(list_transform([list_filter(elem, lambda value: value IS NOT NULL)], lambda vals:
+            CASE WHEN len(vals) = 0 THEN NULL ELSE bq_internal."/"(list_reduce(vals, lambda x, y: main."+"(x, y)), CAST(len(vals) AS BIGINT)) END), 1));
 CREATE OR REPLACE MACRO bq_internal.elementwise_sum
     (a INTEGER[]) AS bq_internal.elem_sum_int(a),
     (a BIGINT[]) AS bq_internal.elem_sum_int(a),
@@ -363,6 +383,9 @@ CREATE OR REPLACE MACRO bq_internal.elementwise_sum
     (a UBIGINT[]) AS bq_internal.elem_sum_uint(a),
     (a FLOAT[]) AS bq_internal.elem_sum_float(a),
     (a DOUBLE[]) AS bq_internal.elem_sum_float(a),
+
+    (a STRUCT(__bq_bignumeric VARCHAR)[]) AS bq_internal.elem_sum_big_matrix(list(a)),
+    (a INTERVAL[]) AS bq_internal.elem_sum_interval_matrix(list(a)),
     (a DECIMAL(38,9)[]) AS bq_internal.elem_sum_numeric(a);
 CREATE OR REPLACE MACRO bq_internal.elementwise_sum_distinct
     (a INTEGER[]) AS bq_internal.elem_sum_int_distinct(a),
@@ -371,6 +394,9 @@ CREATE OR REPLACE MACRO bq_internal.elementwise_sum_distinct
     (a UBIGINT[]) AS bq_internal.elem_sum_uint_distinct(a),
     (a FLOAT[]) AS bq_internal.elem_sum_float_distinct(a),
     (a DOUBLE[]) AS bq_internal.elem_sum_float_distinct(a),
+
+    (a STRUCT(__bq_bignumeric VARCHAR)[]) AS bq_internal.elem_sum_big_matrix(list(DISTINCT a)),
+    (a INTERVAL[]) AS bq_internal.elem_sum_interval_matrix(list(DISTINCT a)),
     (a DECIMAL(38,9)[]) AS bq_internal.elem_sum_numeric_distinct(a);
 CREATE OR REPLACE MACRO bq_internal.elementwise_sum_window
     (a INTEGER[], m INTEGER[][]) AS bq_internal.elem_sum_int_matrix(m),
@@ -379,6 +405,9 @@ CREATE OR REPLACE MACRO bq_internal.elementwise_sum_window
     (a UBIGINT[], m UBIGINT[][]) AS bq_internal.elem_sum_uint_matrix(m),
     (a FLOAT[], m FLOAT[][]) AS bq_internal.elem_sum_float_matrix(m),
     (a DOUBLE[], m DOUBLE[][]) AS bq_internal.elem_sum_float_matrix(m),
+
+    (a STRUCT(__bq_bignumeric VARCHAR)[], m STRUCT(__bq_bignumeric VARCHAR)[][]) AS bq_internal.elem_sum_big_matrix(m),
+    (a INTERVAL[], m INTERVAL[][]) AS bq_internal.elem_sum_interval_matrix(m),
     (a DECIMAL(38,9)[], m DECIMAL(38,9)[][]) AS bq_internal.elem_sum_numeric_matrix(m);
 CREATE OR REPLACE MACRO bq_internal.elementwise_avg
     (a INTEGER[]) AS bq_internal.elem_avg_float(a),
@@ -387,7 +416,10 @@ CREATE OR REPLACE MACRO bq_internal.elementwise_avg
     (a UBIGINT[]) AS bq_internal.elem_avg_float(a),
     (a FLOAT[]) AS bq_internal.elem_avg_float(a),
     (a DOUBLE[]) AS bq_internal.elem_avg_float(a),
-    (a DECIMAL(38,9)[]) AS error('NUMERIC elementwise average is unsupported');
+
+    (a STRUCT(__bq_bignumeric VARCHAR)[]) AS bq_internal.elem_avg_big_matrix(list(a)),
+    (a INTERVAL[]) AS bq_internal.elem_avg_interval_matrix(list(a)),
+    (a DECIMAL(38,9)[]) AS bq_internal.elem_avg_numeric_matrix(list(a));
 CREATE OR REPLACE MACRO bq_internal.elementwise_avg_distinct
     (a INTEGER[]) AS bq_internal.elem_avg_float_distinct(a),
     (a BIGINT[]) AS bq_internal.elem_avg_float_distinct(a),
@@ -395,7 +427,10 @@ CREATE OR REPLACE MACRO bq_internal.elementwise_avg_distinct
     (a UBIGINT[]) AS bq_internal.elem_avg_float_distinct(a),
     (a FLOAT[]) AS bq_internal.elem_avg_float_distinct(a),
     (a DOUBLE[]) AS bq_internal.elem_avg_float_distinct(a),
-    (a DECIMAL(38,9)[]) AS error('NUMERIC elementwise average is unsupported');
+
+    (a STRUCT(__bq_bignumeric VARCHAR)[]) AS bq_internal.elem_avg_big_matrix(list(DISTINCT a)),
+    (a INTERVAL[]) AS bq_internal.elem_avg_interval_matrix(list(DISTINCT a)),
+    (a DECIMAL(38,9)[]) AS bq_internal.elem_avg_numeric_matrix(list(DISTINCT a));
 CREATE OR REPLACE MACRO bq_internal.elementwise_avg_window
     (a INTEGER[], m INTEGER[][]) AS bq_internal.elem_avg_float_matrix(m),
     (a BIGINT[], m BIGINT[][]) AS bq_internal.elem_avg_float_matrix(m),
@@ -403,7 +438,10 @@ CREATE OR REPLACE MACRO bq_internal.elementwise_avg_window
     (a UBIGINT[], m UBIGINT[][]) AS bq_internal.elem_avg_float_matrix(m),
     (a FLOAT[], m FLOAT[][]) AS bq_internal.elem_avg_float_matrix(m),
     (a DOUBLE[], m DOUBLE[][]) AS bq_internal.elem_avg_float_matrix(m),
-    (a DECIMAL(38,9)[], m DECIMAL(38,9)[][]) AS error('NUMERIC elementwise average is unsupported');
+
+    (a STRUCT(__bq_bignumeric VARCHAR)[], m STRUCT(__bq_bignumeric VARCHAR)[][]) AS bq_internal.elem_avg_big_matrix(m),
+    (a INTERVAL[], m INTERVAL[][]) AS bq_internal.elem_avg_interval_matrix(m),
+    (a DECIMAL(38,9)[], m DECIMAL(38,9)[][]) AS bq_internal.elem_avg_numeric_matrix(m);
 CREATE OR REPLACE MACRO bq_internal.elementwise_having_values(a, k, maximum) AS
     list_extract(list_transform(
         [struct_pack(rows := list(struct_pack(value := a, key := k)),
@@ -419,6 +457,9 @@ CREATE OR REPLACE MACRO bq_internal.elementwise_sum_having
     (a UBIGINT[], k, maximum BOOLEAN) AS bq_internal.elem_sum_uint_matrix(bq_internal.elementwise_having_values(a, k, maximum)),
     (a FLOAT[], k, maximum BOOLEAN) AS bq_internal.elem_sum_float_matrix(bq_internal.elementwise_having_values(a, k, maximum)),
     (a DOUBLE[], k, maximum BOOLEAN) AS bq_internal.elem_sum_float_matrix(bq_internal.elementwise_having_values(a, k, maximum)),
+
+    (a STRUCT(__bq_bignumeric VARCHAR)[], k, maximum BOOLEAN) AS bq_internal.elem_sum_big_matrix(bq_internal.elementwise_having_values(a, k, maximum)),
+    (a INTERVAL[], k, maximum BOOLEAN) AS bq_internal.elem_sum_interval_matrix(bq_internal.elementwise_having_values(a, k, maximum)),
     (a DECIMAL(38,9)[], k, maximum BOOLEAN) AS bq_internal.elem_sum_numeric_matrix(bq_internal.elementwise_having_values(a, k, maximum));
 CREATE OR REPLACE MACRO bq_internal.elementwise_sum_having_distinct
     (a INTEGER[], k, maximum BOOLEAN) AS bq_internal.elem_sum_int_matrix(list_distinct(bq_internal.elementwise_having_values(a, k, maximum))),
@@ -427,6 +468,9 @@ CREATE OR REPLACE MACRO bq_internal.elementwise_sum_having_distinct
     (a UBIGINT[], k, maximum BOOLEAN) AS bq_internal.elem_sum_uint_matrix(list_distinct(bq_internal.elementwise_having_values(a, k, maximum))),
     (a FLOAT[], k, maximum BOOLEAN) AS bq_internal.elem_sum_float_matrix(list_distinct(bq_internal.elementwise_having_values(a, k, maximum))),
     (a DOUBLE[], k, maximum BOOLEAN) AS bq_internal.elem_sum_float_matrix(list_distinct(bq_internal.elementwise_having_values(a, k, maximum))),
+
+    (a STRUCT(__bq_bignumeric VARCHAR)[], k, maximum BOOLEAN) AS bq_internal.elem_sum_big_matrix(list_distinct(bq_internal.elementwise_having_values(a, k, maximum))),
+    (a INTERVAL[], k, maximum BOOLEAN) AS bq_internal.elem_sum_interval_matrix(list_distinct(bq_internal.elementwise_having_values(a, k, maximum))),
     (a DECIMAL(38,9)[], k, maximum BOOLEAN) AS bq_internal.elem_sum_numeric_matrix(list_distinct(bq_internal.elementwise_having_values(a, k, maximum)));
 CREATE OR REPLACE MACRO bq_internal.elementwise_avg_having
     (a INTEGER[], k, maximum BOOLEAN) AS bq_internal.elem_avg_float_matrix(bq_internal.elementwise_having_values(a, k, maximum)),
@@ -435,7 +479,10 @@ CREATE OR REPLACE MACRO bq_internal.elementwise_avg_having
     (a UBIGINT[], k, maximum BOOLEAN) AS bq_internal.elem_avg_float_matrix(bq_internal.elementwise_having_values(a, k, maximum)),
     (a FLOAT[], k, maximum BOOLEAN) AS bq_internal.elem_avg_float_matrix(bq_internal.elementwise_having_values(a, k, maximum)),
     (a DOUBLE[], k, maximum BOOLEAN) AS bq_internal.elem_avg_float_matrix(bq_internal.elementwise_having_values(a, k, maximum)),
-    (a DECIMAL(38,9)[], k, maximum BOOLEAN) AS error('NUMERIC elementwise average is unsupported');
+
+    (a STRUCT(__bq_bignumeric VARCHAR)[], k, maximum BOOLEAN) AS bq_internal.elem_avg_big_matrix(bq_internal.elementwise_having_values(a, k, maximum)),
+    (a INTERVAL[], k, maximum BOOLEAN) AS bq_internal.elem_avg_interval_matrix(bq_internal.elementwise_having_values(a, k, maximum)),
+    (a DECIMAL(38,9)[], k, maximum BOOLEAN) AS bq_internal.elem_avg_numeric_matrix(bq_internal.elementwise_having_values(a, k, maximum));
 CREATE OR REPLACE MACRO bq_internal.elementwise_avg_having_distinct
     (a INTEGER[], k, maximum BOOLEAN) AS bq_internal.elem_avg_float_matrix(list_distinct(bq_internal.elementwise_having_values(a, k, maximum))),
     (a BIGINT[], k, maximum BOOLEAN) AS bq_internal.elem_avg_float_matrix(list_distinct(bq_internal.elementwise_having_values(a, k, maximum))),
@@ -443,7 +490,10 @@ CREATE OR REPLACE MACRO bq_internal.elementwise_avg_having_distinct
     (a UBIGINT[], k, maximum BOOLEAN) AS bq_internal.elem_avg_float_matrix(list_distinct(bq_internal.elementwise_having_values(a, k, maximum))),
     (a FLOAT[], k, maximum BOOLEAN) AS bq_internal.elem_avg_float_matrix(list_distinct(bq_internal.elementwise_having_values(a, k, maximum))),
     (a DOUBLE[], k, maximum BOOLEAN) AS bq_internal.elem_avg_float_matrix(list_distinct(bq_internal.elementwise_having_values(a, k, maximum))),
-    (a DECIMAL(38,9)[], k, maximum BOOLEAN) AS error('NUMERIC elementwise average is unsupported');
+
+    (a STRUCT(__bq_bignumeric VARCHAR)[], k, maximum BOOLEAN) AS bq_internal.elem_avg_big_matrix(list_distinct(bq_internal.elementwise_having_values(a, k, maximum))),
+    (a INTERVAL[], k, maximum BOOLEAN) AS bq_internal.elem_avg_interval_matrix(list_distinct(bq_internal.elementwise_having_values(a, k, maximum))),
+    (a DECIMAL(38,9)[], k, maximum BOOLEAN) AS bq_internal.elem_avg_numeric_matrix(list_distinct(bq_internal.elementwise_having_values(a, k, maximum)));
 CREATE OR REPLACE MACRO bq_internal.bit_and_agg
     (a BLOB) AS from_hex(substr(hex(CAST(main.bit_and(CAST('\x00'::BLOB || a AS BIT)) AS BLOB)), 3)),
     (a) AS main.bit_and(a);

@@ -226,6 +226,11 @@ class ExpectedValuesTest(unittest.TestCase):
         fractional_width = "ERROR: generic::out_of_range: The provided JSON number: 1.5 cannot be converted to an uint32"
         self.assertTrue(verified_error(fractional_width, 400, error("JSON number has a fractional part")))
         self.assertFalse(verified_error(fractional_width, 400, error("JSON number is out of UINT32 range")))
+        nonfinite = "ERROR: generic::out_of_range: NaN is not a valid JSON number"
+        self.assertTrue(verified_error(nonfinite, 400, error("NaN is not a valid JSON number")))
+        self.assertFalse(verified_error(nonfinite, 400, error("Infinity is not a valid JSON number")))
+        self.assertFalse(verified_error(nonfinite, 400, error("Invalid query")))
+        self.assertFalse(verified_error(nonfinite, 500, error("NaN is not a valid JSON number")))
         float_overflow = "ERROR: generic::out_of_range: JSON number: 1e100 cannot be converted to FLOAT"
         float_inexact = "ERROR: generic::out_of_range: JSON number: 16777217 cannot be converted to FLOAT without loss of precision"
         self.assertTrue(verified_error(float_overflow, 400, error("JSON number is out of FLOAT range")))

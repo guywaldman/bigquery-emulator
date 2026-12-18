@@ -1608,18 +1608,21 @@ fn rewrite_functions_mode(
                         continue;
                     }
                 }
-                if cfg!(feature = "geo")
-                    && let Some((value, typ)) = clause(&raw_arg, "AS")
+                if let Some((value, typ)) = clause(&raw_arg, "AS")
                     && typ.trim().eq_ignore_ascii_case("JSON")
                 {
                     let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
-                    let cast = if upper == "SAFE_CAST" {
-                        "TRY_CAST"
-                    } else {
-                        "CAST"
-                    };
+                    let safe_cast = upper == "SAFE_CAST";
+                    let cast = if safe_cast { "TRY_CAST" } else { "CAST" };
                     let binding = names.get(false)?;
-                    out.push_str(&format!("CAST(list_extract(list_transform([{value}], lambda {binding}: CASE WHEN contains(typeof({binding}), 'GEOMETRY') THEN CAST(bq_json_geography(CAST(to_json({binding}) AS VARCHAR), typeof({binding})) AS JSON) ELSE {cast}({binding} AS JSON) END), 1) AS JSON)"));
+                    let converted = if cfg!(feature = "geo") {
+                        format!(
+                            "CASE WHEN contains(typeof({binding}), 'GEOMETRY') THEN CAST(bq_json_geography(CAST(to_json({binding}) AS VARCHAR), typeof({binding})) AS JSON) ELSE {cast}({binding} AS JSON) END"
+                        )
+                    } else {
+                        format!("{cast}({binding} AS JSON)")
+                    };
+                    out.push_str(&format!("CAST(list_extract(list_transform([{value}], lambda {binding}: bq_json_validate_cast(CAST(({converted}) AS VARCHAR), {safe_cast})), 1) AS JSON)"));
                     i = end;
                     continue;
                 }

@@ -16,6 +16,7 @@ struct JsonDmlSet;
 struct JsonParse;
 struct JsonStringify;
 struct JsonQuoteNonfinite;
+struct JsonValidateCast;
 struct JsonLaxNumber;
 struct JsonFloat64;
 struct JsonGeography;
@@ -391,43 +392,90 @@ impl VArrowScalar for JsonQuoteNonfinite {
     }
 }
 
-fn quote_nonfinite(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
+impl VArrowScalar for JsonValidateCast {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8, DataType::Boolean],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let safe = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        let mut output = Vec::with_capacity(values.len());
+        for i in 0..values.len() {
+            if values.is_null(i) || safe.is_null(i) {
+                output.push(None);
+                continue;
+            }
+            let value = values.value(i);
+            if let Some(kind) = nonfinite_number(value) {
+                if safe.value(i) {
+                    output.push(None);
+                } else {
+                    return Err(kind.into());
+                }
+            } else {
+                output.push(Some(value));
+            }
+        }
+        Ok(Arc::new(StringArray::from(output)))
+    }
+}
+
+fn find_nonfinite(input: &str) -> Option<(usize, &'static str)> {
     let mut quoted = false;
     let mut escaped = false;
-    while let Some(c) = chars.next() {
+    for (i, byte) in input.bytes().enumerate() {
         if quoted {
-            out.push(c);
             if escaped {
                 escaped = false;
-            } else if c == '\\' {
+            } else if byte == b'\\' {
                 escaped = true;
-            } else if c == '"' {
+            } else if byte == b'"' {
                 quoted = false;
             }
-        } else if c == '"' {
+        } else if byte == b'"' {
             quoted = true;
-            out.push(c);
-        } else if c == 'N' && chars.clone().take(2).eq(['a', 'N']) {
-            chars.next();
-            chars.next();
-            out.push_str("\"NaN\"");
-        } else if c == 'I' && chars.clone().take(7).eq("nfinity".chars()) {
-            for _ in 0..7 {
-                chars.next();
-            }
-            out.push_str("\"Infinity\"");
-        } else if c == '-' && chars.clone().take(8).eq("Infinity".chars()) {
-            for _ in 0..8 {
-                chars.next();
-            }
-            out.push_str("\"-Infinity\"");
-        } else {
-            out.push(c);
+        } else if input.as_bytes()[i..].starts_with(b"NaN") {
+            return Some((i, "NaN"));
+        } else if input.as_bytes()[i..].starts_with(b"-Infinity") {
+            return Some((i, "-Infinity"));
+        } else if input.as_bytes()[i..].starts_with(b"Infinity") {
+            return Some((i, "Infinity"));
         }
     }
-    out
+    None
+}
+
+fn nonfinite_number(input: &str) -> Option<&'static str> {
+    match find_nonfinite(input)?.1 {
+        "NaN" => Some("NaN is not a valid JSON number"),
+        "-Infinity" => Some("-Infinity is not a valid JSON number"),
+        _ => Some("Infinity is not a valid JSON number"),
+    }
+}
+
+fn quote_nonfinite(mut input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    while let Some((position, number)) = find_nonfinite(input) {
+        output.push_str(&input[..position]);
+        output.push('"');
+        output.push_str(number);
+        output.push('"');
+        input = &input[position + number.len()..];
+    }
+    output.push_str(input);
+    output
 }
 
 fn struct_fields(typ: &str) -> Option<Vec<(String, &str)>> {
@@ -1289,6 +1337,7 @@ pub(crate) fn install(db: &Connection) -> Result<(), duckdb::Error> {
     #[cfg(feature = "geo")]
     db.register_scalar_function::<JsonGeography>("bq_json_geography")?;
     db.register_scalar_function::<JsonQuoteNonfinite>("bq_json_quote_nonfinite")?;
+    db.register_scalar_function::<JsonValidateCast>("bq_json_validate_cast")?;
     db.register_scalar_function::<JsonLaxNumber>("bq_json_lax_number")?;
     db.register_scalar_function::<JsonFloat64>("bq_json_float64")?;
     db.register_scalar_function::<JsonStringify>("bq_json_stringify")
