@@ -118,6 +118,7 @@ impl VArrowScalar for Info {
 pub(crate) fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<Info>("bq_geo_info")?;
     db.register_scalar_function::<Measure>("bq_geo_measure")?;
+    db.register_scalar_function::<LinePredicate>("bq_geo_line_predicate")?;
     db.register_scalar_function::<PointAggregate>("bq_geo_point_aggregate")
 }
 
@@ -373,6 +374,8 @@ impl VArrowScalar for PointAggregate {
             let mut total_bytes = 0usize;
             let (mut x, mut y, mut z) = (0.0, 0.0, 0.0);
             let mut count = 0usize;
+            let mut pair = [(0.0, 0.0); 2];
+            let mut pair_len = 0usize;
             for j in 0..values.len() {
                 if values.is_null(j) {
                     continue;
@@ -399,6 +402,10 @@ impl VArrowScalar for PointAggregate {
                 }
                 if modes.value(i) {
                     for (lon, lat) in &scratch {
+                        if pair_len < 2 {
+                            pair[pair_len] = (*lon, *lat);
+                            pair_len += 1;
+                        }
                         let lon = lon.to_radians();
                         let lat = lat.to_radians();
                         x += lat.cos() * lon.cos();
@@ -418,8 +425,25 @@ impl VArrowScalar for PointAggregate {
                 continue;
             }
             if modes.value(i) {
-                let lon = y.atan2(x).to_degrees();
                 let lat = z.atan2(x.hypot(y)).to_degrees();
+                let lon = if count == 2
+                    && pair[0].1 == pair[1].1
+                    && (pair[0].0 - pair[1].0).abs() != 180.0
+                {
+                    let (a, b) = (pair[0].0, pair[1].0);
+                    let midpoint = (a + b) / 2.0;
+                    if (a - b).abs() > 180.0 {
+                        if midpoint > 0.0 {
+                            midpoint - 180.0
+                        } else {
+                            midpoint + 180.0
+                        }
+                    } else {
+                        midpoint
+                    }
+                } else {
+                    y.atan2(x).to_degrees()
+                };
                 output.push(Some(format!("POINT({lon} {lat})")));
             } else {
                 use std::fmt::Write;
@@ -441,5 +465,192 @@ impl VArrowScalar for PointAggregate {
             }
         }
         Ok(Arc::new(StringArray::from(output)))
+    }
+}
+
+fn coordinate(value: &Value) -> Result<(f64, f64), Box<dyn Error>> {
+    let values = value.as_array().ok_or("invalid geography point")?;
+    let lon = values
+        .first()
+        .and_then(Value::as_f64)
+        .ok_or("invalid longitude")?;
+    let lat = values
+        .get(1)
+        .and_then(Value::as_f64)
+        .ok_or("invalid latitude")?;
+    if !lon.is_finite() || !lat.is_finite() {
+        return Err("invalid geography point".into());
+    }
+    let lon = if lat.abs() == 90.0 {
+        0.0
+    } else if lon == 180.0 {
+        -180.0
+    } else if (-180.0..180.0).contains(&lon) {
+        lon
+    } else {
+        (lon + 180.0).rem_euclid(360.0) - 180.0
+    };
+    Ok((lon, lat))
+}
+fn line_points(value: &Value) -> Result<&Vec<Value>, Box<dyn Error>> {
+    value["coordinates"]
+        .as_array()
+        .ok_or_else(|| "invalid geography line".into())
+}
+fn line_covers_point(
+    line: &Value,
+    point_value: &Value,
+    boundary: bool,
+) -> Result<bool, Box<dyn Error>> {
+    let coords = line_points(line)?;
+    line_contains_coordinate(coords, &point_value["coordinates"], boundary)
+}
+fn line_contains_coordinate(
+    coords: &[Value],
+    target: &Value,
+    boundary: bool,
+) -> Result<bool, Box<dyn Error>> {
+    let position = coordinate(target)?;
+    if coords.len() < 2 {
+        return Ok(false);
+    }
+    if !boundary
+        && coordinate(&coords[0])? != coordinate(&coords[coords.len() - 1])?
+        && (coordinate(&coords[0])? == position
+            || coordinate(&coords[coords.len() - 1])? == position)
+    {
+        return Ok(false);
+    }
+    let p = point(target)?;
+    for segment in coords.windows(2) {
+        if coordinate(&segment[0])? == position || coordinate(&segment[1])? == position {
+            return Ok(true);
+        }
+        let a = point(&segment[0])?;
+        let b = point(&segment[1])?;
+        let axis = cross(a, b);
+        let norm = dot(axis, axis).sqrt();
+        if norm < 1e-15 && dot(a, b) < 0.0 {
+            return Err("ambiguous geography line".into());
+        }
+        if norm == 0.0 {
+            continue;
+        }
+        let angle = |u: [f64; 3], v: [f64; 3]| {
+            let c = cross(u, v);
+            dot(c, c).sqrt().atan2(dot(u, v))
+        };
+        if dot(p, axis).abs() <= norm * 1e-14
+            && (angle(a, p) + angle(p, b) - angle(a, b)).abs() <= 1e-14
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+fn lines_equal(a: &Value, b: &Value) -> Result<bool, Box<dyn Error>> {
+    let a_points = line_points(a)?;
+    let b_points = line_points(b)?;
+    if a_points.len() == b_points.len() {
+        let mut forward = true;
+        let mut reverse = true;
+        for (index, value) in a_points.iter().enumerate() {
+            let point = coordinate(value)?;
+            forward &= point == coordinate(&b_points[index])?;
+            reverse &= point == coordinate(&b_points[b_points.len() - 1 - index])?;
+            if !forward && !reverse {
+                break;
+            }
+        }
+        if forward || reverse {
+            return Ok(true);
+        }
+        if a_points.len() == 2 {
+            return Ok(false);
+        }
+    }
+    if simple_arc(a_points)? && simple_arc(b_points)? {
+        let a0 = coordinate(&a_points[0])?;
+        let a1 = coordinate(&a_points[a_points.len() - 1])?;
+        let b0 = coordinate(&b_points[0])?;
+        let b1 = coordinate(&b_points[b_points.len() - 1])?;
+        return Ok((a0 == b0 && a1 == b1) || (a0 == b1 && a1 == b0));
+    }
+    if a_points.len().saturating_mul(b_points.len()) > 4096 {
+        return Err("complex line equality unsupported".into());
+    }
+    for (line, points) in [(a_points, b_points), (b_points, a_points)] {
+        for value in points {
+            if !line_contains_coordinate(line, value, true)? {
+                return Ok(false);
+            }
+        }
+    }
+    Err("complex line equality unsupported".into())
+}
+
+fn simple_arc(points: &[Value]) -> Result<bool, Box<dyn Error>> {
+    if points.len() < 2 {
+        return Ok(false);
+    }
+    let line = [points[0].clone(), points[points.len() - 1].clone()];
+    let start = point(&points[0])?;
+    let mut previous = 0.0;
+    for value in points {
+        if !line_contains_coordinate(&line, value, true)? {
+            return Ok(false);
+        }
+        let end = point(value)?;
+        let c = cross(start, end);
+        let angle = dot(c, c).sqrt().atan2(dot(start, end));
+        if angle + 1e-14 < previous {
+            return Ok(false);
+        }
+        previous = angle;
+    }
+    Ok(true)
+}
+struct LinePredicate;
+impl VArrowScalar for LinePredicate {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8, DataType::Utf8, DataType::Int64],
+            DataType::Boolean,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        use duckdb::arrow::array::BooleanArray;
+        let a = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or("invalid geography")?;
+        let b = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or("invalid geography")?;
+        let modes = input
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or("invalid geography mode")?;
+        let mut result = Vec::with_capacity(a.len());
+        for i in 0..a.len() {
+            if a.is_null(i) || b.is_null(i) || modes.is_null(i) {
+                result.push(None);
+                continue;
+            }
+            let a: Value = serde_json::from_str(a.value(i))?;
+            let b: Value = serde_json::from_str(b.value(i))?;
+            result.push(Some(match modes.value(i) {
+                0 => line_covers_point(&a, &b, true)?,
+                1 => line_covers_point(&a, &b, false)?,
+                2 => lines_equal(&a, &b)?,
+                _ => return Err("invalid geography mode".into()),
+            }));
+        }
+        Ok(Arc::new(BooleanArray::from(result)))
     }
 }

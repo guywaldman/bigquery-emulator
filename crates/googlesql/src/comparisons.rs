@@ -1039,6 +1039,12 @@ fn keyword(word: &str) -> bool {
 }
 
 fn case_end(chars: &[char], start: usize) -> Option<usize> {
+    if !chars
+        .get(start)
+        .is_some_and(|c| c.eq_ignore_ascii_case(&'c'))
+    {
+        return None;
+    }
     let mut i = start;
     let mut depth = 0usize;
     while i < chars.len() {

@@ -648,7 +648,7 @@ pub fn translate_typed(
             table = false;
         }
     }
-    let out = query_blocks::rewrite(&out, |sql| {
+    let out = query_blocks::rewrite_translated(&out, |sql| {
         Ok(alloc::borrow::Cow::Owned(arithmetic::rewrite(
             String::from(sql),
         )))

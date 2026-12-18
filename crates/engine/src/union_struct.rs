@@ -84,6 +84,9 @@ pub(super) fn projection(
         let mut fields = Vec::with_capacity(left.num_children());
         for index in 0..left.num_children() {
             let name = left.child_name(index);
+            if name.is_empty() {
+                return Ok(None);
+            }
             let item = format!("struct_extract_at({value}, {})", index + 1);
             let nested = projection(&item, &left.child(index), &right.child(index), depth + 1)?;
             changed |= name != right.child_name(index) || nested.is_some();

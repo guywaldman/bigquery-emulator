@@ -224,3 +224,38 @@ async fn composed_topology_and_centroid_distance() {
     );
     assert_eq!(body["rows"][0]["f"][1]["v"], "GEOGRAPHY");
 }
+
+#[tokio::test]
+async fn line_topology_and_symmetric_centroid_values() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    for q in [
+        "SELECT IF(ST_EQUALS(ST_GEOGFROMTEXT(\"LINESTRING(0 0,1 0)\"),ST_GEOGFROMTEXT(\"LINESTRING(1 0,0 0)\")),1,0) v",
+        "SELECT IF(ST_COVERS(ST_GEOGFROMTEXT(\"LINESTRING(0 0,1 0)\"),ST_GEOGPOINT(0,0)),1,0) v",
+        "SELECT IF(ST_INTERSECTS(ST_GEOGFROMTEXT(\"LINESTRING(0 0,1 0)\"),ST_GEOGPOINT(0,0)),1,0) v",
+        "SELECT IF(ST_EQUALS(ST_INTERSECTION(ST_GEOGFROMTEXT(\"LINESTRING(0 0,1 0)\"),ST_GEOGPOINT(0,0)),ST_GEOGPOINT(0,0)),1,0) v",
+        "SELECT IF(ST_EQUALS(ST_CENTROID_AGG(ST_GEOGPOINT(x,0)),ST_GEOGPOINT(1,0)),1,0) v FROM UNNEST([0,2]) x",
+    ] {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::post("/bigquery/v2/projects/p/queries")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"query":q,"useLegacySql":false}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = r.status();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(r.into_body(), 1_000_000).await.unwrap()).unwrap();
+        assert_eq!(status, StatusCode::OK, "{q}: {body}");
+        assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
+        assert_eq!(body["rows"][0]["f"][0]["v"], "1");
+    }
+}

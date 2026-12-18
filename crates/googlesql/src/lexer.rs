@@ -138,6 +138,14 @@ pub(super) fn function_args(
 }
 
 pub(super) fn parenthesis_end(chars: &[char], open: usize) -> Result<usize, &'static str> {
+    parenthesis_end_with(chars, open, skip_quoted)
+}
+
+pub(super) fn parenthesis_end_with(
+    chars: &[char],
+    open: usize,
+    quoted: impl Fn(&[char], usize) -> Option<usize>,
+) -> Result<usize, &'static str> {
     let mut level = 1usize;
     let mut i = open + 1;
     let mut check = i;
@@ -147,7 +155,7 @@ pub(super) fn parenthesis_end(chars: &[char], open: usize) -> Result<usize, &'st
             check = i.saturating_add(1024);
         }
         if matches!(chars[i], '\'' | '"' | '`') {
-            i = skip_quoted(chars, i).ok_or("unterminated quote")?;
+            i = quoted(chars, i).ok_or("unterminated quote")?;
         } else if let Some(end) = skip_comment(chars, i)? {
             i = end;
         } else {

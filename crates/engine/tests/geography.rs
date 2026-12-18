@@ -518,3 +518,45 @@ fn geography_composed_topology_and_symmetric_centroid() {
     assert!(r.rows[0]["d"].as_f64().unwrap() < 0.01);
     assert_eq!(r.rows[0]["typ"], "GEOGRAPHY");
 }
+
+#[test]
+fn line_topology_and_symmetric_centroid() {
+    let e = Engine::open(None).unwrap();
+    for q in [
+        "SELECT IF(ST_EQUALS(ST_GEOGFROMTEXT(\"LINESTRING(0 0,1 0)\"),ST_GEOGFROMTEXT(\"LINESTRING(1 0,0 0)\")),1,0) v",
+        "SELECT IF(ST_COVERS(ST_GEOGFROMTEXT(\"LINESTRING(0 0,1 0)\"),ST_GEOGPOINT(0,0)),1,0) v",
+        "SELECT IF(ST_INTERSECTS(ST_GEOGFROMTEXT(\"LINESTRING(0 0,1 0)\"),ST_GEOGPOINT(0,0)),1,0) v",
+        "SELECT IF(ST_EQUALS(ST_INTERSECTION(ST_GEOGFROMTEXT(\"LINESTRING(0 0,1 0)\"),ST_GEOGPOINT(0,0)),ST_GEOGPOINT(0,0)),1,0) v",
+        "SELECT IF(ST_EQUALS(ST_CENTROID_AGG(ST_GEOGPOINT(x,0)),ST_GEOGPOINT(1,0)),1,0) v FROM UNNEST([0,2]) x",
+    ] {
+        let r = e
+            .query("p", q, &json!({}))
+            .unwrap_or_else(|e| panic!("{q}: {e:?}"));
+        assert_eq!(r.rows, vec![json!({"v":1})], "{q}");
+        assert_eq!(r.schema["fields"][0]["type"], "INTEGER");
+    }
+    let q = "SELECT ST_EQUALS(ST_GEOGFROMTEXT('LINESTRING(0 0,1 0)'),ST_GEOGFROMTEXT('LINESTRING(0 0,0.5 0,1 0)')) subdivided, ST_EQUALS(ST_GEOGFROMTEXT('LINESTRING(0 0,0.5 0,1 0)'),ST_GEOGFROMTEXT('LINESTRING(0 0,0.5 0.1,1 0)')) different, ST_COVERS(ST_GEOGFROMTEXT('LINESTRING(0 0,1 0)'),ST_GEOGPOINT(0.5,0)) middle, ST_INTERSECTS(ST_GEOGFROMTEXT('LINESTRING(0 0,1 0)'),ST_GEOGPOINT(0.5,0.000001)) nearby, ST_CONTAINS(ST_GEOGFROMTEXT('LINESTRING(0 0,1 0)'),ST_GEOGPOINT(0,0)) endpoint, ST_CONTAINS(ST_GEOGFROMTEXT('LINESTRING(0 0,1 0)'),ST_GEOGPOINT(0.5,0)) interior, ST_EQUALS(ST_GEOGPOINT(1,0),ST_GEOGPOINT(1.000000000001,0)) unequal";
+    assert_eq!(
+        e.query("p", q, &json!({})).unwrap().rows,
+        vec![
+            json!({"subdivided":true,"different":false,"middle":true,"nearby":false,"endpoint":false,"interior":true,"unequal":false})
+        ]
+    );
+    let q = "SELECT ST_X(ST_CENTROID_AGG(ST_GEOGPOINT(x,0))) x, ST_Y(ST_CENTROID_AGG(ST_GEOGPOINT(x,0))) y, ST_DISTANCE(ST_CENTROID_AGG(ST_GEOGPOINT(x,0)),ST_GEOGPOINT(1,0)) d FROM UNNEST([0,2]) x";
+    let r = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(r.rows[0]["x"], 1.0);
+    assert_eq!(r.rows[0]["y"], 0.0);
+    assert!(r.rows[0]["d"].as_f64().unwrap() < 1e-8);
+    let q = "SELECT ST_X(ST_CENTROID_AGG(ST_GEOGPOINT(x,10))) lon, ST_Y(ST_CENTROID_AGG(ST_GEOGPOINT(x,10))) lat FROM UNNEST([0,2]) x";
+    let forward = e.query("p", q, &json!({})).unwrap();
+    let reverse = e
+        .query("p", &q.replace("[0,2]", "[2,0]"), &json!({}))
+        .unwrap();
+    assert_eq!(forward.rows, reverse.rows);
+    assert_eq!(forward.rows[0]["lon"], 1.0);
+    let q = "SELECT ST_COVERS(ST_GEOGFROMTEXT('LINESTRING(179 0,-179 0)'),ST_GEOGPOINT(180,0)) v";
+    assert_eq!(
+        e.query("p", q, &json!({})).unwrap().rows,
+        vec![json!({"v":true})]
+    );
+}

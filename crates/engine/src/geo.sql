@@ -31,8 +31,10 @@ CREATE OR REPLACE MACRO bq_geo.bq_polygon_point(poly, point, include_boundary) A
   FROM edges
  ) SELECT CASE WHEN coalesce(bool_or(abs(x2-x1) > 180),false) THEN error('antimeridian-crossing polygons are unsupported') WHEN coalesce(bool_or(boundary),false) THEN any_value(include_boundary) ELSE count(*) FILTER (WHERE crossing) % 2 = 1 END FROM tests
 );
-CREATE OR REPLACE MACRO bq_geo.ST_CONTAINS(a,b) AS (CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN json_extract_string(ST_AsGeoJSON(a::GEOMETRY),'$.type') = 'Polygon' AND json_extract_string(ST_AsGeoJSON(b::GEOMETRY),'$.type') = 'Point' THEN bq_polygon_point(a,b,false) ELSE error('ST_CONTAINS supports polygon, point only') END);
-CREATE OR REPLACE MACRO bq_geo.ST_INTERSECTS(a,b) AS (CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN json_extract_string(ST_AsGeoJSON(a::GEOMETRY),'$.type') = 'Polygon' AND json_extract_string(ST_AsGeoJSON(b::GEOMETRY),'$.type') = 'Point' THEN bq_polygon_point(a,b,true) WHEN json_extract_string(ST_AsGeoJSON(b::GEOMETRY),'$.type') = 'Polygon' AND json_extract_string(ST_AsGeoJSON(a::GEOMETRY),'$.type') = 'Point' THEN bq_polygon_point(b,a,true) WHEN json_extract_string(ST_AsGeoJSON(a::GEOMETRY),'$.type') = 'Point' AND json_extract_string(ST_AsGeoJSON(b::GEOMETRY),'$.type') = 'Point' THEN (try_cast(json_extract(ST_AsGeoJSON(a::GEOMETRY), '$.coordinates') AS DOUBLE[])) = (try_cast(json_extract(ST_AsGeoJSON(b::GEOMETRY), '$.coordinates') AS DOUBLE[])) ELSE error('ST_INTERSECTS supports polygon-point and point-point only') END);
+CREATE OR REPLACE MACRO bq_geo.bq_line_point(line, point, include_boundary) AS bq_geo_line_predicate(ST_ASGEOJSON(line), ST_ASGEOJSON(point), CASE WHEN include_boundary THEN 0 ELSE 1 END);
+CREATE OR REPLACE MACRO bq_geo.bq_line_equals(a, b) AS bq_geo_line_predicate(ST_ASGEOJSON(a), ST_ASGEOJSON(b), 2);
+CREATE OR REPLACE MACRO bq_geo.ST_CONTAINS(a,b) AS (CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN json_extract_string(ST_AsGeoJSON(a::GEOMETRY),'$.type') = 'Polygon' AND json_extract_string(ST_AsGeoJSON(b::GEOMETRY),'$.type') = 'Point' THEN bq_polygon_point(a,b,false) WHEN json_extract_string(ST_AsGeoJSON(a::GEOMETRY),'$.type') = 'LineString' AND json_extract_string(ST_AsGeoJSON(b::GEOMETRY),'$.type') = 'Point' THEN bq_line_point(a,b,false) ELSE error('ST_CONTAINS supports polygon-point and line-point only') END);
+CREATE OR REPLACE MACRO bq_geo.ST_INTERSECTS(a,b) AS (CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN json_extract_string(ST_AsGeoJSON(a::GEOMETRY),'$.type') = 'Polygon' AND json_extract_string(ST_AsGeoJSON(b::GEOMETRY),'$.type') = 'Point' THEN bq_polygon_point(a,b,true) WHEN json_extract_string(ST_AsGeoJSON(b::GEOMETRY),'$.type') = 'Polygon' AND json_extract_string(ST_AsGeoJSON(a::GEOMETRY),'$.type') = 'Point' THEN bq_polygon_point(b,a,true) WHEN json_extract_string(ST_AsGeoJSON(a::GEOMETRY),'$.type') = 'LineString' AND json_extract_string(ST_AsGeoJSON(b::GEOMETRY),'$.type') = 'Point' THEN bq_line_point(a,b,true) WHEN json_extract_string(ST_AsGeoJSON(b::GEOMETRY),'$.type') = 'LineString' AND json_extract_string(ST_AsGeoJSON(a::GEOMETRY),'$.type') = 'Point' THEN bq_line_point(b,a,true) WHEN json_extract_string(ST_AsGeoJSON(a::GEOMETRY),'$.type') = 'Point' AND json_extract_string(ST_AsGeoJSON(b::GEOMETRY),'$.type') = 'Point' THEN (try_cast(json_extract(ST_AsGeoJSON(a::GEOMETRY), '$.coordinates') AS DOUBLE[])) = (try_cast(json_extract(ST_AsGeoJSON(b::GEOMETRY), '$.coordinates') AS DOUBLE[])) ELSE error('ST_INTERSECTS supports polygon-point and point-point only') END);
 
 CREATE OR REPLACE MACRO bq_geo.ST_ASWKB(value) AS main.ST_AsWKB(value::GEOMETRY);
 CREATE OR REPLACE MACRO bq_geo.ST_GEOGFROMWKB(value) AS ST_GEOGFROMTEXT(main.ST_AsText(main.ST_GeomFromWKB(value)));
@@ -57,10 +59,13 @@ CREATE OR REPLACE MACRO bq_geo.ST_COVERS(a, b) AS (
       WHEN json_extract_string(main.ST_AsGeoJSON(a::GEOMETRY), '$.type') = 'Polygon'
        AND json_extract_string(main.ST_AsGeoJSON(b::GEOMETRY), '$.type') = 'Point'
        THEN bq_polygon_point(a, b, true)
+      WHEN json_extract_string(main.ST_AsGeoJSON(a::GEOMETRY), '$.type') = 'LineString'
+       AND json_extract_string(main.ST_AsGeoJSON(b::GEOMETRY), '$.type') = 'Point'
+       THEN bq_line_point(a, b, true)
       WHEN json_extract_string(main.ST_AsGeoJSON(a::GEOMETRY), '$.type') = 'Point'
        AND json_extract_string(main.ST_AsGeoJSON(b::GEOMETRY), '$.type') = 'Point'
        THEN ST_X(a) = ST_X(b) AND ST_Y(a) = ST_Y(b)
-      ELSE error('ST_COVERS supports polygon-point and point-point only') END
+      ELSE error('ST_COVERS supports polygon-point, line-point and point-point only') END
 );
 CREATE OR REPLACE MACRO bq_geo.ST_WITHIN(a, b) AS ST_CONTAINS(b, a);
 CREATE OR REPLACE MACRO bq_geo.ST_DISJOINT(a, b) AS (NOT ST_INTERSECTS(a, b));
@@ -70,7 +75,10 @@ CREATE OR REPLACE MACRO bq_geo.ST_EQUALS(a, b) AS (
       WHEN json_extract_string(main.ST_AsGeoJSON(a::GEOMETRY), '$.type') = 'Point'
        AND json_extract_string(main.ST_AsGeoJSON(b::GEOMETRY), '$.type') = 'Point'
        THEN ST_X(a) = ST_X(b) AND ST_Y(a) = ST_Y(b)
-      ELSE error('ST_EQUALS supports point-point only') END
+      WHEN json_extract_string(main.ST_AsGeoJSON(a::GEOMETRY), '$.type') = 'LineString'
+       AND json_extract_string(main.ST_AsGeoJSON(b::GEOMETRY), '$.type') = 'LineString'
+       THEN bq_line_equals(a, b)
+      ELSE error('ST_EQUALS supports point-point and simple line-line only') END
 );
 CREATE OR REPLACE MACRO bq_geo.ST_UNION(a, b) AS (SELECT CASE WHEN v.a IS NULL OR v.b IS NULL THEN NULL
       WHEN ST_ISEMPTY(v.a) THEN v.b::GEOMETRY WHEN ST_ISEMPTY(v.b) THEN v.a::GEOMETRY
