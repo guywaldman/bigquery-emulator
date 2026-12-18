@@ -407,9 +407,14 @@ fn rewrite_inner(sql: String, depth: usize) -> Result<String, &'static str> {
         }
         let typed_stat = |value: &str| {
             value.contains("lambda bq_values")
-                && ["STDDEV_SAMP(", "CORR(", "APPROX_COUNT_DISTINCT("]
-                    .iter()
-                    .any(|name| value.to_ascii_uppercase().contains(name))
+                && [
+                    "STDDEV_SAMP(",
+                    "CORR(",
+                    "APPROX_COUNT_DISTINCT(",
+                    "VARIANCE_POP",
+                ]
+                .iter()
+                .any(|name| value.to_ascii_uppercase().contains(name))
         };
         if (typed_stat(&lhs) && numeric_literal(&rhs))
             || (typed_stat(&rhs) && numeric_literal(&lhs))

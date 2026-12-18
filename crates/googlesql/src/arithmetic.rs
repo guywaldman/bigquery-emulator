@@ -220,6 +220,7 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
                 "BIG_MIN",
                 "BIG_MAX",
                 "STDDEV_SAMP",
+                "VARIANCE_POP",
                 "CORR",
                 "APPROX_COUNT_DISTINCT",
                 "APPROX_QUANTILES",
@@ -305,6 +306,7 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
     let float = values.iter().any(|v| {
         let v = v.to_ascii_uppercase();
         v.starts_with("STDDEV_SAMP(")
+            || v.contains("VARIANCE_POP")
             || v.starts_with("CORR(")
             || (approximate && v.ends_with(" AS DOUBLE)"))
     }) || (approximate && operators.contains(&'/'));

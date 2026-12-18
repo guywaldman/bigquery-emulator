@@ -3,7 +3,7 @@ use std::{error::Error, sync::Arc};
 use duckdb::{
     Connection,
     arrow::{
-        array::{Array, RecordBatch, StringArray, StructArray},
+        array::{Array, Float64Array, Int64Array, RecordBatch, StringArray, StructArray},
         datatypes::{DataType, Field, Fields},
     },
     vscalar::arrow::{ArrowFunctionSignature, VArrowScalar},
@@ -11,7 +11,76 @@ use duckdb::{
 use num_bigint::{BigInt, Sign};
 
 struct Arithmetic;
-
+struct NumericSquare;
+impl VArrowScalar for NumericSquare {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let mut output = Vec::with_capacity(values.len());
+        for i in 0..values.len() {
+            if values.is_null(i) {
+                output.push(None);
+                continue;
+            }
+            let value = parse_scaled(values.value(i), false).ok_or("Invalid numeric input")?;
+            output.push(Some((&value * &value).to_string()));
+        }
+        Ok(Arc::new(StringArray::from(output)))
+    }
+}
+struct NumericVariance;
+impl VArrowScalar for NumericVariance {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8, DataType::Utf8, DataType::Int64],
+            DataType::Float64,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let sum = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let squares = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let counts = input
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let mut output = Vec::with_capacity(sum.len());
+        for i in 0..sum.len() {
+            if sum.is_null(i) || squares.is_null(i) || counts.is_null(i) || counts.value(i) == 0 {
+                output.push(None);
+                continue;
+            }
+            let sum: BigInt = sum.value(i).parse()?;
+            let squares: BigInt = squares.value(i).parse()?;
+            let n = BigInt::from(counts.value(i));
+            let numerator = &n * squares - &sum * &sum;
+            let denominator = &n * &n * BigInt::from(10u8).pow(76);
+            output.push(Some(
+                numerator.to_string().parse::<f64>()? / denominator.to_string().parse::<f64>()?,
+            ));
+        }
+        Ok(Arc::new(Float64Array::from(output)))
+    }
+}
 struct NumericArithmetic;
 impl VArrowScalar for NumericArithmetic {
     type State = ();
@@ -165,6 +234,8 @@ fn rounded(n: BigInt, d: &BigInt) -> BigInt {
 }
 
 pub fn install(db: &Connection) -> duckdb::Result<()> {
+    db.register_scalar_function::<NumericSquare>("bq_numeric_square")?;
+    db.register_scalar_function::<NumericVariance>("bq_numeric_variance")?;
     db.register_scalar_function::<NumericArithmetic>("bq_numeric_arithmetic")?;
     db.register_scalar_function::<Arithmetic>("bq_big_arithmetic")?;
     db.register_scalar_function::<Cast>("bq_big_cast")?;

@@ -21,6 +21,9 @@ CREATE OR REPLACE MACRO bq_internal.lax_float(v) AS
     WHEN json_type(v) IN ('BIGINT', 'UBIGINT', 'DOUBLE') AND isfinite(TRY_CAST(json_extract_string(v, '$') AS FLOAT)) THEN TRY_CAST(json_extract_string(v, '$') AS FLOAT) END;
 CREATE OR REPLACE MACRO bq_internal.lax_double(v) AS
     CASE WHEN json_type(v) IN ('BIGINT', 'UBIGINT', 'DOUBLE', 'VARCHAR') THEN TRY_CAST(json_extract_string(v, '$') AS DOUBLE) END;
+CREATE OR REPLACE MACRO bq_internal.lax_float64(v) AS
+    CASE WHEN json_type(v) IN ('BIGINT', 'UBIGINT', 'DOUBLE') THEN TRY_CAST(json_extract_string(v, '$') AS DOUBLE)
+         WHEN json_type(v) = 'VARCHAR' AND (lower(trim(json_extract_string(v, '$'))) IN ('nan', '+nan', '-nan', 'inf', '+inf', '-inf', 'infinity', '+infinity', '-infinity') OR bq_big_cast(json_extract_string(v, '$'), true, true, false) IS NOT NULL) THEN TRY_CAST(json_extract_string(v, '$') AS DOUBLE) END;
 CREATE OR REPLACE MACRO bq_internal.json_kind(v) AS
     CASE json_type(v)
         WHEN 'VARCHAR' THEN 'string'
@@ -68,3 +71,6 @@ CREATE OR REPLACE MACRO bq_internal.json_string(v, safe := false) AS
 CREATE OR REPLACE MACRO bq_internal.string_function(v, safe) AS
     CASE WHEN typeof(v) IN ('TIMESTAMP', 'TIMESTAMP WITH TIME ZONE', 'TIME') THEN CAST(v AS VARCHAR)
          ELSE bq_internal.json_string(v, safe) END;
+CREATE OR REPLACE MACRO bq_internal.format_to_string
+    (v BLOB, fmt VARCHAR) AS bq_bytes_to_string(v, fmt),
+    (v DATE, fmt VARCHAR) AS bq_format_cast_date(v, fmt);

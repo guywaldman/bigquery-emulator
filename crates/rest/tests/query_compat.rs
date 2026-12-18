@@ -84,6 +84,41 @@ async fn struct_grouping_union_star_and_window_regressions() {
 }
 
 #[tokio::test]
+async fn positional_struct_array_values_and_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(
+        &app,
+        "SELECT [STRUCT(11 AS a,111 AS b),STRUCT(22,222)] AS v",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["rows"],
+        json!([{"f":[{"v":[{"v":{"f":[{"v":"11"},{"v":"111"}]}},{"v":{"f":[{"v":"22"},{"v":"222"}]}}]}]}])
+    );
+    assert_eq!(
+        body["schema"]["fields"][0]["fields"],
+        json!([{"name":"a","type":"INTEGER","mode":"NULLABLE"},{"name":"b","type":"INTEGER","mode":"NULLABLE"}])
+    );
+    let (status, body) = query(
+        &app,
+        "SELECT CAST([STRUCT(11 AS a),STRUCT(22 AS a)] AS ARRAY<STRUCT<b FLOAT64>>) AS v",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["rows"],
+        json!([{"f":[{"v":[{"v":{"f":[{"v":"11.0"}]}},{"v":{"f":[{"v":"22.0"}]}}]}]}])
+    );
+    assert_eq!(body["schema"]["fields"][0]["fields"][0]["name"], "b");
+    assert_eq!(body["schema"]["fields"][0]["fields"][0]["type"], "FLOAT");
+}
+
+#[tokio::test]
 async fn query_function_results_are_serialized_as_bigquery_json() {
     let dir = tempfile::tempdir().unwrap();
     let app = bq_rest::router(
@@ -375,4 +410,34 @@ async fn json_set_and_percentile_respect_nulls_return_expected_values() {
     );
     assert_eq!(result["schema"]["fields"][0]["type"], "FLOAT");
     assert_eq!(result["schema"]["fields"][1]["type"], "INTEGER");
+}
+
+#[tokio::test]
+async fn json_conversion_and_mutation_preserve_values_and_nulls() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let sql = "SELECT TO_JSON_STRING(STRUCT(9007199254740993 AS n, b'hello' AS b)) AS encoded, JSON_TYPE(TO_JSON(CAST(NULL AS INT64))) AS kind, TO_JSON(CAST(NULL AS INT64)) IS NULL AS is_null, LAX_FLOAT64(JSON 'true') AS boolean_value, JSON_REMOVE(JSON '[1,2,3,4]', '$[1]', '$[1]') AS removed, JSON_STRIP_NULLS(JSON '{\"a\":null,\"b\":[1,null]}') AS stripped";
+    let (status, result) = query(&app, sql).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["rows"][0]["f"],
+        json!([{"v":"{\"n\":\"9007199254740993\",\"b\":\"aGVsbG8=\"}"},{"v":"null"},{"v":"false"},{"v":null},{"v":"[1,4]"},{"v":"{\"b\":[1]}"}])
+    );
+    assert_eq!(result["schema"]["fields"][4]["type"], "JSON");
+    let (status, _) = query(
+        &app,
+        "SELECT PARSE_JSON('{\"v\":922337203685477580701}', wide_number_mode => 'exact')",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, result) = query(
+        &app,
+        "SELECT PARSE_JSON('{\"v\":922337203685477580701}', wide_number_mode => 'round') AS v",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["schema"]["fields"][0]["type"], "JSON");
 }

@@ -516,7 +516,7 @@ pub(crate) fn interval_parameter(value: &str) -> Result<duckdb::types::Value> {
     };
     let nanos = hours
         .checked_mul(3600)
-        .and_then(|v| v.checked_add(minutes * 60 + seconds))
+        .and_then(|v| v.checked_add(minutes.checked_mul(60)?.checked_add(seconds)?))
         .and_then(|v| v.checked_mul(1_000_000_000))
         .and_then(|v| v.checked_add(fraction))
         .ok_or_else(invalid)?;

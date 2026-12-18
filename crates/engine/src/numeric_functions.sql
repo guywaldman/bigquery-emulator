@@ -12,8 +12,12 @@ CREATE OR REPLACE MACRO bq_internal.safe_cast_int64(n) AS CASE
 CREATE OR REPLACE MACRO bq_internal.big_sign
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(CASE WHEN bq_internal.big_scaled(n) IS NULL THEN NULL WHEN bq_internal.big_scaled(n) < 0 THEN bq_internal.big_scaled(-1) WHEN bq_internal.big_scaled(n) > 0 THEN bq_internal.big_scaled(1) ELSE bq_internal.big_scaled(0) END),
     (n BIGINT) AS CAST(main.sign(n) AS BIGINT),
-    (n DOUBLE) AS CAST(main.sign(n) AS DOUBLE),
+    (n DOUBLE) AS CASE WHEN isnan(n) THEN n ELSE CAST(main.sign(n) AS DOUBLE) END,
     (n) AS main.sign(n);
+CREATE OR REPLACE MACRO bq_internal.variance_pop
+    (n DECIMAL(38,9)) AS bq_numeric_variance(CAST(SUM(CAST(bq_big_scaled(CAST(n AS VARCHAR)) AS BIGNUM)) AS VARCHAR), CAST(SUM(CAST(bq_numeric_square(CAST(n AS VARCHAR)) AS BIGNUM)) AS VARCHAR), COUNT(n)),
+    (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_numeric_variance(CAST(SUM(CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM)) AS VARCHAR), CAST(SUM(CAST(bq_numeric_square(n.__bq_bignumeric) AS BIGNUM)) AS VARCHAR), COUNT(n)),
+    (n) AS main.var_pop(n);
 CREATE OR REPLACE MACRO bq_internal.round_big(n STRUCT(__bq_bignumeric VARCHAR), places, mode) AS
     bq_internal.big_result(bq_big_round(bq_big_scaled(n.__bq_bignumeric), CAST(places AS BIGINT), mode));
 CREATE OR REPLACE MACRO bq_internal.big_round
@@ -119,11 +123,11 @@ CREATE OR REPLACE MACRO bq_internal.window_numeric_avg
     (n STRUCT(__bq_bignumeric VARCHAR), native_avg, total, count) AS bq_internal.big_result(bq_big_average(CAST(total AS VARCHAR), CAST(count AS BIGINT))),
     (n, native_avg, total, count) AS native_avg;
 
-CREATE OR REPLACE MACRO bq_internal.stat_eq(a,b) AS main."="(a,b);
-CREATE OR REPLACE MACRO bq_internal.stat_lt(a,b) AS main."<"(a,b);
-CREATE OR REPLACE MACRO bq_internal.stat_le(a,b) AS main."<="(a,b);
-CREATE OR REPLACE MACRO bq_internal.stat_gt(a,b) AS main.">"(a,b);
-CREATE OR REPLACE MACRO bq_internal.stat_ge(a,b) AS main.">="(a,b);
+CREATE OR REPLACE MACRO bq_internal.stat_eq(a,b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(TRY_CAST(a AS DOUBLE)) OR isnan(TRY_CAST(b AS DOUBLE)) THEN false ELSE main."="(a,b) END;
+CREATE OR REPLACE MACRO bq_internal.stat_lt(a,b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(TRY_CAST(a AS DOUBLE)) OR isnan(TRY_CAST(b AS DOUBLE)) THEN false ELSE main."<"(a,b) END;
+CREATE OR REPLACE MACRO bq_internal.stat_le(a,b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(TRY_CAST(a AS DOUBLE)) OR isnan(TRY_CAST(b AS DOUBLE)) THEN false ELSE main."<="(a,b) END;
+CREATE OR REPLACE MACRO bq_internal.stat_gt(a,b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(TRY_CAST(a AS DOUBLE)) OR isnan(TRY_CAST(b AS DOUBLE)) THEN false ELSE main.">"(a,b) END;
+CREATE OR REPLACE MACRO bq_internal.stat_ge(a,b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(TRY_CAST(a AS DOUBLE)) OR isnan(TRY_CAST(b AS DOUBLE)) THEN false ELSE main.">="(a,b) END;
 
 CREATE OR REPLACE MACRO bq_internal.countif_bool(n BOOLEAN) AS n;
 

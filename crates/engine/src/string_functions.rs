@@ -2,9 +2,11 @@ use duckdb::{
     Connection,
     arrow::{
         array::{
-            Array, BinaryArray, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
+            Array, BinaryArray, BooleanArray, Float64Array, Int64Array, ListArray, RecordBatch,
+            StringArray,
+            builder::{Int64Builder, ListBuilder},
         },
-        datatypes::DataType,
+        datatypes::{DataType, Field},
     },
     vscalar::arrow::{ArrowFunctionSignature, VArrowScalar},
 };
@@ -12,6 +14,118 @@ use std::{error::Error, sync::Arc};
 use unicode_normalization::UnicodeNormalization;
 
 struct Normalize;
+struct NormalizeCasefold;
+struct ToCodePoints;
+impl VArrowScalar for ToCodePoints {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        let result = DataType::List(Arc::new(Field::new("item", DataType::Int64, true)));
+        vec![
+            ArrowFunctionSignature::exact(vec![DataType::Utf8], result.clone()),
+            ArrowFunctionSignature::exact(vec![DataType::Binary], result),
+        ]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input.column(0);
+        let mut output = ListBuilder::new(Int64Builder::new());
+        for i in 0..values.len() {
+            if values.is_null(i) {
+                output.append(false);
+                continue;
+            }
+            if let Some(text) = values.as_any().downcast_ref::<StringArray>() {
+                for c in text.value(i).chars() {
+                    output.values().append_value(c as i64);
+                }
+            } else if let Some(bytes) = values.as_any().downcast_ref::<BinaryArray>() {
+                for c in bytes.value(i) {
+                    output.values().append_value(i64::from(*c));
+                }
+            } else {
+                return Err("Invalid TO_CODE_POINTS input".into());
+            }
+            output.append(true);
+        }
+        Ok(Arc::new(output.finish()))
+    }
+}
+struct CodePointsToString;
+struct CodePointsToBytes;
+fn code_points(input: RecordBatch, bytes: bool) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+    let lists = input
+        .column(0)
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .unwrap();
+    let mut result = Vec::with_capacity(lists.len());
+    for i in 0..lists.len() {
+        if lists.is_null(i) {
+            result.push(None);
+            continue;
+        }
+        let list = lists.value(i);
+        let points = list
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or("Invalid code points")?;
+        if points.null_count() != 0 {
+            result.push(None);
+            continue;
+        }
+        let mut out = Vec::new();
+        for j in 0..points.len() {
+            let value = points.value(j);
+            if bytes {
+                out.push(u8::try_from(value).map_err(|_| "Invalid byte code point")?);
+            } else {
+                let c = u32::try_from(value)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or("Invalid Unicode code point")?;
+                let mut buffer = [0; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+            }
+            if out.len() > 10 * 1024 * 1024 {
+                return Err("Code point output too large".into());
+            }
+        }
+        result.push(Some(out));
+    }
+    if bytes {
+        Ok(Arc::new(BinaryArray::from_iter(
+            result.iter().map(|v| v.as_deref()),
+        )))
+    } else {
+        Ok(Arc::new(StringArray::from(
+            result
+                .iter()
+                .map(|v| v.as_ref().map(|v| std::str::from_utf8(v).unwrap()))
+                .collect::<Vec<_>>(),
+        )))
+    }
+}
+macro_rules! code_points_impl {
+    ($name:ident, $bytes:expr, $output:expr) => {
+        impl VArrowScalar for $name {
+            type State = ();
+            fn signatures() -> Vec<ArrowFunctionSignature> {
+                vec![ArrowFunctionSignature::exact(
+                    vec![DataType::List(Arc::new(Field::new(
+                        "item",
+                        DataType::Int64,
+                        true,
+                    )))],
+                    $output,
+                )]
+            }
+            fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+                code_points(input, $bytes)
+            }
+        }
+    };
+}
+code_points_impl!(CodePointsToString, false, DataType::Utf8);
+code_points_impl!(CodePointsToBytes, true, DataType::Binary);
 impl VArrowScalar for Normalize {
     type State = ();
     fn signatures() -> Vec<ArrowFunctionSignature> {
@@ -21,33 +135,50 @@ impl VArrowScalar for Normalize {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let modes = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let mut output = Vec::with_capacity(input.num_rows());
-        for i in 0..input.num_rows() {
-            if values.is_null(i) || modes.is_null(i) {
-                output.push(None);
-                continue;
-            }
-            let value = values.value(i);
-            output.push(Some(match modes.value(i) {
-                "NFC" => value.nfc().collect::<String>(),
-                "NFD" => value.nfd().collect(),
-                "NFKC" => value.nfkc().collect(),
-                "NFKD" => value.nfkd().collect(),
-                _ => return Err("Invalid normalization mode".into()),
-            }));
-        }
-        Ok(Arc::new(StringArray::from(output)))
+        normalize(input, false)
     }
+}
+impl VArrowScalar for NormalizeCasefold {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        Normalize::signatures()
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        normalize(input, true)
+    }
+}
+fn normalize(input: RecordBatch, fold: bool) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+    let values = input
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let modes = input
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let mut output = Vec::with_capacity(input.num_rows());
+    for i in 0..input.num_rows() {
+        if values.is_null(i) || modes.is_null(i) {
+            output.push(None);
+            continue;
+        }
+        let value = values.value(i);
+        let normalized: String = match modes.value(i) {
+            "NFC" => value.nfc().collect::<String>(),
+            "NFD" => value.nfd().collect(),
+            "NFKC" => value.nfkc().collect(),
+            "NFKD" => value.nfkd().collect(),
+            _ => return Err("Invalid normalization mode".into()),
+        };
+        output.push(Some(if fold {
+            unicase::UniCase::new(normalized).to_folded_case()
+        } else {
+            normalized
+        }));
+    }
+    Ok(Arc::new(StringArray::from(output)))
 }
 struct SafeUtf8;
 impl VArrowScalar for SafeUtf8 {
@@ -2319,6 +2450,10 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<ScalarReverse>("bq_scalar_reverse")?;
     db.register_scalar_function::<ScalarTranslate>("bq_scalar_translate")?;
     db.register_scalar_function::<Normalize>("bq_normalize")?;
+    db.register_scalar_function::<ToCodePoints>("bq_to_code_points")?;
+    db.register_scalar_function::<CodePointsToString>("bq_code_points_to_string")?;
+    db.register_scalar_function::<CodePointsToBytes>("bq_code_points_to_bytes")?;
+    db.register_scalar_function::<NormalizeCasefold>("bq_normalize_casefold")?;
     db.register_scalar_function::<SafeUtf8>("bq_safe_utf8")?;
     db.register_scalar_function::<FormatText>("bq_format_text")?;
     db.register_scalar_function::<FormatGrouped>("bq_format_grouped")?;

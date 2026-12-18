@@ -82,3 +82,147 @@ fn percentile_null_treatment_and_boundaries() {
     let out = e.query("p", "SELECT DISTINCT TYPEOF(PERCENTILE_CONT(x, NUMERIC '0.5' RESPECT NULLS) OVER()) AS t FROM UNNEST([NUMERIC '1', NUMERIC '3']) x", &json!({})).unwrap();
     assert_eq!(out.rows[0]["t"], "NUMERIC");
 }
+
+#[test]
+fn json_remove_and_strip_nulls_respect_paths_and_options() {
+    let e = Engine::open(None).unwrap();
+    for (expr, expected) in [
+        ("JSON_REMOVE(JSON '[1,2,3,4]', '$[1]', '$[1]')", "[1,4]"),
+        (
+            "JSON_REMOVE(JSON '{\"a\":1,\"b\":2}', '$.missing', '$.a')",
+            "{\"b\":2}",
+        ),
+        ("JSON_REMOVE(JSON '{\"a\":1}', NULL)", "{\"a\":1}"),
+        (
+            "JSON_STRIP_NULLS(JSON '{\"a\":null,\"b\":[1,null,2]}')",
+            "{\"b\":[1,2]}",
+        ),
+        (
+            "JSON_STRIP_NULLS(JSON '{\"a\":null,\"b\":[1,null,2]}', '$.b')",
+            "{\"a\":null,\"b\":[1,2]}",
+        ),
+        (
+            "JSON_STRIP_NULLS(JSON '{\"a\":null,\"b\":[null]}', include_arrays => FALSE, remove_empty => TRUE)",
+            "{\"b\":[null]}",
+        ),
+        (
+            "JSON_STRIP_NULLS(JSON '{\"a\":[null]}', remove_empty => TRUE)",
+            "null",
+        ),
+        (
+            "JSON_STRIP_NULLS(JSON '{\"a\":null}', include_arrays => NULL)",
+            "{\"a\":null}",
+        ),
+    ] {
+        let out = e
+            .query(
+                "p",
+                &format!("SELECT {expr} AS v, TYPEOF({expr}) AS t"),
+                &json!({}),
+            )
+            .unwrap();
+        assert_eq!(out.rows[0]["v"], expected, "{expr}");
+        assert_eq!(out.rows[0]["t"], "JSON");
+    }
+    assert!(
+        e.query("p", "SELECT JSON_REMOVE(JSON '{}', '$')", &json!({}))
+            .is_err()
+    );
+}
+
+#[test]
+fn parse_json_modes_and_lax_float_and_json_null() {
+    let e = Engine::open(None).unwrap();
+    e.query(
+        "p",
+        "SELECT PARSE_JSON('18446744073709551616', wide_number_mode => 'exact')",
+        &json!({}),
+    )
+    .unwrap();
+    assert!(
+        e.query(
+            "p",
+            "SELECT PARSE_JSON('18446744073709551617', wide_number_mode => 'exact')",
+            &json!({})
+        )
+        .is_err()
+    );
+    assert!(
+        e.query(
+            "p",
+            "SELECT PARSE_JSON('{\"x\":[0.10000000000000001]}')",
+            &json!({})
+        )
+        .is_err()
+    );
+    let out = e.query("p", "SELECT PARSE_JSON('{\"v\":18446744073709551615}') AS v, JSON_TYPE(TO_JSON(CAST(NULL AS INT64))) AS t, TO_JSON(CAST(NULL AS INT64)) IS NULL AS is_null, LAX_FLOAT64(JSON 'true') AS b, LAX_FLOAT64(JSON '\"2.5\"') AS n, LAX_FLOAT64(JSON '{}') AS o", &json!({})).unwrap();
+    assert_eq!(out.rows[0]["t"], "null");
+    assert_eq!(out.rows[0]["is_null"], false);
+    assert!(out.rows[0]["b"].is_null() && out.rows[0]["o"].is_null());
+    assert_eq!(out.rows[0]["n"], 2.5);
+    let out = e.query("p", "SELECT IS_NAN(LAX_FLOAT64(JSON '\"NaN\"')) AS nan, IS_INF(LAX_FLOAT64(JSON '\"-InFiNiTy\"')) AS inf, LAX_FLOAT64(JSON '\"1e100\"') AS wide, LAX_FLOAT64(JSON '\"+1.5\"') AS plus", &json!({})).unwrap();
+    assert_eq!(
+        out.rows[0],
+        json!({"nan":true,"inf":true,"wide":null,"plus":1.5})
+    );
+    assert!(
+        e.query(
+            "p",
+            "SELECT PARSE_JSON('{\"v\":922337203685477580701}')",
+            &json!({})
+        )
+        .is_err()
+    );
+    let out = e
+        .query(
+            "p",
+            "SELECT PARSE_JSON('{\"v\":922337203685477580701}', wide_number_mode => 'round') AS v",
+            &json!({}),
+        )
+        .unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_str(out.rows[0]["v"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed["v"].as_f64().unwrap(), 922337203685477580701_f64);
+    assert!(
+        e.query(
+            "p",
+            "SELECT PARSE_JSON('1', wide_number_mode => 'invalid')",
+            &json!({})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn to_json_string_encodes_wide_ints_nonfinite_and_bytes_recursively() {
+    let e = Engine::open(None).unwrap();
+    for (expr, expected) in [
+        ("TO_JSON_STRING(9007199254740992)", "9007199254740992"),
+        ("TO_JSON_STRING(9007199254740993)", "\"9007199254740993\""),
+        ("TO_JSON_STRING(-9007199254740993)", "\"-9007199254740993\""),
+        ("TO_JSON_STRING(CAST('NaN' AS FLOAT64))", "\"NaN\""),
+        (
+            "TO_JSON_STRING(CAST('Infinity' AS FLOAT64))",
+            "\"Infinity\"",
+        ),
+        (
+            "TO_JSON_STRING(CAST('-Infinity' AS FLOAT64))",
+            "\"-Infinity\"",
+        ),
+        ("TO_JSON_STRING(b'hello')", "\"aGVsbG8=\""),
+        (
+            "TO_JSON_STRING(STRUCT(9007199254740993 AS n, b'hello' AS b, [b'hello'] AS a))",
+            "{\"n\":\"9007199254740993\",\"b\":\"aGVsbG8=\",\"a\":[\"aGVsbG8=\"]}",
+        ),
+    ] {
+        let out = e
+            .query(
+                "p",
+                &format!("SELECT {expr} AS v, TYPEOF({expr}) AS t"),
+                &json!({}),
+            )
+            .unwrap();
+        assert_eq!(out.rows[0]["v"], expected, "{expr}");
+        assert_eq!(out.rows[0]["t"], "STRING");
+    }
+}

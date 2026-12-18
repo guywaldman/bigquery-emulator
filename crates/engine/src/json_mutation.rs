@@ -11,6 +11,493 @@ use std::{error::Error, sync::Arc};
 
 struct JsonArrayMutation;
 struct JsonSet;
+struct JsonParse;
+struct JsonStringify;
+impl VArrowScalar for JsonStringify {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8, DataType::Utf8],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let types = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let mut output = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if values.is_null(i) || types.is_null(i) {
+                output.push(None);
+                continue;
+            }
+            let normalized = quote_nonfinite(values.value(i));
+            let value: Value = serde_json::from_str(&normalized)?;
+            let mut text = String::new();
+            write_json_string(&value, types.value(i), &mut text)?;
+            output.push(Some(text));
+        }
+        Ok(Arc::new(StringArray::from(output)))
+    }
+}
+
+fn quote_nonfinite(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut quoted = false;
+    let mut escaped = false;
+    while let Some(c) = chars.next() {
+        if quoted {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = false;
+            }
+        } else if c == '"' {
+            quoted = true;
+            out.push(c);
+        } else if c == 'N' && chars.clone().take(2).eq(['a', 'N']) {
+            chars.next();
+            chars.next();
+            out.push_str("\"NaN\"");
+        } else if c == 'I' && chars.clone().take(7).eq("nfinity".chars()) {
+            for _ in 0..7 {
+                chars.next();
+            }
+            out.push_str("\"Infinity\"");
+        } else if c == '-' && chars.clone().take(8).eq("Infinity".chars()) {
+            for _ in 0..8 {
+                chars.next();
+            }
+            out.push_str("\"-Infinity\"");
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn struct_fields(typ: &str) -> Option<Vec<(String, &str)>> {
+    let fields = typ.strip_prefix("STRUCT(")?.strip_suffix(')')?;
+    let mut parts = Vec::new();
+    let (mut start, mut depth, mut quoted) = (0, 0usize, false);
+    let bytes = fields.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' if quoted && bytes.get(i + 1) == Some(&b'"') => i += 1,
+            b'"' => quoted = !quoted,
+            b'(' if !quoted => depth += 1,
+            b')' if !quoted => depth = depth.checked_sub(1)?,
+            b',' if !quoted && depth == 0 => {
+                parts.push(fields[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(fields[start..].trim());
+    parts
+        .into_iter()
+        .map(|part| {
+            let split = if part.starts_with('"') {
+                let bytes = part.as_bytes();
+                let mut i = 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                (i < bytes.len()).then_some(i + 1)?
+            } else {
+                part.find(char::is_whitespace)?
+            };
+            let raw = &part[..split];
+            let name = if raw.starts_with('"') {
+                raw[1..raw.len() - 1].replace("\"\"", "\"")
+            } else {
+                raw.to_owned()
+            };
+            Some((name, part[split..].trim()))
+        })
+        .collect()
+}
+
+fn write_json_string(value: &Value, typ: &str, output: &mut String) -> Result<(), Box<dyn Error>> {
+    if value.is_null() {
+        output.push_str("null");
+        return Ok(());
+    }
+    if let Some(inner) = typ.strip_suffix("[]")
+        && let Some(items) = value.as_array()
+    {
+        output.push('[');
+        for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+                output.push(',');
+            }
+            write_json_string(item, inner, output)?;
+        }
+        output.push(']');
+    } else if let Some(fields) = struct_fields(typ)
+        && let Some(object) = value.as_object()
+    {
+        output.push('{');
+        for (index, (name, field_type)) in fields.iter().enumerate() {
+            if index > 0 {
+                output.push(',');
+            }
+            output.push_str(&serde_json::to_string(name)?);
+            output.push(':');
+            write_json_string(object.get(name).unwrap_or(&Value::Null), field_type, output)?;
+        }
+        output.push('}');
+    } else if typ == "BLOB" {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let text = value.as_str().ok_or("invalid bytes JSON")?;
+        let bytes = text.as_bytes();
+        let mut result = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'x') && i + 3 < bytes.len() {
+                let hex = std::str::from_utf8(&bytes[i + 2..i + 4])?;
+                result.push(u8::from_str_radix(hex, 16)?);
+                i += 4;
+            } else {
+                result.push(bytes[i]);
+                i += 1;
+            }
+        }
+        output.push_str(&serde_json::to_string(&STANDARD.encode(result))?);
+    } else if matches!(
+        typ,
+        "BIGINT"
+            | "INTEGER"
+            | "SMALLINT"
+            | "TINYINT"
+            | "UBIGINT"
+            | "UINTEGER"
+            | "USMALLINT"
+            | "UTINYINT"
+    ) && (value
+        .as_i64()
+        .is_some_and(|number| !(-9_007_199_254_740_992..=9_007_199_254_740_992).contains(&number))
+        || value
+            .as_u64()
+            .is_some_and(|number| number > 9_007_199_254_740_992))
+    {
+        output.push_str(&serde_json::to_string(&value.to_string())?);
+    } else {
+        output.push_str(&serde_json::to_string(value)?);
+    }
+    Ok(())
+}
+impl VArrowScalar for JsonParse {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8, DataType::Utf8, DataType::Boolean],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let modes = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let safe = input
+            .column(2)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        let mut output = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if values.is_null(i) {
+                output.push(None);
+                continue;
+            }
+            let result = parse_json(values.value(i), modes.value(i));
+            match result {
+                Ok(value) => output.push(Some(value)),
+                Err(_) if safe.value(i) => output.push(None),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(Arc::new(StringArray::from(output)))
+    }
+}
+
+fn decimal_parts(value: &str) -> Option<(String, i64)> {
+    let (mantissa, exponent) = value.split_once(['e', 'E']).unwrap_or((value, "0"));
+    let exponent: i64 = exponent.parse().ok()?;
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let negative = whole.starts_with('-');
+    let digits = format!("{}{fraction}", whole.trim_start_matches('-'));
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some(("0".into(), 0));
+    }
+    let trimmed = digits.trim_end_matches('0');
+    let trailing = i64::try_from(digits.len() - trimmed.len()).ok()?;
+    let scale = exponent
+        .checked_sub(i64::try_from(fraction.len()).ok()?)?
+        .checked_add(trailing)?;
+    Some((
+        if negative {
+            format!("-{trimmed}")
+        } else {
+            trimmed.to_owned()
+        },
+        scale,
+    ))
+}
+
+fn exact_float_integer(value: &str, number: f64) -> bool {
+    if value.len() > 400 {
+        return false;
+    }
+    let Ok(integer) = value.parse::<num_bigint::BigInt>() else {
+        return false;
+    };
+    let bits = number.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023 - 52;
+    let mut mantissa = num_bigint::BigInt::from((bits & ((1u64 << 52) - 1)) | (1u64 << 52));
+    if bits >> 63 != 0 {
+        mantissa = -mantissa;
+    }
+    if exponent >= 0 {
+        mantissa << exponent as usize == integer
+    } else {
+        let shift = (-exponent) as usize;
+        (&mantissa >> shift) << shift == mantissa && (mantissa >> shift) == integer
+    }
+}
+
+fn parse_json(input: &str, mode: &str) -> Result<String, &'static str> {
+    if !matches!(mode, "exact" | "round") {
+        return Err("invalid wide_number_mode");
+    }
+    let _: Value = serde_json::from_str(input).map_err(|_| "invalid JSON")?;
+    let bytes = input.as_bytes();
+    let mut output = String::with_capacity(input.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+        } else if bytes[i] == b'-' || bytes[i].is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && matches!(bytes[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+            {
+                i += 1;
+            }
+            let text = &input[start..i];
+            if text.parse::<i64>().is_ok() || text.parse::<u64>().is_ok() {
+                continue;
+            }
+            let number: f64 = text.parse().map_err(|_| "invalid JSON number")?;
+            if !number.is_finite() {
+                return Err("JSON number out of range");
+            }
+            if mode == "exact"
+                && !(decimal_parts(text) == decimal_parts(&number.to_string())
+                    || exact_float_integer(text, number))
+            {
+                return Err("JSON number cannot be represented exactly");
+            }
+            if mode == "round" {
+                output.push_str(&input[copied..start]);
+                output.push_str(&number.to_string());
+                copied = i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    output.push_str(&input[copied..]);
+    Ok(output)
+}
+
+struct JsonRemove;
+impl VArrowScalar for JsonRemove {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8, DataType::Utf8],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let root = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let path = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let mut output = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if root.is_null(i) {
+                output.push(None);
+                continue;
+            }
+            let mut value: Value = serde_json::from_str(root.value(i))?;
+            let path: Option<String> = serde_json::from_str(path.value(i))?;
+            if let Some(path) = path {
+                let parts = parse_path(&path).ok_or("Invalid JSONPath")?;
+                let (last, parents) = parts.split_last().ok_or("Cannot remove JSON root")?;
+                let mut target = Some(&mut value);
+                for part in parents {
+                    target = target.and_then(|v| match part {
+                        Path::Key(key) => v.get_mut(key),
+                        Path::Index(index) => v.get_mut(*index),
+                    });
+                }
+                match (target, last) {
+                    (Some(Value::Object(object)), Path::Key(key)) => {
+                        object.remove(key);
+                    }
+                    (Some(Value::Array(array)), Path::Index(index)) if *index < array.len() => {
+                        array.remove(*index);
+                    }
+                    _ => {}
+                }
+            }
+            output.push(Some(value.to_string()));
+        }
+        Ok(Arc::new(StringArray::from(output)))
+    }
+}
+struct JsonStrip;
+impl VArrowScalar for JsonStrip {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![
+                DataType::Utf8,
+                DataType::Utf8,
+                DataType::Boolean,
+                DataType::Boolean,
+                DataType::Boolean,
+            ],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let root = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let path = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let arrays = input
+            .column(2)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        let empty = input
+            .column(3)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        let skip = input
+            .column(4)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        let mut output = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if root.is_null(i) {
+                output.push(None);
+                continue;
+            }
+            let mut value: Value = serde_json::from_str(root.value(i))?;
+            if !skip.value(i) {
+                let path: Option<String> = serde_json::from_str(path.value(i))?;
+                if let Some(path) = path {
+                    let parts = parse_path(&path).ok_or("Invalid JSONPath")?;
+                    let mut target = Some(&mut value);
+                    for part in parts {
+                        target = target.and_then(|v| match part {
+                            Path::Key(key) => v.get_mut(&key),
+                            Path::Index(index) => v.get_mut(index),
+                        });
+                    }
+                    if let Some(target) = target
+                        && strip_nulls(target, arrays.value(i), empty.value(i))
+                    {
+                        *target = Value::Null;
+                    }
+                }
+            }
+            output.push(Some(value.to_string()));
+        }
+        Ok(Arc::new(StringArray::from(output)))
+    }
+}
+fn strip_nulls(value: &mut Value, arrays: bool, empty: bool) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Object(object) => {
+            object.retain(|_, value| !strip_nulls(value, arrays, empty));
+            empty && object.is_empty()
+        }
+        Value::Array(items) => {
+            if arrays {
+                items.retain_mut(|value| !strip_nulls(value, arrays, empty));
+            } else {
+                for value in items.iter_mut().filter(|value| !value.is_null()) {
+                    if strip_nulls(value, arrays, empty) {
+                        *value = Value::Null;
+                    }
+                }
+            }
+            arrays && empty && items.is_empty()
+        }
+        _ => false,
+    }
+}
 impl VArrowScalar for JsonSet {
     type State = ();
     fn signatures() -> Vec<ArrowFunctionSignature> {
@@ -276,5 +763,23 @@ fn parse_path(path: &str) -> Option<Vec<Path>> {
 }
 pub(crate) fn install(db: &Connection) -> Result<(), duckdb::Error> {
     db.register_scalar_function::<JsonArrayMutation>("bq_json_array_mutation")?;
-    db.register_scalar_function::<JsonSet>("bq_json_set")
+    db.register_scalar_function::<JsonSet>("bq_json_set")?;
+    db.register_scalar_function::<JsonRemove>("bq_json_remove")?;
+    db.register_scalar_function::<JsonStrip>("bq_json_strip")?;
+    db.register_scalar_function::<JsonParse>("bq_parse_json")?;
+    db.register_scalar_function::<JsonStringify>("bq_json_stringify")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_json;
+
+    #[test]
+    fn wide_numbers_are_checked_with_bounded_work() {
+        let long = format!("1.{}", "0".repeat(100_000));
+        assert!(parse_json(&long, "exact").is_ok());
+        let lossy = format!("0.{}1", "0".repeat(100_000));
+        assert!(parse_json(&lossy, "exact").is_err());
+        assert!(parse_json("1e99999999999999999999999", "exact").is_err());
+    }
 }
