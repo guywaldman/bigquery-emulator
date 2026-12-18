@@ -194,6 +194,7 @@ fn mixed_binary(chars: &[char], start: usize, end: usize) -> bool {
 }
 
 pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
+    crate::cancellation::check()?;
     if !sql.contains('\'')
         && !sql.contains('"')
         && !sql
@@ -204,6 +205,7 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
         return Ok(Cow::Borrowed(sql));
     }
     fn inner(sql: &str, depth: usize) -> Result<String, &'static str> {
+        crate::cancellation::check()?;
         if depth > 64 {
             return Err("SQL nesting limit exceeded");
         }
@@ -212,7 +214,12 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
         let mut i = 0;
         let mut nesting = 0usize;
         let mut unions = Vec::new();
+        let mut next_cancel_check = 0;
         while i < chars.len() {
+            if i >= next_cancel_check {
+                crate::cancellation::check()?;
+                next_cancel_check = i.saturating_add(1024);
+            }
             if let Some(end) = super::skip_comment(&chars, i)? {
                 out.extend(chars[i..end].iter());
                 i = end;

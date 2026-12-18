@@ -14,8 +14,10 @@ CREATE OR REPLACE MACRO bq_geo.ST_GEOGFROMTEXT(wkt) AS (
 CREATE OR REPLACE MACRO bq_geo.ST_GEOGFROMGEOJSON(value) AS (ST_GEOGFROMTEXT(ST_AsText(ST_GeomFromGeoJSON(value::VARCHAR))));
 CREATE OR REPLACE MACRO bq_geo.ST_X(g) AS (CASE WHEN g IS NULL THEN NULL WHEN json_extract_string(ST_AsGeoJSON(g::GEOMETRY), '$.type') <> 'Point' THEN error('ST_X requires a point') ELSE (json_extract(ST_AsGeoJSON(g::GEOMETRY), '$.coordinates')::DOUBLE[])[1] END);
 CREATE OR REPLACE MACRO bq_geo.ST_Y(g) AS (CASE WHEN g IS NULL THEN NULL WHEN json_extract_string(ST_AsGeoJSON(g::GEOMETRY), '$.type') <> 'Point' THEN error('ST_Y requires a point') ELSE (json_extract(ST_AsGeoJSON(g::GEOMETRY), '$.coordinates')::DOUBLE[])[2] END);
-CREATE OR REPLACE MACRO bq_geo.ST_DISTANCE(a,b) AS (CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE 12742017.6 * asin(sqrt(least(1.0, pow(sin(radians(ST_Y(b)-ST_Y(a))/2),2) + cos(radians(ST_Y(a))) * cos(radians(ST_Y(b))) * pow(sin(radians(ST_X(b)-ST_X(a))/2),2)))) END);
-CREATE OR REPLACE MACRO bq_geo.ST_DWITHIN(a,b,meters) AS (CASE WHEN a IS NULL OR b IS NULL OR meters IS NULL THEN NULL WHEN meters < 0 THEN error('distance must be nonnegative') ELSE ST_DISTANCE(a,b) <= meters END);
+CREATE OR REPLACE MACRO bq_geo.ST_DISTANCE(a,b) AS list_extract(list_transform([struct_pack(a := a, b := b)], lambda v:
+ CASE WHEN v.a IS NULL OR v.b IS NULL THEN NULL ELSE 12742017.6 * asin(sqrt(least(1.0, pow(sin(radians(ST_Y(v.b)-ST_Y(v.a))/2),2) + cos(radians(ST_Y(v.a))) * cos(radians(ST_Y(v.b))) * pow(sin(radians(ST_X(v.b)-ST_X(v.a))/2),2)))) END), 1);
+CREATE OR REPLACE MACRO bq_geo.ST_DWITHIN(a,b,meters) AS list_extract(list_transform([struct_pack(a := a, b := b, meters := meters)], lambda v:
+ CASE WHEN v.a IS NULL OR v.b IS NULL OR v.meters IS NULL THEN NULL WHEN v.meters < 0 THEN error('distance must be nonnegative') ELSE ST_DISTANCE(v.a,v.b) <= v.meters END), 1);
 CREATE OR REPLACE MACRO bq_geo.bq_polygon_point(poly, point, include_boundary) AS (
  WITH points AS (
   SELECT (try_cast(json_extract(ST_AsGeoJSON(point::GEOMETRY), '$.coordinates') AS DOUBLE[]))[1] AS x, (try_cast(json_extract(ST_AsGeoJSON(point::GEOMETRY), '$.coordinates') AS DOUBLE[]))[2] AS y, try_cast(json_extract(ST_AsGeoJSON(poly::GEOMETRY), '$.coordinates') AS DOUBLE[][][]) AS rings

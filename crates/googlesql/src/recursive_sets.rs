@@ -27,10 +27,16 @@ struct Op {
 }
 
 fn tokens(chars: &[char]) -> Result<Vec<Token>, &'static str> {
+    crate::cancellation::check()?;
     let mut out = Vec::new();
     let mut depth = 0usize;
     let mut i = 0;
+    let mut next_cancel_check = 0;
     while i < chars.len() {
+        if i >= next_cancel_check {
+            crate::cancellation::check()?;
+            next_cancel_check = i.saturating_add(1024);
+        }
         if matches!(chars[i], '\'' | '"' | '`') {
             i = skip_quoted(chars, i).ok_or("unterminated quote")?;
         } else if let Some(end) = skip_comment(chars, i)? {
@@ -540,6 +546,7 @@ pub(super) fn rewrite(sql: &str) -> Result<alloc::borrow::Cow<'_, str>, &'static
 }
 
 fn rewrite_inner(sql: &str, depth: usize) -> Result<alloc::borrow::Cow<'_, str>, &'static str> {
+    crate::cancellation::check()?;
     if depth > 32 {
         return Err("set expression nesting limit exceeded");
     }
@@ -556,7 +563,12 @@ fn rewrite_inner(sql: &str, depth: usize) -> Result<alloc::borrow::Cow<'_, str>,
     let mut nested = String::new();
     let mut i = 0;
     let mut changed = false;
+    let mut next_cancel_check = 0;
     while i < chars.len() {
+        if i >= next_cancel_check {
+            crate::cancellation::check()?;
+            next_cancel_check = i.saturating_add(1024);
+        }
         if matches!(chars[i], '\'' | '"' | '`') {
             let end = skip_quoted(&chars, i).ok_or("unterminated quote")?;
             nested.extend(chars[i..end].iter());

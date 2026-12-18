@@ -1751,3 +1751,173 @@ async fn table_free_query_cache_reuses_snapshots_and_renders_requested_format() 
     let (_, job) = call(&app, "GET", &format!("{base}/jobs/{id}"), Value::Null).await;
     assert_ne!(job["statistics"]["query"]["cacheHit"], true);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn query_deadlines_and_cancellation_leave_other_jobs_responsive() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let expensive = "SELECT SUM(a.i + b.i) FROM range(1000000) a(i) CROSS JOIN range(1000000) b(i)";
+    let (status, pending) = call(
+        &app,
+        "POST",
+        "/bigquery/v2/projects/p/queries",
+        json!({"query":expensive,"timeoutMs":1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pending["jobComplete"], false);
+    let id = pending["jobReference"]["jobId"].as_str().unwrap();
+    let (_, running) = call(
+        &app,
+        "GET",
+        &format!("/bigquery/v2/projects/p/jobs/{id}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(running["status"]["state"], "RUNNING");
+    let (_, pending_results) = call(
+        &app,
+        "GET",
+        &format!("/bigquery/v2/projects/p/queries/{id}?timeoutMs=1"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(pending_results["jobComplete"], false);
+    let (_, second) = call(
+        &app,
+        "POST",
+        "/bigquery/v2/projects/p/queries",
+        json!({"query":expensive,"timeoutMs":1}),
+    )
+    .await;
+    let second_id = second["jobReference"]["jobId"].as_str().unwrap();
+    let (_, other) = call(
+        &app,
+        "POST",
+        "/bigquery/v2/projects/p/queries",
+        json!({"query":"SELECT 42"}),
+    )
+    .await;
+    assert_eq!(other["rows"][0]["f"][0]["v"], "42");
+    let (status, _) = call(
+        &app,
+        "POST",
+        &format!("/bigquery/v2/projects/p/jobs/{id}/cancel"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let path = format!("/bigquery/v2/projects/p/jobs/{id}");
+    let done = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let (_, job) = call(&app, "GET", &path, Value::Null).await;
+            if job["status"]["state"] == "DONE" {
+                break job;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(done["status"]["errorResult"]["reason"], "stopped");
+    let second_path = format!("/bigquery/v2/projects/p/jobs/{second_id}");
+    let (_, second) = call(&app, "GET", &second_path, Value::Null).await;
+    assert_eq!(second["status"]["state"], "RUNNING");
+    let (status, _) = call(&app, "POST", &format!("{second_path}/cancel"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let (_, job) = call(&app, "GET", &second_path, Value::Null).await;
+            if job["status"]["state"] == "DONE" {
+                assert_eq!(job["status"]["errorResult"]["reason"], "stopped");
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/bigquery/v2/projects/p/queries",
+        json!({"query":expensive,"jobTimeoutMs":"20","timeoutMs":3000}),
+    )
+    .await;
+    assert_eq!(status.as_u16(), 499);
+    let (status, result) = call(
+        &app,
+        "POST",
+        "/bigquery/v2/projects/p/queries",
+        json!({"query":"SELECT 7"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["rows"][0]["f"][0]["v"], "7");
+    for sql in [
+        "LOOP EXECUTE IMMEDIATE 'SELECT SUM(a.i + b.i) FROM range(1000000) a(i) CROSS JOIN range(1000000) b(i)'; END LOOP;",
+        "DECLARE i INT64 DEFAULT 0; LOOP SET i = i + 1; END LOOP;",
+    ] {
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/bigquery/v2/projects/p/queries",
+            json!({"query":sql,"jobTimeoutMs":"20","timeoutMs":3000}),
+        )
+        .await;
+        assert_eq!(status.as_u16(), 499);
+    }
+    for timeout in [
+        json!("-1"),
+        json!("18446744073709551615"),
+        json!("bad"),
+        json!(-2),
+    ] {
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/bigquery/v2/projects/p/queries",
+            json!({"query":"SELECT 1", "jobTimeoutMs":timeout}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    for timeout in [json!(-1), json!("3"), json!(u64::MAX)] {
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/bigquery/v2/projects/p/queries",
+            json!({"query":"SELECT 1", "timeoutMs":timeout}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let running_app = app.clone();
+    let insert = tokio::spawn(async move {
+        call(&running_app, "POST", "/bigquery/v2/projects/p/jobs", json!({"jobReference":{"jobId":"cancel_me"},"configuration":{"query":{"query":expensive}}})).await
+    });
+    let path = "/bigquery/v2/projects/p/jobs/cancel_me";
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let (status, job) = call(&app, "GET", path, Value::Null).await;
+            if status == StatusCode::OK && job["status"]["state"] == "RUNNING" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (_, dry_run) = call(&app, "POST", "/bigquery/v2/projects/p/jobs", json!({"jobReference":{"jobId":"cancel_me"},"configuration":{"dryRun":true,"query":{"query":"SELECT 1"}}})).await;
+    assert_eq!(dry_run["status"]["state"], "DONE");
+    let (status, _) = call(&app, "POST", &format!("{path}/cancel"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, stopped) = tokio::time::timeout(std::time::Duration::from_secs(5), insert)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped["status"]["errorResult"]["reason"], "stopped");
+}

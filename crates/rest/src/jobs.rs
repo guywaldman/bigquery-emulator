@@ -1,5 +1,24 @@
 use super::*;
 
+fn job_timeout(value: &Value) -> Result<Option<std::time::Duration>, ApiError> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let millis = value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid", "Invalid jobTimeoutMs"))?;
+    let duration = std::time::Duration::from_millis(millis);
+    if millis > 48 * 60 * 60 * 1000 || tokio::time::Instant::now().checked_add(duration).is_none() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "Invalid jobTimeoutMs",
+        ));
+    }
+    Ok(Some(duration))
+}
+
 fn cache_key(project: &str, query: &Value, dry_run: bool) -> Option<[u8; 32]> {
     use sha2::{Digest, Sha256};
     if dry_run
@@ -65,6 +84,103 @@ pub(super) async fn query(
     Path(p): Path<String>,
     Json(v): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    let timeout = job_timeout(&v["jobTimeoutMs"])?;
+    let wait = if v["timeoutMs"].is_null() {
+        10_000
+    } else {
+        v["timeoutMs"]
+            .as_u64()
+            .filter(|n| *n <= u32::MAX as u64)
+            .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid", "Invalid timeoutMs"))?
+    }
+    .min(200_000);
+    if v["dryRun"] == true {
+        return query_complete(a, p, v, new_job_id(), None).await;
+    }
+    let id = new_job_id();
+    let key = format!("{p}:{id}");
+    let location = if let Some(location) = v["location"].as_str() {
+        location.to_owned()
+    } else if let Some(sql) = v["query"].as_str() {
+        let engine = a.engine.clone();
+        let project = p.clone();
+        let sql = sql.to_owned();
+        let config = json!({"defaultDataset": v["defaultDataset"]});
+        run(move || Ok(engine.infer_query_location(&project, &sql, &config)))
+            .await?
+            .unwrap_or_else(|| "US".into())
+    } else {
+        "US".into()
+    };
+    let reference = json!({"projectId":p,"jobId":id,"location":location});
+    let control = Arc::new(bq_engine::QueryCancellation::default());
+    {
+        let mut jobs = a.jobs.lock().unwrap();
+        put_job(
+            &mut jobs,
+            key.clone(),
+            json!({"jobReference":reference,"status":{"state":"RUNNING"},"statistics":{"creationTime":timestamp_millis()}}),
+            Value::Null,
+            vec![],
+        )?;
+        Arc::get_mut(jobs.get_mut(&key).unwrap())
+            .unwrap()
+            .cancellation = Some(control.clone());
+    }
+    let timer = timeout.map(|duration| {
+        let control = control.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(duration).await;
+            control.cancel();
+        })
+    });
+    let mut query_app = a.clone();
+    query_app.engine = a.engine.with_cancellation(control.clone());
+    let task = tokio::spawn(async move {
+        let result = query_complete(query_app, p, v, id, Some(location)).await;
+        if let Some(timer) = timer {
+            timer.abort();
+        }
+        let result = if result.is_err() && control.is_cancelled() {
+            Err(ApiError::new(
+                StatusCode::from_u16(499).unwrap(),
+                "stopped",
+                "Job execution was cancelled",
+            ))
+        } else {
+            result
+        };
+        if let Err(error) = &result {
+            let detail = json!({"reason":error.reason,"message":error.message});
+            let mut jobs = a.jobs.lock().unwrap();
+            if let Some(existing) = jobs.get(&key) {
+                let mut resource = existing.resource.clone();
+                resource["status"] = json!({"state":"DONE","errorResult":detail,"errors":[detail]});
+                let _ = put_job(&mut jobs, key, resource, Value::Null, vec![]);
+            }
+        }
+        result
+    });
+    match tokio::time::timeout(std::time::Duration::from_millis(wait), task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internalError",
+            "Internal error",
+        )),
+        Err(_) => Ok(Json(
+            json!({"kind":"bigquery#queryResponse","jobComplete":false,"jobReference":reference}),
+        )),
+    }
+}
+
+async fn query_complete(
+    a: App,
+    p: String,
+    v: Value,
+    id: String,
+    known_location: Option<String>,
+) -> Result<Json<Value>, ApiError> {
     let start_time = timestamp_millis();
     let limit = v["maxResults"].as_u64().map(|n| n as usize);
     let use_int64 = v["formatOptions"]["useInt64Timestamp"]
@@ -87,10 +203,13 @@ pub(super) async fn query(
         if cache_id.is_some() && stats["query"]["cacheHit"].is_null() {
             stats["query"]["cacheHit"] = json!(false);
         }
-        let location = v["location"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| a.engine.infer_query_location(&p, v["query"].as_str()?, &v))
+        let location = known_location
+            .or_else(|| {
+                v["location"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| a.engine.infer_query_location(&p, v["query"].as_str()?, &v))
+            })
             .unwrap_or_else(|| "US".into());
         Ok((out, batches, v, p, stats, location))
     })
@@ -106,7 +225,6 @@ pub(super) async fn query(
         }
         return Ok(Json(result));
     }
-    let id = new_job_id();
     let reference = json!({"projectId":project,"jobId":id,"location":location});
     record_times(&mut stats, start_time);
     let mut resource =
@@ -421,7 +539,15 @@ pub(super) async fn create_job(
     Path(p): Path<String>,
     Json(v): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    execute_job(a, p, v, None).await
+    tokio::spawn(execute_job(a, p, v, None))
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internalError",
+                "Internal error",
+            )
+        })?
 }
 
 fn statement_type(sql: &str) -> &'static str {
@@ -626,6 +752,7 @@ pub(super) async fn execute_job(
     v: Value,
     upload: Option<Vec<u8>>,
 ) -> Result<Json<Value>, ApiError> {
+    let timeout = job_timeout(&v["configuration"]["jobTimeoutMs"])?;
     if !v.is_object() || !v["configuration"].is_object() {
         return Err(invalid_upload("job configuration must be an object"));
     }
@@ -709,6 +836,7 @@ pub(super) async fn execute_job(
     let reference = json!({"projectId":p,"jobId":id,"location":location});
     let key = format!("{p}:{id}");
     let start_time = timestamp_millis();
+    let control = Arc::new(bq_engine::QueryCancellation::default());
     if !dry_run {
         let mut jobs = a.jobs.lock().unwrap();
         if jobs.contains_key(&key) {
@@ -725,7 +853,19 @@ pub(super) async fn execute_job(
             Value::Null,
             vec![],
         )?;
+        if kinds[0] == "query" {
+            Arc::get_mut(jobs.get_mut(&key).unwrap())
+                .unwrap()
+                .cancellation = Some(control.clone());
+        }
     }
+    let timer = timeout.filter(|_| kinds[0] == "query").map(|duration| {
+        let control = control.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(duration).await;
+            control.cancel();
+        })
+    });
     let mut config = v["configuration"].clone();
     let cache_id = cache_key(&p, &config["query"], dry_run);
     let query_cache = a.query_cache.clone();
@@ -733,7 +873,7 @@ pub(super) async fn execute_job(
     if let Some(query) = config.get_mut("query") {
         query["location"] = reference["location"].clone();
     }
-    let engine = a.engine.clone();
+    let engine = a.engine.with_cancellation(control.clone());
     let registry_engine = a.engine.clone();
     let exports = a.exports.clone();
     let project = p.clone();
@@ -819,6 +959,18 @@ pub(super) async fn execute_job(
         }
     })
     .await;
+    if let Some(timer) = timer {
+        timer.abort();
+    }
+    let result = if result.is_err() && control.is_cancelled() {
+        Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "stopped",
+            "Job execution was cancelled",
+        ))
+    } else {
+        result
+    };
     let (result, mut statistics, batches, error) = match result {
         Ok((value, stats, batches)) => (value, stats, batches, None),
         Err(error) if dry_run => return Err(error),
@@ -972,11 +1124,15 @@ pub(super) async fn cancel_job(
     let jobs = a.jobs.lock().unwrap();
     let job = find_job(&jobs, &p, &id, &q)?;
     if job.resource["status"]["state"] != "DONE" {
-        return Err(ApiError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "notImplemented",
-            "cancelling running jobs is not supported",
-        ));
+        if let Some(control) = &job.cancellation {
+            control.cancel();
+        } else {
+            return Err(ApiError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "notImplemented",
+                "cancelling this job is not supported",
+            ));
+        }
     }
     Ok(Json(
         json!({"kind":"bigquery#jobCancelResponse","job":job.resource}),
@@ -988,7 +1144,13 @@ pub(super) async fn delete_job(
     Query(q): Query<Params>,
 ) -> Result<StatusCode, ApiError> {
     let mut jobs = a.jobs.lock().unwrap();
-    find_job(&jobs, &p, &id, &q)?;
+    if find_job(&jobs, &p, &id, &q)?.resource["status"]["state"] != "DONE" {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "Cannot delete a running job",
+        ));
+    }
     jobs.remove(&format!("{p}:{id}"));
     Ok(StatusCode::NO_CONTENT)
 }

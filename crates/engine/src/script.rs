@@ -399,6 +399,7 @@ struct Runner<'a> {
     variables: std::collections::HashMap<String, String>,
     scopes: Vec<Vec<String>>,
     steps: usize,
+    cancellation: Option<&'a super::QueryCancellation>,
     next_id: u64,
     script_id: u64,
     cleanup_ids: Vec<String>,
@@ -762,6 +763,9 @@ impl Runner<'_> {
         result
     }
     fn tick(&mut self) -> Result<()> {
+        if let Some(control) = self.cancellation {
+            control.check()?;
+        }
         self.steps += 1;
         if self.steps > 100_000 {
             return Err(Error::InvalidQuery(
@@ -1070,6 +1074,11 @@ pub(super) fn execute(
         .as_deref()
         .or(owned.as_ref())
         .ok_or_else(|| Error::Internal("connection unavailable".into()))?;
+    let _interrupt = engine
+        .cancellation
+        .as_ref()
+        .map(|c| c.register(db))
+        .transpose()?;
     #[cfg(feature = "geo")]
     geo::configure(db)?;
     #[cfg(not(feature = "geo"))]
@@ -1084,6 +1093,7 @@ pub(super) fn execute(
         variables: Default::default(),
         scopes: Vec::new(),
         steps: 0,
+        cancellation: engine.cancellation.as_deref(),
         next_id: 0,
         script_id: NEXT_SCRIPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         cleanup_ids: Vec::new(),

@@ -10,7 +10,7 @@ license = "MIT"
 
 [features]
 default = ["bundled", "rest", "grpc", "storage-compression", "csv", "json", "avro", "parquet", "gzip", "gcs", "geo", "collation"]
-geo = ["bq-engine/geo"]
+geo = ["bq-engine/geo", "bq-rest?/geo"]
 collation = ["bq-engine/collation", "bq-rest?/collation"]
 rest = ["dep:bq-api", "dep:bq-rest", "dep:bq-export", "dep:axum"]
 csv = ["rest", "bq-rest/csv"]

@@ -1,0 +1,87 @@
+use bq_engine::Engine;
+use serde_json::json;
+
+#[test]
+fn interval_extract_and_construction() {
+    let e = Engine::open(None).unwrap();
+    let q = "SELECT EXTRACT(YEAR FROM INTERVAL 14 MONTH) AS y, EXTRACT(MONTH FROM INTERVAL 14 MONTH) AS m";
+    assert_eq!(
+        e.query("p", q, &json!({})).unwrap().rows,
+        vec![json!({"y":1,"m":2})]
+    );
+    let q = "SELECT EXTRACT(YEAR FROM INTERVAL -14 MONTH) AS y, EXTRACT(MONTH FROM INTERVAL -14 MONTH) AS m, EXTRACT(DAY FROM INTERVAL -3 DAY) AS d, EXTRACT(HOUR FROM INTERVAL -25 HOUR) AS h, EXTRACT(MINUTE FROM INTERVAL -61 MINUTE) AS mi, EXTRACT(SECOND FROM INTERVAL -61 SECOND) AS s";
+    assert_eq!(
+        e.query("p", q, &json!({})).unwrap().rows,
+        vec![json!({"y":-1,"m":-2,"d":-3,"h":-25,"mi":-1,"s":-1})]
+    );
+    let result = e.query("p", "SELECT EXTRACT(SECOND FROM INTERVAL '0:0:1.123456' HOUR TO SECOND) AS s, EXTRACT(MICROSECOND FROM INTERVAL '0:0:1.123456' HOUR TO SECOND) AS us", &json!({})).unwrap();
+    assert_eq!(result.rows, vec![json!({"s":1,"us":123456})]);
+}
+
+#[test]
+fn interval_constructors_and_range_intersection() {
+    let e = Engine::open(None).unwrap();
+    let result = e.query("p", "SELECT EXTRACT(YEAR FROM MAKE_INTERVAL(year => 1, month => 2)) AS y, EXTRACT(MONTH FROM MAKE_INTERVAL(year => 1, month => 2)) AS m, CAST(DATE '2024-01-31' + INTERVAL '1-1' YEAR TO MONTH AS DATE) AS d", &json!({})).unwrap();
+    assert_eq!(result.rows, vec![json!({"y":1,"m":2,"d":"2025-02-28"})]);
+    let result = e.query("p", "SELECT RANGE_START(RANGE_INTERSECT(RANGE<DATE> '[2024-01-01, 2024-03-01)', RANGE<DATE> '[2024-02-01, UNBOUNDED)')) AS s, RANGE_END(RANGE_INTERSECT(RANGE<DATE> '[2024-01-01, 2024-03-01)', RANGE<DATE> '[2024-02-01, UNBOUNDED)')) AS e", &json!({})).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![json!({"s":"2024-02-01","e":"2024-03-01"})]
+    );
+    assert!(e.query("p", "SELECT RANGE_INTERSECT(RANGE<DATE> '[2024-01-01, 2024-02-01)', RANGE<DATE> '[2024-02-01, 2024-03-01)')", &json!({})).is_err());
+    let result = e.query("p", "SELECT SAFE.RANGE_INTERSECT(RANGE<DATE> '[2024-01-01, 2024-02-01)', RANGE<DATE> '[2024-02-01, 2024-03-01)') AS r", &json!({})).unwrap();
+    assert_eq!(result.rows, vec![json!({"r":null})]);
+    assert!(e.query("p", "SELECT RANGE_INTERSECT(RANGE<DATE> '[2024-01-01, 2024-02-01)', RANGE<DATETIME> '[2024-01-01, 2024-02-01)')", &json!({})).is_err());
+}
+
+#[test]
+fn temporal_buckets_use_1950_origin_and_floor_before_origin() {
+    let e = Engine::open(None).unwrap();
+    let result = e.query("p", "SELECT DATE_BUCKET(DATE '1950-01-04', INTERVAL 2 DAY) AS a, DATE_BUCKET(DATE '1949-12-31', INTERVAL 2 DAY) AS b, DATE_BUCKET(DATE '2024-01-10', INTERVAL 7 DAY, DATE '2024-01-01') AS c, FORMAT_DATETIME('%H:%M:%S', DATETIME_BUCKET(DATETIME '2024-01-01 12:37:42', INTERVAL 15 MINUTE)) AS d, UNIX_SECONDS(TIMESTAMP_BUCKET(TIMESTAMP '1970-01-01 00:01:29+00', INTERVAL 30 SECOND)) AS e, UNIX_SECONDS(TIMESTAMP_BUCKET(TIMESTAMP '1969-12-31 23:59:59+00', INTERVAL 30 SECOND, TIMESTAMP '1970-01-01 00:00:00+00')) AS f", &json!({})).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![
+            json!({"a":"1950-01-03","b":"1949-12-30","c":"2024-01-08","d":"12:30:00","e":60,"f":-30})
+        ]
+    );
+    assert!(
+        e.query(
+            "p",
+            "SELECT DATE_BUCKET(DATE '2024-01-01', INTERVAL 0 DAY)",
+            &json!({})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn generate_date_ranges_with_optional_partial_segment() {
+    let e = Engine::open(None).unwrap();
+    let result = e.query("p", "SELECT GENERATE_RANGE_ARRAY(RANGE<DATE> '[2024-01-01, 2024-01-06)', INTERVAL 2 DAY) AS a, GENERATE_RANGE_ARRAY(RANGE<DATE> '[2024-01-01, 2024-01-06)', INTERVAL 2 DAY, FALSE) AS b", &json!({})).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![
+            json!({"a":[{"start":"2024-01-01","end":"2024-01-03"},{"start":"2024-01-03","end":"2024-01-05"},{"start":"2024-01-05","end":"2024-01-06"}],"b":[{"start":"2024-01-01","end":"2024-01-03"},{"start":"2024-01-03","end":"2024-01-05"}]})
+        ]
+    );
+    assert_eq!(result.schema["fields"][0]["type"], "RANGE");
+    assert!(
+        e.query(
+            "p",
+            "SELECT GENERATE_RANGE_ARRAY(RANGE<DATE> '[2024-01-01, 2024-01-06)', INTERVAL 0 DAY)",
+            &json!({})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn generate_datetime_and_timestamp_ranges() {
+    let e = Engine::open(None).unwrap();
+    let result = e.query("p", "SELECT GENERATE_RANGE_ARRAY(RANGE<DATETIME> '[2024-01-01 00:00:00, 2024-01-01 00:05:00)', INTERVAL 2 MINUTE, FALSE) AS d, GENERATE_RANGE_ARRAY(RANGE<TIMESTAMP> '[2024-01-01 00:00:00+00, 2024-01-01 00:05:00+00)', INTERVAL 2 MINUTE) AS t", &json!({})).unwrap();
+    assert_eq!(result.rows[0]["d"].as_array().unwrap().len(), 2);
+    assert_eq!(result.rows[0]["t"].as_array().unwrap().len(), 3);
+    assert_eq!(result.rows[0]["d"][0]["start"], "2024-01-01T00:00:00");
+    assert_eq!(result.rows[0]["d"][1]["end"], "2024-01-01T00:04:00");
+    assert_eq!(result.rows[0]["t"][2]["end"], "2024-01-01T00:05:00Z");
+}

@@ -7,12 +7,18 @@ pub(super) fn skip_comment(chars: &[char], start: usize) -> Result<Option<usize>
     if c == '#' || c == '-' && chars.get(start + 1) == Some(&'-') {
         let mut end = start + 1;
         while end < chars.len() && chars[end] != '\n' {
+            if end.is_multiple_of(1024) {
+                crate::cancellation::check()?;
+            }
             end += 1;
         }
         Ok(Some(end))
     } else if c == '/' && chars.get(start + 1) == Some(&'*') {
         let mut end = start + 2;
         while end + 1 < chars.len() && !(chars[end] == '*' && chars[end + 1] == '/') {
+            if end.is_multiple_of(1024) {
+                crate::cancellation::check()?;
+            }
             end += 1;
         }
         if end + 1 >= chars.len() {
@@ -78,7 +84,12 @@ pub(super) fn function_args(
     let mut i = start;
     let mut depth = 0usize;
     let mut type_depth = 0usize;
+    let mut next_cancel_check = i;
     while i < chars.len() {
+        if i >= next_cancel_check {
+            crate::cancellation::check()?;
+            next_cancel_check = i.saturating_add(1024);
+        }
         let c = chars[i];
         if matches!(c, '\'' | '"' | '`') {
             i = skip_quoted(chars, i).unwrap_or(chars.len());

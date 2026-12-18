@@ -70,11 +70,15 @@ pub(super) fn normalize(
     items: &[String],
     depth: usize,
 ) -> Result<Option<Vec<String>>, &'static str> {
+    crate::cancellation::check()?;
     if depth > 32 {
         return Err("struct array nesting limit exceeded");
     }
     let mut parsed = Vec::with_capacity(items.len());
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
+        if index % 256 == 0 {
+            crate::cancellation::check()?;
+        }
         if item.trim().eq_ignore_ascii_case("NULL") {
             parsed.push(None);
         } else if let Some(value) = fields(item)? {

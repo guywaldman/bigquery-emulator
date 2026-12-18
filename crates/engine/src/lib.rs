@@ -88,6 +88,56 @@ pub struct Engine {
     table_creations: Arc<[Mutex<()>; 64]>,
     sessions: Arc<Mutex<std::collections::HashMap<(String, String), Session>>>,
     partitions_present: Arc<std::sync::atomic::AtomicBool>,
+    cancellation: Option<Arc<QueryCancellation>>,
+}
+
+#[derive(Default)]
+pub struct QueryCancellation {
+    cancelled: std::sync::atomic::AtomicBool,
+    interrupt: Mutex<Option<Arc<duckdb::InterruptHandle>>>,
+}
+
+impl QueryCancellation {
+    pub fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(handle) = self.interrupt.lock()
+            && let Some(handle) = handle.as_ref()
+        {
+            handle.interrupt();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.is_cancelled() {
+            Err(Error::Invalid("Job execution was cancelled".into()))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn register(&self, db: &Connection) -> Result<InterruptRegistration<'_>> {
+        let mut slot = self
+            .interrupt
+            .lock()
+            .map_err(|_| Error::Internal("cancellation unavailable".into()))?;
+        self.check()?;
+        *slot = Some(db.interrupt_handle());
+        Ok(InterruptRegistration(self))
+    }
+}
+
+struct InterruptRegistration<'a>(&'a QueryCancellation);
+impl Drop for InterruptRegistration<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut handle) = self.0.interrupt.lock() {
+            *handle = None;
+        }
+    }
 }
 struct Session {
     connection: Arc<Mutex<Connection>>,
@@ -276,6 +326,7 @@ impl Engine {
             anonymous_results: Arc::default(),
             history: Arc::default(),
             partitions_present: Arc::new(std::sync::atomic::AtomicBool::new(partitions_present)),
+            cancellation: None,
             table_creations: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
             sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
         })
@@ -903,6 +954,9 @@ impl Engine {
         mode: QueryMode,
         mut consume: impl FnMut(arrow_array::RecordBatch) -> Result<()> + Send,
     ) -> Result<()> {
+        if let Some(control) = &self.cancellation {
+            control.check()?;
+        }
         let default = config
             .pointer("/defaultDataset/datasetId")
             .and_then(Value::as_str);
@@ -1074,6 +1128,9 @@ impl Engine {
         } else {
             bind_sql(default_project, default, sql, config)?
         };
+        if let Some(control) = &self.cancellation {
+            control.check()?;
+        }
         let session = config["__sessionId"]
             .as_str()
             .map(|id| self.session(p, id))
@@ -1119,6 +1176,11 @@ impl Engine {
                 .as_deref()
                 .or(owned.as_ref())
                 .ok_or_else(|| Error::Internal("connection unavailable".into()))?;
+            let _interrupt = self
+                .cancellation
+                .as_ref()
+                .map(|c| c.register(db))
+                .transpose()?;
             #[cfg(feature = "geo")]
             geo::configure(db)?;
             #[cfg(not(feature = "geo"))]
@@ -1324,12 +1386,20 @@ impl Engine {
         };
         let result = if large_with || deep {
             let span = tracing::Span::current();
+            let cancellation = self.cancellation.clone();
             std::thread::scope(|scope| {
                 std::thread::Builder::new()
                     .stack_size(32 * 1024 * 1024)
                     .spawn_scoped(scope, move || {
                         let _guard = span.enter();
-                        execute()
+                        if let Some(control) = cancellation {
+                            googlesql::with_cancellation(
+                                Arc::new(move || control.is_cancelled()),
+                                execute,
+                            )
+                        } else {
+                            execute()
+                        }
                     })
                     .map_err(|e| Error::Internal(e.to_string()))?
                     .join()
@@ -1346,11 +1416,25 @@ impl Engine {
         }
         result
     }
+    pub fn with_cancellation(&self, control: Arc<QueryCancellation>) -> Self {
+        let mut engine = self.clone();
+        engine.cancellation = Some(control);
+        engine
+    }
     pub fn query(&self, p: &str, sql: &str, config: &Value) -> Result<QueryResult> {
-        if script::is_script(sql) {
-            return script::execute(self, p, sql, config);
+        let execute = || {
+            if script::is_script(sql) {
+                script::execute(self, p, sql, config)
+            } else {
+                self.query_mode(p, sql, config, QueryMode::GoogleSql)
+            }
+        };
+        if let Some(control) = &self.cancellation {
+            let control = control.clone();
+            googlesql::with_cancellation(Arc::new(move || control.is_cancelled()), execute)
+        } else {
+            execute()
         }
-        self.query_mode(p, sql, config, QueryMode::GoogleSql)
     }
     fn query_mode(
         &self,

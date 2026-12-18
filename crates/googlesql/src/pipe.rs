@@ -2,6 +2,7 @@ use crate::lexer::{skip_comment, skip_quoted};
 use alloc::{borrow::Cow, format, string::String, vec::Vec};
 
 pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
+    crate::cancellation::check()?;
     if !sql.contains("|>") {
         return Ok(Cow::Borrowed(sql));
     }
@@ -11,7 +12,12 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     let mut start = 0;
     let mut i = 0;
     let mut end = chars.len();
+    let mut next_cancel_check = 0;
     while i < chars.len() {
+        if i >= next_cancel_check {
+            crate::cancellation::check()?;
+            next_cancel_check = i.saturating_add(1024);
+        }
         if matches!(chars[i], '\'' | '"' | '`') {
             i = skip_quoted(&chars, i).ok_or("unterminated quote")?;
         } else if let Some(end) = skip_comment(&chars, i)? {

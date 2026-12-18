@@ -6,13 +6,158 @@ use alloc::{
 };
 
 pub(crate) fn rewrite(sql: String) -> Result<String, &'static str> {
-    rewrite_float_order(rewrite_inner(
-        rewrite_membership(rewrite_collated_group(sql)?)?,
+    crate::cancellation::check()?;
+    rewrite_float_order(rewrite_simple_cases(
+        rewrite_inner(rewrite_membership(rewrite_collated_group(sql)?)?, 0)?,
         0,
     )?)
 }
 
+fn rewrite_simple_cases(sql: String, depth: usize) -> Result<String, &'static str> {
+    crate::cancellation::check()?;
+    if depth > 64 {
+        return Err("CASE nesting limit exceeded");
+    }
+    if !sql
+        .as_bytes()
+        .windows(4)
+        .any(|word| word.eq_ignore_ascii_case(b"CASE"))
+    {
+        return Ok(sql);
+    }
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    let mut next_cancel_check = 0;
+    while i < chars.len() {
+        if i >= next_cancel_check {
+            crate::cancellation::check()?;
+            next_cancel_check = i.saturating_add(1024);
+        }
+        if let Some(end) = skip_comment(&chars, i)? {
+            out.extend(chars[i..end].iter());
+            i = end;
+            continue;
+        }
+        if matches!(chars[i], '\'' | '"' | '`') {
+            let end = skip_quoted(&chars, i).unwrap_or(chars.len());
+            out.extend(chars[i..end].iter());
+            i = end;
+            continue;
+        }
+        if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
+            let start = i;
+            i += 1;
+            while chars
+                .get(i)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+            {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if word.eq_ignore_ascii_case("CASE")
+                && let Some(end) = case_end(&chars, start)
+            {
+                let mut parts: Vec<(String, usize, usize)> = Vec::new();
+                let mut pos = i;
+                let mut nested = 0usize;
+                let mut parens = 0usize;
+                while pos < end {
+                    if let Some(next) = skip_comment(&chars, pos)? {
+                        pos = next;
+                        continue;
+                    }
+                    if matches!(chars[pos], '\'' | '"' | '`') {
+                        pos = skip_quoted(&chars, pos).unwrap_or(end);
+                        continue;
+                    }
+                    if chars[pos] == '(' {
+                        parens += 1;
+                        pos += 1;
+                        continue;
+                    }
+                    if chars[pos] == ')' {
+                        parens = parens.saturating_sub(1);
+                        pos += 1;
+                        continue;
+                    }
+                    if chars[pos].is_ascii_alphabetic() || chars[pos] == '_' {
+                        let begin = pos;
+                        pos += 1;
+                        while chars
+                            .get(pos)
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        {
+                            pos += 1;
+                        }
+                        let keyword: String = chars[begin..pos].iter().collect();
+                        if parens == 0 {
+                            if keyword.eq_ignore_ascii_case("CASE") {
+                                nested += 1;
+                            } else if keyword.eq_ignore_ascii_case("END") && nested > 0 {
+                                nested -= 1;
+                            } else if nested == 0
+                                && ["WHEN", "THEN", "ELSE", "END"]
+                                    .iter()
+                                    .any(|word| keyword.eq_ignore_ascii_case(word))
+                            {
+                                parts.push((keyword.to_ascii_uppercase(), begin, pos));
+                            }
+                        }
+                    } else {
+                        pos += 1;
+                    }
+                }
+                if parts.first().is_some_and(|part| part.0 == "WHEN") {
+                    let operand: String = chars[i..parts[0].1].iter().collect();
+                    if !operand.trim().is_empty() {
+                        let operand = rewrite_simple_cases(operand, depth + 1)?;
+                        let mut result = String::from("(SELECT CASE");
+                        let mut p = 0;
+                        while p + 1 < parts.len()
+                            && parts[p].0 == "WHEN"
+                            && parts[p + 1].0 == "THEN"
+                        {
+                            let condition: String =
+                                chars[parts[p].2..parts[p + 1].1].iter().collect();
+                            let branch_end = parts.get(p + 2).map_or(end - 3, |part| part.1);
+                            let branch: String = chars[parts[p + 1].2..branch_end].iter().collect();
+                            let condition = rewrite_simple_cases(condition, depth + 1)?;
+                            let branch = rewrite_simple_cases(branch, depth + 1)?;
+                            result.push_str(&format!(" WHEN bq_internal.`eq`(__bq_case_value, ({condition})) THEN {branch}"));
+                            p += 2;
+                        }
+                        if parts.get(p).is_some_and(|part| part.0 == "ELSE") {
+                            let branch_end = parts.get(p + 1).map_or(end - 3, |part| part.1);
+                            let branch: String = chars[parts[p].2..branch_end].iter().collect();
+                            result.push_str(&format!(
+                                " ELSE {}",
+                                rewrite_simple_cases(branch, depth + 1)?
+                            ));
+                            p += 1;
+                        }
+                        if parts.get(p).is_some_and(|part| part.0 == "END") {
+                            result.push_str(&format!(
+                                " END FROM (SELECT {operand} AS __bq_case_value))"
+                            ));
+                            out.push_str(&result);
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push_str(&word);
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
 fn rewrite_float_order(sql: String) -> Result<String, &'static str> {
+    crate::cancellation::check()?;
     if !crate::first_keyword(&sql).eq_ignore_ascii_case("SELECT") {
         return Ok(sql);
     }
@@ -125,6 +270,7 @@ fn rewrite_float_order(sql: String) -> Result<String, &'static str> {
 }
 
 fn rewrite_collated_group(sql: String) -> Result<String, &'static str> {
+    crate::cancellation::check()?;
     let Some(group) = top_level_keyword_end(&sql, "GROUP")? else {
         return Ok(sql);
     };
@@ -192,6 +338,7 @@ fn rewrite_collated_group(sql: String) -> Result<String, &'static str> {
 }
 
 fn rewrite_inner(sql: String, depth: usize) -> Result<String, &'static str> {
+    crate::cancellation::check()?;
     if depth > 64 {
         return Err("comparison nesting limit exceeded");
     }
@@ -219,10 +366,16 @@ fn rewrite_inner(sql: String, depth: usize) -> Result<String, &'static str> {
     }
     let chars: Vec<char> = sql.chars().collect();
     let mut aliases = None;
+    let having_aliases = aggregate_aliases(&sql)?;
     let mut aliases_checked = false;
     let mut out = String::new();
     let mut i = 0;
+    let mut next_cancel_check = 0;
     while i < chars.len() {
+        if i >= next_cancel_check {
+            crate::cancellation::check()?;
+            next_cancel_check = i.saturating_add(1024);
+        }
         let c = chars[i];
         if !aliases_checked
             && (c == 'Q' || c == 'q')
@@ -433,6 +586,11 @@ fn rewrite_inner(sql: String, depth: usize) -> Result<String, &'static str> {
                     && aliases
                         .iter()
                         .any(|alias| alias.eq_ignore_ascii_case(value))
+            }) || having_aliases.as_ref().is_some_and(|(having, aliases)| {
+                i >= *having
+                    && aliases
+                        .iter()
+                        .any(|alias| alias.eq_ignore_ascii_case(value))
             })
         };
         let aggregate =
@@ -495,12 +653,69 @@ fn rewrite_inner(sql: String, depth: usize) -> Result<String, &'static str> {
             && let Some(comparison) = compare_case(&lhs, &rhs).or_else(|| compare_case(&rhs, &lhs))
         {
             out.push_str(&comparison);
+        } else if expensive_comparison_operand(&lhs) || expensive_comparison_operand(&rhs) {
+            out.push_str(&format!("list_transform([struct_pack(a := {lhs}, b := {rhs})], lambda v: bq_internal.`{op}`(v.a, v.b))[1]"));
         } else {
             out.push_str(&format!("bq_internal.`{op}`({lhs}, {rhs})"));
         }
         i = end;
     }
     Ok(out)
+}
+
+fn expensive_comparison_operand(value: &str) -> bool {
+    if !value
+        .as_bytes()
+        .windows(11)
+        .any(|w| w.eq_ignore_ascii_case(b"ST_DISTANCE"))
+        && !value
+            .as_bytes()
+            .windows(10)
+            .any(|w| w.eq_ignore_ascii_case(b"ST_DWITHIN"))
+    {
+        return false;
+    }
+    let chars: Vec<char> = value.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if let Ok(Some(end)) = skip_comment(&chars, i) {
+            i = end;
+            continue;
+        }
+        if matches!(chars[i], '\'' | '"' | '`') {
+            i = skip_quoted(&chars, i).unwrap_or(chars.len());
+            continue;
+        }
+        if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
+            let start = i;
+            while chars
+                .get(i)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+            {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let mut next = i;
+            loop {
+                while chars.get(next).is_some_and(|c| c.is_whitespace()) {
+                    next += 1;
+                }
+                if let Ok(Some(end)) = skip_comment(&chars, next) {
+                    next = end;
+                } else {
+                    break;
+                }
+            }
+            if (word.eq_ignore_ascii_case("ST_DISTANCE") || word.eq_ignore_ascii_case("ST_DWITHIN"))
+                && chars.get(next) == Some(&'(')
+            {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 // Comparing inside the branches avoids DuckDB merging STRUCT fields by name.
@@ -712,10 +927,16 @@ fn type_end(chars: &[char], start: usize) -> Option<usize> {
 }
 
 fn top_level_keyword_end(sql: &str, keyword: &str) -> Result<Option<usize>, &'static str> {
+    crate::cancellation::check()?;
     let chars: Vec<char> = sql.chars().collect();
     let mut depth = 0usize;
     let mut i = 0;
+    let mut next_cancel_check = 0;
     while i < chars.len() {
+        if i >= next_cancel_check {
+            crate::cancellation::check()?;
+            next_cancel_check = i.saturating_add(1024);
+        }
         if let Some(end) = skip_comment(&chars, i)? {
             i = end;
         } else if matches!(chars[i], '\'' | '"' | '`') {
@@ -794,16 +1015,26 @@ fn aggregate_operand(value: &str) -> bool {
 }
 
 fn rewrite_membership(sql: String) -> Result<String, &'static str> {
+    crate::cancellation::check()?;
     if !sql.contains("struct_pack(")
         && !sql.contains("big_cast")
         && !sql.to_ascii_uppercase().contains("COLLATE(")
+        && !sql
+            .as_bytes()
+            .windows(2)
+            .any(|word| word.eq_ignore_ascii_case(b"IN"))
     {
         return Ok(sql);
     }
     let chars: Vec<char> = sql.chars().collect();
     let mut out = String::new();
     let mut i = 0;
+    let mut next_cancel_check = 0;
     while i < chars.len() {
+        if i >= next_cancel_check {
+            crate::cancellation::check()?;
+            next_cancel_check = i.saturating_add(1024);
+        }
         if matches!(chars[i], '\'' | '"' | '`') {
             let end = skip_quoted(&chars, i).unwrap_or(chars.len());
             out.extend(chars[i..end].iter());
@@ -844,13 +1075,66 @@ fn rewrite_membership(sql: String) -> Result<String, &'static str> {
                 && let Some(start) = simple_operand_start(before_operand)
             {
                 let mut start = start;
+                if start > 0 && matches!(before_operand.as_bytes()[start - 1], b'-' | b'+') {
+                    let prefix = before_operand[..start - 1].trim_end();
+                    let unary = prefix.is_empty()
+                        || prefix
+                            .chars()
+                            .last()
+                            .is_some_and(|c| "(,=<>+-*/".contains(c))
+                        || prefix
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .next_back()
+                            .is_some_and(|word| {
+                                ["SELECT", "WHEN", "THEN", "ELSE", "AND", "OR", "NOT", "BY"]
+                                    .iter()
+                                    .any(|keyword| word.eq_ignore_ascii_case(keyword))
+                            });
+                    if unary {
+                        start -= 1;
+                    }
+                }
                 while start > 0 && out.as_bytes()[start - 1] == b'.' {
                     let Some(previous) = simple_operand_start(&out[..start - 1]) else {
                         break;
                     };
                     start = previous;
                 }
+                loop {
+                    let prefix = before_operand[..start].trim_end();
+                    let Some(operator) = prefix.chars().last() else {
+                        break;
+                    };
+                    if !"+-*/%".contains(operator) {
+                        break;
+                    }
+                    let preceding = prefix[..prefix.len() - operator.len_utf8()].trim_end();
+                    let Some(previous) = simple_operand_start(preceding) else {
+                        break;
+                    };
+                    let operand = preceding[previous..].trim();
+                    if [
+                        "SELECT", "WHERE", "WHEN", "THEN", "ELSE", "AND", "OR", "NOT", "BY",
+                    ]
+                    .iter()
+                    .any(|word| operand.eq_ignore_ascii_case(word))
+                    {
+                        break;
+                    }
+                    start = previous;
+                }
                 let left = before_operand[start..].trim().to_string();
+                let prefix = before_operand[..start].trim_end();
+                if word.eq_ignore_ascii_case("IN")
+                    && prefix
+                        .split_whitespace()
+                        .last()
+                        .is_some_and(|w| w.eq_ignore_ascii_case("FOR"))
+                {
+                    out.extend(chars[i..end].iter());
+                    i = end;
+                    continue;
+                }
                 let mut next = end;
                 while chars.get(next).is_some_and(|c| c.is_whitespace()) {
                     next += 1;
@@ -891,6 +1175,57 @@ fn rewrite_membership(sql: String) -> Result<String, &'static str> {
                         || s.to_ascii_lowercase().contains("big_cast")
                         || crate::functions::unwrap_collation(s).is_some()
                 };
+                if !left.eq_ignore_ascii_case("NOT")
+                    && word.eq_ignore_ascii_case("IN")
+                    && operands.first().is_some_and(|value| {
+                        let value = value.trim_start();
+                        value
+                            .get(..6)
+                            .is_some_and(|word| word.eq_ignore_ascii_case("SELECT"))
+                            || value
+                                .get(..4)
+                                .is_some_and(|word| word.eq_ignore_ascii_case("WITH"))
+                    })
+                {
+                    if operands.len() != 1 {
+                        return Err("IN subquery must return one column");
+                    }
+                    let query = &operands[0];
+                    out.truncate(start);
+                    out.push_str(&format!("list_extract(list_transform([{left}], lambda v: CASE WHEN v IS NULL THEN NULL ELSE struct_pack(nan := (typeof(v) IN ('DOUBLE', 'FLOAT') AND coalesce(isnan(TRY_CAST(v AS DOUBLE)), FALSE)), value := v) END), 1) {}IN (SELECT CASE WHEN item IS NULL THEN NULL ELSE struct_pack(nan := FALSE, value := item) END FROM ({query}) AS __bq_in(item))", if negated { "NOT " } else { "" }));
+                    i = finish;
+                    continue;
+                }
+                if !left.eq_ignore_ascii_case("NOT")
+                    && word.eq_ignore_ascii_case("IN")
+                    && !operands.is_empty()
+                    && !operands[0]
+                        .trim_start()
+                        .get(..6)
+                        .is_some_and(|word| word.eq_ignore_ascii_case("SELECT"))
+                    && !(structured(&left) || operands.iter().any(|value| structured(value)))
+                {
+                    let mut expression = String::new();
+                    for (index, operand) in operands.iter().enumerate() {
+                        expression.push_str(&format!(
+                            "list_extract(list_transform([bq_internal.`eq`(__bq_value, {operand})], lambda __bq_match_{index}: CASE WHEN __bq_match_{index} IS TRUE THEN TRUE ELSE "
+                        ));
+                    }
+                    expression.push_str(&format!(
+                        "CASE WHEN {} THEN NULL ELSE FALSE END",
+                        (0..operands.len())
+                            .map(|index| format!("__bq_match_{index} IS NULL"))
+                            .collect::<Vec<_>>()
+                            .join(" OR ")
+                    ));
+                    for _ in 0..operands.len() {
+                        expression.push_str(" END), 1)");
+                    }
+                    out.truncate(start);
+                    out.push_str(&format!("{}list_extract(list_transform([{left}], lambda __bq_value: CASE WHEN __bq_value IS NULL THEN NULL ELSE {expression} END), 1)", if negated { "NOT " } else { "" }));
+                    i = finish;
+                    continue;
+                }
                 if !left.eq_ignore_ascii_case("NOT")
                     && !operands.is_empty()
                     && (structured(&left) || operands.iter().any(|s| structured(s)))
@@ -947,6 +1282,7 @@ fn rewrite_membership(sql: String) -> Result<String, &'static str> {
 }
 
 fn window_aliases(sql: &str) -> Result<Option<(usize, Vec<String>)>, &'static str> {
+    crate::cancellation::check()?;
     let Some(qualify) = top_level_keyword_end(sql, "QUALIFY")? else {
         return Ok(None);
     };
@@ -984,4 +1320,44 @@ fn window_aliases(sql: &str) -> Result<Option<(usize, Vec<String>)>, &'static st
         }
     }
     Ok(Some((sql[..qualify].chars().count(), aliases)))
+}
+
+fn aggregate_aliases(sql: &str) -> Result<Option<(usize, Vec<String>)>, &'static str> {
+    crate::cancellation::check()?;
+    let Some(having) = top_level_keyword_end(sql, "HAVING")? else {
+        return Ok(None);
+    };
+    let Some(select) = top_level_keyword_end(sql, "SELECT")? else {
+        return Ok(None);
+    };
+    let Some(from) = top_level_keyword_end(sql, "FROM")? else {
+        return Ok(None);
+    };
+    if from - 4 < select {
+        return Ok(None);
+    }
+    let wrapped = format!("({})", &sql[select..from - 4]);
+    let chars: Vec<char> = wrapped.chars().collect();
+    let (items, _) = crate::function_args(&chars, 0)?;
+    let mut aliases = Vec::new();
+    for item in items {
+        let item = item.trim();
+        let Some(split) = item.rfind(char::is_whitespace) else {
+            continue;
+        };
+        let name = item[split..].trim();
+        let expr = item[..split].trim_end();
+        if !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && [
+                "COUNT(", "SUM(", "AVG(", "MIN(", "MAX(", "BIG_SUM", "BIG_AVG", "BIG_MIN",
+                "BIG_MAX",
+            ]
+            .iter()
+            .any(|function| expr.to_ascii_uppercase().contains(function))
+        {
+            aliases.push(name.to_string());
+        }
+    }
+    Ok(Some((sql[..having].chars().count(), aliases)))
 }

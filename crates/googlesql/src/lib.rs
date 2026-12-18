@@ -1,10 +1,13 @@
 #![no_std]
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 mod arithmetic;
 mod array_search;
 mod array_struct;
 mod array_zip;
 mod bitwise;
+mod cancellation;
 mod coercion;
 mod comparisons;
 mod functions;
@@ -20,6 +23,8 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
+#[cfg(feature = "std")]
+pub use cancellation::with_cancellation;
 use lexer::{function_args, skip_comment, skip_quoted, subscript_content};
 
 pub fn ident(s: &str) -> String {
@@ -62,6 +67,7 @@ pub fn translate_typed(
     sql: &str,
     parameter_type: &dyn Fn(&Parameter) -> Result<Option<String>, &'static str>,
 ) -> Result<(String, Vec<Parameter>), &'static str> {
+    cancellation::check()?;
     if let Some(index) = translate_index(project, default, sql)? {
         return Ok((index, Vec::new()));
     }
@@ -74,17 +80,24 @@ pub fn translate_typed(
                 .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
         });
     let sql = pipe::rewrite(sql)?;
+    cancellation::check()?;
     let sql = quantified::rewrite(&sql)?;
+    cancellation::check()?;
     let sql = recursive_sets::rewrite(&sql)?;
+    cancellation::check()?;
     let sql = coercion::rewrite(&sql)?;
+    cancellation::check()?;
     let (sql, numbered_parameters) = literals::type_numbers(&sql)?;
     let rewritten = rewrite_functions(&sql, 0)?;
+    cancellation::check()?;
     let rewritten = comparisons::rewrite(rewritten)?;
+    cancellation::check()?;
     let rewritten = bitwise::rewrite(&rewritten, 0)?;
     let chars: Vec<char> = rewritten.chars().collect();
     let mut out = String::new();
     let mut params = Vec::new();
     let mut i = 0;
+    let mut next_cancel_check = 0;
     let mut table = false;
     let mut ctes: Vec<(String, usize)> = Vec::new();
     let mut cte_names: BTreeMap<String, usize> = BTreeMap::new();
@@ -100,6 +113,10 @@ pub fn translate_typed(
     let mut bytes_string = false;
     let mut from_depths = BTreeSet::new();
     while i < chars.len() {
+        if i >= next_cancel_check {
+            cancellation::check()?;
+            next_cancel_check = i.saturating_add(1024);
+        }
         let c = chars[i];
         if let Some(end) = skip_comment(&chars, i)? {
             if c == '#' {
@@ -521,7 +538,9 @@ pub fn translate_typed(
             table = false;
         }
     }
-    Ok((arithmetic::rewrite(out), params))
+    let out = arithmetic::rewrite(out);
+    cancellation::check()?;
+    Ok((out, params))
 }
 fn follows_cte_as(chars: &[char], mut i: usize) -> bool {
     while chars.get(i).is_some_and(|c| c.is_whitespace()) {
@@ -707,6 +726,7 @@ fn range_table_position(chars: &[char], end: usize) -> bool {
 }
 
 fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<String, &'static str> {
+    cancellation::check()?;
     if depth > 64 {
         return Err("function nesting limit exceeded");
     }
@@ -725,7 +745,12 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
         .saturating_add(4096)
         .min(16 * 1024 * 1024);
     let mut i = 0;
+    let mut next_cancel_check = 0;
     while i < chars.len() {
+        if i >= next_cancel_check {
+            cancellation::check()?;
+            next_cancel_check = i.saturating_add(1024);
+        }
         if out.len() > max_output {
             return Err("SQL rewrite expansion limit exceeded");
         }
@@ -1198,6 +1223,8 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                             && (last.eq_ignore_ascii_case("SECOND")
                                 || last.eq_ignore_ascii_case("MONTH")))
                             || (first.eq_ignore_ascii_case("DAY")
+                                && last.eq_ignore_ascii_case("SECOND"))
+                            || (first.eq_ignore_ascii_case("HOUR")
                                 && last.eq_ignore_ascii_case("SECOND")))
                     {
                         let literal: String = chars[sign..literal_end].iter().collect();
@@ -1205,6 +1232,8 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                             format!("{literal} || ' 0 0:0:0'")
                         } else if first.eq_ignore_ascii_case("DAY") {
                             format!("'0-0 ' || {literal}")
+                        } else if first.eq_ignore_ascii_case("HOUR") {
+                            format!("'0-0 0 ' || {literal}")
                         } else {
                             literal
                         };
@@ -1793,8 +1822,10 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         | "ELEMENTWISE_AVG"
                         | "ARRAY_ZIP"
                         | "MAKE_INTERVAL"
+                        | "RANGE_INTERSECT"
                         | "IFERROR"
                         | "NULLIFERROR"
+                        | "NULLIF"
                         | "ARRAY_INCLUDES"
                         | "ARRAY_INCLUDES_ANY"
                         | "ARRAY_INCLUDES_ALL"
@@ -2094,7 +2125,9 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                             value
                         };
                         let qualifier = if distinct { "DISTINCT " } else { "" };
-                        let input = if upper == "AVG" {
+                        let input = if upper == "MIN" {
+                            format!("bq_internal.`window_min_input`({value})")
+                        } else if upper == "AVG" {
                             format!("bq_internal.`window_avg_input`({value})")
                         } else {
                             format!("bq_internal.`window_numeric_input`({value})")
@@ -2105,6 +2138,10 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                                 .any(|name| value.contains(name))
                         {
                             format!("cast_to_type(SUM({qualifier}{value}) {clause}, {value})")
+                        } else if upper == "MIN" {
+                            format!(
+                                "bq_internal.`window_min_result`({value}, MIN({qualifier}{input}) {clause})"
+                            )
                         } else if upper == "AVG" {
                             format!(
                                 "bq_internal.`window_numeric_avg`({value}, AVG({qualifier}{input}) {clause}, SUM({qualifier}{input}) {clause}, COUNT({qualifier}{input}) {clause})"
@@ -2220,6 +2257,16 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         )
                     }
                     ("TO_HEX", [value]) => format!("lower(hex({value}))"),
+                    ("SAFE_DIVIDE", [a, b])
+                        if [a, b].iter().any(|v| {
+                            v.to_ascii_uppercase().contains("OVER(")
+                                || v.to_ascii_uppercase().contains("OVER (")
+                        }) =>
+                    {
+                        format!(
+                            "list_transform([struct_pack(a := {a}, b := {b})], lambda v: bq_internal.`safe_divide`(v.a, v.b))[1]"
+                        )
+                    }
                     ("SAFE_DIVIDE", [a, b]) => format!("bq_internal.`safe_divide`({a}, {b})"),
                     ("ST_ASGEOJSON", [value]) => format!("CAST(ST_ASGEOJSON({value}) AS VARCHAR)"),
                     ("SAFE_ADD", [a, b]) => format!("bq_internal.`safe_add`({a}, {b})"),
@@ -2531,6 +2578,9 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         }
                     }
                     ("ARRAY_ZIP", _) => array_zip::render(&args, safe)?,
+                    ("RANGE_INTERSECT", [a, b]) => {
+                        format!("bq_internal.`range_intersect`({a}, {b}, {safe})")
+                    }
                     ("MAKE_INTERVAL", _) => {
                         let names = ["year", "month", "day", "hour", "minute", "second"];
                         let funcs = [
@@ -2604,6 +2654,9 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         "(SELECT CASE WHEN __bq_try_result IS NULL THEN {fallback} ELSE __bq_try_result.value END FROM (SELECT TRY(struct_pack(value := {value})) AS __bq_try_result))"
                     ),
                     ("NULLIFERROR", [value]) => format!("TRY({value})"),
+                    ("NULLIF", [left, right]) => format!(
+                        "list_extract(list_transform([struct_pack(a := {left}, b := {right})], lambda v: CASE WHEN bq_internal.`eq`(v.a, v.b) THEN NULL ELSE v.a END), 1)"
+                    ),
                     ("ARRAY_INCLUDES", [_, target])
                         if target.split_once("->").is_some_and(|(name, _)| {
                             let name = name.trim();
@@ -3198,6 +3251,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     && !matches!(
                         upper.as_str(),
                         "ARRAY_ZIP"
+                            | "RANGE_INTERSECT"
                             | "REGEXP_EXTRACT"
                             | "REGEXP_SUBSTR"
                             | "SUBSTR"

@@ -10,6 +10,7 @@ pub(super) fn rewrite(
     table: bool,
     depth: usize,
 ) -> Result<Option<(String, usize)>, &'static str> {
+    crate::cancellation::check()?;
     let mut i = start;
     while chars.get(i).is_some_and(|c| c.is_whitespace()) {
         i += 1;
@@ -39,7 +40,12 @@ pub(super) fn rewrite(
     }
     let projection = i;
     let mut level = 0usize;
+    let mut next_cancel_check = i;
     while i < chars.len() {
+        if i >= next_cancel_check {
+            crate::cancellation::check()?;
+            next_cancel_check = i.saturating_add(1024);
+        }
         if matches!(chars[i], '\'' | '"' | '`') {
             i = crate::skip_quoted(chars, i).ok_or("unterminated quote")?;
         } else if let Some(end) = crate::skip_comment(chars, i)? {

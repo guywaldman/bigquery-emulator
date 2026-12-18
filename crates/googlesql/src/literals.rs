@@ -1,6 +1,7 @@
 use alloc::{format, string::String, vec::Vec};
 
 pub(super) fn type_numbers(sql: &str) -> Result<(String, bool), &'static str> {
+    crate::cancellation::check()?;
     let chars: Vec<char> = sql.chars().collect();
     let mut out = String::with_capacity(sql.len());
     let mut i = 0;
@@ -10,7 +11,12 @@ pub(super) fn type_numbers(sql: &str) -> Result<(String, bool), &'static str> {
     let mut type_depth = Vec::new();
     let mut order_stack = Vec::new();
     let mut order_by = false;
+    let mut next_cancel_check = 0;
     while i < chars.len() {
+        if i >= next_cancel_check {
+            crate::cancellation::check()?;
+            next_cancel_check = i.saturating_add(1024);
+        }
         if let Some(end) = super::skip_comment(&chars, i)? {
             out.extend(chars[i..end].iter());
             i = end;

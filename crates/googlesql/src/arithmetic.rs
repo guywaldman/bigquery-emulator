@@ -182,13 +182,17 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
             i += 1;
         }
         let start = i;
-        while let Some(c) = chars.get(i) {
-            if *c == '"' || *c == '`' {
-                i = super::skip_quoted(&chars, i)?;
-            } else if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '?') {
-                i += 1;
-            } else {
-                break;
+        if chars.get(i) == Some(&'(') {
+            i = super::function_args(&chars, i).ok()?.1;
+        } else {
+            while let Some(c) = chars.get(i) {
+                if *c == '"' || *c == '`' {
+                    i = super::skip_quoted(&chars, i)?;
+                } else if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '?') {
+                    i += 1;
+                } else {
+                    break;
+                }
             }
         }
         if i == start {
@@ -196,6 +200,26 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
         }
         if chars.get(i) == Some(&'(') {
             i = super::function_args(&chars, i).ok()?.1;
+        }
+        let after_function = i;
+        while chars.get(i).is_some_and(|c| c.is_whitespace()) {
+            i += 1;
+        }
+        if chars
+            .get(i..i + 4)
+            .is_some_and(|word| word.iter().collect::<String>().eq_ignore_ascii_case("OVER"))
+        {
+            let mut open = i + 4;
+            while chars.get(open).is_some_and(|c| c.is_whitespace()) {
+                open += 1;
+            }
+            if chars.get(open) == Some(&'(') {
+                i = super::function_args(&chars, open).ok()?.1;
+            } else {
+                i = after_function;
+            }
+        } else {
+            i = after_function;
         }
         values.push(chars[start..i].iter().collect::<String>());
         while chars.get(i).is_some_and(|c| c.is_whitespace()) {
@@ -221,6 +245,9 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
                 "BIG_MAX",
                 "STDDEV_SAMP",
                 "VARIANCE_POP",
+                "WINDOW_NUMERIC",
+                " OVER(",
+                " OVER (",
                 "CORR",
                 "APPROX_COUNT_DISTINCT",
                 "APPROX_QUANTILES",
@@ -350,6 +377,9 @@ fn rewrite_aggregate_arithmetic(sql: &str) -> Option<String> {
             "APPROX_COUNT_DISTINCT",
             "approx_quantiles",
             "GROUPING(",
+            "window_numeric",
+            " OVER(",
+            " OVER (",
         ]
         .iter()
         .any(|name| sql.contains(name))
@@ -361,11 +391,20 @@ fn rewrite_aggregate_arithmetic(sql: &str) -> Option<String> {
     let wrapped = format!("({projection})");
     let chars: Vec<char> = wrapped.chars().collect();
     let (items, _) = super::function_args(&chars, 0).ok()?;
+    let aliases: Vec<_> = items
+        .iter()
+        .filter_map(|item| {
+            super::clause(item, "AS")
+                .map(|(expr, alias)| (expr.trim().to_string(), alias.trim().to_string()))
+        })
+        .collect();
     let mut changed = false;
     let items = items
         .iter()
         .map(|item| {
-            if let Some(rewritten) = aggregate_expression(item) {
+            if let Some(rewritten) =
+                aggregate_expression(item).or_else(|| rewrite_case_window(item))
+            {
                 changed = true;
                 rewritten
             } else {
@@ -373,13 +412,74 @@ fn rewrite_aggregate_arithmetic(sql: &str) -> Option<String> {
             }
         })
         .collect::<Vec<_>>();
+    let mut from = from.to_string();
+    if let Some((before, order)) = super::clause(&from, "ORDER BY")
+        && let Some((_, alias)) = aliases
+            .iter()
+            .find(|(expr, _)| expr.eq_ignore_ascii_case(order.trim()))
+    {
+        from = format!("{before} ORDER BY {alias}");
+        changed = true;
+    }
+    if let Some((before, having)) = super::clause(&from, "HAVING") {
+        let (predicate, suffix) =
+            super::clause(having, "ORDER BY").map_or((having, None), |(p, o)| (p, Some(o)));
+        let chars: Vec<char> = predicate.chars().collect();
+        let mut depth = 0usize;
+        let mut op = None;
+        for (i, c) in chars.iter().enumerate() {
+            match c {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = depth.saturating_sub(1),
+                '=' | '<' | '>' if depth == 0 => {
+                    op = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(index) = op {
+            let left: String = chars[..index].iter().collect();
+            let right: String = chars[index..].iter().collect();
+            if let Some((_, alias)) = aliases
+                .iter()
+                .find(|(expr, _)| expr.eq_ignore_ascii_case(left.trim()))
+            {
+                if prefix.trim().is_empty() && !sql.to_ascii_uppercase().contains(" OVER") {
+                    let order = suffix.map_or_else(String::new, |s| format!(" ORDER BY {s}"));
+                    return Some(format!(
+                        "SELECT * FROM (SELECT {} FROM {before}) AS __bq_aggregate WHERE {alias} {right}{order}",
+                        items.join(", ")
+                    ));
+                }
+                from = format!(
+                    "{before} HAVING {alias} {right}{}",
+                    suffix.map_or_else(String::new, |s| format!(" ORDER BY {s}"))
+                );
+                changed = true;
+            }
+        }
+    }
     changed.then(|| {
         let separator = if prefix.is_empty() { "" } else { "\n" };
         format!("{prefix}{separator}SELECT {} FROM {from}", items.join(", "))
     })
 }
 
+fn rewrite_case_window(item: &str) -> Option<String> {
+    if !item.trim_start().to_ascii_uppercase().starts_with("CASE ")
+        || item.to_ascii_uppercase().matches("CASE ").count() != 1
+    {
+        return None;
+    }
+    let (before, after) = super::clause(item, "THEN")?;
+    let (value, rest) = super::clause(after, "ELSE")?;
+    let rewritten = aggregate_expression(value.trim())?;
+    Some(format!("{before} THEN {rewritten} ELSE {rest}"))
+}
+
 pub(crate) fn rewrite(sql: String) -> String {
+    let sql = rewrite_window_groups(&sql, 0).unwrap_or(sql);
     if let Some(rewritten) = rewrite_aggregate_arithmetic(&sql) {
         return rewritten;
     }
@@ -423,6 +523,63 @@ pub(crate) fn rewrite(sql: String) -> String {
     } else {
         format!("SELECT {} {tail}", expr.sql)
     }
+}
+
+fn rewrite_window_groups(sql: &str, depth: usize) -> Option<String> {
+    crate::cancellation::check().ok()?;
+    if depth > 64 || !sql.to_ascii_uppercase().contains("OVER") {
+        return None;
+    }
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    let mut changed = false;
+    let mut next_cancel_check = 0;
+    while i < chars.len() {
+        if i >= next_cancel_check {
+            crate::cancellation::check().ok()?;
+            next_cancel_check = i.saturating_add(1024);
+        }
+        if let Some(end) = super::skip_comment(&chars, i).ok()? {
+            out.extend(chars[i..end].iter());
+            i = end;
+        } else if matches!(chars[i], '\'' | '"' | '`') {
+            let end = super::skip_quoted(&chars, i)?;
+            out.extend(chars[i..end].iter());
+            i = end;
+        } else if chars[i] == '(' {
+            let (_, end) = super::function_args(&chars, i).ok()?;
+            let inner: String = chars[i + 1..end - 1].iter().collect();
+            let nested = rewrite_window_groups(&inner, depth + 1).unwrap_or(inner.clone());
+            let rewritten = aggregate_expression(&nested).unwrap_or(nested);
+            changed |= rewritten != inner;
+            let before_minus = out.strip_suffix('-').map(str::trim_end);
+            let unary = before_minus.is_some_and(|before| {
+                before
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| matches!(c, '(' | ',' | '+' | '-' | '*' | '/'))
+                    || before.split_whitespace().last().is_some_and(|word| {
+                        ["SELECT", "THEN", "ELSE"]
+                            .iter()
+                            .any(|k| word.eq_ignore_ascii_case(k))
+                    })
+            });
+            if unary && rewritten != inner {
+                out.pop();
+                out.push_str(&format!("list_transform([({rewritten})], lambda v: -v)[1]"));
+            } else {
+                out.push('(');
+                out.push_str(&rewritten);
+                out.push(')');
+            }
+            i = end;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    changed.then_some(out)
 }
 
 #[cfg(test)]

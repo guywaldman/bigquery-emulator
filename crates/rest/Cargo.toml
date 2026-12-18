@@ -5,6 +5,7 @@ edition = "2024"
 
 [features]
 collation = ["bq-engine/collation"]
+geo = ["bq-engine/geo"]
 default = ["csv", "json", "avro", "parquet", "gzip", "gcs"]
 csv = ["bq-export/csv", "dep:csv"]
 json = ["bq-export/json"]
@@ -33,9 +34,9 @@ flate2 = { version = "1", optional = true }
 apache-avro = { version = "0.21", features = ["snappy"], optional = true }
 parquet = { version = "60", default-features = false, features = ["arrow", "snap", "flate2-zlib-rs", "zstd"], optional = true }
 num-bigint = { version = "0.4", optional = true }
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "time"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

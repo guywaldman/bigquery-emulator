@@ -48,9 +48,15 @@ CREATE OR REPLACE MACRO bq_internal.big_sum
     (n BIGINT) AS CAST(main.sum(n) AS BIGINT),
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(main.sum(CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM))),
     (n) AS main.sum(n);
+CREATE OR REPLACE MACRO bq_internal.window_min_input
+    (n STRUCT(__bq_bignumeric VARCHAR)) AS CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM),
+    (n) AS CASE WHEN n IS NULL THEN NULL ELSE struct_pack(finite := NOT (typeof(n) IN ('DOUBLE', 'FLOAT') AND coalesce(isnan(TRY_CAST(n AS DOUBLE)), false)), value := n) END;
+CREATE OR REPLACE MACRO bq_internal.window_min_result
+    (n STRUCT(__bq_bignumeric VARCHAR), value) AS bq_internal.big_result(value),
+    (n, value) AS value.value;
 CREATE OR REPLACE MACRO bq_internal.big_min
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(main.min(CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM))),
-    (n) AS main.min(n);
+    (n) AS bq_internal.window_min_result(n, main.min(bq_internal.window_min_input(n)));
 CREATE OR REPLACE MACRO bq_internal.big_max
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(main.max(CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM))),
     (n) AS main.max(n);
@@ -66,7 +72,7 @@ CREATE OR REPLACE MACRO bq_internal.big_sum_distinct
     (n) AS main.sum(DISTINCT n);
 CREATE OR REPLACE MACRO bq_internal.big_min_distinct
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(main.min(DISTINCT CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM))),
-    (n) AS main.min(DISTINCT n);
+    (n) AS bq_internal.window_min_result(n, main.min(DISTINCT bq_internal.window_min_input(n)));
 CREATE OR REPLACE MACRO bq_internal.big_max_distinct
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(main.max(DISTINCT CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM))),
     (n) AS main.max(DISTINCT n);
@@ -83,9 +89,10 @@ CREATE OR REPLACE MACRO bq_internal.ieee_divide(x, y) AS main."/"(
 CREATE OR REPLACE MACRO bq_internal.is_nan(x) AS isnan(x);
 CREATE OR REPLACE MACRO bq_internal.is_inf(x) AS isinf(x);
 CREATE OR REPLACE MACRO bq_internal.string_cast(x) AS
-    CASE WHEN starts_with(typeof(x), 'DECIMAL') AND contains(CAST(x AS VARCHAR), '.')
+    CASE WHEN typeof(x) = 'STRUCT(__bq_bignumeric VARCHAR)' THEN json_extract_string(to_json(x), '$.__bq_bignumeric')
+        WHEN starts_with(typeof(x), 'DECIMAL') AND contains(CAST(x AS VARCHAR), '.')
         THEN rtrim(rtrim(CAST(x AS VARCHAR), '0'), '.')
-        ELSE CAST(bq_internal.unwrap_bignumeric(x) AS VARCHAR) END;
+        ELSE CAST(x AS VARCHAR) END;
 CREATE OR REPLACE MACRO bq_internal.generate_uuid() AS CAST(main.uuid() AS VARCHAR);
 
 CREATE OR REPLACE MACRO bq_internal.range_bucket(point, boundaries) AS

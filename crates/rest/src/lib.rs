@@ -57,6 +57,7 @@ struct Job {
     anonymous: Option<Arc<bq_engine::AnonymousResult>>,
     size: usize,
     sequence: u64,
+    cancellation: Option<Arc<bq_engine::QueryCancellation>>,
 }
 
 #[derive(Clone)]
@@ -148,6 +149,7 @@ fn put_job(
             anonymous,
             size,
             sequence,
+            cancellation: None,
         }),
     );
     Ok(())

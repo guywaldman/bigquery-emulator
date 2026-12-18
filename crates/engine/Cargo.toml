@@ -9,7 +9,7 @@ collation = ["dep:libloading"]
 bundled = ["duckdb/bundled", "duckdb/json"]
 
 [dependencies]
-googlesql = { path = "../googlesql" }
+googlesql = { path = "../googlesql", features = ["std"] }
 tracing = "0.1"
 duckdb = { version = "=1.20000.1", features = ["vscalar", "vscalar-arrow"] }
 num-bigint = "0.4"

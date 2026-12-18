@@ -5,6 +5,7 @@ use alloc::{
 };
 
 pub(super) fn rewrite(sql: &str, depth: usize) -> Result<String, &'static str> {
+    crate::cancellation::check()?;
     if !sql.bytes().any(|b| matches!(b, b'&' | b'|' | b'^')) {
         return Ok(sql.to_string());
     }
@@ -17,7 +18,12 @@ pub(super) fn rewrite(sql: &str, depth: usize) -> Result<String, &'static str> {
     let mut parts = Vec::new();
     let mut ops = Vec::new();
     let mut i = 0;
+    let mut next_cancel_check = 0;
     while i < chars.len() {
+        if i >= next_cancel_check {
+            crate::cancellation::check()?;
+            next_cancel_check = i.saturating_add(1024);
+        }
         let c = chars[i];
         if matches!(c, '\'' | '"' | '`') {
             let end = skip_quoted(&chars, i).ok_or("unterminated quoted string or identifier")?;
