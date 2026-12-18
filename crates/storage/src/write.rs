@@ -51,7 +51,8 @@ fn field_schema(field: &Value) -> api::TableFieldSchema {
         "DATE" => Type::Date,
         "TIME" => Type::Time,
         "DATETIME" => Type::Datetime,
-        "NUMERIC" => Type::Numeric,
+        "NUMERIC" | "DECIMAL" => Type::Numeric,
+        "BIGNUMERIC" | "BIGDECIMAL" => Type::Bignumeric,
         "JSON" => Type::Json,
         _ => Type::Unspecified,
     };
@@ -495,6 +496,7 @@ mod tests {
             ("TIME", Type::Time),
             ("DATETIME", Type::Datetime),
             ("NUMERIC", Type::Numeric),
+            ("BIGNUMERIC", Type::Bignumeric),
             ("JSON", Type::Json),
             ("unknown", Type::Unspecified),
         ] {

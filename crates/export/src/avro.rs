@@ -9,6 +9,12 @@ pub(crate) fn avro_type(data_type: &arrow_schema::DataType, counter: &mut usize)
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => json!("long"),
         DataType::Float32 | DataType::Float64 => json!("double"),
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => json!("string"),
+        DataType::Struct(fields) if super::bignumeric_type(fields) => {
+            json!({"type":"bytes", "logicalType":"decimal", "precision":77, "scale":38})
+        }
+        DataType::Decimal256(precision, scale) | DataType::Decimal128(precision, scale) => {
+            json!({"type":"bytes", "logicalType":"decimal", "precision":precision, "scale":scale})
+        }
         DataType::Struct(fields) => {
             let name = format!("nested_{}", *counter);
             *counter += 1;
@@ -46,6 +52,14 @@ pub(crate) fn avro_value(
         DataType::Float32 | DataType::Float64 => Avro::Double(value.as_f64().ok_or_else(invalid)?),
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
             Avro::String(value.as_str().ok_or_else(invalid)?.to_owned())
+        }
+        DataType::Struct(fields) if super::bignumeric_type(fields) => {
+            let text = value["__bq_bignumeric"].as_str().ok_or_else(invalid)?;
+            decimal_value(text, 38)?
+        }
+        DataType::Decimal128(_, scale) | DataType::Decimal256(_, scale) => {
+            let text = value.as_str().ok_or_else(invalid)?;
+            decimal_value(text, *scale)?
         }
         DataType::Struct(fields) => Avro::Record(
             fields
@@ -85,7 +99,7 @@ pub(crate) fn for_each_row(
     batch: &RecordBatch,
     mut consume: impl FnMut(apache_avro::types::Value) -> Result<()>,
 ) -> Result<()> {
-    let mut json = arrow_json::ArrayWriter::new(Vec::new());
+    let mut json = bq_engine::json_rows_writer();
     json.write(batch)
         .map_err(|e| Error::Internal(e.to_string()))?;
     json.finish().map_err(|e| Error::Internal(e.to_string()))?;
@@ -118,4 +132,24 @@ pub fn encode(batch: &RecordBatch, schema: &str) -> Result<Vec<u8>> {
         Ok(())
     })?;
     Ok(out)
+}
+
+fn decimal_value(value: &str, scale: i8) -> Result<apache_avro::types::Value> {
+    let (negative, value) = value
+        .strip_prefix('-')
+        .map_or((false, value), |v| (true, v));
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let scale =
+        usize::try_from(scale).map_err(|_| Error::Invalid("negative decimal scale".into()))?;
+    if fraction.len() > scale {
+        return Err(Error::Invalid("invalid decimal scale".into()));
+    }
+    let digits = format!("{whole}{fraction}{}", "0".repeat(scale - fraction.len()));
+    let n = digits
+        .parse::<num_bigint::BigInt>()
+        .map_err(|e| Error::Invalid(e.to_string()))?;
+    let n = if negative { -n } else { n };
+    Ok(apache_avro::types::Value::Decimal(
+        n.to_signed_bytes_be().into(),
+    ))
 }

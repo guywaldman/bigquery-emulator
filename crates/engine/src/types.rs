@@ -252,7 +252,7 @@ fn parameter_inner(typ: &Value, value: &Value, depth: usize) -> Result<duckdb::t
     }
 }
 
-fn bignumeric(value: &str) -> Result<String> {
+pub(crate) fn bignumeric(value: &str) -> Result<String> {
     let invalid = || Error::Invalid("invalid BIGNUMERIC parameter".into());
     let (negative, unsigned) = match value.as_bytes().first() {
         Some(b'-') => (true, &value[1..]),
@@ -479,6 +479,7 @@ fn scalar_sql_type(name: &str) -> Option<&'static str> {
         "DATETIME" => "TIMESTAMP",
         "TIMESTAMP" => "TIMESTAMPTZ",
         "NUMERIC" | "DECIMAL" => "DECIMAL(38,9)",
+        "BIGNUMERIC" | "BIGDECIMAL" => "STRUCT(__bq_bignumeric VARCHAR)",
         "JSON" => "JSON",
         "INTERVAL" => "INTERVAL",
         _ => return None,

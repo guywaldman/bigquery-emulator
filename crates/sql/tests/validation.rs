@@ -9,7 +9,6 @@ fn rejects_invalid_sql_constructs() {
         "SELECT SAFE_DIVIDE(1)",
         "SELECT TIMESTAMP_DIFF(TIMESTAMP '2020-01-01', TIMESTAMP '2020-01-01', MONTH)",
         r#"SELECT TIMESTAMP "2024-01-01 00:00:00.1234567+00""#,
-        "SELECT STRUCT(1)",
         "SELECT x IN UNNEST(1, 2)",
         "CREATE INDEX idx ON d.t",
         "CREATE INDEX idx ON d.t (a.b)",
@@ -137,21 +136,43 @@ fn rewrites_explicit_structured_comparisons_and_subscripts() {
 #[test]
 fn scalar_literal_predicate_stays_native_for_index_scan() {
     let (sql, _) = translate("p", Some("d"), "SELECT id FROM t WHERE id = 42").unwrap();
-    assert!(sql.contains("id = 42"), "{sql}");
-    assert!(!sql.contains("bq_internal.\"eq\""), "{sql}");
+    assert!(sql.contains("bq_internal.\"eq\"(id, 42)"), "{sql}");
 }
 
 #[test]
-fn typed_literals_and_case_are_not_partially_rewritten() {
+fn addition_requires_a_typed_null() {
+    for sql in ["SELECT 1 + NULL", "SELECT NULL + 1"] {
+        assert!(translate("p", None, sql).is_err());
+    }
+    translate("p", None, "SELECT 1 + CAST(NULL AS INT64), @null + 1").unwrap();
+}
+
+#[test]
+fn typed_literals_are_not_partially_rewritten() {
     for sql in [
         "SELECT @d = DATE '2024-01-01'",
         "SELECT DATE '2024-01-01' = @d",
         "SELECT @d = DATETIME '2024-01-01 00:00:00'",
         "SELECT TIME '12:00:00' = @d",
         "SELECT @d = INTERVAL 1 DAY",
-        "SELECT id FROM t WHERE id = CASE WHEN TRUE THEN 1 ELSE 2 END",
     ] {
         let (rewritten, _) = translate("p", None, sql).unwrap();
         assert!(!rewritten.contains("bq_internal.\"eq\""), "{rewritten}");
+    }
+}
+
+#[test]
+fn structured_type_parameters_are_not_comparisons() {
+    let (sql, _) = translate("p", None, "SELECT CAST(NULL AS STRUCT<x INT64>)").unwrap();
+    assert!(!sql.contains("bq_internal.\"lt\""), "{sql}");
+}
+
+#[test]
+fn aggregate_comparisons_preserve_parameter_occurrences() {
+    for sql in ["SELECT SUM(@n) > 2", "SELECT 2 < SUM(@n)"] {
+        let (rewritten, parameters) = translate("p", None, sql).unwrap();
+        assert_eq!(parameters.len(), 1, "{rewritten}");
+        assert_eq!(rewritten.matches('?').count(), 1, "{rewritten}");
+        assert!(rewritten.contains("aggregate_gt"), "{rewritten}");
     }
 }

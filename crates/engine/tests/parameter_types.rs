@@ -1,3 +1,4 @@
+use proptest::prelude::*;
 use serde_json::json;
 
 #[test]
@@ -233,4 +234,196 @@ fn invalid_interval_components() {
         let cfg = json!({"queryParameters":[{"name":"i","parameterType":{"type":"INTERVAL"},"parameterValue":{"value":value}}]});
         assert!(engine.query("p", "SELECT @i", &cfg).is_err(), "{value}");
     }
+}
+
+#[test]
+fn bignumeric_product_and_quotient() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let config = json!({"queryParameters":[
+        {"name":"a","parameterType":{"type":"BIGNUMERIC"},"parameterValue":{"value":"1.5"}},
+        {"name":"n","parameterType":{"type":"NUMERIC"},"parameterValue":{"value":"0.25"}},
+        {"name":"b","parameterType":{"type":"BIGNUMERIC"},"parameterValue":{"value":"0.00000000000000000000000000000000000001"}}
+    ]});
+    let r = engine
+        .query(
+            "p",
+            "SELECT @a * @b AS p, @b / 2 AS q, @a / 2 AS h",
+            &config,
+        )
+        .unwrap();
+    assert_eq!(
+        r.rows[0]["p"]["__bq_bignumeric"],
+        "0.00000000000000000000000000000000000002"
+    );
+    assert_eq!(
+        r.rows[0]["q"]["__bq_bignumeric"],
+        "0.00000000000000000000000000000000000001"
+    );
+    assert_eq!(r.rows[0]["h"]["__bq_bignumeric"], "0.75");
+    let r = engine
+        .query("p", "SELECT DIV(@a, 2) AS d, MOD(@a, 1) AS m, SAFE_DIVIDE(@a, 0) AS s, SAFE_MULTIPLY(@a, @b) AS p, @a + @n AS n, @a / @n AS q, @a * 2e0 AS f", &config)
+        .unwrap();
+    assert_eq!(r.rows[0]["d"]["__bq_bignumeric"], "0");
+    assert_eq!(r.rows[0]["m"]["__bq_bignumeric"], "0.5");
+    assert_eq!(r.rows[0]["n"]["__bq_bignumeric"], "1.75");
+    assert_eq!(r.rows[0]["q"]["__bq_bignumeric"], "6");
+    assert_eq!(r.rows[0]["f"], json!(3.0));
+    assert_eq!(r.rows[0]["s"], json!(null));
+    assert_eq!(
+        r.rows[0]["p"]["__bq_bignumeric"],
+        "0.00000000000000000000000000000000000002"
+    );
+}
+
+#[test]
+fn bignumeric_literals_cast_and_parse() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let result = engine.query("p", "SELECT BIGNUMERIC '1.25' AS a, BIGNUMERIC \"1.25\" AS quoted, CAST('0.000000000000000000000000000000000000005' AS BIGNUMERIC) AS b, SAFE_CAST('bad' AS BIGNUMERIC) AS c, PARSE_BIGNUMERIC(' - 1,2.34 ') AS d, PARSE_NUMERIC(' 12.34e-1  +') AS n", &json!({})).unwrap();
+    assert_eq!(result.rows[0]["a"]["__bq_bignumeric"], "1.25");
+    assert_eq!(result.rows[0]["quoted"]["__bq_bignumeric"], "1.25");
+    assert_eq!(
+        result.rows[0]["b"]["__bq_bignumeric"],
+        "0.00000000000000000000000000000000000001"
+    );
+    assert_eq!(result.rows[0]["c"], json!(null));
+    assert_eq!(result.rows[0]["d"]["__bq_bignumeric"], "-12.34");
+    assert_eq!(result.rows[0]["n"], "1.234000000");
+}
+
+#[test]
+fn float_division_overflow() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    assert!(
+        engine
+            .query("p", "SELECT 1e300 / 1e-300", &json!({}))
+            .is_err()
+    );
+    let result = engine
+        .query("p", "SELECT SAFE_DIVIDE(1e300, 1e-300) AS n", &json!({}))
+        .unwrap();
+    assert_eq!(result.rows[0]["n"], json!(null));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+    #[test]
+    fn bignumeric_integer_product_matches_i128(a in any::<i64>(), b in any::<i32>()) {
+        let engine = bq_engine::Engine::open(None).unwrap();
+        let config = json!({"queryParameters":[
+            {"name":"a","parameterType":{"type":"BIGNUMERIC"},"parameterValue":{"value":a.to_string()}},
+            {"name":"b","parameterType":{"type":"INT64"},"parameterValue":{"value":b.to_string()}}
+        ]});
+        let result = engine.query("p", "SELECT @a * @b AS p, SAFE_MULTIPLY(@a, @b) AS s", &config).unwrap();
+        let expected = (i128::from(a) * i128::from(b)).to_string();
+        prop_assert_eq!(result.rows[0]["p"]["__bq_bignumeric"].as_str(), Some(expected.as_str()));
+        prop_assert_eq!(result.rows[0]["s"]["__bq_bignumeric"].as_str(), Some(expected.as_str()));
+    }
+}
+
+#[test]
+fn bignumeric_safe_overflow_and_zero() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let config = json!({"queryParameters":[
+        {"name":"max","parameterType":{"type":"BIGNUMERIC"},"parameterValue":{"value":"578960446186580977117854925043439539266.34992332820282019728792003956564819967"}},
+        {"name":"min","parameterType":{"type":"BIGNUMERIC"},"parameterValue":{"value":"-578960446186580977117854925043439539266.34992332820282019728792003956564819968"}},
+        {"name":"ulp","parameterType":{"type":"BIGNUMERIC"},"parameterValue":{"value":"0.00000000000000000000000000000000000001"}}
+    ]});
+    let r = engine.query("p", "SELECT SAFE_ADD(@max,@ulp) AS a, SAFE_SUBTRACT(@min,@ulp) AS b, SAFE_NEGATE(@min) AS c, SAFE_MULTIPLY(@max,2) AS d, SAFE_DIVIDE(@max,0) AS e", &config).unwrap();
+    assert_eq!(
+        r.rows[0],
+        json!({"a":null,"b":null,"c":null,"d":null,"e":null})
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+    #[test]
+    fn bignumeric_full_precision_identity(fraction in 1u128..10u128.pow(38), negative in any::<bool>()) {
+        let engine = bq_engine::Engine::open(None).unwrap();
+        let input = format!("{}0.{fraction:038}", if negative { "-" } else { "" });
+        let config = json!({"queryParameters":[{"name":"n","parameterType":{"type":"BIGNUMERIC"},"parameterValue":{"value":input}}]});
+        let result = engine.query("p", "SELECT @n * 1 AS p, @n / 1 AS q", &config).unwrap();
+        let expected = input.trim_end_matches('0').trim_end_matches('.');
+        prop_assert_eq!(result.rows[0]["p"]["__bq_bignumeric"].as_str(), Some(expected));
+        prop_assert_eq!(result.rows[0]["q"]["__bq_bignumeric"].as_str(), Some(expected));
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+    #[test]
+    fn bignumeric_generated_overflow(ulp in 1u16..1000, negative in any::<bool>()) {
+        let engine = bq_engine::Engine::open(None).unwrap();
+        let limit = if negative { "-578960446186580977117854925043439539266.34992332820282019728792003956564819968" } else { "578960446186580977117854925043439539266.34992332820282019728792003956564819967" };
+        let step = format!("{}0.{ulp:038}", if negative { "-" } else { "" });
+        let config = json!({"queryParameters":[
+            {"name":"limit","parameterType":{"type":"BIGNUMERIC"},"parameterValue":{"value":limit}},
+            {"name":"step","parameterType":{"type":"BIGNUMERIC"},"parameterValue":{"value":step}}
+        ]});
+        let result = engine.query("p", "SELECT SAFE_ADD(@limit,@step) AS v", &config).unwrap();
+        prop_assert_eq!(&result.rows[0]["v"], &json!(null));
+        prop_assert!(engine.query("p", "SELECT @limit + @step", &config).is_err());
+    }
+}
+
+#[test]
+fn bignumeric_cast_to_scalar() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let r = engine.query("p", "SELECT CAST(BIGNUMERIC '1.5' AS INT64) AS i, CAST(BIGNUMERIC '1.5' AS STRING) AS s, CAST(BIGNUMERIC '1.5' AS FLOAT64) AS f, CAST(BIGNUMERIC '1.5' AS NUMERIC) AS n, SAFE_CAST(BIGNUMERIC '578960446186580977117854925043439539266' AS INT64) AS bad", &json!({})).unwrap();
+    assert_eq!(
+        r.rows[0],
+        json!({"i":2,"s":"1.5","f":1.5,"n":"1.500000000","bad":null})
+    );
+}
+
+#[test]
+fn bignumeric_sql_table_insert() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    engine
+        .query("p", "CREATE TABLE `p.d.t` (n BIGNUMERIC)", &json!({}))
+        .unwrap();
+    engine
+        .query(
+            "p",
+            "INSERT INTO `p.d.t` VALUES (BIGNUMERIC '1.1234567890123456789')",
+            &json!({}),
+        )
+        .unwrap();
+    let r = engine
+        .query("p", "SELECT n FROM `p.d.t`", &json!({}))
+        .unwrap();
+    assert_eq!(r.schema["fields"][0]["type"], "BIGNUMERIC");
+    assert_eq!(r.rows[0]["n"]["__bq_bignumeric"], "1.1234567890123456789");
+}
+
+#[test]
+fn nested_bignumeric_arithmetic() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let config = json!({"queryParameters":[{"name":"n","parameterType":{"type":"BIGNUMERIC"},"parameterValue":{"value":"1.25"}}]});
+    let mut expr = "@n".to_string();
+    for _ in 0..6 {
+        expr = format!("({expr} * 2 + 1) / 3");
+    }
+    let result = engine
+        .query("p", &format!("SELECT {expr}"), &config)
+        .unwrap();
+    let value = result.rows[0].as_object().unwrap().values().next().unwrap();
+    assert_eq!(
+        value["__bq_bignumeric"],
+        "1.02194787379972565157750342935528120713"
+    );
+    let result = engine
+        .query(
+            "p",
+            "SELECT (BIGNUMERIC '1.25' * 2 + 1) / 3 AS value",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0]["value"]["__bq_bignumeric"],
+        "1.16666666666666666666666666666666666667"
+    );
 }

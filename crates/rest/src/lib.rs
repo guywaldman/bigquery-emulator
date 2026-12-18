@@ -172,6 +172,10 @@ pub fn router(engine: bq_engine::Engine, exports: bq_export::Destinations) -> Ro
             get(catalog::projects),
         )
         .route(
+            &route_path("bigquery.projects.getServiceAccount"),
+            get(catalog::service_account),
+        )
+        .route(
             &route_path("bigquery.routines.list"),
             get(catalog::routines).post(catalog::create_routine),
         )

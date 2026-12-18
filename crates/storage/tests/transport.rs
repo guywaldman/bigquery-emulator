@@ -432,15 +432,10 @@ async fn read_and_write_validation() {
             ..Default::default()
         },
         api::read_session::TableReadOptions {
-            sample_percentage: Some(10.0),
+            sample_percentage: Some(101.0),
             ..Default::default()
         },
     ] {
-        let expected = if options.sample_percentage.is_some() {
-            Code::Unimplemented
-        } else {
-            Code::InvalidArgument
-        };
         let error = read
             .create_read_session(api::CreateReadSessionRequest {
                 read_session: Some(api::ReadSession {
@@ -453,8 +448,41 @@ async fn read_and_write_validation() {
             })
             .await
             .unwrap_err();
-        assert_eq!(error.code(), expected);
+        assert_eq!(error.code(), Code::InvalidArgument);
     }
+    read.create_read_session(api::CreateReadSessionRequest {
+        read_session: Some(api::ReadSession {
+            table: "projects/p/datasets/d/tables/t".into(),
+            data_format: api::DataFormat::Arrow as i32,
+            read_options: Some(api::read_session::TableReadOptions {
+                selected_fields: vec!["NAME".into()],
+                sample_percentage: Some(10.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let error = read
+        .create_read_session(api::CreateReadSessionRequest {
+            read_session: Some(api::ReadSession {
+                table: "projects/p/datasets/d/tables/t".into(),
+                data_format: api::DataFormat::Arrow as i32,
+                table_modifiers: Some(api::read_session::TableModifiers {
+                    snapshot_time: Some(prost_types::Timestamp {
+                        seconds: 1,
+                        nanos: 0,
+                    }),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::Unimplemented);
     for offset in [-1, 0] {
         let err = read
             .read_rows(api::ReadRowsRequest {

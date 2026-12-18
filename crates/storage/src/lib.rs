@@ -94,6 +94,59 @@ fn ipc_batch(batch: &arrow_array::RecordBatch) -> std::result::Result<Vec<u8>, S
     write_message(&mut bytes, encoded, &options).map_err(|e| Status::internal(e.to_string()))?;
     Ok(bytes)
 }
+fn projection(
+    fields: &[serde_json::Value],
+    paths: &[&str],
+    parent: &str,
+) -> std::result::Result<String, Status> {
+    let mut columns = Vec::new();
+    let mut matched = 0;
+    for field in fields {
+        let name = field["name"]
+            .as_str()
+            .ok_or_else(|| Status::internal("missing field name"))?;
+        let whole = paths.iter().any(|s| s.eq_ignore_ascii_case(name));
+        let children: Vec<_> = paths
+            .iter()
+            .filter_map(|s| s.split_once('.'))
+            .filter(|(first, _)| first.eq_ignore_ascii_case(name))
+            .map(|(_, tail)| tail)
+            .collect();
+        if !whole && children.is_empty() {
+            continue;
+        }
+        let key = bq_sql::ident(name);
+        let source = format!("{parent}{key}");
+        let value = if whole {
+            matched += 1;
+            source
+        } else {
+            matched += children.len();
+            let nested = field["fields"]
+                .as_array()
+                .ok_or_else(|| Status::invalid_argument("expected a record"))?;
+            let repeated = field["mode"] == "REPEATED";
+            let item = if repeated { "item" } else { &source };
+            let children = projection(nested, &children, &format!("{item}."))?;
+            let record = format!("IF({item} IS NULL, NULL, struct_pack({children}))");
+            if repeated {
+                format!("list_transform({source}, lambda item: {record})")
+            } else {
+                record
+            }
+        };
+        columns.push(if parent.is_empty() {
+            format!("{value} AS {key}")
+        } else {
+            format!("{key} := {value}")
+        });
+    }
+    if matched != paths.len() {
+        return Err(Status::invalid_argument("invalid selected fields"));
+    }
+    Ok(columns.join(", "))
+}
+
 #[tonic::async_trait]
 impl api::big_query_read_server::BigQueryRead for Storage {
     async fn create_read_session(
@@ -111,6 +164,13 @@ impl api::big_query_read_server::BigQueryRead for Storage {
         if avro_format && !cfg!(feature = "avro") {
             return Err(Status::unimplemented("Avro reads are disabled"));
         }
+        if session
+            .table_modifiers
+            .as_ref()
+            .is_some_and(|m| m.snapshot_time.is_some())
+        {
+            return Err(Status::unimplemented("historical snapshots"));
+        }
         let (p, d, t) = table(&session.table)?;
         let engine = self.engine.clone();
         let (project, dataset, table_name) = (p.to_owned(), d.to_owned(), t.to_owned());
@@ -122,9 +182,9 @@ impl api::big_query_read_server::BigQueryRead for Storage {
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
         let mut sql = bq_engine::table_sql(p, d, t).map_err(status)?;
+        let mut sampled = false;
         if let Some(o) = &session.read_options {
-            if o.sample_percentage.is_some()
-                || o.response_compression_codec.unwrap_or_default() != 0
+            if o.response_compression_codec.unwrap_or_default() != 0
                 || o.output_format_serialization_options.is_some()
             {
                 return Err(Status::unimplemented("read options"));
@@ -133,20 +193,20 @@ impl api::big_query_read_server::BigQueryRead for Storage {
                 let fields = resource["schema"]["fields"]
                     .as_array()
                     .ok_or_else(|| Status::internal("missing table schema"))?;
-                let selected: Vec<_> = fields
+                let paths = o
+                    .selected_fields
                     .iter()
-                    .filter_map(|f| f["name"].as_str())
-                    .filter(|name| o.selected_fields.iter().any(|s| s == name))
-                    .collect();
-                if selected.len() != o.selected_fields.len() {
-                    return Err(Status::invalid_argument("invalid selected fields"));
-                }
-                let columns = selected
-                    .iter()
-                    .map(|s| format!("\"{}\"", s.replace('"', "\"\"")))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                let columns = projection(fields, &paths, "")?;
                 sql = sql.replacen("SELECT *", &format!("SELECT {columns}"), 1);
+            }
+            if let Some(percent) = o.sample_percentage {
+                if !(0.0..=100.0).contains(&percent) {
+                    return Err(Status::invalid_argument("invalid sampling percentage"));
+                }
+                sampled = percent < 100.0;
+                sql.push_str(&format!(" TABLESAMPLE SYSTEM ({percent} PERCENT)"));
             }
             if !o.row_restriction.is_empty() {
                 if o.row_restriction.contains(';') {
@@ -194,8 +254,13 @@ impl api::big_query_read_server::BigQueryRead for Storage {
                                 .map_err(|e| bq_engine::Error::Internal(e.to_string()))?,
                         );
                     }
+                    let schema_batch = if avro_format {
+                        batch.clone()
+                    } else {
+                        bq_engine::external_arrow_batch(&batch)?
+                    };
                     schema = Some(
-                        ipc_schema(&batch)
+                        ipc_schema(&schema_batch)
                             .map_err(|e| bq_engine::Error::Internal(e.to_string()))?,
                     );
                 }
@@ -239,6 +304,9 @@ impl api::big_query_read_server::BigQueryRead for Storage {
             .map(|v| v.bytes)
             .sum::<usize>();
         let snapshot = snapshot.filter(|v| occupied.saturating_add(v.bytes) <= MAX_SNAPSHOT_BYTES);
+        if sampled && snapshot.is_none() {
+            return Err(Status::resource_exhausted("sample exceeds snapshot budget"));
+        }
         let count = if let Some(snapshot) = &snapshot {
             (req.max_stream_count.max(1) as usize)
                 .min(32)
@@ -350,6 +418,7 @@ impl api::big_query_read_server::BigQueryRead for Storage {
                         return Err(bq_engine::Error::Internal("Avro disabled".into()));
                     }
                 } else {
+                    let batch = bq_engine::external_arrow_batch(&batch)?;
                     let bytes =
                         ipc_batch(&batch).map_err(|e| bq_engine::Error::Internal(e.to_string()))?;
                     #[allow(deprecated)]
@@ -514,7 +583,7 @@ fn append(
         Some(api::append_rows_request::Rows::ProtoRows(data)) => decode_proto(data, schema)?,
         Some(api::append_rows_request::Rows::ArrowRows(data)) => {
             let batches = decode_arrow(data, arrow_schema)?;
-            let mut writer = arrow_json::ArrayWriter::new(Vec::new());
+            let mut writer = bq_engine::json_rows_writer();
             for batch in batches {
                 writer
                     .write(&batch)

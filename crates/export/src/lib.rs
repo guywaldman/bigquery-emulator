@@ -342,6 +342,7 @@ fn write_data(
                         .with_header(header)
                         .build(&mut out);
                     stream(engine, project, sql, config, native, |batch| {
+                        let batch = csv_bignumerics(&batch)?;
                         writer
                             .write(&batch)
                             .map_err(|e| Error::Internal(e.to_string()))
@@ -351,7 +352,7 @@ fn write_data(
                 "NEWLINE_DELIMITED_JSON" | "JSON" => {
                     let mut buffered = std::io::BufWriter::new(&mut out);
                     stream(engine, project, sql, config, native, |batch| {
-                        let mut writer = arrow_json::ArrayWriter::new(Vec::new());
+                        let mut writer = bq_engine::json_rows_writer();
                         writer
                             .write(&batch)
                             .map_err(|e| Error::Internal(e.to_string()))?;
@@ -363,7 +364,7 @@ fn write_data(
                         for row in &mut rows {
                             for field in batch.schema().fields() {
                                 if let Some(value) = row.get_mut(field.name()) {
-                                    stringify_int64(value, field.data_type());
+                                    json_scalars(value, field.data_type());
                                 }
                             }
                             serde_json::to_writer(&mut buffered, row)
@@ -384,23 +385,26 @@ fn write_data(
     Ok(())
 }
 #[cfg(feature = "json")]
-fn stringify_int64(value: &mut Value, data_type: &arrow_schema::DataType) {
+fn json_scalars(value: &mut Value, data_type: &arrow_schema::DataType) {
     use arrow_schema::DataType;
     match data_type {
         DataType::Int64 | DataType::UInt64 if value.is_number() => {
             *value = Value::String(value.to_string())
         }
+        DataType::Struct(fields) if bignumeric_type(fields) => {
+            *value = value.get("__bq_bignumeric").cloned().unwrap_or(Value::Null);
+        }
         DataType::Struct(fields) => {
             for field in fields {
                 if let Some(child) = value.get_mut(field.name()) {
-                    stringify_int64(child, field.data_type());
+                    json_scalars(child, field.data_type());
                 }
             }
         }
         DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
             if let Some(values) = value.as_array_mut() {
                 for child in values {
-                    stringify_int64(child, field.data_type());
+                    json_scalars(child, field.data_type());
                 }
             }
         }
@@ -496,6 +500,7 @@ fn write_parquet(
     let props = WriterProperties::builder().set_compression(codec).build();
     let mut writer = None;
     stream(engine, project, sql, config, native, |batch| {
+        let batch = bq_engine::external_arrow_batch(&batch)?;
         if writer.is_none() {
             writer = Some(
                 ArrowWriter::try_new(
@@ -584,7 +589,7 @@ mod tests {
                 .unwrap(),
             record
         );
-        stringify_int64(&mut value, &nested);
+        json_scalars(&mut value, &nested);
         assert_eq!(value, json!({"n":"9007199254740993","items":["1","2"]}));
     }
     #[cfg(all(feature = "json", feature = "avro"))]
@@ -740,3 +745,47 @@ mod tests {
 }
 
 mod source;
+
+#[cfg(any(feature = "csv", feature = "json", feature = "avro"))]
+fn bignumeric_type(fields: &arrow_schema::Fields) -> bool {
+    fields.len() == 1
+        && fields[0].name() == "__bq_bignumeric"
+        && matches!(
+            fields[0].data_type(),
+            arrow_schema::DataType::Utf8
+                | arrow_schema::DataType::LargeUtf8
+                | arrow_schema::DataType::Utf8View
+        )
+}
+
+#[cfg(feature = "csv")]
+fn csv_bignumerics(batch: &arrow_array::RecordBatch) -> Result<arrow_array::RecordBatch> {
+    use arrow_array::StructArray;
+    use arrow_schema::{DataType, Schema};
+    use std::sync::Arc;
+    if !batch.schema().fields().iter().any(
+        |field| matches!(field.data_type(), DataType::Struct(fields) if bignumeric_type(fields)),
+    ) {
+        return Ok(batch.clone());
+    }
+    let mut fields = Vec::new();
+    let mut columns = Vec::new();
+    for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+        if matches!(field.data_type(), DataType::Struct(fields) if bignumeric_type(fields)) {
+            let values = column.as_any().downcast_ref::<StructArray>().unwrap();
+            let (_, children) = values.flatten();
+            fields.push(Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(children[0].data_type().clone()),
+            ));
+            columns.extend(children);
+        } else {
+            fields.push(field.clone());
+            columns.push(column.clone());
+        }
+    }
+    arrow_array::RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+        .map_err(|e| Error::Internal(e.to_string()))
+}

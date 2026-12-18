@@ -5,6 +5,65 @@ pub(super) struct Token {
     pub(super) quoted: bool,
 }
 
+// Only on a failed bind. DuckDB reports the byte position of a native list_extract
+// that received a STRUCT, even for nested calls or mixed array and record columns.
+pub(super) fn struct_subscripts(db: &duckdb::Connection, sql: &str) -> Option<String> {
+    let tokens = tokens(sql, false);
+    if !matches!(
+        tokens.first()?.text.to_ascii_uppercase().as_str(),
+        "SELECT" | "WITH"
+    ) || tokens[..tokens.len() - 1]
+        .iter()
+        .any(|t| t.text == ";" && !t.quoted)
+    {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    let mut probe = sql.to_owned();
+    for parts in tokens.windows(4) {
+        let [schema, dot, name, open] = parts else {
+            unreachable!()
+        };
+        if schema.text != "bq_internal" || dot.text != "." || open.text != "(" {
+            continue;
+        }
+        let replacement = match name.text.as_str() {
+            "array_offset" | "subscript" => "bq_internal.field_at",
+            "array_ordinal" => "struct_extract_at",
+            _ => continue,
+        };
+        let span = schema.start..name.end;
+        probe.replace_range(
+            span.clone(),
+            &format!("{:width$}", "list_extract", width = span.len()),
+        );
+        candidates.push((span, replacement));
+    }
+    let mut result = sql.to_owned();
+    let mut changed = false;
+    for _ in 0..candidates.len().min(64) {
+        let position: Option<usize> = db
+            .query_row(
+                "SELECT (json_serialize_plan(?) ->> 'position')::UBIGINT",
+                [&probe],
+                |row| row.get(0),
+            )
+            .ok()?;
+        let Some(position) = position else {
+            break;
+        };
+        let index = candidates
+            .iter()
+            .position(|(span, _)| span.start == position)?;
+        let (span, replacement) = candidates.swap_remove(index);
+        let value = format!("{replacement:width$}", width = span.len());
+        probe.replace_range(span.clone(), &value);
+        result.replace_range(span, &value);
+        changed = true;
+    }
+    changed.then_some(result)
+}
+
 pub(super) fn tokens(sql: &str, google_sql: bool) -> Vec<Token> {
     let b = sql.as_bytes();
     let mut result = Vec::new();
@@ -74,4 +133,134 @@ pub(super) fn tokens(sql: &str, google_sql: bool) -> Vec<Token> {
         });
     }
     result
+}
+
+pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Option<String> {
+    use duckdb::core::LogicalTypeId;
+    let big: Vec<bool> = (0..stmt.column_count())
+        .map(|i| {
+            let ty = stmt.column_logical_type(i);
+            ty.id() == LogicalTypeId::Struct
+                && ty.num_children() == 1
+                && ty.child_name(0) == "__bq_bignumeric"
+                && ty.child(0).id() == LogicalTypeId::Varchar
+        })
+        .collect();
+    if !big.iter().any(|v| *v) {
+        return None;
+    }
+    let tokens = tokens(sql, false);
+    if !tokens.first()?.text.eq_ignore_ascii_case("SELECT")
+        || tokens.iter().any(|t| !t.quoted && t.text == ";")
+        || tokens
+            .get(1)
+            .is_some_and(|t| t.text.eq_ignore_ascii_case("DISTINCT"))
+    {
+        return None;
+    }
+    let mut names = Vec::new();
+    let mut sources = Vec::new();
+    let mut index = 1;
+    loop {
+        let name = tokens.get(index)?;
+        if !name.quoted
+            && !name
+                .text
+                .as_bytes()
+                .first()
+                .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+        {
+            return None;
+        }
+        index += 1;
+        sources.push(&sql[name.start..name.end]);
+        let name = if tokens
+            .get(index)
+            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("AS"))
+        {
+            index += 1;
+            let alias = tokens.get(index)?;
+            index += 1;
+            alias
+        } else {
+            name
+        };
+        names.push(&name.text);
+        match tokens.get(index)? {
+            t if !t.quoted && t.text == "," => index += 1,
+            t if !t.quoted && t.text.eq_ignore_ascii_case("FROM") => break,
+            _ => return None,
+        }
+    }
+    if names.len() != big.len() {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut order = None;
+    for (i, t) in tokens.iter().enumerate() {
+        if !t.quoted {
+            match t.text.as_str() {
+                "(" => depth += 1,
+                ")" => depth = depth.checked_sub(1)?,
+                _ if depth == 0
+                    && t.text.eq_ignore_ascii_case("ORDER")
+                    && tokens
+                        .get(i + 1)
+                        .is_some_and(|n| n.text.eq_ignore_ascii_case("BY")) =>
+                {
+                    order = Some(i + 2)
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut i = order?;
+    let mut replacements = Vec::new();
+    loop {
+        let key = tokens.get(i)?;
+        if !key.quoted
+            && !key
+                .text
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        {
+            return None;
+        }
+        let matches = names
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| name.eq_ignore_ascii_case(&key.text))
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        if matches.len() == 1 && big[matches[0]] {
+            replacements.push((key.start, key.end, sources[matches[0]]));
+        }
+        i += 1;
+        if tokens.get(i).is_some_and(|t| {
+            !t.quoted && (t.text.eq_ignore_ascii_case("ASC") || t.text.eq_ignore_ascii_case("DESC"))
+        }) {
+            i += 1;
+        }
+        match tokens.get(i) {
+            None => break,
+            Some(t) if !t.quoted && t.text == "," => i += 1,
+            Some(t)
+                if !t.quoted
+                    && (t.text.eq_ignore_ascii_case("LIMIT")
+                        || t.text.eq_ignore_ascii_case("OFFSET")) =>
+            {
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if replacements.is_empty() {
+        return None;
+    }
+    let mut result = sql.to_owned();
+    for (start, end, source) in replacements.into_iter().rev() {
+        result.replace_range(start..end, &format!("bq_internal.big_scaled({source})"));
+    }
+    Some(result)
 }

@@ -1,5 +1,6 @@
 #![no_std]
 extern crate alloc;
+mod arithmetic;
 mod comparisons;
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -51,6 +52,14 @@ pub fn translate_typed(
     if let Some(index) = translate_index(project, default, sql)? {
         return Ok((index, Vec::new()));
     }
+    let statement = sql.trim_start();
+    let create_table = ["CREATE TABLE ", "CREATE OR REPLACE TABLE "]
+        .iter()
+        .any(|prefix| {
+            statement
+                .get(..prefix.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        });
     let rewritten = rewrite_functions(sql, 0)?;
     let rewritten = comparisons::rewrite(rewritten)?;
     let rewritten = rewrite_bitwise(&rewritten, 0)?;
@@ -208,6 +217,12 @@ pub fn translate_typed(
             }
             let word: String = chars[start..i].iter().collect();
             let upper = word.to_ascii_uppercase();
+            if upper == "NULL"
+                && (out.trim_end().ends_with('+')
+                    || chars[i..].iter().find(|c| !c.is_whitespace()) == Some(&'+'))
+            {
+                return Err("addition requires a typed NULL operand");
+            }
             if table && matches!(upper.as_str(), "IF" | "NOT" | "EXISTS" | "ONLY") {
                 out.push_str(&word);
                 last_word = upper;
@@ -295,6 +310,9 @@ pub fn translate_typed(
                 out.push_str(&table_name(project, default, &word, &cte_names));
             } else {
                 match upper.as_str() {
+                    "BIGNUMERIC" | "BIGDECIMAL" if create_table => {
+                        out.push_str("STRUCT(__bq_bignumeric VARCHAR)")
+                    }
                     "INT64" => out.push_str("BIGINT"),
                     "FLOAT64" => out.push_str("DOUBLE"),
                     "TIMESTAMP" => out.push_str("TIMESTAMPTZ"),
@@ -358,7 +376,7 @@ pub fn translate_typed(
             table = false;
         }
     }
-    Ok((out, params))
+    Ok((arithmetic::rewrite(out), params))
 }
 fn follows_cte_as(chars: &[char], mut i: usize) -> bool {
     while chars.get(i).is_some_and(|c| c.is_whitespace()) {
@@ -509,6 +527,33 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                 }
             }
             let operand = &out[start..];
+            if operand.to_ascii_uppercase().starts_with("CAST(")
+                && operand.to_ascii_uppercase().contains(" AS STRUCT(")
+            {
+                if method
+                    .as_deref()
+                    .is_some_and(|method| method.starts_with("safe_"))
+                {
+                    return Err("SAFE struct subscripts are unsupported");
+                }
+                let index: usize = argument
+                    .trim()
+                    .parse()
+                    .map_err(|_| "struct index must be a constant")?;
+                let ordinal = if method.as_deref() == Some("ordinal") {
+                    index
+                } else {
+                    index.checked_add(1).ok_or("struct index out of bounds")?
+                };
+                if ordinal == 0 {
+                    return Err("struct index out of bounds");
+                }
+                let value = operand.to_string();
+                out.truncate(start);
+                out.push_str(&format!("struct_extract_at({value}, {ordinal})"));
+                i = end;
+                continue;
+            }
             if operand.starts_with("struct_pack(") && operand.ends_with(')') {
                 if method
                     .as_deref()
@@ -584,6 +629,96 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
             let mut open = i;
             while chars.get(open).is_some_and(|c| c.is_whitespace()) {
                 open += 1;
+            }
+            if upper == "ARRAY"
+                && chars.get(open) == Some(&'<')
+                && out
+                    .trim_end()
+                    .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+                    .is_some_and(|word| word.eq_ignore_ascii_case("AS"))
+            {
+                let mut end_type = open + 1;
+                while end_type < chars.len() && chars[end_type] != '>' {
+                    end_type += 1;
+                }
+                if end_type < chars.len() {
+                    let ty: String = chars[open + 1..end_type].iter().collect();
+                    let ty = ty.trim();
+                    let translated =
+                        if ty.to_ascii_uppercase().starts_with("NUMERIC(") && ty.ends_with(')') {
+                            format!("DECIMAL{}", &ty[7..])
+                        } else {
+                            struct_scalar_type(ty)
+                                .ok_or("unsupported array element type")?
+                                .to_string()
+                        };
+                    out.push_str(&format!("{translated}[]"));
+                    i = end_type + 1;
+                    continue;
+                }
+            }
+            if upper == "STRUCT" && chars.get(open) == Some(&'<') {
+                let mut end_type = open + 1;
+                let mut nesting = 1usize;
+                while end_type < chars.len() && nesting > 0 {
+                    match chars[end_type] {
+                        '<' => nesting += 1,
+                        '>' => nesting -= 1,
+                        _ => {}
+                    }
+                    end_type += 1;
+                }
+                if nesting != 0 {
+                    return Err("unterminated struct type");
+                }
+                let types: String = chars[open + 1..end_type - 1].iter().collect();
+                let fields = struct_type_fields(&types, 0)?;
+                let mut value_open = end_type;
+                while chars.get(value_open).is_some_and(|c| c.is_whitespace()) {
+                    value_open += 1;
+                }
+                if chars.get(value_open) == Some(&'(') {
+                    let (values, end) = function_args(&chars, value_open)?;
+                    if fields.len() != values.len() {
+                        return Err("struct field count mismatch");
+                    }
+                    let mut parts = Vec::new();
+                    for ((name, ty), value) in fields.iter().zip(values.iter()) {
+                        let value = rewrite_functions(value, depth + 1)?;
+                        parts.push(format!("{name} := CAST({value} AS {ty})"));
+                    }
+                    out.push_str(&format!("struct_pack({})", parts.join(", ")));
+                    i = end;
+                } else {
+                    out.push_str(&format!(
+                        "STRUCT({})",
+                        fields
+                            .iter()
+                            .map(|(name, ty)| format!("{name} {ty}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                    i = end_type;
+                }
+                continue;
+            }
+            if matches!(
+                upper.as_str(),
+                "BIGNUMERIC" | "BIGDECIMAL" | "NUMERIC" | "DECIMAL"
+            ) && matches!(chars.get(open), Some('\'') | Some('"'))
+                && let Some(end) = skip_quoted(&chars, open)
+            {
+                let literal: String = chars[open..end].iter().collect();
+                if matches!(upper.as_str(), "NUMERIC" | "DECIMAL") {
+                    out.push_str(&format!("CAST((bq_internal.`big_cast`({literal}, false, false, true)).__bq_bignumeric AS DECIMAL(38,9))"));
+                } else {
+                    out.push_str(&format!(
+                        "bq_internal.`big_cast`({literal}, false, false, false)"
+                    ));
+                }
+                i = end;
+                continue;
             }
             if upper == "INTERVAL" {
                 let mut sign = i;
@@ -701,6 +836,49 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                 let (args, end) = function_args(&chars, open)?;
                 if let [arg] = args.as_slice()
                     && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
+                    && let Some(target) = match typ.to_ascii_uppercase().as_str() {
+                        "STRING" => Some("VARCHAR"),
+                        "INT64" => Some("BIGINT"),
+                        "FLOAT64" => Some("DOUBLE"),
+                        "NUMERIC" | "DECIMAL" => Some("DECIMAL(38,9)"),
+                        _ => None,
+                    }
+                    && let Some((value, keyword)) =
+                        before_type.trim_end().rsplit_once(char::is_whitespace)
+                    && keyword.eq_ignore_ascii_case("AS")
+                {
+                    let value = rewrite_functions(value.trim(), depth + 1)?;
+                    let cast = if upper == "SAFE_CAST" {
+                        "TRY_CAST"
+                    } else {
+                        "CAST"
+                    };
+                    out.push_str(&format!(
+                        "{cast}(bq_internal.`unwrap_bignumeric`({value}) AS {target})"
+                    ));
+                    i = end;
+                    continue;
+                }
+                if let [arg] = args.as_slice()
+                    && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
+                    && matches!(
+                        typ.to_ascii_uppercase().as_str(),
+                        "BIGNUMERIC" | "BIGDECIMAL"
+                    )
+                    && let Some((value, keyword)) =
+                        before_type.trim_end().rsplit_once(char::is_whitespace)
+                    && keyword.eq_ignore_ascii_case("AS")
+                {
+                    let value = rewrite_functions(value.trim(), depth + 1)?;
+                    let safe = upper == "SAFE_CAST";
+                    out.push_str(&format!(
+                        "bq_internal.`big_cast`({value}, {safe}, false, false)"
+                    ));
+                    i = end;
+                    continue;
+                }
+                if let [arg] = args.as_slice()
+                    && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
                     && typ.eq_ignore_ascii_case("BYTES")
                     && let Some((value, keyword)) =
                         before_type.trim_end().rsplit_once(char::is_whitespace)
@@ -732,7 +910,18 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
             if chars.get(open) == Some(&'(')
                 && matches!(
                     upper.as_str(),
-                    "SAFE_DIVIDE"
+                    "ABS"
+                        | "SIGN"
+                        | "ROUND"
+                        | "TRUNC"
+                        | "FLOOR"
+                        | "CEIL"
+                        | "CEILING"
+                        | "SUM"
+                        | "AVG"
+                        | "MIN"
+                        | "MAX"
+                        | "SAFE_DIVIDE"
                         | "ST_ASGEOJSON"
                         | "REGEXP_CONTAINS"
                         | "STRUCT"
@@ -763,8 +952,12 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                         | "FORMAT_TIMESTAMP"
                         | "SAFE_ADD"
                         | "SAFE_MULTIPLY"
+                        | "SAFE_NEGATE"
+                        | "PARSE_BIGNUMERIC"
+                        | "PARSE_NUMERIC"
                         | "SAFE_SUBTRACT"
                         | "DIV"
+                        | "MOD"
                         | "JSON_EXTRACT_SCALAR"
                         | "TO_JSON_STRING"
                         | "REGEXP_REPLACE"
@@ -799,15 +992,61 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                     .map(|s| rewrite_functions(s, depth + 1))
                     .collect::<Result<_, _>>()?;
                 let value = match (upper.as_str(), args.as_slice()) {
+                    ("ABS" | "SIGN", [value]) => {
+                        format!("bq_internal.`big_{}`({value})", upper.to_ascii_lowercase())
+                    }
+                    ("ROUND" | "TRUNC" | "FLOOR" | "CEIL" | "CEILING", [value]) => {
+                        format!("bq_internal.`big_{}`({value})", upper.to_ascii_lowercase())
+                    }
+                    ("ROUND" | "TRUNC", [value, places]) => format!(
+                        "bq_internal.`big_{}`({value}, {places})",
+                        upper.to_ascii_lowercase()
+                    ),
+                    ("ROUND", [value, places, mode]) => {
+                        format!("bq_internal.`big_round`({value}, {places}, {mode})")
+                    }
+                    ("SUM" | "AVG" | "MIN" | "MAX", [value])
+                        if !window
+                            && !sql.to_ascii_uppercase().contains("PIVOT")
+                            && starts_distinct(value)
+                            && !chars.get(next..next + 6).is_some_and(|c| {
+                                c.iter().collect::<String>().eq_ignore_ascii_case("FILTER")
+                            }) =>
+                    {
+                        format!(
+                            "bq_internal.`big_{}_distinct`({})",
+                            upper.to_ascii_lowercase(),
+                            value.trim_start()[8..].trim_start()
+                        )
+                    }
+                    ("SUM" | "AVG" | "MIN" | "MAX", [value])
+                        if !window
+                            && !sql.to_ascii_uppercase().contains("PIVOT")
+                            && !starts_distinct(value)
+                            && !chars.get(next..next + 6).is_some_and(|c| {
+                                c.iter().collect::<String>().eq_ignore_ascii_case("FILTER")
+                            }) =>
+                    {
+                        format!("bq_internal.`big_{}`({value})", upper.to_ascii_lowercase())
+                    }
+                    ("SUM" | "AVG" | "MIN" | "MAX", [value]) => format!("{upper}({value})"),
                     ("BYTE_LENGTH", [value]) => format!("bq_internal.`byte_length`({value})"),
                     ("BIT_LENGTH", [value]) => format!("(bq_internal.`byte_length`({value}) * 8)"),
                     ("TO_HEX", [value]) => format!("lower(hex({value}))"),
-                    ("SAFE_DIVIDE", [a, b]) => format!("TRY(main.`/`({a}, NULLIF({b}, 0)))"),
+                    ("SAFE_DIVIDE", [a, b]) => format!("bq_internal.`safe_divide`({a}, {b})"),
                     ("ST_ASGEOJSON", [value]) => format!("CAST(ST_ASGEOJSON({value}) AS VARCHAR)"),
-                    ("SAFE_ADD", [a, b]) => format!("TRY({a} + {b})"),
-                    ("SAFE_SUBTRACT", [a, b]) => format!("TRY({a} - {b})"),
-                    ("SAFE_MULTIPLY", [a, b]) => format!("TRY({a} * {b})"),
-                    ("DIV", [a, b]) => format!("CAST(trunc({a} / {b}) AS BIGINT)"),
+                    ("SAFE_ADD", [a, b]) => format!("bq_internal.`safe_add`({a}, {b})"),
+                    ("SAFE_SUBTRACT", [a, b]) => format!("bq_internal.`safe_subtract`({a}, {b})"),
+                    ("SAFE_MULTIPLY", [a, b]) => format!("bq_internal.`safe_multiply`({a}, {b})"),
+                    ("PARSE_NUMERIC", [a]) => format!(
+                        "CAST((bq_internal.`big_cast`({a}, false, true, true)).__bq_bignumeric AS DECIMAL(38,9))"
+                    ),
+                    ("PARSE_BIGNUMERIC", [a]) => {
+                        format!("bq_internal.`big_cast`({a}, false, true, false)")
+                    }
+                    ("SAFE_NEGATE", [a]) => format!("bq_internal.`safe_subtract`(0, {a})"),
+                    ("DIV", [a, b]) => format!("bq_internal.`big_div`({a}, {b})"),
+                    ("MOD", [a, b]) => format!("bq_internal.`big_mod`({a}, {b})"),
                     ("OFFSET" | "SAFE_OFFSET", [n]) => {
                         format!("greatest({n} + 1, 0)")
                     }
@@ -926,16 +1165,54 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                     }
                     ("STRUCT", fields) if !fields.is_empty() => {
                         let mut result = Vec::new();
-                        for field in fields {
+                        let aliases: Vec<_> = fields
+                            .iter()
+                            .map(|field| {
+                                field
+                                    .to_ascii_lowercase()
+                                    .rsplit_once(" as ")
+                                    .map(|(_, name)| name.trim().to_string())
+                            })
+                            .collect();
+                        for (i, field) in fields.iter().enumerate() {
                             let lower = field.to_ascii_lowercase();
-                            let Some((expr, alias)) = lower.rsplit_once(" as ") else {
-                                return Err("STRUCT fields require aliases");
-                            };
-                            let name = field[field.len() - alias.len()..].trim();
-                            if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                                return Err("invalid STRUCT field name");
+                            if let Some((expr, alias)) = lower.rsplit_once(" as ") {
+                                let name = field[field.len() - alias.len()..].trim();
+                                if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                                    return Err("invalid STRUCT field name");
+                                }
+                                let name = if aliases
+                                    .iter()
+                                    .filter(|alias| {
+                                        alias.as_deref() == Some(&name.to_ascii_lowercase())
+                                    })
+                                    .count()
+                                    > 1
+                                {
+                                    format!("__bq_duplicate_{i}")
+                                } else {
+                                    name.to_string()
+                                };
+                                result.push(format!("{} := {}", name, &field[..expr.len()]));
+                            } else {
+                                let field_name = field.trim();
+                                let name = if field_name
+                                    .chars()
+                                    .next()
+                                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                                    && field_name
+                                        .chars()
+                                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                                    && !["NULL", "TRUE", "FALSE"]
+                                        .iter()
+                                        .any(|v| field_name.eq_ignore_ascii_case(v))
+                                {
+                                    field_name.to_string()
+                                } else {
+                                    format!("__bq_anon_{i}")
+                                };
+                                result.push(format!("{name} := {field}"));
                             }
-                            result.push(format!("{} := {}", name, &field[..expr.len()]));
                         }
                         format!("struct_pack({})", result.join(", "))
                     }
@@ -1534,6 +1811,105 @@ fn translate_index(
         tbl(p, d, t),
         result.join(", ")
     )))
+}
+
+fn struct_type_fields(input: &str, depth: usize) -> Result<Vec<(String, String)>, &'static str> {
+    if depth > 64 {
+        return Err("struct type nesting limit exceeded");
+    }
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut nesting = 0usize;
+    for (i, c) in input.char_indices() {
+        match c {
+            '<' | '(' => nesting += 1,
+            '>' | ')' => nesting = nesting.checked_sub(1).ok_or("invalid struct type")?,
+            ',' if nesting == 0 => {
+                parts.push(input[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if nesting != 0 {
+        return Err("invalid struct type");
+    }
+    parts.push(input[start..].trim());
+    let parsed: Vec<_> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let split = if part
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case("STRUCT<"))
+            {
+                None
+            } else {
+                part.find(char::is_whitespace)
+            };
+            let (name, ty) = if let Some(at) = split {
+                (part[..at].to_string(), part[at..].trim())
+            } else {
+                (format!("__bq_anon_{i}"), *part)
+            };
+            if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err("invalid struct field name");
+            }
+            let ty = if ty
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case("STRUCT<"))
+                && ty.ends_with('>')
+            {
+                let fields = struct_type_fields(&ty[7..ty.len() - 1], depth + 1)?;
+                format!(
+                    "STRUCT({})",
+                    fields
+                        .iter()
+                        .map(|(n, t)| format!("{n} {t}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            } else {
+                struct_scalar_type(ty)
+                    .ok_or("unsupported struct field type")?
+                    .to_string()
+            };
+            Ok((name, ty))
+        })
+        .collect::<Result<_, &'static str>>()?;
+    Ok(parsed
+        .iter()
+        .enumerate()
+        .map(|(i, (name, ty))| {
+            let name = if parsed
+                .iter()
+                .filter(|(other, _)| other.eq_ignore_ascii_case(name))
+                .count()
+                > 1
+            {
+                format!("__bq_duplicate_{i}")
+            } else {
+                name.clone()
+            };
+            (name, ty.clone())
+        })
+        .collect())
+}
+
+fn struct_scalar_type(ty: &str) -> Option<&'static str> {
+    match ty.to_ascii_uppercase().as_str() {
+        "INT64" | "BIGINT" => Some("BIGINT"),
+        "FLOAT64" | "DOUBLE" => Some("DOUBLE"),
+        "STRING" | "VARCHAR" => Some("VARCHAR"),
+        "BOOL" | "BOOLEAN" => Some("BOOLEAN"),
+        "BYTES" | "BLOB" => Some("BLOB"),
+        "NUMERIC" => Some("DECIMAL(38,9)"),
+        "DATE" => Some("DATE"),
+        "DATETIME" => Some("TIMESTAMP"),
+        "TIMESTAMP" => Some("TIMESTAMPTZ"),
+        "TIME" => Some("TIME"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

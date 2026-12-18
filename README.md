@@ -19,15 +19,15 @@ docker run --rm -p 127.0.0.1:9050:9050 -p 127.0.0.1:9060:9060 bigquery-emulator
 
 ## Supported flows
 
-- List projects, filter datasets by label and manage tables, views and SQL scalar routines. Table and routine IAM policies support get/set with etags. Policies, dataset access, partitioning, clustering and expiration are metadata only.
+- List projects, filter datasets by label and manage tables, views and SQL scalar routines. Table and routine IAM policies support get/set with etags. Policies, dataset access and expiration are metadata only.
 - Insert nested and repeated data with `tabledata.insertAll`, page through rows, run queries and manage query, load, copy and extract jobs. Loads accept multipart and resumable uploads or `gs://` objects.
-- Query with typed parameters, arrays, structs, CTEs, joins, window functions and common DDL and DML including `MERGE`. Wildcard queries support `_TABLE_SUFFIX` and up to 1,000 matching tables. `CREATE TABLE` supports time and integer-range partitioning and up to four clustering columns.
+- Query with typed parameters, arrays, structs, CTEs, joins, window functions and common DDL and DML including `MERGE`. Wildcard queries support `_TABLE_SUFFIX` and up to 1,000 matching tables. `CREATE TABLE` supports time and integer-range partitioning and up to four clustering columns. `CREATE TABLE AS SELECT` sorts by partition and clustering keys for DuckDB row-group pruning. Later inserts do not recluster the table.
 - Inspect selected `INFORMATION_SCHEMA` columns for `TABLES`, `COLUMNS`, `SCHEMATA` and `INDEXES`.
-- Storage v1 supports Arrow and Avro reads with projection, filters, offsets and stream splitting. Sessions that fit the shared 64 MiB snapshot budget support up to 32 parallel streams. Larger reads fall back to one stream over current data. Write protobuf or Arrow batches to default, committed, pending or buffered streams.
+- Storage v1 supports Arrow and Avro reads with nested field projection, filters, sampling, offsets and stream splitting. Sessions that fit the shared 64 MiB snapshot budget support up to 32 parallel streams. Larger reads fall back to one stream over current data. Sampled reads require a snapshot. Write protobuf or Arrow batches to default, committed, pending or buffered streams.
 
-Parameters include `BIGNUMERIC`, `INTERVAL` and ranges of `DATE`, `DATETIME` or `TIMESTAMP`. Exact `BIGNUMERIC` arithmetic covers addition, subtraction and negation. Simple SELECT comparisons reject JSON and compare structs by field position with SQL null semantics. Complex expressions and DML can still follow DuckDB semantics. Queries are limited to 1,024 CTEs and 512 levels of parenthesis nesting.
+Parameters include `BIGNUMERIC`, `INTERVAL` and ranges of `DATE`, `DATETIME` or `TIMESTAMP`. Exact `BIGNUMERIC` operations include `+`, `-`, `*`, `/`, `DIV`, `MOD`, safe arithmetic, rounding and basic `SUM`, `AVG`, `MIN` and `MAX`. Decimal aggregates support `DISTINCT`. Windowed `BIGNUMERIC` aggregates are unsupported. Numeric ordering of `BIGNUMERIC` is limited to simple projected identifiers. Deeply nested arithmetic involving columns can be slow to bind. Struct equality compares fields by position with SQL null semantics. JSON is not comparable. Structured `IN` lists of up to 16 items and `BETWEEN` support explicit constructors and literals. Other complex expressions can still follow DuckDB semantics. Queries are limited to 1,024 CTEs and 512 levels of parenthesis nesting.
 
-Discovery lists the full upstream API. Dataset undelete, models, row access policies, service account lookup and IAM permission checks are unsupported. Adding a repeated field inside an existing record is unsupported.
+Discovery lists the full upstream API. Dataset undelete, models and row access policies are unsupported. IAM permission checks return requested permissions for existing tables and routines without evaluating policies. Service account lookup returns a synthetic address under `emulator.invalid`. Adding a repeated field inside an existing record is unsupported.
 
 Jobs execute synchronously. Job history and stream state are in memory. Cancellation of running jobs is unsupported. For Storage reads of query results, specify a destination table. JSON query results are limited to 10 MiB before REST encoding. Loads are limited to 64 MiB and 100,000 rows.
 
@@ -57,7 +57,7 @@ EXPORT DATA OPTIONS(
 | Avro | DEFLATE, SNAPPY |
 | Parquet | SNAPPY, GZIP, ZSTD |
 
-Avro encoding supports booleans, integers, floats, strings, arrays and records. Use Parquet for dates, timestamps and decimals.
+Avro encoding supports booleans, integers, floats, decimals, strings, arrays and records. Use Parquet for dates and timestamps. Storage Arrow and Parquet use Decimal256(76, 38) and reject BIGNUMERIC values requiring a 77th digit. Avro, JSON and CSV preserve the full range.
 
 ## Terraform
 
@@ -86,7 +86,7 @@ The suite includes interrupted uploads, stream retries, crash recovery and a sho
 
 With Terraform and `rustup component add llvm-tools-preview`, run `python3 scripts/coverage.py` to combine workspace and E2E coverage. It writes `target/cov/lcov.info` and checks 90% line coverage of Rust sources under `src` and `crates/*/src`. Pass `--system-duckdb` for dynamic linking.
 
-Compare Docker images using the first as the baseline. The benchmark checks results and records request latency, PID 1 RSS and cgroup v2 memory. Add `--join` to include a full self-join. Each image needs `cat` and must serve project `e2e` on port 9050 or the port given by `--port label=port`.
+Compare Docker images using the first as the baseline. The benchmark checks results and records request latency, PID 1 RSS and cgroup v2 memory. Add `--join` for a full self-join, `--types` for exact decimal and nested struct queries, or `--layout` for table creation and selective scans. Each image needs `cat` and must serve project `e2e` on port 9050 or the port given by `--port label=port`.
 
 ```sh
 python3 scripts/benchmark.py --image 'baseline=your-image --project=e2e' \

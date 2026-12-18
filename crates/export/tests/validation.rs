@@ -127,3 +127,123 @@ fn invalid_query_preserves_overwritten_destination() {
     assert!(dest.export_query(&engine, "p", sql, &json!({})).is_err());
     assert_eq!(std::fs::read(path).unwrap(), b"original");
 }
+
+#[test]
+fn export_bignumeric_formats() {
+    use arrow_array::{Array, Decimal256Array};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    let root = tempfile::tempdir().unwrap();
+    let dest = Destinations::new(root.path().to_owned(), None);
+    let engine = Engine::open(None).unwrap();
+    let n = "12345678901234567890123456789012345678.12345678901234567890123456789012345678";
+    for format in ["CSV", "JSON", "AVRO", "PARQUET"] {
+        let sql = format!(
+            "EXPORT DATA OPTIONS(uri='gs://bucket/{format}-*', format='{format}') AS SELECT BIGNUMERIC '{n}' AS n"
+        );
+        dest.export_query(&engine, "p", &sql, &json!({})).unwrap();
+        let path = root.path().join(format!("bucket/{format}-000000000000"));
+        match format {
+            "CSV" => assert_eq!(std::fs::read_to_string(path).unwrap().trim(), n),
+            "JSON" => {
+                let r: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                assert_eq!(r["n"], n);
+            }
+            "AVRO" => {
+                let data = std::fs::read(path).unwrap();
+                let mut reader = apache_avro::Reader::new(&data[..]).unwrap();
+                assert!(
+                    serde_json::to_string(reader.writer_schema())
+                        .unwrap()
+                        .contains("decimal"),
+                    "{}",
+                    reader.writer_schema()
+                );
+                assert!(reader.next().unwrap().is_ok());
+            }
+            _ => {
+                let reader =
+                    ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(path).unwrap())
+                        .unwrap()
+                        .build()
+                        .unwrap();
+                let batch = reader.into_iter().next().unwrap().unwrap();
+                let a = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Decimal256Array>()
+                    .unwrap();
+                assert!(!a.is_null(0));
+                assert_eq!(a.value_as_string(0), n);
+            }
+        }
+    }
+}
+
+#[test]
+fn export_max_bignumeric_text_and_avro() {
+    let root = tempfile::tempdir().unwrap();
+    let dest = Destinations::new(root.path().to_owned(), None);
+    let engine = Engine::open(None).unwrap();
+    let n = "578960446186580977117854925043439539266.34992332820282019728792003956564819967";
+    for format in ["CSV", "JSON", "AVRO"] {
+        let sql = format!(
+            "EXPORT DATA OPTIONS(uri='gs://bucket/{format}-*', format='{format}') AS SELECT BIGNUMERIC '{n}' AS n"
+        );
+        dest.export_query(&engine, "p", &sql, &json!({})).unwrap();
+        let data =
+            std::fs::read(root.path().join(format!("bucket/{format}-000000000000"))).unwrap();
+        match format {
+            "CSV" => assert_eq!(std::str::from_utf8(&data).unwrap().trim(), n),
+            "JSON" => assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&data).unwrap()["n"],
+                n
+            ),
+            _ => {
+                let row = apache_avro::Reader::new(&data[..])
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap();
+                assert!(format!("{row:?}").contains("Decimal"));
+            }
+        }
+    }
+}
+
+#[test]
+fn storage_avro_bignumeric_wire_value() {
+    use apache_avro::types::Value;
+    let engine = Engine::open(None).unwrap();
+    let n = "-578960446186580977117854925043439539266.34992332820282019728792003956564819968";
+    engine
+        .stream(
+            "p",
+            &format!("SELECT BIGNUMERIC '{n}' AS n"),
+            &json!({}),
+            |batch| {
+                let schema = bq_export::avro::schema(&batch.schema())?;
+                let encoded =
+                    bq_export::avro::encode(&batch, &serde_json::to_string(&schema).unwrap())?;
+                let row =
+                    apache_avro::from_avro_datum(&schema, &mut encoded.as_slice(), None).unwrap();
+                let Value::Record(fields) = row else {
+                    panic!("expected record")
+                };
+                let Value::Union(_, value) = &fields[0].1 else {
+                    panic!("expected union")
+                };
+                let Value::Decimal(decimal) = value.as_ref() else {
+                    panic!("expected decimal")
+                };
+                let bytes = Vec::<u8>::try_from(decimal).unwrap();
+                let scaled = num_bigint::BigInt::from_signed_bytes_be(&bytes).to_string();
+                assert_eq!(
+                    scaled,
+                    format!("-{}", n.trim_start_matches('-').replace('.', ""))
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
+}

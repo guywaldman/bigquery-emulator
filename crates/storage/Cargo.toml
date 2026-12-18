@@ -13,7 +13,6 @@ bq-engine = { path = "../engine" }
 bq-sql = { path = "../sql" }
 arrow-array = "60"
 arrow-ipc = "60"
-arrow-json = "60"
 bq-export = { path = "../export", default-features = false, features = ["avro"], optional = true }
 futures-core = "0.3"
 prost-reflect = { version = "0.14", features = ["serde"] }

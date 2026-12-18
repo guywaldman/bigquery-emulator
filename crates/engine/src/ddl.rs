@@ -21,6 +21,7 @@ fn identifier(s: &str) -> Result<&str> {
 fn partition_metadata<'a>(
     resource: &mut Value,
     partition: Option<&'a str>,
+    keys: &mut Vec<String>,
 ) -> Result<Option<(&'a str, &'static str)>> {
     let mut partition_type = None;
     if let Some(expr) = partition {
@@ -66,6 +67,9 @@ fn partition_metadata<'a>(
             }
             resource["rangePartitioning"] = json!({"field":field,"range":{"start":numbers[0].to_string(),"end":numbers[1].to_string(),"interval":step.to_string()}});
             partition_type = Some((field, "BIGINT"));
+            let (start, end) = (numbers[0], numbers[1]);
+            let column = bq_sql::ident(field);
+            keys.push(format!("CASE WHEN {column} >= {start} AND {column} < {end} THEN (CAST({column} AS HUGEINT) - ({start})) // {step} END"));
         } else {
             let (field, granularity, expected) = if expr.eq_ignore_ascii_case("_PARTITIONDATE") {
                 (None, "DAY", "DATE")
@@ -118,6 +122,10 @@ fn partition_metadata<'a>(
             if let Some(field) = field {
                 resource["timePartitioning"]["field"] = json!(field);
                 partition_type = Some((field, expected));
+                let column = bq_sql::ident(field);
+                keys.push(format!(
+                    "date_trunc('{granularity}', CAST({column} AS TIMESTAMP))"
+                ));
             }
         }
     }
@@ -214,10 +222,10 @@ pub(super) fn execute(
     }
     let mut partition = None;
     let mut clustering = None;
-    let mut after = sql.len();
-    for (idx, (start, end, kind)) in words.iter().enumerate().skip(first) {
+    let mut query_start = None;
+    for (idx, (_, end, kind)) in words.iter().enumerate().skip(first) {
         if *kind == "AS" {
-            after = *start;
+            query_start = Some(*end);
             break;
         }
         let next = words.get(idx + 1).map_or(sql.len(), |x| x.0);
@@ -255,15 +263,27 @@ pub(super) fn execute(
         "type":"TABLE", "tableReference":{"projectId":p,"datasetId":d,"tableId":t},
         "location":dataset["location"], "creationTime":now, "lastModifiedTime":now
     });
-    let partition_type = partition_metadata(&mut resource, partition.as_deref())?;
-    if after != sql.len() && partition.is_some() && partition_type.is_none() {
+    let mut keys = Vec::new();
+    let partition_type = partition_metadata(&mut resource, partition.as_deref(), &mut keys)?;
+    if query_start.is_some() && partition.is_some() && partition_type.is_none() {
         return Err(invalid("ingestion-time partitioning does not support CTAS"));
     }
     if !fields.is_empty() {
         resource["clustering"] = json!({"fields":fields});
     }
-    let native = format!("{} {}", &sql[..words[first].0], &sql[after..]);
-    let (native, values) = bind_sql(project, default, &native, config)?;
+    let (mut native, mut values) = bind_sql(project, default, &sql[..words[first].0], config)?;
+    if let Some(start) = query_start {
+        let end = tokens
+            .last()
+            .filter(|t| !t.quoted && t.text == ";")
+            .map_or(sql.len(), |t| t.start);
+        let (query, params) = bind_sql(project, default, &sql[start..end], config)?;
+        // Sort after LIMIT so row-group pruning doesn't change which rows are materialized.
+        keys.extend(fields.iter().map(|name| bq_sql::ident(name)));
+        let order = keys.join(", ");
+        native.push_str(&format!("\nAS SELECT * FROM ({query}\n) ORDER BY {order}"));
+        values.extend(params);
+    }
     let db = engine.lock()?;
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema=? AND table_name=?)", duckdb::params![ns(p,d),t], |r| r.get(0))?;
     if exists && if_not_exists {

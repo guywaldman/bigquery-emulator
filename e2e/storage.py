@@ -2,6 +2,9 @@
 # dependencies = ["google-cloud-bigquery", "google-cloud-bigquery-storage", "google-auth", "protobuf", "grpcio", "pyarrow", "fastavro"]
 # ///
 import os
+from decimal import Decimal
+
+import pyarrow as pa
 import uuid
 
 import grpc
@@ -66,7 +69,7 @@ try:
     assert committed
     assert write.batch_commit_write_streams(request=commit_request).commit_time == committed
     assert visible() == ["row0", "row1", "row2", "row3"]
-    session = read.create_read_session(parent=f"projects/{project}", read_session=stream.ReadSession(table=parent, data_format=stream.DataFormat.ARROW, read_options=stream.ReadSession.TableReadOptions(selected_fields=["name"], row_restriction="count > 0")), max_stream_count=1)
+    session = read.create_read_session(parent=f"projects/{project}", read_session=stream.ReadSession(table=parent, data_format=stream.DataFormat.ARROW, read_options=stream.ReadSession.TableReadOptions(selected_fields=["NAME"], row_restriction="count > 0")), max_stream_count=1)
     rows = read.read_rows(session.streams[0].name, offset=1).rows(session).to_arrow().to_pylist()
     assert len(rows) == 2 and {r["name"] for r in rows}.issubset({"row1", "row2", "row3"})
     quoted_session = read.create_read_session(parent=f"projects/{project}", read_session=stream.ReadSession(table=parent, data_format=stream.DataFormat.ARROW, read_options=stream.ReadSession.TableReadOptions(row_restriction='name = "row2"')), max_stream_count=1)
@@ -105,6 +108,52 @@ try:
         buf = io.BytesIO(response.avro_rows.serialized_binary_rows)
         nested_rows.extend(fastavro.schemaless_reader(buf, nested_avro_schema) for _ in range(response.row_count))
     assert nested_rows == [{"profile": {"city": "Haifa", "scores": [1, 2]}}]
+    assert not bq.insert_rows_json(nested_table, [{"profile": None}])
+    projected = read.create_read_session(
+        parent=f"projects/{project}",
+        read_session=stream.ReadSession(
+            table=nested_parent,
+            data_format=stream.DataFormat.ARROW,
+            read_options=stream.ReadSession.TableReadOptions(
+                selected_fields=["Profile.SCORES"], sample_percentage=100,
+            ),
+        ),
+        max_stream_count=1,
+    )
+    rows = read.read_rows(projected.streams[0].name).rows(projected).to_arrow().to_pylist()
+    assert rows == [{"profile": {"scores": [1, 2]}}, {"profile": None}]
+    money = f"{project}.{dataset_id}.money"
+    bq.create_table(bigquery.Table(money, schema=[bigquery.SchemaField("amount", "BIGNUMERIC")]))
+    money_parent = f"projects/{project}/datasets/{dataset_id}/tables/money"
+    target = write.get_write_stream(name=money_parent + "/streams/_default")
+    assert target.table_schema.fields[0].type_.name == "BIGNUMERIC"
+    amount = Decimal("-12345678901234567890123456789012345678.12345678901234567890123456789012345678")
+    batch = pa.record_batch([pa.array([amount, None], type=pa.decimal256(76, 38))], names=["amount"])
+    request = storage.AppendRowsRequest(
+        write_stream=target.name,
+        arrow_rows=storage.AppendRowsRequest.ArrowData(
+            writer_schema={"serialized_schema": batch.schema.serialize().to_pybytes()},
+            rows={"serialized_record_batch": batch.serialize().to_pybytes()},
+        ),
+    )
+    assert not next(iter(write.append_rows(iter([request])))).error.code
+    assert [r.amount for r in bq.list_rows(money)] == [amount, None]
+    for fmt in (stream.DataFormat.ARROW, stream.DataFormat.AVRO):
+        session = read.create_read_session(
+            parent=f"projects/{project}",
+            read_session=stream.ReadSession(table=money_parent, data_format=fmt),
+            max_stream_count=1,
+        )
+        responses = read.read_rows(session.streams[0].name)
+        if fmt == stream.DataFormat.ARROW:
+            values = responses.rows(session).to_arrow().column("amount").to_pylist()
+        else:
+            schema = json.loads(session.avro_schema.schema)
+            values = []
+            for response in responses:
+                buf = io.BytesIO(response.avro_rows.serialized_binary_rows)
+                values.extend(fastavro.schemaless_reader(buf, schema)["amount"] for _ in range(response.row_count))
+        assert values == [amount, None], values
     print("Python Storage streams E2E passed")
 finally:
     bq.delete_dataset(dataset.reference, delete_contents=True, not_found_ok=True)

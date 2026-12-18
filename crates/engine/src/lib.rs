@@ -1,10 +1,15 @@
+mod bignumeric;
+mod external_arrow;
+pub use external_arrow::external_arrow_batch;
 mod catalog;
 mod ddl;
 #[cfg(feature = "geo")]
 mod geo;
 mod jobs;
 mod lex;
+mod numeric_functions;
 mod rows;
+mod struct_eq;
 pub use jobs::schema_from_arrow;
 mod types;
 mod wildcard;
@@ -71,8 +76,12 @@ impl Engine {
             db.execute_batch("SET GLOBAL TimeZone='UTC'")?;
         }
         db.execute_batch("SET enable_external_access=false; SET GLOBAL default_null_order='NULLS_FIRST_ON_ASC_LAST_ON_DESC'; SET lock_configuration=true; CREATE TABLE IF NOT EXISTS bq_datasets (project VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,name)); CREATE TABLE IF NOT EXISTS bq_routines (project VARCHAR, dataset VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,dataset,name))")?;
+        bignumeric::install(&db)?;
+        numeric_functions::install(&db)?;
+        struct_eq::install(&db)?;
         db.execute_batch(include_str!("bignumeric.sql"))?;
         db.execute_batch(include_str!("operators.sql"))?;
+        db.execute_batch(include_str!("numeric_functions.sql"))?;
         db.execute_batch(include_str!("json.sql"))?;
         db.execute_batch(include_str!("ranges.sql"))?;
         #[cfg(feature = "geo")]
@@ -110,6 +119,7 @@ impl Engine {
     ) -> Result<()> {
         let names: Vec<&str> = fields.iter().map(|f| f["name"].as_str().unwrap()).collect();
         let repeated = fields.iter().any(rows::has_repeated);
+        let bignumeric_fields: Vec<bool> = fields.iter().map(rows::has_bignumeric).collect();
         #[cfg(feature = "geo")]
         let geography = fields.iter().any(geo::contains_geography);
         #[cfg(not(feature = "geo"))]
@@ -142,13 +152,33 @@ impl Engine {
                 if let Some(name) = object.keys().find(|name| !names.contains(&name.as_str())) {
                     return Err(Error::Invalid(format!("unknown field {name}")));
                 }
-                let vals: Vec<duckdb::types::Value> =
-                    names
-                        .iter()
-                        .zip(fields)
-                        .map(|(n, field)| -> Result<duckdb::types::Value> {
-                            Ok(match &row[*n] {
+                let vals: Vec<duckdb::types::Value> = names
+                    .iter()
+                    .zip(fields)
+                    .zip(&bignumeric_fields)
+                    .map(
+                        |((n, field), has_bignumeric)| -> Result<duckdb::types::Value> {
+                            let mut value = std::borrow::Cow::Borrowed(&row[*n]);
+                            if *has_bignumeric && !value.is_null() {
+                                rows::normalize_bignumeric(value.to_mut(), field)?;
+                            }
+                            Ok(match value.as_ref() {
                                 Value::Null => duckdb::types::Value::Null,
+                                Value::Object(object)
+                                    if *has_bignumeric && rows::is_bignumeric(field) =>
+                                {
+                                    duckdb::types::Value::Struct(
+                                        vec![(
+                                            "__bq_bignumeric".into(),
+                                            object["__bq_bignumeric"]
+                                                .as_str()
+                                                .unwrap()
+                                                .to_owned()
+                                                .into(),
+                                        )]
+                                        .into(),
+                                    )
+                                }
                                 Value::Bool(x) => (*x).into(),
                                 Value::Number(x) => {
                                     if let Some(i) = x.as_i64() {
@@ -165,8 +195,9 @@ impl Engine {
                                 Value::String(x) => x.clone().into(),
                                 x => x.to_string().into(),
                             })
-                        })
-                        .collect::<Result<_>>()?;
+                        },
+                    )
+                    .collect::<Result<_>>()?;
                 appender.append_row(duckdb::appender_params_from_iter(vals.iter()))?;
             }
         }
@@ -235,8 +266,19 @@ impl Engine {
             }
             depth > 64
         });
-        let mut execute = move || -> Result<()> {
-            let mut stmt = db.prepare(&sql)?;
+        let execute = move || -> Result<()> {
+            let mut prepared_sql = sql;
+            let mut stmt = match db.prepare(&prepared_sql) {
+                Err(error) if !internal && error.to_string().contains("(STRUCT(") => {
+                    prepared_sql = lex::struct_subscripts(&db, &prepared_sql).ok_or(error)?;
+                    db.prepare(&prepared_sql)?
+                }
+                result => result?,
+            };
+            if !internal && let Some(ordered) = lex::bignumeric_order(&prepared_sql, &stmt) {
+                drop(stmt);
+                stmt = db.prepare(&ordered)?;
+            }
             let json_columns: Vec<bool> = (0..stmt.column_count())
                 .map(|index| {
                     stmt.column_logical_type(index)
@@ -318,9 +360,7 @@ impl Engine {
             if schema.is_none() {
                 schema = Some(schema_from_arrow(&batch.schema()));
             }
-            let mut writer: arrow_json::ArrayWriter<_> = arrow_json::WriterBuilder::new()
-                .with_explicit_nulls(true)
-                .build(Vec::new());
+            let mut writer = json_rows_writer();
             let encoded_batch = json_batch(&batch)?;
             writer
                 .write_batches(&[&encoded_batch])
@@ -444,11 +484,55 @@ fn transaction(db: &Connection, operation: impl FnOnce() -> Result<()>) -> Resul
     result
 }
 
+/// Quotes decimals at every nesting level to preserve precision through JSON.
+pub fn json_rows_writer() -> arrow_json::ArrayWriter<Vec<u8>> {
+    use arrow_json::writer::{
+        Encoder, EncoderFactory, EncoderOptions, NullableEncoder, make_encoder,
+    };
+    use arrow_schema::{ArrowError, DataType, FieldRef};
+
+    #[derive(Debug)]
+    struct Decimals;
+    struct Quoted<'a>(NullableEncoder<'a>);
+    impl Encoder for Quoted<'_> {
+        fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+            out.push(b'"');
+            self.0.encode(idx, out);
+            out.push(b'"');
+        }
+    }
+    impl EncoderFactory for Decimals {
+        fn make_default_encoder<'a>(
+            &self,
+            field: &'a FieldRef,
+            array: &'a dyn Array,
+            _: &'a EncoderOptions,
+        ) -> std::result::Result<Option<NullableEncoder<'a>>, ArrowError> {
+            if !matches!(
+                array.data_type(),
+                DataType::Decimal128(..) | DataType::Decimal256(..)
+            ) {
+                return Ok(None);
+            }
+            static OPTIONS: std::sync::LazyLock<EncoderOptions> =
+                std::sync::LazyLock::new(EncoderOptions::default);
+            let encoder = make_encoder(field, array, &OPTIONS)?;
+            Ok(Some(NullableEncoder::new(
+                Box::new(Quoted(encoder)),
+                array.nulls().cloned(),
+            )))
+        }
+    }
+    arrow_json::WriterBuilder::new()
+        .with_encoder_factory(Arc::new(Decimals))
+        .with_explicit_nulls(true)
+        .build(Vec::new())
+}
+
 fn json_batch(batch: &arrow_array::RecordBatch) -> Result<arrow_array::RecordBatch> {
     use arrow_array::{
-        BinaryArray, Decimal128Array, IntervalMonthDayNanoArray, LargeBinaryArray,
-        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-        TimestampSecondArray,
+        BinaryArray, IntervalMonthDayNanoArray, LargeBinaryArray, TimestampMicrosecondArray,
+        TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
     };
     use arrow_schema::{DataType, IntervalUnit, TimeUnit};
     fn seconds(value: i64, divisor: i64) -> String {
@@ -477,14 +561,6 @@ fn json_batch(batch: &arrow_array::RecordBatch) -> Result<arrow_array::RecordBat
                                 interval_text(v.months, v.days, i128::from(v.nanoseconds))
                             })
                         })
-                        .collect(),
-                )
-            }
-            DataType::Decimal128(_, _) => {
-                let a = array.as_any().downcast_ref::<Decimal128Array>().unwrap();
-                Some(
-                    (0..a.len())
-                        .map(|i| (!a.is_null(i)).then(|| a.value_as_string(i)))
                         .collect(),
                 )
             }

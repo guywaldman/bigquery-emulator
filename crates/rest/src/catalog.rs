@@ -56,6 +56,11 @@ pub(super) async fn datasets(
         json!({"kind":"bigquery#datasetList", "datasets":v, "nextPageToken":next}),
     ))
 }
+pub(super) async fn service_account(Path(p): Path<String>) -> Json<Value> {
+    Json(
+        json!({"kind":"bigquery#getServiceAccountResponse", "email":format!("bigquery-{p}@emulator.invalid")}),
+    )
+}
 pub(super) async fn create_dataset(
     State(a): State<App>,
     Path(p): Path<String>,
@@ -208,6 +213,42 @@ async fn iam(
     body: Value,
     routine: bool,
 ) -> Result<Json<Value>, ApiError> {
+    if let Some(name) = resource.strip_suffix(":testIamPermissions") {
+        let permissions = body
+            .get("permissions")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                ApiError::new(StatusCode::BAD_REQUEST, "invalid", "missing permissions")
+            })?;
+        if permissions
+            .iter()
+            .any(|v| v.as_str().is_none_or(|s| s.is_empty() || s.contains('*')))
+        {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "invalid permissions",
+            ));
+        }
+        let permissions = permissions.clone();
+        let name = name.to_owned();
+        let exists = run(move || {
+            let result = if routine {
+                a.engine.get_routine(&p, &d, &name)
+            } else {
+                a.engine.get_table(&p, &d, &name)
+            };
+            match result {
+                Ok(_) => Ok(true),
+                Err(bq_engine::Error::NotFound(_)) => Ok(false),
+                Err(e) => Err(e),
+            }
+        })
+        .await?;
+        return Ok(Json(
+            json!({"permissions": if exists { permissions } else { vec![] }}),
+        ));
+    }
     let (name, set) = if let Some(name) = resource.strip_suffix(":getIamPolicy") {
         (name.to_owned(), false)
     } else if let Some(name) = resource.strip_suffix(":setIamPolicy") {

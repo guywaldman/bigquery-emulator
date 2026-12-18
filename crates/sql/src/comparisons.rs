@@ -6,10 +6,32 @@ use alloc::{
 };
 
 pub(crate) fn rewrite(sql: String) -> Result<String, &'static str> {
+    rewrite_inner(rewrite_membership(sql)?, 0)
+}
+
+fn rewrite_inner(sql: String, depth: usize) -> Result<String, &'static str> {
+    if depth > 64 {
+        return Err("comparison nesting limit exceeded");
+    }
     if !sql.bytes().any(|c| matches!(c, b'=' | b'<' | b'>')) {
         return Ok(sql);
     }
     let first = crate::first_keyword(&sql);
+    if first.eq_ignore_ascii_case("UPDATE") || first.eq_ignore_ascii_case("DELETE") {
+        if let Some(where_end) = top_level_keyword_end(&sql, "WHERE")? {
+            let rewritten = rewrite_inner(format!("SELECT {}", &sql[where_end..]), depth + 1)?;
+            return Ok(format!("{}{}", &sql[..where_end], &rewritten[7..]));
+        }
+        return Ok(sql);
+    }
+    if first.eq_ignore_ascii_case("INSERT") {
+        if let Some(select_end) = top_level_keyword_end(&sql, "SELECT")? {
+            let select_start = select_end - "SELECT".len();
+            let rewritten = rewrite_inner(sql[select_start..].to_string(), depth + 1)?;
+            return Ok(format!("{}{rewritten}", &sql[..select_start]));
+        }
+        return Ok(sql);
+    }
     if !first.eq_ignore_ascii_case("SELECT") && !first.eq_ignore_ascii_case("WITH") {
         return Ok(sql);
     }
@@ -25,6 +47,14 @@ pub(crate) fn rewrite(sql: String) -> Result<String, &'static str> {
             continue;
         }
         if let Some(end) = skip_comment(&chars, i)? {
+            out.extend(chars[i..end].iter());
+            i = end;
+            continue;
+        }
+        if c == '<'
+            && is_type_constructor(&out)
+            && let Some(end) = type_end(&chars, i)
+        {
             out.extend(chars[i..end].iter());
             i = end;
             continue;
@@ -56,6 +86,11 @@ pub(crate) fn rewrite(sql: String) -> Result<String, &'static str> {
             i += 1;
             continue;
         };
+        if left[start..].eq_ignore_ascii_case("END")
+            && let Some(case_start) = preceding_case_start(left)
+        {
+            start = case_start;
+        }
         while start > 0 && left.as_bytes()[start - 1] == b'.' {
             let prefix = &left[..start - 1];
             let Some(previous) = simple_operand_start(prefix) else {
@@ -78,7 +113,8 @@ pub(crate) fn rewrite(sql: String) -> Result<String, &'static str> {
         while chars.get(right).is_some_and(|c| c.is_whitespace()) {
             right += 1;
         }
-        let Some(end) = operand_end(&chars, right) else {
+        let right_case_end = case_end(&chars, right);
+        let Some(end) = right_case_end.or_else(|| operand_end(&chars, right)) else {
             out.push(c);
             i += 1;
             continue;
@@ -97,72 +133,178 @@ pub(crate) fn rewrite(sql: String) -> Result<String, &'static str> {
                 end = skip_quoted(&chars, next).unwrap_or(chars.len());
             }
         }
+        let rhs_continues = chars[end..]
+            .iter()
+            .find(|c| !c.is_whitespace())
+            .is_some_and(|c| matches!(c, '+' | '-' | '*' | '/' | '%'));
+        let before = left[..start].trim_end();
+        if let Some(operator) = before
+            .chars()
+            .last()
+            .filter(|c| matches!(c, '+' | '-' | '*' | '/'))
+        {
+            let prefix = before[..before.len() - 1].trim_end();
+            if let Some(mut begin) = simple_operand_start(prefix) {
+                while begin > 0 && prefix.as_bytes()[begin - 1] == b'.' {
+                    let Some(previous) = simple_operand_start(&prefix[..begin - 1]) else {
+                        break;
+                    };
+                    begin = previous;
+                }
+                let first = &prefix[begin..];
+                if first.contains("big_cast")
+                    && !rhs_continues
+                    && !prefix[..begin]
+                        .trim_end()
+                        .ends_with(['+', '-', '*', '/', '%'])
+                {
+                    let second = &left[start..];
+                    let rhs: String = chars[right..end].iter().collect();
+                    let expression = format!(
+                        "bq_internal.`{op}`(bq_internal.`{operator}`({first}, {second}), {rhs})"
+                    );
+                    out.truncate(begin);
+                    if negate {
+                        out.push_str("NOT ");
+                    }
+                    out.push_str(&expression);
+                    i = end;
+                    continue;
+                }
+            }
+        }
         if left[..start]
             .trim_end()
             .ends_with(['+', '-', '*', '/', '%', '.'])
-            || chars.get(end..).is_some_and(|tail| {
-                tail.iter()
-                    .find(|c| !c.is_whitespace())
-                    .is_some_and(|c| matches!(c, '+' | '-' | '*' | '/' | '%'))
-            })
+            || rhs_continues
         {
             out.extend(chars[i..i + width].iter());
             i += width;
             continue;
         }
         let lhs = left[start..].to_string();
-        let rhs: String = chars[right..end].iter().collect();
-        let structured = lhs
-            .get(..5)
-            .is_some_and(|s| s.eq_ignore_ascii_case("JSON "))
-            || rhs
-                .get(..5)
-                .is_some_and(|s| s.eq_ignore_ascii_case("JSON "))
-            || lhs
-                .get(..12)
-                .is_some_and(|s| s.eq_ignore_ascii_case("struct_pack("))
-            || rhs
-                .get(..12)
-                .is_some_and(|s| s.eq_ignore_ascii_case("struct_pack("));
-        let literal = |s: &str| {
-            s.starts_with(['\'', '"'])
-                || s.trim_start_matches(['+', '-'])
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_digit())
-                || ["NULL", "TRUE", "FALSE"]
-                    .iter()
-                    .any(|v| s.eq_ignore_ascii_case(v))
-        };
-        let parameter = lhs.starts_with('@') || lhs == "?" || rhs.starts_with('@') || rhs == "?";
+        let mut rhs: String = chars[right..end].iter().collect();
+        if right_case_end.is_some() || rhs.starts_with('(') {
+            rhs = rewrite_inner(format!("SELECT {rhs}"), depth + 1)?[7..].to_string();
+        }
         let left_prefix = left[..start]
             .trim_end()
             .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
             .next()
             .unwrap_or("");
         if keyword(&rhs)
+            || left_prefix.eq_ignore_ascii_case("OVER")
+            || lhs
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case("OVER("))
+            || (known_integer_function(&lhs) && numeric_literal(&rhs))
+            || (known_integer_function(&rhs) && numeric_literal(&lhs))
             || lhs.eq_ignore_ascii_case("END")
             || (lhs.starts_with(['\'', '"']) && keyword(left_prefix))
-            || (!structured && !parameter && (literal(&lhs) || literal(&rhs)))
         {
             out.extend(chars[i..i + width].iter());
             i += width;
             continue;
         }
+        let aggregate = if numeric_literal(&rhs) && aggregate_operand(&lhs) {
+            Some((&lhs, &rhs, op))
+        } else if numeric_literal(&lhs) && aggregate_operand(&rhs) {
+            Some((
+                &rhs,
+                &lhs,
+                match op {
+                    "lt" => "gt",
+                    "le" => "ge",
+                    "gt" => "lt",
+                    "ge" => "le",
+                    _ => op,
+                },
+            ))
+        } else {
+            None
+        };
+        if let Some((aggregate, literal, op)) = aggregate {
+            out.truncate(start);
+            if negate {
+                out.push_str("NOT ");
+            }
+            out.push_str(&format!(
+                "bq_internal.`aggregate_{op}`({aggregate}, {literal})"
+            ));
+            i = end;
+            continue;
+        }
         out.truncate(start);
-        out.push_str(&format!(
-            "{}bq_internal.`{op}`({lhs}, {rhs})",
-            if negate { "NOT " } else { "" }
-        ));
+        if negate {
+            out.push_str("NOT ");
+        }
+        if op == "eq"
+            && let Some(comparison) = compare_case(&lhs, &rhs).or_else(|| compare_case(&rhs, &lhs))
+        {
+            out.push_str(&comparison);
+        } else {
+            out.push_str(&format!("bq_internal.`{op}`({lhs}, {rhs})"));
+        }
         i = end;
     }
     Ok(out)
+}
+
+// Comparing inside the branches avoids DuckDB merging STRUCT fields by name.
+// Only duplicate a column reference, never a parameter or function call.
+fn compare_case(case: &str, column: &str) -> Option<String> {
+    if !case.get(..4)?.eq_ignore_ascii_case("CASE")
+        || !column
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.'))
+        || !column.as_bytes().first()?.is_ascii_alphabetic()
+    {
+        return None;
+    }
+    let clause = |word| top_level_keyword_end(case, word).ok().flatten();
+    let then = clause("THEN")?;
+    let otherwise = clause("ELSE")?;
+    let end = clause("END")?;
+    if end != case.len() || top_level_keyword_end(&case[then..], "WHEN").ok()?.is_some() {
+        return None;
+    }
+    let yes = case.get(then..otherwise.checked_sub(4)?)?;
+    let no = case.get(otherwise..end.checked_sub(3)?)?;
+    Some(format!(
+        "{} bq_internal.`eq`({yes}, {column}) ELSE bq_internal.`eq`({no}, {column}) END",
+        &case[..then]
+    ))
 }
 
 fn operand_end(chars: &[char], start: usize) -> Option<usize> {
     let c = *chars.get(start)?;
     if matches!(c, '\'' | '"') {
         return skip_quoted(chars, start);
+    }
+    if c == '(' {
+        let mut depth = 1;
+        let mut i = start + 1;
+        while i < chars.len() {
+            if let Some(end) = skip_comment(chars, i).ok()? {
+                i = end;
+                continue;
+            }
+            if matches!(chars[i], '\'' | '"' | '`') {
+                i = skip_quoted(chars, i)?;
+                continue;
+            }
+            if chars[i] == '(' {
+                depth += 1;
+            }
+            if chars[i] == ')' {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            i += 1;
+        }
+        return None;
     }
     let mut i = if c == '`' {
         skip_quoted(chars, start)?
@@ -218,4 +360,289 @@ fn keyword(word: &str) -> bool {
     ]
     .iter()
     .any(|keyword| word.eq_ignore_ascii_case(keyword))
+}
+
+fn case_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut depth = 0usize;
+    while i < chars.len() {
+        if let Some(end) = skip_comment(chars, i).ok()? {
+            i = end;
+        } else if matches!(chars[i], '\'' | '"' | '`') {
+            i = skip_quoted(chars, i)?;
+        } else if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
+            let begin = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[begin..i].iter().collect();
+            if word.eq_ignore_ascii_case("CASE") {
+                depth += 1;
+            } else if word.eq_ignore_ascii_case("END") {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            } else if begin == start {
+                return None;
+            }
+        } else if i == start {
+            return None;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn preceding_case_start(sql: &str) -> Option<usize> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut stack = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some(end) = skip_comment(&chars, i).ok()? {
+            i = end;
+        } else if matches!(chars[i], '\'' | '"' | '`') {
+            i = skip_quoted(&chars, i)?;
+        } else if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if word.eq_ignore_ascii_case("CASE") {
+                stack.push(start);
+            } else if word.eq_ignore_ascii_case("END") {
+                let start = stack.pop()?;
+                if i == chars.len() {
+                    return Some(chars[..start].iter().map(|c| c.len_utf8()).sum());
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn is_type_constructor(prefix: &str) -> bool {
+    let word = prefix
+        .trim_end()
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("");
+    ["STRUCT", "ARRAY", "RANGE"]
+        .iter()
+        .any(|name| word.eq_ignore_ascii_case(name))
+}
+
+fn type_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < chars.len() {
+        if matches!(chars[i], '\'' | '"' | '`') {
+            i = skip_quoted(chars, i)?;
+            continue;
+        }
+        if chars[i] == '<' {
+            depth += 1;
+        }
+        if chars[i] == '>' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + 1);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn top_level_keyword_end(sql: &str, keyword: &str) -> Result<Option<usize>, &'static str> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some(end) = skip_comment(&chars, i)? {
+            i = end;
+        } else if matches!(chars[i], '\'' | '"' | '`') {
+            i = skip_quoted(&chars, i).unwrap_or(chars.len());
+        } else if chars[i] == '(' {
+            depth += 1;
+            i += 1;
+        } else if chars[i] == ')' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+        } else if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            if depth == 0
+                && chars[start..i]
+                    .iter()
+                    .collect::<String>()
+                    .eq_ignore_ascii_case(keyword)
+            {
+                return Ok(Some(chars[..i].iter().map(|c| c.len_utf8()).sum()));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    Ok(None)
+}
+
+fn known_integer_function(value: &str) -> bool {
+    value.split_once('(').is_some_and(|(name, _)| {
+        [
+            "COUNT",
+            "COUNT_IF",
+            "COUNTIF",
+            "ROW_NUMBER",
+            "RANK",
+            "DENSE_RANK",
+        ]
+        .iter()
+        .any(|v| name.eq_ignore_ascii_case(v))
+    })
+}
+
+fn numeric_literal(value: &str) -> bool {
+    value.parse::<f64>().is_ok()
+}
+
+fn aggregate_operand(value: &str) -> bool {
+    let upper = value.to_ascii_uppercase();
+    [
+        "BIG_SUM",
+        "BIG_SUM_DISTINCT",
+        "BIG_AVG",
+        "BIG_AVG_DISTINCT",
+        "BIG_MIN",
+        "BIG_MAX",
+        "BIG_MIN_DISTINCT",
+        "BIG_MAX_DISTINCT",
+    ]
+    .iter()
+    .any(|name| upper.starts_with(&format!("BQ_INTERNAL.`{name}`(")))
+}
+
+fn rewrite_membership(sql: String) -> Result<String, &'static str> {
+    if !sql.contains("struct_pack(") && !sql.contains("big_cast") {
+        return Ok(sql);
+    }
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if matches!(chars[i], '\'' | '"' | '`') {
+            let end = skip_quoted(&chars, i).unwrap_or(chars.len());
+            out.extend(chars[i..end].iter());
+            i = end;
+            continue;
+        }
+        if let Some(end) = skip_comment(&chars, i)? {
+            out.extend(chars[i..end].iter());
+            i = end;
+            continue;
+        }
+        if chars[i].is_ascii_alphabetic()
+            && (i == 0 || !chars[i - 1].is_ascii_alphanumeric() && chars[i - 1] != '_')
+        {
+            let mut end = i + 1;
+            while chars
+                .get(end)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+            {
+                end += 1;
+            }
+            let word: String = chars[i..end].iter().collect();
+            if (word.eq_ignore_ascii_case("IN") || word.eq_ignore_ascii_case("BETWEEN"))
+                && let Some(start) = simple_operand_start(out.trim_end())
+            {
+                let mut start = start;
+                while start > 0 && out.as_bytes()[start - 1] == b'.' {
+                    let Some(previous) = simple_operand_start(&out[..start - 1]) else {
+                        break;
+                    };
+                    start = previous;
+                }
+                let left = out[start..].trim().to_string();
+                let mut next = end;
+                while chars.get(next).is_some_and(|c| c.is_whitespace()) {
+                    next += 1;
+                }
+                let mut operands = Vec::new();
+                let mut finish = next;
+                if word.eq_ignore_ascii_case("IN") && chars.get(next) == Some(&'(') {
+                    if let Ok((args, end)) = crate::function_args(&chars, next)
+                        && args.len() <= 16
+                        && !args.is_empty()
+                    {
+                        operands = args;
+                        finish = end;
+                    }
+                } else if word.eq_ignore_ascii_case("BETWEEN")
+                    && let Some(first) = operand_end(&chars, next)
+                {
+                    let mut and = first;
+                    while chars.get(and).is_some_and(|c| c.is_whitespace()) {
+                        and += 1;
+                    }
+                    if chars
+                        .get(and..and + 3)
+                        .is_some_and(|s| s.iter().collect::<String>().eq_ignore_ascii_case("AND"))
+                    {
+                        let mut last = and + 3;
+                        while chars.get(last).is_some_and(|c| c.is_whitespace()) {
+                            last += 1;
+                        }
+                        if let Some(end) = operand_end(&chars, last) {
+                            operands.push(chars[next..first].iter().collect());
+                            operands.push(chars[last..end].iter().collect());
+                            finish = end;
+                        }
+                    }
+                }
+                let structured = |s: &str| {
+                    s.to_ascii_lowercase().contains("struct_pack(")
+                        || s.to_ascii_lowercase().contains("big_cast")
+                };
+                if !left.eq_ignore_ascii_case("NOT")
+                    && !operands.is_empty()
+                    && (structured(&left) || operands.iter().any(|s| structured(s)))
+                {
+                    let mut values = alloc::vec![format!("{left} AS bq_v")];
+                    values.extend(
+                        operands
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| format!("{v} AS bq_{i}")),
+                    );
+                    let predicate = if word.eq_ignore_ascii_case("IN") {
+                        (0..operands.len())
+                            .map(|i| format!("bq_internal.`eq`(bq_v,bq_{i})"))
+                            .collect::<Vec<_>>()
+                            .join(" OR ")
+                    } else {
+                        "bq_internal.`ge`(bq_v,bq_0) AND bq_internal.`le`(bq_v,bq_1)".to_string()
+                    };
+                    out.truncate(start);
+                    out.push_str(&format!(
+                        "(SELECT {predicate} FROM (SELECT {}))",
+                        values.join(", ")
+                    ));
+                    i = finish;
+                    continue;
+                }
+            }
+            out.extend(chars[i..end].iter());
+            i = end;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    Ok(out)
 }

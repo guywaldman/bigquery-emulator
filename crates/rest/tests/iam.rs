@@ -37,6 +37,26 @@ async fn iam_policies_are_persistent_metadata_with_etags() {
     }
     for kind in ["tables/t", "routines/r"] {
         let path = format!("/bigquery/v2/projects/p/datasets/d/{kind}");
+        let requested = json!({"permissions":["bigquery.tables.get", "bigquery.tables.update"]});
+        assert_eq!(
+            call(
+                &app,
+                &format!("{path}:testIamPermissions"),
+                requested.clone()
+            )
+            .await,
+            (StatusCode::OK, requested)
+        );
+        assert_eq!(
+            call(
+                &app,
+                &format!("{path}:testIamPermissions"),
+                json!({"permissions":["*"]})
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
         let (status, old) = call(&app, &format!("{path}:getIamPolicy"), json!({})).await;
         assert_eq!(status, StatusCode::OK);
         let policy = json!({"etag":old["etag"],"bindings":[{"role":"roles/bigquery.dataViewer","members":["user:test@example.com"]}]});
@@ -65,6 +85,26 @@ async fn iam_policies_are_persistent_metadata_with_etags() {
             StatusCode::CONFLICT
         );
     }
+    for kind in ["tables/missing", "routines/missing"] {
+        let path = format!("/bigquery/v2/projects/p/datasets/d/{kind}:testIamPermissions");
+        assert_eq!(
+            call(&app, &path, json!({"permissions":["bigquery.tables.get"]})).await,
+            (StatusCode::OK, json!({"permissions":[]}))
+        );
+    }
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get("/bigquery/v2/projects/p/serviceAccount")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(body["email"], "bigquery-p@emulator.invalid");
     engine
         .update_table("p", "d", "t", json!({"description":"updated"}), false)
         .unwrap();

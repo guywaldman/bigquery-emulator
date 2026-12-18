@@ -312,3 +312,37 @@ fn cluster_and_range_types() {
             .is_err()
     );
 }
+
+#[test]
+fn ctas_orders_each_partition_after_the_source_limit() {
+    let engine = Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    for (expression, expected) in [
+        (
+            "RANGE_BUCKET(k, GENERATE_ARRAY(-10, 30, 10))",
+            vec![8, 9, 5, 6, 7],
+        ),
+        ("DATE_TRUNC(dt, MONTH)", vec![6, 7, 8, 9, 5]),
+    ] {
+        let sql = format!(
+            "CREATE OR REPLACE TABLE d.layout PARTITION BY {expression} CLUSTER BY id
+             AS SELECT i AS id, 17 - i AS k,
+                CASE WHEN i=5 THEN DATE '2023-02-01' ELSE DATE '2023-01-01' END AS dt
+             FROM range(10) t(i) ORDER BY id DESC LIMIT 5; -- trailing comment"
+        );
+        engine.query("p", &sql, &json!({})).unwrap();
+        let rows = engine
+            .query("p", "SELECT id FROM d.layout ORDER BY rowid", &json!({}))
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows,
+            expected
+                .into_iter()
+                .map(|id| json!({"id":id}))
+                .collect::<Vec<_>>()
+        );
+    }
+}

@@ -71,6 +71,30 @@ try:
     assert (row.span.years, row.span.months, row.span.days, row.span.microseconds) == (1, 2, 3, 7)
     assert row.days == {"start": day, "end": None}
     assert row.times == {"start": None, "end": stamp}
+    with decimal.localcontext() as context:
+        context.prec = 90
+        job = bigquery.QueryJobConfig(query_parameters=parameters[:1])
+        row = next(iter(client.query(
+            "SELECT @n * 2 AS product, @n / 3 AS ratio, DIV(@n, 2) AS whole, "
+            "MOD(@n, 2) AS remainder, SAFE_DIVIDE(@n, 0) AS invalid, "
+            "SAFE_MULTIPLY(@n, 1000) AS overflow, "
+            "CAST('1.000000000000000000000000000000000000005' AS BIGNUMERIC) AS rounded",
+            job_config=job,
+        ).result()))
+        assert row.product == exact * 2
+        assert row.ratio == (exact / 3).quantize(decimal.Decimal("1e-38"), rounding=decimal.ROUND_HALF_UP)
+        assert row.whole == exact // 2 and row.remainder == exact % 2
+        assert row.invalid is None and row.overflow is None
+        assert row.rounded == decimal.Decimal("1.00000000000000000000000000000000000001")
+        money = client.create_table(bigquery.Table(
+            f"{project}.{dataset_id}.money", schema=[bigquery.SchemaField("amount", "BIGNUMERIC")]
+        ))
+        assert not client.insert_rows_json(money, [{"amount": str(exact)}, {"amount": None}])
+        assert [r.amount for r in client.list_rows(money)] == [exact, None]
+        result = client.query(
+            f"SELECT amount * 2 AS doubled FROM `{money.full_table_id.replace(':', '.')}` WHERE amount IS NOT NULL"
+        ).result()
+        assert [r.doubled for r in result] == [exact * 2]
     prefix = f"{project}.{dataset_id}.daily_"
     for year in (2024, 2025):
         shard = f"{prefix}{year}"

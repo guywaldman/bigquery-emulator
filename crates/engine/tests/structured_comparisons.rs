@@ -177,31 +177,32 @@ fn negative_intervals_preserve_comments() {
 
 #[test]
 fn scalar_comparison_plans_use_hash_join_and_index_scan() {
-    let conn = duckdb::Connection::open_in_memory().unwrap();
-    conn.execute_batch(include_str!("../src/bignumeric.sql"))
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
         .unwrap();
-    conn.execute_batch(include_str!("../src/operators.sql"))
+    engine
+        .query(
+            "p",
+            "CREATE TABLE d.t AS SELECT i FROM range(10000) r(i)",
+            &json!({}),
+        )
         .unwrap();
-    conn.execute_batch(
-        "CREATE TABLE t AS SELECT i FROM range(10000) r(i); CREATE INDEX ix ON t(i);",
-    )
-    .unwrap();
+    engine
+        .query("p", "CREATE INDEX ix ON d.t(i)", &json!({}))
+        .unwrap();
     for (sql, expected) in [
         (
-            "EXPLAIN ANALYZE SELECT * FROM t a JOIN t b ON bq_internal.eq(a.i,b.i)",
+            "EXPLAIN ANALYZE SELECT * FROM d.t a JOIN d.t b ON eq(a.i,b.i)",
             "HASH_JOIN",
         ),
         (
-            "EXPLAIN ANALYZE SELECT * FROM t WHERE bq_internal.eq(i,4::BIGINT)",
+            "EXPLAIN ANALYZE SELECT * FROM d.t WHERE eq(i,4::BIGINT)",
             "INDEX_SCAN",
         ),
     ] {
-        let mut statement = conn.prepare(sql).unwrap();
-        let plan: String = statement
-            .query_map([], |r| r.get::<_, String>(1))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
+        let result = engine.query("p", sql, &json!({})).unwrap();
+        let plan = serde_json::to_string(&result.rows).unwrap();
         assert!(
             plan.to_ascii_uppercase()
                 .replace(' ', "_")
@@ -209,4 +210,293 @@ fn scalar_comparison_plans_use_hash_join_and_index_scan() {
             "{plan}"
         );
     }
+}
+
+#[test]
+fn comparison_operands_with_case_and_string_literal() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    for sql in [
+        "WITH q AS (SELECT JSON '1' AS j) SELECT j = '1' FROM q",
+        "WITH q AS (SELECT JSON '1' AS j) SELECT '1' = j FROM q",
+        "WITH q AS (SELECT JSON '1' AS j) SELECT 1 = CASE WHEN j = '1' THEN 1 ELSE 0 END FROM q",
+    ] {
+        assert!(engine.query("p", sql, &json!({})).is_err(), "{sql}");
+    }
+    for sql in [
+        "SELECT CASE WHEN TRUE THEN STRUCT(1 AS x, NULL AS y) ELSE STRUCT(2 AS x, NULL AS y) END = STRUCT(1 AS x, NULL AS y) AS v",
+        "SELECT STRUCT(1 AS x, NULL AS y) = CASE WHEN TRUE THEN STRUCT(1 AS x, NULL AS y) ELSE STRUCT(2 AS x, NULL AS y) END AS v",
+    ] {
+        let result = engine
+            .query("p", sql, &json!({}))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(result.rows[0]["v"].is_null(), "{sql}");
+    }
+}
+
+#[test]
+fn dml_where_comparisons() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    engine
+        .query(
+            "p",
+            "CREATE TABLE `p.d.t` AS SELECT JSON '1' AS j, 1 AS id",
+            &json!({}),
+        )
+        .unwrap();
+    for sql in [
+        "UPDATE `p.d.t` SET id = 2 WHERE j = '1'",
+        "DELETE FROM `p.d.t` WHERE j = '1'",
+        "INSERT INTO `p.d.t` SELECT j, id FROM `p.d.t` WHERE j = '1'",
+    ] {
+        assert!(engine.query("p", sql, &json!({})).is_err(), "{sql}");
+    }
+    let rows = engine
+        .query("p", "SELECT id FROM `p.d.t`", &json!({}))
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0]["id"], 1);
+}
+
+#[test]
+fn anonymous_struct_fields_and_parenthesized_comparisons() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let result = engine.query("p", "SELECT STRUCT(1, NULL) = (STRUCT(1, NULL)) AS v, STRUCT(3.14, TRUE)[OFFSET(0)] AS x, STRUCT(3.14, TRUE)[ORDINAL(2)] AS y", &json!({})).unwrap();
+    assert!(result.rows[0]["v"].is_null());
+    assert_eq!(result.rows[0]["x"], "3.14");
+    assert_eq!(result.rows[0]["y"], true);
+}
+
+#[test]
+fn typed_struct_constructor() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let result = engine.query("p", "SELECT STRUCT<x INT64, STRING>(1, 'hi') = STRUCT<INT64, y STRING>(1, 'hi') AS v, STRUCT<INT64, BOOL>(3, TRUE)[ORDINAL(2)] AS b", &json!({})).unwrap();
+    assert_eq!(result.rows[0]["v"], true);
+    assert_eq!(result.rows[0]["b"], true);
+    let result = engine
+        .query(
+            "p",
+            "SELECT CAST(NULL AS STRUCT<DOUBLE>) = STRUCT<FLOAT64>(1) AS v",
+            &json!({}),
+        )
+        .unwrap();
+    assert!(result.rows[0]["v"].is_null());
+}
+
+#[test]
+fn typed_null_struct_positional_access() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let result = engine
+        .query(
+            "p",
+            "SELECT CAST(NULL AS STRUCT<FLOAT64>)[OFFSET(0)] AS v",
+            &json!({}),
+        )
+        .unwrap();
+    assert!(result.rows[0]["v"].is_null());
+}
+
+#[test]
+fn typed_array_cast() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let result = engine
+        .query(
+            "p",
+            "SELECT CAST(NULL AS ARRAY<NUMERIC(5,0)>) AS a",
+            &json!({}),
+        )
+        .unwrap();
+    assert!(result.rows[0]["a"].is_null());
+}
+
+#[test]
+fn duplicate_struct_fields_are_positional_and_ambiguous_by_name() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let result = engine
+        .query(
+            "p",
+            "SELECT STRUCT(1 AS x, 2 AS x)[OFFSET(0)] AS a, STRUCT(1 AS x, 2 AS x)[OFFSET(1)] AS b",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(result.rows[0]["a"], 1);
+    assert_eq!(result.rows[0]["b"], 2);
+    assert!(
+        engine
+            .query("p", "SELECT STRUCT(1 AS x, 2 AS x).x", &json!({}))
+            .is_err()
+    );
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(12))]
+    #[test]
+    fn generated_struct_comparison_contexts(
+        a in proptest::option::of(-5i32..5), b in proptest::option::of(-5i32..5),
+        x in proptest::option::of(proptest::bool::ANY), y in proptest::option::of(proptest::bool::ANY),
+        float_left in proptest::bool::ANY,
+    ) {
+        let engine = bq_engine::Engine::open(None).unwrap();
+        let num = |v: Option<i32>, ty: &str| format!("CAST({} AS {ty})", v.map_or("NULL".into(), |n| n.to_string()));
+        let boolean = |v: Option<bool>| v.map_or("NULL".into(), |v| v.to_string());
+        let left = format!("STRUCT({} AS a, STRUCT({} AS v) AS n)", num(a, if float_left { "FLOAT64" } else { "INT64" }), boolean(x));
+        let right = format!("STRUCT({} AS b, STRUCT({} AS w) AS m)", num(b, if float_left { "INT64" } else { "FLOAT64" }), boolean(y));
+        let expected = if matches!((a,b), (Some(l),Some(r)) if l != r) || matches!((x,y), (Some(l),Some(r)) if l != r) {
+            json!(false)
+        } else if a.is_none() || b.is_none() || x.is_none() || y.is_none() { json!(null) } else { json!(true) };
+        for expression in ["l = r", "r = l", "CASE WHEN TRUE THEN l ELSE l END = r", "l = CASE WHEN TRUE THEN r ELSE r END"] {
+            let sql = format!("WITH q AS (SELECT {left} AS l, {right} AS r) SELECT {expression} AS v FROM q");
+            let result = engine.query("p", &sql, &json!({})).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            proptest::prop_assert_eq!(&result.rows[0]["v"], &expected, "{}", sql);
+        }
+        let predicate = format!("SELECT 1 AS v FROM (SELECT {left} AS l, {right} AS r) q WHERE l = r");
+        let rows = engine.query("p", &predicate, &json!({})).unwrap().rows;
+        proptest::prop_assert_eq!(rows.len(), usize::from(expected == json!(true)));
+        engine.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}})).unwrap();
+        engine.query("p", "CREATE TABLE `p.d.t` (v INT64)", &json!({})).unwrap();
+        engine.query("p", &format!("INSERT INTO `p.d.t` {predicate}"), &json!({})).unwrap();
+        let rows = engine.query("p", "SELECT v FROM `p.d.t`", &json!({})).unwrap().rows;
+        proptest::prop_assert_eq!(rows.len(), usize::from(expected == json!(true)));
+    }
+}
+
+#[test]
+fn case_struct_branches_with_different_field_names() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let sql = "WITH q AS (SELECT STRUCT(CAST(NULL AS INT64) AS a, STRUCT(NULL AS v) AS n) AS l, STRUCT(CAST(NULL AS FLOAT64) AS b, STRUCT(NULL AS w) AS m) AS r) SELECT CASE WHEN TRUE THEN l ELSE r END = r AS v FROM q";
+    let result = engine.query("p", sql, &json!({})).unwrap();
+    assert!(result.rows[0]["v"].is_null());
+}
+
+#[test]
+fn numeric_literal_and_bignumeric_comparisons() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    for sql in [
+        "WITH q AS (SELECT JSON '1' AS j) SELECT j = 1 FROM q",
+        "WITH q AS (SELECT JSON '1' AS j) SELECT 1 < j FROM q",
+    ] {
+        assert!(engine.query("p", sql, &json!({})).is_err(), "{sql}");
+    }
+    for sql in [
+        "WITH q AS (SELECT CAST('1.5' AS BIGNUMERIC) AS n) SELECT n > 1 AS v FROM q",
+        "WITH q AS (SELECT CAST('1.5' AS BIGNUMERIC) AS n) SELECT 1 < n AS v FROM q",
+        "WITH q AS (SELECT CAST('1.5' AS BIGNUMERIC) AS n) SELECT n = CAST('1.5' AS NUMERIC) AS v FROM q",
+        "WITH q AS (SELECT CAST('1.5' AS BIGNUMERIC) AS n) SELECT CAST('1.4' AS NUMERIC) < n AS v FROM q",
+        "WITH q AS (SELECT CAST('1.5' AS BIGNUMERIC) AS n) SELECT n = CAST(1.5 AS FLOAT64) AS v FROM q",
+        "WITH q AS (SELECT CAST('1.5' AS BIGNUMERIC) AS n) SELECT CAST(1.4 AS FLOAT64) < n AS v FROM q",
+    ] {
+        let result = engine
+            .query("p", sql, &json!({}))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(result.rows[0]["v"], true, "{sql}");
+    }
+}
+
+#[test]
+fn fractional_scalar_literal_comparisons() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let sql = "SELECT 1.5 = 2 AS a, 1.5 = 1 AS b, 1.5 > 1 AS c, 1.5 < 2 AS d, 1 = 1.5 AS e";
+    let result = engine.query("p", sql, &json!({})).unwrap();
+    for name in ["a", "b", "e"] {
+        assert_eq!(result.rows[0][name], false, "{name}");
+    }
+    for name in ["c", "d"] {
+        assert_eq!(result.rows[0][name], true, "{name}");
+    }
+}
+
+#[test]
+fn nested_typed_struct_comparisons() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    for (sql, expected) in [
+        (
+            "SELECT STRUCT<s STRUCT<a INT64>>(STRUCT(1 AS a)) = STRUCT<t STRUCT<b INT64>>(STRUCT(1 AS b)) AS v",
+            json!(true),
+        ),
+        (
+            "SELECT STRUCT<s STRUCT<a INT64>>(STRUCT(NULL AS a)) = STRUCT<t STRUCT<b INT64>>(STRUCT(1 AS b)) AS v",
+            json!(null),
+        ),
+        (
+            "SELECT CAST(NULL AS STRUCT<s STRUCT<a INT64>>) = STRUCT<t STRUCT<b INT64>>(STRUCT(1 AS b)) AS v",
+            json!(null),
+        ),
+    ] {
+        let result = engine
+            .query("p", sql, &json!({}))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(result.rows[0]["v"], expected, "{sql}");
+    }
+}
+
+#[test]
+fn aggregate_and_window_numeric_comparisons() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let sql = "WITH t AS (SELECT 'a' AS k, 1 AS n UNION ALL SELECT 'a', 4 UNION ALL SELECT 'b', 2) SELECT k,n FROM t QUALIFY ROW_NUMBER() OVER(PARTITION BY k ORDER BY n DESC)=1 ORDER BY k";
+    let result = engine
+        .query("p", sql, &json!({}))
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    assert_eq!(result.rows.len(), 2);
+    for sql in [
+        "WITH t AS (SELECT 'a' AS k, 1 AS n UNION ALL SELECT 'a', 4 UNION ALL SELECT 'b', 2) SELECT k FROM t GROUP BY k HAVING SUM(n)>3 ORDER BY k",
+        "WITH t AS (SELECT 'a' AS k, CAST('1.5' AS BIGNUMERIC) AS n UNION ALL SELECT 'a', CAST('2.5' AS BIGNUMERIC) UNION ALL SELECT 'b', CAST('2' AS BIGNUMERIC)) SELECT k FROM t GROUP BY k HAVING SUM(n)>3 ORDER BY k",
+        "WITH t AS (SELECT 'a' AS k, CAST(1.5 AS FLOAT64) AS n UNION ALL SELECT 'a', CAST(2.5 AS FLOAT64) UNION ALL SELECT 'b', CAST(2 AS FLOAT64)) SELECT k FROM t GROUP BY k HAVING SUM(n)>3 ORDER BY k",
+    ] {
+        let result = engine
+            .query("p", sql, &json!({}))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(result.rows.len(), 1, "{sql}");
+        assert_eq!(result.rows[0]["k"], "a");
+    }
+}
+
+#[test]
+fn aggregate_comparison_parameters_in_both_orders() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    for (ty, value) in [("INT64", "3"), ("BIGNUMERIC", "3.1")] {
+        let config = json!({"queryParameters":[{"name":"n","parameterType":{"type":ty},"parameterValue":{"value":value}}]});
+        for sql in ["SELECT SUM(@n) > 2 AS v", "SELECT 2 < SUM(@n) AS v"] {
+            let result = engine
+                .query("p", sql, &config)
+                .unwrap_or_else(|e| panic!("{sql} {ty}: {e}"));
+            assert_eq!(result.rows[0]["v"], true);
+        }
+    }
+}
+
+#[test]
+fn structured_membership_and_between() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    for (sql, expected) in [
+        (
+            "SELECT STRUCT(1 AS a, 2 AS b) IN (STRUCT(1 AS c, 2 AS d)) AS v",
+            json!(true),
+        ),
+        (
+            "SELECT STRUCT(NULL AS a, 2 AS b) IN (STRUCT(NULL AS c, 2 AS d)) AS v",
+            json!(null),
+        ),
+        ("SELECT BIGNUMERIC '1' IN (1,2) AS v", json!(true)),
+        ("SELECT BIGNUMERIC '1' BETWEEN 0 AND 2 AS v", json!(true)),
+        (
+            "SELECT 2 BETWEEN BIGNUMERIC '1' AND BIGNUMERIC '3' AS v",
+            json!(true),
+        ),
+    ] {
+        let result = engine
+            .query("p", sql, &json!({}))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(result.rows[0]["v"], expected, "{sql}");
+    }
+}
+
+#[test]
+fn bignumeric_arithmetic_comparison() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let result = engine
+        .query("p", "SELECT CAST('2' AS BIGNUMERIC)+1 > 2 AS v", &json!({}))
+        .unwrap();
+    assert_eq!(result.rows[0]["v"], true);
 }

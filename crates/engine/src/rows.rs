@@ -1,6 +1,59 @@
 use crate::{Error, Result};
 use serde_json::Value;
 
+pub(crate) fn normalize_bignumeric(value: &mut Value, field: &Value) -> Result<()> {
+    normalize_bignumeric_value(value, field, repeated(field))
+}
+
+fn normalize_bignumeric_value(value: &mut Value, field: &Value, is_repeated: bool) -> Result<()> {
+    if value.is_null() {
+        return Ok(());
+    }
+    if is_repeated {
+        let items = value
+            .as_array_mut()
+            .ok_or_else(|| Error::Invalid("expected array".into()))?;
+        for item in items {
+            normalize_bignumeric_value(item, field, false)?;
+        }
+    } else if is_bignumeric(field) {
+        let text = match value {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Object(o) if o.len() == 1 => o
+                .get("__bq_bignumeric")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::Invalid("invalid BIGNUMERIC value".into()))?
+                .to_owned(),
+            _ => return Err(Error::Invalid("invalid BIGNUMERIC value".into())),
+        };
+        *value = serde_json::json!({"__bq_bignumeric": crate::types::bignumeric(&text)?});
+    } else if let Some(fields) = field["fields"].as_array() {
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| Error::Invalid("expected record".into()))?;
+        for child in fields {
+            if let Some(value) = child["name"].as_str().and_then(|name| object.get_mut(name)) {
+                normalize_bignumeric(value, child)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn is_bignumeric(field: &Value) -> bool {
+    field["type"].as_str().is_some_and(|t| {
+        t.eq_ignore_ascii_case("BIGNUMERIC") || t.eq_ignore_ascii_case("BIGDECIMAL")
+    })
+}
+
+pub(crate) fn has_bignumeric(field: &Value) -> bool {
+    is_bignumeric(field)
+        || field["fields"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(has_bignumeric))
+}
+
 pub(crate) fn has_repeated(field: &Value) -> bool {
     repeated(field)
         || field["fields"]
