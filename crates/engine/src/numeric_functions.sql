@@ -1,6 +1,14 @@
 CREATE OR REPLACE MACRO bq_internal.big_abs
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(CASE WHEN bq_internal.big_scaled(n) < 0 THEN -bq_internal.big_scaled(n) ELSE bq_internal.big_scaled(n) END),
     (n) AS main.abs(n);
+CREATE OR REPLACE MACRO bq_internal.cast_int64(n) AS CASE
+    WHEN typeof(n) IN ('FLOAT', 'DOUBLE') THEN CAST(round(TRY_CAST(n AS DOUBLE)) AS BIGINT)
+    WHEN typeof(n) = 'STRUCT(__bq_bignumeric VARCHAR)' THEN CAST((TRY_CAST(n AS STRUCT(__bq_bignumeric VARCHAR))).__bq_bignumeric AS BIGINT)
+    ELSE CAST(n AS BIGINT) END;
+CREATE OR REPLACE MACRO bq_internal.safe_cast_int64(n) AS CASE
+    WHEN typeof(n) IN ('FLOAT', 'DOUBLE') THEN TRY_CAST(round(TRY_CAST(n AS DOUBLE)) AS BIGINT)
+    WHEN typeof(n) = 'STRUCT(__bq_bignumeric VARCHAR)' THEN TRY_CAST((TRY_CAST(n AS STRUCT(__bq_bignumeric VARCHAR))).__bq_bignumeric AS BIGINT)
+    ELSE TRY_CAST(n AS BIGINT) END;
 CREATE OR REPLACE MACRO bq_internal.big_sign
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(CASE WHEN bq_internal.big_scaled(n) IS NULL THEN NULL WHEN bq_internal.big_scaled(n) < 0 THEN bq_internal.big_scaled(-1) WHEN bq_internal.big_scaled(n) > 0 THEN bq_internal.big_scaled(1) ELSE bq_internal.big_scaled(0) END),
     (n) AS main.sign(n);
@@ -10,13 +18,16 @@ CREATE OR REPLACE MACRO bq_internal.big_round
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.round_big(n, 0, 'ROUND_HALF_AWAY_FROM_ZERO'),
     (n) AS main.round(n),
     (n STRUCT(__bq_bignumeric VARCHAR), places) AS bq_internal.round_big(n, places, 'ROUND_HALF_AWAY_FROM_ZERO'),
-    (n, places) AS main.round(n, places),
-    (n STRUCT(__bq_bignumeric VARCHAR), places, mode) AS bq_internal.round_big(n, places, mode);
+    (n, places) AS main.round(n, CAST(places AS INTEGER)),
+    (n STRUCT(__bq_bignumeric VARCHAR), places, mode) AS bq_internal.round_big(n, places, mode),
+    (n DECIMAL(38,9), places, mode) AS CAST(
+        (bq_internal.round_big(bq_internal.big_cast(n, false, false, true), places, mode)).__bq_bignumeric
+        AS DECIMAL(38,9));
 CREATE OR REPLACE MACRO bq_internal.big_trunc
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.round_big(n, 0, 'TRUNC'),
     (n) AS main.trunc(n),
     (n STRUCT(__bq_bignumeric VARCHAR), places) AS bq_internal.round_big(n, places, 'TRUNC'),
-    (n, places) AS main.trunc(n, places);
+    (n, places) AS main.trunc(n, CAST(places AS INTEGER));
 CREATE OR REPLACE MACRO bq_internal.big_floor
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.round_big(n, 0, 'FLOOR'),
     (n) AS main.floor(n);
@@ -51,6 +62,15 @@ CREATE OR REPLACE MACRO bq_internal.big_avg_distinct
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(bq_big_average(CAST(main.sum(DISTINCT CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM)) AS VARCHAR), CAST(main.count(DISTINCT n) AS BIGINT))),
     (n) AS main.avg(DISTINCT n);
 CREATE OR REPLACE MACRO bq_internal.rand() AS main.random();
+CREATE OR REPLACE MACRO bq_internal.ieee_divide(x, y) AS main."/"(
+    CAST(bq_internal.unwrap_bignumeric(x) AS DOUBLE),
+    CAST(bq_internal.unwrap_bignumeric(y) AS DOUBLE));
+CREATE OR REPLACE MACRO bq_internal.is_nan(x) AS isnan(x);
+CREATE OR REPLACE MACRO bq_internal.is_inf(x) AS isinf(x);
+CREATE OR REPLACE MACRO bq_internal.string_cast(x) AS
+    CASE WHEN starts_with(typeof(x), 'DECIMAL') AND contains(CAST(x AS VARCHAR), '.')
+        THEN rtrim(rtrim(CAST(x AS VARCHAR), '0'), '.')
+        ELSE CAST(bq_internal.unwrap_bignumeric(x) AS VARCHAR) END;
 CREATE OR REPLACE MACRO bq_internal.generate_uuid() AS CAST(main.uuid() AS VARCHAR);
 
 CREATE OR REPLACE MACRO bq_internal.range_bucket(point, boundaries) AS

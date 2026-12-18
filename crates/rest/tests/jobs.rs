@@ -1108,3 +1108,133 @@ async fn insert_all_reports_stopped_rows_and_nested_errors() {
     let (_, data) = call(&app, "GET", &format!("{base}/d/tables/t/data"), Value::Null).await;
     assert_eq!(data["totalRows"], "2");
 }
+
+#[tokio::test]
+async fn row_access_policy_metadata_lifecycle() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("data.duckdb");
+    let make_app = || {
+        bq_rest::router(
+            bq_engine::Engine::open(Some(&db)).unwrap(),
+            bq_export::Destinations::new(root.path().to_owned(), None),
+        )
+    };
+    let base = "/bigquery/v2/projects/p/datasets/d/tables/t";
+    {
+        let app = make_app();
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/bigquery/v2/projects/p/datasets",
+                json!({"datasetReference":{"datasetId":"d"}})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(call(&app, "POST", "/bigquery/v2/projects/p/datasets/d/tables", json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"n","type":"INTEGER"}]}})).await.0, StatusCode::OK);
+        let path = format!("{base}/rowAccessPolicies");
+        let value = json!({"rowAccessPolicyReference":{"policyId":"p1"},"filterPredicate":"n > 1","grantees":["user:a@example.com"]});
+        let (status, created) = call(&app, "POST", &path, value.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        assert_eq!(created["rowAccessPolicyReference"]["datasetId"], "d");
+        assert!(created.get("grantees").is_none() && created.get("__iam").is_none());
+        assert_eq!(
+            call(&app, "POST", &path, value).await.0,
+            StatusCode::CONFLICT
+        );
+        let iam = format!("{path}/p1:getIamPolicy");
+        let (_, policy) = call(&app, "POST", &iam, json!({})).await;
+        assert_eq!(
+            policy["bindings"][0]["members"],
+            json!(["user:a@example.com"])
+        );
+        let (_, permissions) = call(
+            &app,
+            "POST",
+            &format!("{path}/p1:testIamPermissions"),
+            json!({"permissions":["bigquery.rowAccessPolicies.get"]}),
+        )
+        .await;
+        assert_eq!(
+            permissions["permissions"],
+            json!(["bigquery.rowAccessPolicies.get"])
+        );
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                &format!("{path}/p1"),
+                json!({"filterPredicate":"n > 2"})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &path,
+                json!({"rowAccessPolicyReference":{"policyId":"p2"},"filterPredicate":"TRUE"})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let (_, list) = call(&app, "GET", &format!("{path}?pageSize=1"), Value::Null).await;
+        assert_eq!(list["rowAccessPolicies"].as_array().unwrap().len(), 1);
+        assert_eq!(list["nextPageToken"], "1");
+        let (_, table) = call(&app, "GET", base, Value::Null).await;
+        assert!(table.get("__row_policies").is_none());
+        assert_eq!(
+            call(&app, "PATCH", base, json!({"description":"changed"}))
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    {
+        let app = make_app();
+        let path = format!("{base}/rowAccessPolicies");
+        let (_, policy) = call(&app, "GET", &format!("{path}/p1"), Value::Null).await;
+        assert_eq!(policy["filterPredicate"], "n > 2");
+        assert_eq!(
+            call(&app, "DELETE", &format!("{path}/p1"), Value::Null)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, "DELETE", &format!("{path}/p2"), Value::Null)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("{path}:batchDelete"),
+                json!({"policyIds":["p2"],"force":true})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, "GET", &format!("{path}/p2"), Value::Null)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(&app, "DELETE", base, Value::Null).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(call(&app, "POST", "/bigquery/v2/projects/p/datasets/d/tables", json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"n","type":"INTEGER"}]}})).await.0, StatusCode::OK);
+        let (_, list) = call(&app, "GET", &path, Value::Null).await;
+        assert_eq!(list["rowAccessPolicies"], json!([]));
+    }
+}

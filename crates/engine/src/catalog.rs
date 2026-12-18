@@ -3,6 +3,14 @@ use bq_sql::{ident, ns, tbl};
 use duckdb::params;
 use serde_json::{Value, json};
 
+fn validate_dataset_id(d: &str) -> Result<()> {
+    if d.is_empty() || d.len() > 1024 || !d.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    {
+        return Err(Error::Invalid("Invalid dataset ID".into()));
+    }
+    Ok(())
+}
+
 impl Engine {
     pub fn create_dataset(&self, p: &str, mut v: Value) -> Result<Value> {
         let d = v
@@ -10,6 +18,7 @@ impl Engine {
             .and_then(Value::as_str)
             .ok_or_else(|| Error::Invalid("missing datasetId".into()))?
             .to_owned();
+        validate_dataset_id(&d)?;
         v["datasetReference"] = json!({"projectId":p,"datasetId":d});
         v["id"] = json!(format!("{p}:{d}"));
         v["kind"] = json!("bigquery#dataset");
@@ -83,6 +92,7 @@ impl Engine {
             .collect()
     }
     pub fn delete_dataset(&self, p: &str, d: &str, cascade: bool) -> Result<()> {
+        validate_dataset_id(d)?;
         self.get_dataset(p, d)?;
         let db = self.lock()?;
         transaction(&db, || {
@@ -234,6 +244,7 @@ impl Engine {
             format!("CREATE TABLE {} ({})", tbl(p, d, &t), cols.join(","))
         };
         v.as_object_mut().unwrap().remove("__iam");
+        v.as_object_mut().unwrap().remove("__row_policies");
         v["tableReference"] = json!({"projectId":p,"datasetId":d,"tableId":t});
         v["id"] = json!(format!("{p}:{d}.{t}"));
         v["kind"] = json!("bigquery#table");
@@ -289,6 +300,7 @@ impl Engine {
             json!({"kind":"bigquery#table","id":format!("{p}:{d}.{t}"),"selfLink":format!("https://www.googleapis.com/bigquery/v2/projects/{p}/datasets/{d}/tables/{t}"),"type":if kind == "VIEW" {"VIEW"} else {"TABLE"},"tableReference":{"projectId":p,"datasetId":d,"tableId":t}})
         });
         resource.as_object_mut().unwrap().remove("__iam");
+        resource.as_object_mut().unwrap().remove("__row_policies");
         let mut existing = std::collections::HashMap::<&str, Vec<&Value>>::new();
         for field in resource
             .pointer("/schema/fields")
@@ -362,6 +374,7 @@ impl Engine {
         let mut updated = if replace { json!({}) } else { current.clone() };
         merge(&mut updated, patch)?;
         updated.as_object_mut().unwrap().remove("__iam");
+        updated.as_object_mut().unwrap().remove("__row_policies");
         for key in [
             "id",
             "kind",
@@ -376,10 +389,12 @@ impl Engine {
         updated["lastModifiedTime"] = json!(now_ms());
         let db = self.lock()?;
         transaction(&db, || {
-            if let Some(raw) = table_resource(&db, p, d, t, current["type"] == "VIEW")?
-                && let Some(policy) = raw.get("__iam")
-            {
-                updated["__iam"] = policy.clone();
+            if let Some(raw) = table_resource(&db, p, d, t, current["type"] == "VIEW")? {
+                for key in ["__iam", "__row_policies"] {
+                    if let Some(value) = raw.get(key) {
+                        updated[key] = value.clone();
+                    }
+                }
             }
             if current["type"] == "VIEW" {
                 if updated["view"]["query"] != current["view"]["query"] {
@@ -742,4 +757,150 @@ fn layout_changed(old: &[Value], new: &[Value]) -> bool {
                     .unwrap_or_default(),
             )
         })
+}
+
+impl Engine {
+    fn row_policy_operation<T>(
+        &self,
+        p: &str,
+        d: &str,
+        t: &str,
+        f: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<(T, bool)>,
+    ) -> Result<T> {
+        let resource = self.get_table(p, d, t)?;
+        let view = resource["type"] == "VIEW";
+        let db = self.lock()?;
+        let mut raw = table_resource(&db, p, d, t, view)?.unwrap_or(resource);
+        if !raw["__row_policies"].is_object() {
+            raw["__row_policies"] = json!({});
+        }
+        let (result, changed) = f(raw["__row_policies"].as_object_mut().unwrap())?;
+        if changed {
+            set_resource(&db, p, d, t, view, &raw)?;
+        }
+        Ok(result)
+    }
+
+    pub fn list_row_policies(&self, p: &str, d: &str, t: &str) -> Result<Vec<Value>> {
+        self.row_policy_operation(p, d, t, |policies| {
+            Ok((policies.values().map(public_row_policy).collect(), false))
+        })
+    }
+    pub fn get_row_policy(&self, p: &str, d: &str, t: &str, id: &str) -> Result<Value> {
+        self.row_policy_operation(p, d, t, |policies| {
+            Ok((
+                public_row_policy(policies.get(id).ok_or_else(|| {
+                    Error::NotFound(format!("Not found: Row access policy {p}:{d}.{t}.{id}"))
+                })?),
+                false,
+            ))
+        })
+    }
+    pub fn put_row_policy(
+        &self,
+        p: &str,
+        d: &str,
+        t: &str,
+        id: &str,
+        mut value: Value,
+        update: bool,
+    ) -> Result<Value> {
+        if id.is_empty()
+            || id.len() > 256
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(Error::Invalid("Invalid row access policy ID".into()));
+        }
+        if !value.is_object()
+            || value["filterPredicate"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(Error::Invalid("filterPredicate is required".into()));
+        }
+        let reference = json!({"projectId":p,"datasetId":d,"tableId":t,"policyId":id});
+        if let Some(input) = value
+            .get("rowAccessPolicyReference")
+            .and_then(Value::as_object)
+        {
+            for (key, field) in input {
+                if reference.get(key).is_some_and(|v| v != field) {
+                    return Err(Error::Invalid(
+                        "Row access policy reference does not match resource".into(),
+                    ));
+                }
+            }
+        }
+        let grantees = value
+            .as_object_mut()
+            .unwrap()
+            .remove("grantees")
+            .unwrap_or_else(|| json!([]));
+        if grantees
+            .as_array()
+            .is_none_or(|v| v.iter().any(|m| m.as_str().is_none_or(str::is_empty)))
+        {
+            return Err(Error::Invalid("Invalid grantees".into()));
+        }
+        self.row_policy_operation(p, d, t, |policies| {
+            let current = policies.get(id);
+            if update && current.is_none() { return Err(Error::NotFound(format!("Not found: Row access policy {p}:{d}.{t}.{id}"))); }
+            if !update && current.is_some() { return Err(Error::Conflict(format!("Already Exists: Row access policy {p}:{d}.{t}.{id}"))); }
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            value["rowAccessPolicyReference"] = reference;
+            value["creationTime"] = current.map_or_else(|| json!(now), |v| v["creationTime"].clone());
+            value["lastModifiedTime"] = json!(now);
+            value["etag"] = json!(now_ms());
+            value["__iam"] = current.map_or_else(|| json!({"version":1,"bindings":[{"role":"roles/bigquery.filteredDataViewer","members":grantees}],"etag":"AA=="}), |v| v["__iam"].clone());
+            let result = public_row_policy(&value);
+            policies.insert(id.to_owned(), value);
+            Ok((result, true))
+        })
+    }
+    pub fn delete_row_policies(
+        &self,
+        p: &str,
+        d: &str,
+        t: &str,
+        ids: &[String],
+        force: bool,
+    ) -> Result<()> {
+        self.row_policy_operation(p, d, t, |policies| {
+            if ids.is_empty() {
+                return Err(Error::Invalid("policyIds is required".into()));
+            }
+            for id in ids {
+                if !policies.contains_key(id) {
+                    return Err(Error::NotFound(format!(
+                        "Not found: Row access policy {p}:{d}.{t}.{id}"
+                    )));
+                }
+            }
+            if !force && policies.keys().all(|key| ids.contains(key)) {
+                return Err(Error::Invalid(
+                    "Deleting the last row access policy requires force".into(),
+                ));
+            }
+            for id in ids {
+                policies.remove(id);
+            }
+            Ok(((), true))
+        })
+    }
+    pub fn row_policy_iam(&self, p: &str, d: &str, t: &str, id: &str) -> Result<Value> {
+        self.row_policy_operation(p, d, t, |policies| {
+            Ok((
+                policies.get(id).ok_or_else(|| {
+                    Error::NotFound(format!("Not found: Row access policy {p}:{d}.{t}.{id}"))
+                })?["__iam"]
+                    .clone(),
+                false,
+            ))
+        })
+    }
+}
+fn public_row_policy(value: &Value) -> Value {
+    let mut value = value.clone();
+    value.as_object_mut().unwrap().remove("__iam");
+    value
 }

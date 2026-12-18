@@ -509,7 +509,19 @@ fn known_integer_function(value: &str) -> bool {
 }
 
 fn numeric_literal(value: &str) -> bool {
-    value.parse::<f64>().is_ok()
+    if value.parse::<f64>().is_ok() {
+        return true;
+    }
+    let value = value.trim();
+    let upper = value.to_ascii_uppercase();
+    if let Some(inner) = upper
+        .strip_prefix("CAST(")
+        .and_then(|s| s.strip_suffix(')'))
+        && let Some((number, typ)) = inner.rsplit_once(" AS ")
+    {
+        return matches!(typ.trim(), "BIGINT" | "DOUBLE") && number.trim().parse::<f64>().is_ok();
+    }
+    false
 }
 
 fn aggregate_operand(value: &str) -> bool {
@@ -558,8 +570,22 @@ fn rewrite_membership(sql: String) -> Result<String, &'static str> {
                 end += 1;
             }
             let word: String = chars[i..end].iter().collect();
+            let before = out.trim_end();
+            let negated = word.eq_ignore_ascii_case("IN")
+                && before
+                    .get(before.len().saturating_sub(3)..)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("NOT"))
+                && before[..before.len() - 3]
+                    .chars()
+                    .last()
+                    .is_some_and(char::is_whitespace);
+            let before_operand = if negated {
+                before[..before.len() - 3].trim_end()
+            } else {
+                before
+            };
             if (word.eq_ignore_ascii_case("IN") || word.eq_ignore_ascii_case("BETWEEN"))
-                && let Some(start) = simple_operand_start(out.trim_end())
+                && let Some(start) = simple_operand_start(before_operand)
             {
                 let mut start = start;
                 while start > 0 && out.as_bytes()[start - 1] == b'.' {
@@ -568,7 +594,7 @@ fn rewrite_membership(sql: String) -> Result<String, &'static str> {
                     };
                     start = previous;
                 }
-                let left = out[start..].trim().to_string();
+                let left = before_operand[start..].trim().to_string();
                 let mut next = end;
                 while chars.get(next).is_some_and(|c| c.is_whitespace()) {
                     next += 1;
@@ -577,7 +603,6 @@ fn rewrite_membership(sql: String) -> Result<String, &'static str> {
                 let mut finish = next;
                 if word.eq_ignore_ascii_case("IN") && chars.get(next) == Some(&'(') {
                     if let Ok((args, end)) = crate::function_args(&chars, next)
-                        && args.len() <= 16
                         && !args.is_empty()
                     {
                         operands = args;
@@ -621,16 +646,23 @@ fn rewrite_membership(sql: String) -> Result<String, &'static str> {
                             .map(|(i, v)| format!("{v} AS bq_{i}")),
                     );
                     let predicate = if word.eq_ignore_ascii_case("IN") {
-                        (0..operands.len())
+                        let mut terms = (0..operands.len())
                             .map(|i| format!("bq_internal.`eq`(bq_v,bq_{i})"))
-                            .collect::<Vec<_>>()
-                            .join(" OR ")
+                            .collect::<Vec<_>>();
+                        while terms.len() > 32 {
+                            terms = terms
+                                .chunks(32)
+                                .map(|chunk| format!("({})", chunk.join(" OR ")))
+                                .collect();
+                        }
+                        terms.join(" OR ")
                     } else {
                         "bq_internal.`ge`(bq_v,bq_0) AND bq_internal.`le`(bq_v,bq_1)".to_string()
                     };
                     out.truncate(start);
                     out.push_str(&format!(
-                        "(SELECT {predicate} FROM (SELECT {}))",
+                        "{}(SELECT {predicate} FROM (SELECT {}))",
+                        if negated { "NOT " } else { "" },
                         values.join(", ")
                     ));
                     i = finish;

@@ -1,6 +1,7 @@
 mod catalog;
 mod jobs;
 mod load;
+mod policy;
 use axum::{
     Json,
     http::StatusCode,
@@ -205,6 +206,21 @@ pub fn router(engine: bq_engine::Engine, exports: bq_export::Destinations) -> Ro
                 .put(catalog::update_routine)
                 .delete(catalog::delete_routine)
                 .post(catalog::routine_iam),
+        )
+        .route(
+            &route_path("bigquery.rowAccessPolicies.list"),
+            get(policy::list).post(policy::create),
+        )
+        .route(
+            &route_path("bigquery.rowAccessPolicies.get"),
+            get(policy::get)
+                .put(policy::update)
+                .delete(policy::delete)
+                .post(policy::iam),
+        )
+        .route(
+            &route_path("bigquery.rowAccessPolicies.batchDelete"),
+            post(policy::batch_delete),
         )
         .route(&route_path("bigquery.tabledata.insertAll"), post(insert))
         .route(&route_path("bigquery.tabledata.list"), get(table_data))

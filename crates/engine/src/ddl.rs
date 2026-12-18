@@ -139,7 +139,10 @@ pub(super) fn execute(
     sql: &str,
     config: &Value,
 ) -> Result<bool> {
-    if !bq_sql::first_keyword(sql).eq_ignore_ascii_case("CREATE") {
+    let first = bq_sql::first_keyword(sql);
+    let is_create = first.eq_ignore_ascii_case("CREATE");
+    let is_drop = first.eq_ignore_ascii_case("DROP");
+    if !is_create && !is_drop {
         return Ok(false);
     }
     let tokens = crate::lex::tokens(sql, true);
@@ -148,6 +151,82 @@ pub(super) fn execute(
             .get(i)
             .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
     };
+    if keyword(1, "SCHEMA") {
+        let mut index = 2;
+        let conditional = if is_create {
+            keyword(index, "IF") && keyword(index + 1, "NOT") && keyword(index + 2, "EXISTS")
+        } else {
+            keyword(index, "IF") && keyword(index + 1, "EXISTS")
+        };
+        if conditional {
+            index += if is_create { 3 } else { 2 };
+        }
+        let token = tokens
+            .get(index)
+            .ok_or_else(|| Error::InvalidQuery("Missing dataset name".into()))?;
+        let mut parts = Vec::new();
+        let mut token = token;
+        loop {
+            if token.quoted && sql.as_bytes()[token.start] != b'`' {
+                return Err(Error::InvalidQuery("Invalid dataset name".into()));
+            }
+            parts.push(token.text.as_str());
+            index += 1;
+            if !tokens
+                .get(index)
+                .is_some_and(|token| !token.quoted && token.text == ".")
+            {
+                break;
+            }
+            token = tokens
+                .get(index + 1)
+                .ok_or_else(|| Error::InvalidQuery("Invalid dataset name".into()))?;
+            index += 1;
+        }
+        let cascade = if is_drop && keyword(index, "CASCADE") {
+            index += 1;
+            true
+        } else {
+            if is_drop && keyword(index, "RESTRICT") {
+                index += 1;
+            }
+            false
+        };
+        if tokens
+            .get(index)
+            .is_some_and(|t| !t.quoted && t.text == ";")
+        {
+            index += 1;
+        }
+        if index != tokens.len() {
+            return Err(Error::InvalidQuery("Invalid SCHEMA statement".into()));
+        }
+        let full = parts.join(".");
+        let parts: Vec<_> = full.split('.').collect();
+        let (project, dataset) = match parts.as_slice() {
+            [dataset] => (project, *dataset),
+            [project, dataset] if !project.is_empty() => (*project, *dataset),
+            _ => return Err(Error::InvalidQuery("Invalid dataset name".into())),
+        };
+        let result = if is_create {
+            engine
+                .create_dataset(project, json!({"datasetReference":{"datasetId":dataset}}))
+                .map(|_| ())
+        } else {
+            engine.delete_dataset(project, dataset, cascade)
+        };
+        match result {
+            Ok(()) => {}
+            Err(Error::Conflict(_)) if is_create && conditional => {}
+            Err(Error::NotFound(_)) if is_drop && conditional => {}
+            Err(Error::Invalid(message)) => return Err(Error::InvalidQuery(message)),
+            Err(error) => return Err(error),
+        }
+        return Ok(true);
+    }
+    if !is_create {
+        return Ok(false);
+    }
     let mut words = Vec::new();
     let mut depth = 0usize;
     for (i, token) in tokens.iter().enumerate() {

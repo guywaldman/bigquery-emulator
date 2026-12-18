@@ -123,20 +123,26 @@ fn rewrites_explicit_structured_comparisons_and_subscripts() {
     )
     .unwrap();
     assert!(
-        sql.contains("bq_internal.\"eq\"(struct_pack(x := 1), struct_pack(y := 2))"),
+        sql.contains("bq_internal.\"eq\"(struct_pack(x := CAST(1 AS BIGINT)), struct_pack(y := CAST(2 AS BIGINT)))"),
         "{sql}"
     );
     assert!(
         sql.contains("NOT bq_internal.\"eq\"(JSON '[1]', JSON '[2]')"),
         "{sql}"
     );
-    assert!(sql.contains("bq_internal.\"subscript\"(a, 0)"), "{sql}");
+    assert!(
+        sql.contains("bq_internal.\"subscript\"(a, CAST(0 AS BIGINT))"),
+        "{sql}"
+    );
 }
 
 #[test]
 fn scalar_literal_predicate_stays_native_for_index_scan() {
     let (sql, _) = translate("p", Some("d"), "SELECT id FROM t WHERE id = 42").unwrap();
-    assert!(sql.contains("bq_internal.\"eq\"(id, 42)"), "{sql}");
+    assert!(
+        sql.contains("bq_internal.\"eq\"(id, CAST(42 AS BIGINT))"),
+        "{sql}"
+    );
 }
 
 #[test]

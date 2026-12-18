@@ -15,7 +15,16 @@ pub(super) async fn query(
     let dry_run = v["dryRun"].as_bool().unwrap_or(false);
     let (out, batches, query_config, project, mut stats) = run(move || {
         let (mut out, stats, batches) =
-            execute_query(&a.engine, &a.exports, &p, &v, dry_run, false)?;
+            execute_query(&a.engine, &a.exports, &p, &v, dry_run, false).map_err(|error| {
+                match error {
+                    bq_engine::Error::NotFound(message)
+                        if message.starts_with("Not found: Table ") =>
+                    {
+                        bq_engine::Error::InvalidQuery(message)
+                    }
+                    other => other,
+                }
+            })?;
         if dry_run {
             out["totalBytesProcessed"] = json!("0");
         }
@@ -51,6 +60,7 @@ pub(super) async fn query(
         use_int64_timestamps(&mut out);
     }
     out["jobReference"] = reference;
+    out["statementType"] = job.resource["statistics"]["query"]["statementType"].clone();
     out["kind"] = json!("bigquery#queryResponse");
     Ok(Json(out))
 }
@@ -290,14 +300,24 @@ fn validate_dry_run(
 }
 
 fn statement_type(sql: &str) -> &'static str {
-    match bq_sql::first_keyword(sql).to_ascii_uppercase().as_str() {
+    let (keyword, rest) = bq_sql::split_keyword(sql);
+    match keyword.to_ascii_uppercase().as_str() {
         "SELECT" | "WITH" => "SELECT",
         "INSERT" => "INSERT",
         "UPDATE" => "UPDATE",
         "DELETE" => "DELETE",
         "MERGE" => "MERGE",
-        "CREATE" => "CREATE_TABLE",
-        "DROP" => "DROP_TABLE",
+        "CREATE" | "DROP" => match (
+            keyword.eq_ignore_ascii_case("CREATE"),
+            bq_sql::first_keyword(rest).to_ascii_uppercase().as_str(),
+        ) {
+            (true, "SCHEMA") => "CREATE_SCHEMA",
+            (false, "SCHEMA") => "DROP_SCHEMA",
+            (true, "VIEW") => "CREATE_VIEW",
+            (false, "VIEW") => "DROP_VIEW",
+            (true, _) => "CREATE_TABLE",
+            (false, _) => "DROP_TABLE",
+        },
         "EXPORT" => "EXPORT_DATA",
         _ => "UNKNOWN",
     }

@@ -13,8 +13,10 @@ mod numeric_functions;
 mod regex_extract;
 mod result_names;
 mod rows;
+mod string_functions;
 mod struct_eq;
 mod temporal;
+mod type_names;
 pub use jobs::schema_from_arrow;
 mod types;
 mod wildcard;
@@ -98,6 +100,8 @@ impl Engine {
         regex_extract::install(&db)?;
         hashes::install(&db)?;
         temporal::install(&db)?;
+        string_functions::install(&db)?;
+        type_names::install(&db)?;
         struct_eq::install(&db)?;
         db.execute_batch(include_str!("bignumeric.sql"))?;
         db.execute_batch(include_str!("operators.sql"))?;
@@ -601,7 +605,7 @@ fn transaction(db: &Connection, operation: impl FnOnce() -> Result<()>) -> Resul
     result
 }
 
-/// Quotes decimals at every nesting level to preserve precision through JSON.
+/// Preserve decimal precision and non-finite floating-point values in JSON.
 pub fn json_rows_writer() -> arrow_json::ArrayWriter<Vec<u8>> {
     use arrow_json::writer::{
         Encoder, EncoderFactory, EncoderOptions, NullableEncoder, make_encoder,
@@ -609,7 +613,22 @@ pub fn json_rows_writer() -> arrow_json::ArrayWriter<Vec<u8>> {
     use arrow_schema::{ArrowError, DataType, FieldRef};
 
     #[derive(Debug)]
-    struct Decimals;
+    struct Numbers;
+    struct Float<'a>(&'a arrow_array::Float64Array, NullableEncoder<'a>);
+    impl Encoder for Float<'_> {
+        fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+            let value = self.0.value(idx);
+            if value.is_finite() {
+                self.1.encode(idx, out);
+            } else if value.is_nan() {
+                out.extend_from_slice(br#""NaN""#);
+            } else if value.is_sign_negative() {
+                out.extend_from_slice(br#""-Infinity""#);
+            } else {
+                out.extend_from_slice(br#""Infinity""#);
+            }
+        }
+    }
     struct Quoted<'a>(NullableEncoder<'a>);
     impl Encoder for Quoted<'_> {
         fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
@@ -618,30 +637,30 @@ pub fn json_rows_writer() -> arrow_json::ArrayWriter<Vec<u8>> {
             out.push(b'"');
         }
     }
-    impl EncoderFactory for Decimals {
+    impl EncoderFactory for Numbers {
         fn make_default_encoder<'a>(
             &self,
             field: &'a FieldRef,
             array: &'a dyn Array,
             _: &'a EncoderOptions,
         ) -> std::result::Result<Option<NullableEncoder<'a>>, ArrowError> {
-            if !matches!(
-                array.data_type(),
-                DataType::Decimal128(..) | DataType::Decimal256(..)
-            ) {
-                return Ok(None);
-            }
             static OPTIONS: std::sync::LazyLock<EncoderOptions> =
                 std::sync::LazyLock::new(EncoderOptions::default);
-            let encoder = make_encoder(field, array, &OPTIONS)?;
-            Ok(Some(NullableEncoder::new(
-                Box::new(Quoted(encoder)),
-                array.nulls().cloned(),
-            )))
+            let encoder: Box<dyn Encoder + 'a> = match array.data_type() {
+                DataType::Decimal128(..) | DataType::Decimal256(..) => {
+                    Box::new(Quoted(make_encoder(field, array, &OPTIONS)?))
+                }
+                DataType::Float64 => Box::new(Float(
+                    array.as_any().downcast_ref().unwrap(),
+                    make_encoder(field, array, &OPTIONS)?,
+                )),
+                _ => return Ok(None),
+            };
+            Ok(Some(NullableEncoder::new(encoder, array.nulls().cloned())))
         }
     }
     arrow_json::WriterBuilder::new()
-        .with_encoder_factory(Arc::new(Decimals))
+        .with_encoder_factory(Arc::new(Numbers))
         .with_explicit_nulls(true)
         .build(Vec::new())
 }

@@ -263,9 +263,9 @@ fn dml_where_comparisons() {
 #[test]
 fn anonymous_struct_fields_and_parenthesized_comparisons() {
     let engine = bq_engine::Engine::open(None).unwrap();
-    let result = engine.query("p", "SELECT STRUCT(1, NULL) = (STRUCT(1, NULL)) AS v, STRUCT(3.14, TRUE)[OFFSET(0)] AS x, STRUCT(3.14, TRUE)[ORDINAL(2)] AS y", &json!({})).unwrap();
+    let result = engine.query("p", "SELECT STRUCT(1, NULL) = (STRUCT(1, NULL)) AS v, STRUCT(3.125, TRUE)[OFFSET(0)] AS x, STRUCT(3.125, TRUE)[ORDINAL(2)] AS y", &json!({})).unwrap();
     assert!(result.rows[0]["v"].is_null());
-    assert_eq!(result.rows[0]["x"], "3.14");
+    assert_eq!(result.rows[0]["x"], json!(3.125));
     assert_eq!(result.rows[0]["y"], true);
 }
 

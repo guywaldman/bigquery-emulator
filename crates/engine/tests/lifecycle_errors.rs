@@ -526,3 +526,74 @@ fn invalid_function_signature_reports_user_function() {
         matches!(error, bq_engine::Error::InvalidQuery(message) if message == "No matching signature for function RAND")
     );
 }
+
+#[test]
+fn create_schema_and_ctas_share_dataset_catalog() {
+    let e = Engine::open(None).unwrap();
+    for id in ["bad-name", "a.b", "", "bad; SELECT 1", &"x".repeat(1025)] {
+        assert!(
+            e.create_dataset("p", json!({"datasetReference":{"datasetId":id}}))
+                .is_err(),
+            "{id}"
+        );
+    }
+    e.query("p", "CREATE SCHEMA IF NOT EXISTS bench", &json!({}))
+        .unwrap();
+    e.query("p", "CREATE SCHEMA IF NOT EXISTS bench", &json!({}))
+        .unwrap();
+    assert!(e.get_dataset("p", "bench").is_ok());
+    assert!(e.query("p", "CREATE SCHEMA bench", &json!({})).is_err());
+    assert!(
+        e.query("p", "CREATE SCHEMA `bad-name`", &json!({}))
+            .is_err()
+    );
+    e.query("p", "CREATE TABLE bench.users AS SELECT x AS id, MOD(x,100) AS region FROM UNNEST(GENERATE_ARRAY(1,10000)) x", &json!({})).unwrap();
+    assert!(e.get_table("p", "bench", "users").is_ok());
+    let result = e
+        .query("p", "SELECT COUNT(*) AS n FROM bench.users", &json!({}))
+        .unwrap();
+    assert_eq!(result.rows[0]["n"], 10000);
+    for sql in [
+        "INSERT INTO bench.users VALUES (10001,42)",
+        "UPDATE bench.users SET region=43 WHERE id=10001",
+        "DELETE FROM bench.users WHERE id=10001",
+    ] {
+        e.query("p", sql, &json!({}))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+#[test]
+fn schema_drop_and_recreate() {
+    let e = Engine::open(None).unwrap();
+    let run = |sql| e.query("p", sql, &json!({}));
+    for sql in [
+        "CREATE SCHEMA 'bad'",
+        "CREATE SCHEMA \"bad\"",
+        "DROP SCHEMA IF EXISTS 'bad'",
+        "DROP SCHEMA IF EXISTS `bad-name`",
+        "DROP SCHEMA IF EXISTS `p.bad.name`",
+        "DROP SCHEMA IF EXISTS ``",
+    ] {
+        assert!(run(sql).is_err(), "{sql}");
+    }
+    assert!(run("DROP SCHEMA missing").is_err());
+    run("DROP SCHEMA IF EXISTS missing").unwrap();
+    run("CREATE SCHEMA `other-project.data`").unwrap();
+    assert!(e.get_dataset("other-project", "data").is_ok());
+    e.create_table(
+        "other-project",
+        "data",
+        json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"x","type":"INT64"}]}}),
+    )
+    .unwrap();
+    assert!(run("DROP SCHEMA `other-project.data` RESTRICT").is_err());
+    assert!(e.get_table("other-project", "data", "t").is_ok());
+    run("DROP SCHEMA `other-project.data` CASCADE;").unwrap();
+    assert!(e.get_dataset("other-project", "data").is_err());
+    run("DROP SCHEMA IF EXISTS `other-project.data` CASCADE").unwrap();
+    run("CREATE SCHEMA `other-project.data`").unwrap();
+    assert!(e.get_dataset("other-project", "data").is_ok());
+    assert!(e.get_table("other-project", "data", "t").is_err());
+    run("DROP SCHEMA `other-project.data`").unwrap();
+}
