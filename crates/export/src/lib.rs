@@ -1,0 +1,658 @@
+use bq_engine::{Engine, Error, Result};
+use serde_json::Value;
+#[cfg(any(feature = "csv", feature = "json"))]
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy)]
+struct Options<'a> {
+    uri: &'a str,
+    format: &'a str,
+    compression: &'a str,
+    header: bool,
+    delimiter: &'a str,
+    overwrite: bool,
+}
+
+#[cfg(any(feature = "csv", feature = "json"))]
+enum Output<'a> {
+    Plain(&'a mut std::fs::File),
+    #[cfg(feature = "gzip")]
+    Gzip(Box<flate2::write::GzEncoder<&'a mut std::fs::File>>),
+}
+#[cfg(any(feature = "csv", feature = "json"))]
+impl Write for Output<'_> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(w) => w.write(b),
+            #[cfg(feature = "gzip")]
+            Self::Gzip(w) => w.write(b),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(w) => w.flush(),
+            #[cfg(feature = "gzip")]
+            Self::Gzip(w) => w.flush(),
+        }
+    }
+}
+#[cfg(any(feature = "csv", feature = "json"))]
+impl Output<'_> {
+    fn finish(self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(w) => w.flush(),
+            #[cfg(feature = "gzip")]
+            Self::Gzip(w) => {
+                (*w).finish()?;
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Destinations {
+    root: PathBuf,
+    endpoint: Option<String>,
+}
+impl Destinations {
+    pub fn new(root: PathBuf, endpoint: Option<String>) -> Self {
+        Self { root, endpoint }
+    }
+    pub fn extract(&self, engine: &Engine, project: &str, config: &Value) -> Result<u64> {
+        let table = &config["sourceTable"];
+        let p = table["projectId"].as_str().unwrap_or(project);
+        let d = table["datasetId"]
+            .as_str()
+            .ok_or_else(|| Error::Invalid("missing source dataset".into()))?;
+        let t = table["tableId"]
+            .as_str()
+            .ok_or_else(|| Error::Invalid("missing source table".into()))?;
+        let uris = config["destinationUris"]
+            .as_array()
+            .ok_or_else(|| Error::Invalid("missing destination URI".into()))?;
+        if uris.len() != 1 {
+            return Err(Error::Invalid(
+                "exactly one destination URI is supported".into(),
+            ));
+        }
+        let uri = uris[0]
+            .as_str()
+            .ok_or_else(|| Error::Invalid("invalid destination URI".into()))?;
+        self.write(
+            engine,
+            project,
+            &bq_engine::table_sql(p, d, t)?,
+            Options {
+                uri,
+                format: config["destinationFormat"].as_str().unwrap_or("CSV"),
+                compression: config["compression"].as_str().unwrap_or("NONE"),
+                header: config["printHeader"].as_bool().unwrap_or(true),
+                delimiter: config["fieldDelimiter"].as_str().unwrap_or(","),
+                overwrite: true,
+            },
+            config,
+        )
+    }
+    pub fn export_query(
+        &self,
+        engine: &Engine,
+        project: &str,
+        sql: &str,
+        config: &Value,
+    ) -> Result<u64> {
+        let upper = sql.to_ascii_uppercase();
+        let start = upper
+            .find("OPTIONS")
+            .ok_or_else(|| Error::Invalid("missing EXPORT DATA OPTIONS".into()))?
+            + 7;
+        let rest = sql[start..].trim_start();
+        let rest = rest
+            .strip_prefix('(')
+            .ok_or_else(|| Error::Invalid("invalid EXPORT DATA options".into()))?;
+        let mut quoted = false;
+        let mut end = None;
+        let mut start = 0;
+        let mut options = std::collections::HashMap::new();
+        for (index, c) in rest.char_indices() {
+            if c == '\'' {
+                quoted = !quoted;
+            }
+            if !quoted && (c == ',' || c == ')') {
+                let (key, value) = rest[start..index]
+                    .split_once('=')
+                    .ok_or_else(|| Error::Invalid("invalid EXPORT DATA option".into()))?;
+                options.insert(
+                    key.trim().to_ascii_lowercase(),
+                    value.trim().trim_matches('\'').to_owned(),
+                );
+                start = index + 1;
+                if c == ')' {
+                    end = Some(index);
+                    break;
+                }
+            }
+        }
+        let end = end.ok_or_else(|| Error::Invalid("invalid EXPORT DATA options".into()))?;
+        let query = rest[end + 1..].trim_start();
+        if !query.get(..2).is_some_and(|s| s.eq_ignore_ascii_case("AS"))
+            || !query[2..].starts_with(char::is_whitespace)
+        {
+            return Err(Error::Invalid("missing EXPORT DATA query".into()));
+        }
+        let uri = options
+            .get("uri")
+            .ok_or_else(|| Error::Invalid("missing destination URI".into()))?;
+        if uri.matches('*').count() != 1 {
+            return Err(Error::Invalid(
+                "EXPORT DATA URI requires one wildcard".into(),
+            ));
+        }
+        self.write(
+            engine,
+            project,
+            query[2..].trim(),
+            Options {
+                uri,
+                format: options.get("format").map(String::as_str).unwrap_or("CSV"),
+                compression: options
+                    .get("compression")
+                    .map(String::as_str)
+                    .unwrap_or("NONE"),
+                header: options
+                    .get("header")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true")),
+                delimiter: options
+                    .get("field_delimiter")
+                    .map(String::as_str)
+                    .unwrap_or(","),
+                overwrite: options
+                    .get("overwrite")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true")),
+            },
+            config,
+        )
+    }
+    fn write(
+        &self,
+        engine: &Engine,
+        project: &str,
+        sql: &str,
+        options: Options<'_>,
+        config: &Value,
+    ) -> Result<u64> {
+        let Options { uri, overwrite, .. } = options;
+        let name = uri
+            .strip_prefix("gs://")
+            .ok_or_else(|| Error::Invalid("destination must be a gs:// URI".into()))?
+            .replace('*', "000000000000");
+        let mut parts = name.split('/');
+        let bucket = parts.next().unwrap_or("");
+        if bucket.is_empty()
+            || bucket == "."
+            || bucket == ".."
+            || name.contains('\\')
+            || bucket.contains(':')
+            || parts.clone().any(|p| p.is_empty() || p == "." || p == "..")
+            || !name.contains('/')
+        {
+            return Err(Error::Invalid("invalid destination URI".into()));
+        }
+        let mut dest = PathBuf::new();
+        let mut temp = if self.endpoint.is_some() {
+            tempfile::NamedTempFile::new().map_err(io_error)?
+        } else {
+            std::fs::create_dir_all(&self.root).map_err(io_error)?;
+            let root = self.root.canonicalize().map_err(io_error)?;
+            dest = root.join(&name);
+            let parent = dest.parent().unwrap_or(Path::new(""));
+            let mut current = root.clone();
+            for part in Path::new(&name).parent().unwrap().components() {
+                current.push(part);
+                match std::fs::symlink_metadata(&current) {
+                    Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                        return Err(Error::Invalid("invalid destination directory".into()));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        std::fs::create_dir(&current).map_err(io_error)?
+                    }
+                    Err(e) => return Err(io_error(e)),
+                }
+            }
+            if !parent.canonicalize().map_err(io_error)?.starts_with(&root) {
+                return Err(Error::Invalid("destination escapes root".into()));
+            }
+            tempfile::NamedTempFile::new_in(parent).map_err(io_error)?
+        };
+        write_data(engine, project, sql, options, config, &mut temp)?;
+        if let Some(endpoint) = &self.endpoint {
+            #[cfg(feature = "gcs")]
+            {
+                let (bucket, object) = name.split_once('/').unwrap();
+                let url = format!(
+                    "{}/upload/storage/v1/b/{}/o",
+                    endpoint.trim_end_matches('/'),
+                    bucket
+                );
+                let file = temp.reopen().map_err(io_error)?;
+                let mut request = reqwest::blocking::Client::new()
+                    .post(url)
+                    .query(&[("uploadType", "media"), ("name", object)]);
+                if !overwrite {
+                    request = request.query(&[("ifGenerationMatch", "0")]);
+                }
+                let response = request
+                    .body(reqwest::blocking::Body::new(file))
+                    .send()
+                    .map_err(|e| Error::Internal(e.to_string()))?;
+                if !response.status().is_success() {
+                    return Err(Error::Internal(format!(
+                        "GCS upload failed: {}",
+                        response.status()
+                    )));
+                }
+            }
+            #[cfg(not(feature = "gcs"))]
+            {
+                let _ = endpoint;
+                return Err(Error::Invalid("GCS support is disabled".into()));
+            }
+        } else {
+            if overwrite {
+                temp.persist(dest).map_err(|e| io_error(e.error))?;
+            } else {
+                temp.persist_noclobber(dest)
+                    .map_err(|e| io_error(e.error))?;
+            }
+        }
+        Ok(1)
+    }
+}
+#[cfg(any(
+    feature = "csv",
+    feature = "json",
+    feature = "avro",
+    feature = "parquet"
+))]
+fn write_data(
+    engine: &Engine,
+    project: &str,
+    sql: &str,
+    options: Options<'_>,
+    config: &Value,
+    temp: &mut tempfile::NamedTempFile,
+) -> Result<()> {
+    let Options {
+        format,
+        compression,
+        header,
+        delimiter,
+        ..
+    } = options;
+    #[cfg(not(feature = "csv"))]
+    let _ = (header, delimiter);
+    if format.eq_ignore_ascii_case("AVRO") {
+        #[cfg(feature = "avro")]
+        write_avro(engine, project, sql, compression, config, temp)?;
+        #[cfg(not(feature = "avro"))]
+        return Err(Error::Invalid("Avro support is disabled".into()));
+    } else if format.eq_ignore_ascii_case("PARQUET") {
+        #[cfg(feature = "parquet")]
+        write_parquet(engine, project, sql, compression, config, temp)?;
+        #[cfg(not(feature = "parquet"))]
+        return Err(Error::Invalid("parquet support is disabled".into()));
+    } else {
+        #[cfg(any(feature = "csv", feature = "json"))]
+        {
+            let mut out = match compression.to_ascii_uppercase().as_str() {
+                "NONE" => Output::Plain(temp.as_file_mut()),
+                #[cfg(feature = "gzip")]
+                "GZIP" => Output::Gzip(Box::new(flate2::write::GzEncoder::new(
+                    temp.as_file_mut(),
+                    flate2::Compression::default(),
+                ))),
+                _ => return Err(Error::Invalid("unsupported compression".into())),
+            };
+            match format.to_ascii_uppercase().as_str() {
+                #[cfg(feature = "csv")]
+                "CSV" => {
+                    if delimiter.len() != 1 || !delimiter.is_ascii() {
+                        return Err(Error::Invalid("invalid CSV delimiter".into()));
+                    }
+                    let mut writer = arrow_csv::WriterBuilder::new()
+                        .with_delimiter(delimiter.as_bytes()[0])
+                        .with_header(header)
+                        .build(&mut out);
+                    engine.stream(project, sql, config, |batch| {
+                        writer
+                            .write(&batch)
+                            .map_err(|e| Error::Internal(e.to_string()))
+                    })?;
+                }
+                #[cfg(feature = "json")]
+                "NEWLINE_DELIMITED_JSON" | "JSON" => {
+                    let mut buffered = std::io::BufWriter::new(&mut out);
+                    engine.stream(project, sql, config, |batch| {
+                        let mut writer = arrow_json::ArrayWriter::new(Vec::new());
+                        writer
+                            .write(&batch)
+                            .map_err(|e| Error::Internal(e.to_string()))?;
+                        writer
+                            .finish()
+                            .map_err(|e| Error::Internal(e.to_string()))?;
+                        let mut rows: Vec<Value> = serde_json::from_slice(&writer.into_inner())
+                            .map_err(|e| Error::Internal(e.to_string()))?;
+                        for row in &mut rows {
+                            for field in batch.schema().fields() {
+                                if matches!(
+                                    field.data_type(),
+                                    arrow_schema::DataType::Int64 | arrow_schema::DataType::UInt64
+                                ) && let Some(value) = row.get_mut(field.name())
+                                    && value.is_number()
+                                {
+                                    *value = Value::String(value.to_string());
+                                }
+                            }
+                            serde_json::to_writer(&mut buffered, row)
+                                .map_err(|e| Error::Internal(e.to_string()))?;
+                            buffered.write_all(b"\n").map_err(io_error)?;
+                        }
+                        Ok(())
+                    })?;
+                    buffered.flush().map_err(io_error)?;
+                }
+                _ => return Err(Error::Invalid("unsupported export format".into())),
+            }
+            out.finish().map_err(io_error)?;
+        }
+        #[cfg(not(any(feature = "csv", feature = "json")))]
+        return Err(Error::Invalid("unsupported export format".into()));
+    }
+    Ok(())
+}
+#[cfg(feature = "avro")]
+fn write_avro(
+    engine: &Engine,
+    project: &str,
+    sql: &str,
+    compression: &str,
+    config: &Value,
+    temp: &mut tempfile::NamedTempFile,
+) -> Result<()> {
+    use arrow_schema::DataType;
+    let schema_cell = std::cell::OnceCell::new();
+    let mut writer = None;
+    let codec = match compression.to_ascii_uppercase().as_str() {
+        "NONE" | "UNCOMPRESSED" => apache_avro::Codec::Null,
+        "DEFLATE" => apache_avro::Codec::Deflate(Default::default()),
+        "SNAPPY" => apache_avro::Codec::Snappy,
+        _ => return Err(Error::Invalid("unsupported Avro compression".into())),
+    };
+    engine.stream(project, sql, config, |batch| {
+        let fields = batch.schema();
+        if writer.is_none() {
+            let avro_fields = fields
+                .fields()
+                .iter()
+                .map(|f| {
+                    let typ = match f.data_type() {
+                        DataType::Boolean => "boolean",
+                        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
+                            "long"
+                        }
+                        DataType::Float32 | DataType::Float64 => "double",
+                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "string",
+                        _ => {
+                            return Err(Error::Invalid(format!(
+                                "unsupported Avro type: {}",
+                                f.data_type()
+                            )));
+                        }
+                    };
+                    Ok(serde_json::json!({"name":f.name(), "type":["null", typ], "default":null}))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let schema = apache_avro::Schema::parse_str(
+                &serde_json::json!({"type":"record","name":"row","fields":avro_fields}).to_string(),
+            )
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+            let _ = schema_cell.set(schema);
+            writer = Some(apache_avro::Writer::with_codec(
+                schema_cell.get().unwrap(),
+                temp.as_file_mut().try_clone().map_err(io_error)?,
+                codec,
+            ));
+        }
+        let mut json = arrow_json::ArrayWriter::new(Vec::new());
+        json.write(&batch)
+            .map_err(|e| Error::Internal(e.to_string()))?;
+        json.finish().map_err(|e| Error::Internal(e.to_string()))?;
+        let rows: Vec<Value> = serde_json::from_slice(&json.into_inner())
+            .map_err(|e| Error::Internal(e.to_string()))?;
+        for row in rows {
+            let values = fields
+                .fields()
+                .iter()
+                .map(|f| {
+                    use apache_avro::types::Value as Avro;
+                    let value = &row[f.name()];
+                    let value = if value.is_null() {
+                        Avro::Union(0, Box::new(Avro::Null))
+                    } else {
+                        let inner = match f.data_type() {
+                            DataType::Boolean => Avro::Boolean(value.as_bool().unwrap()),
+                            DataType::Int8
+                            | DataType::Int16
+                            | DataType::Int32
+                            | DataType::Int64 => Avro::Long(value.as_i64().unwrap()),
+                            DataType::Float32 | DataType::Float64 => {
+                                Avro::Double(value.as_f64().unwrap())
+                            }
+                            _ => Avro::String(value.as_str().unwrap().to_owned()),
+                        };
+                        Avro::Union(1, Box::new(inner))
+                    };
+                    (f.name().clone(), value)
+                })
+                .collect();
+            writer
+                .as_mut()
+                .unwrap()
+                .append(apache_avro::types::Value::Record(values))
+                .map_err(|e| Error::Internal(e.to_string()))?;
+        }
+        Ok(())
+    })?;
+    if let Some(writer) = writer {
+        writer
+            .into_inner()
+            .map_err(|e| Error::Internal(e.to_string()))?;
+    }
+    Ok(())
+}
+#[cfg(feature = "parquet")]
+fn write_parquet(
+    engine: &Engine,
+    project: &str,
+    sql: &str,
+    compression: &str,
+    config: &Value,
+    temp: &mut tempfile::NamedTempFile,
+) -> Result<()> {
+    use parquet::{arrow::ArrowWriter, basic::Compression, file::properties::WriterProperties};
+    let codec = match compression.to_ascii_uppercase().as_str() {
+        "NONE" | "UNCOMPRESSED" => Compression::UNCOMPRESSED,
+        "SNAPPY" => Compression::SNAPPY,
+        "GZIP" => Compression::GZIP(Default::default()),
+        "ZSTD" => Compression::ZSTD(Default::default()),
+        _ => return Err(Error::Invalid("unsupported parquet compression".into())),
+    };
+    let props = WriterProperties::builder().set_compression(codec).build();
+    let mut writer = None;
+    engine.stream(project, sql, config, |batch| {
+        if writer.is_none() {
+            writer = Some(
+                ArrowWriter::try_new(
+                    temp.as_file_mut().try_clone().map_err(io_error)?,
+                    batch.schema(),
+                    Some(props.clone()),
+                )
+                .map_err(|e| Error::Internal(e.to_string()))?,
+            );
+        }
+        writer
+            .as_mut()
+            .unwrap()
+            .write(&batch)
+            .map_err(|e| Error::Internal(e.to_string()))
+    })?;
+    if let Some(writer) = writer {
+        writer.close().map_err(|e| Error::Internal(e.to_string()))?;
+    }
+    Ok(())
+}
+#[cfg(not(any(
+    feature = "csv",
+    feature = "json",
+    feature = "avro",
+    feature = "parquet"
+)))]
+fn write_data(
+    _: &Engine,
+    _: &str,
+    _: &str,
+    options: Options<'_>,
+    _: &Value,
+    _: &mut tempfile::NamedTempFile,
+) -> Result<()> {
+    let _ = (
+        options.format,
+        options.compression,
+        options.header,
+        options.delimiter,
+    );
+    Err(Error::Invalid("export formats are disabled".into()))
+}
+fn io_error(e: std::io::Error) -> Error {
+    Error::Internal(e.to_string())
+}
+
+#[cfg(all(test, feature = "csv"))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extracts_csv_and_rejects_invalid_paths() {
+        let engine = Engine::open(None).unwrap();
+        engine
+            .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+            .unwrap();
+        engine.create_table("p", "d", json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"n","type":"INTEGER"}]}})).unwrap();
+        engine.insert("p", "d", "t", &[json!({"n":42})]).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let destination = Destinations::new(root.path().to_owned(), None);
+        let mut config = json!({"sourceTable":{"datasetId":"d","tableId":"t"},"destinationUris":["gs://bucket/out-*.csv"]});
+        assert_eq!(destination.extract(&engine, "p", &config).unwrap(), 1);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("bucket/out-000000000000.csv")).unwrap(),
+            "n\n42\n"
+        );
+        #[cfg(feature = "avro")]
+        for codec in ["NONE", "DEFLATE", "SNAPPY"] {
+            config["destinationFormat"] = json!("AVRO");
+            config["compression"] = json!(codec);
+            destination.extract(&engine, "p", &config).unwrap();
+            let file =
+                std::fs::File::open(root.path().join("bucket/out-000000000000.csv")).unwrap();
+            use apache_avro::types::Value as Avro;
+            let rows = apache_avro::Reader::new(file)
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(
+                rows,
+                vec![Avro::Record(vec![(
+                    "n".into(),
+                    Avro::Union(1, Box::new(Avro::Long(42)))
+                )])]
+            );
+        }
+        #[cfg(feature = "parquet")]
+        for codec in ["NONE", "GZIP", "SNAPPY", "ZSTD"] {
+            config["destinationFormat"] = json!("PARQUET");
+            config["compression"] = json!(codec);
+            destination.extract(&engine, "p", &config).unwrap();
+            let file =
+                std::fs::File::open(root.path().join("bucket/out-000000000000.csv")).unwrap();
+            let mut reader =
+                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+                    .unwrap()
+                    .build()
+                    .unwrap();
+            let batch = reader.next().unwrap().unwrap();
+            let values = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap();
+            assert_eq!(values.value(0), 42);
+        }
+        #[cfg(feature = "gzip")]
+        {
+            use std::io::Read;
+            config["destinationFormat"] = json!("CSV");
+            config["compression"] = json!("GZIP");
+            destination.extract(&engine, "p", &config).unwrap();
+            let mut decoded = String::new();
+            flate2::read::GzDecoder::new(
+                std::fs::File::open(root.path().join("bucket/out-000000000000.csv")).unwrap(),
+            )
+            .read_to_string(&mut decoded)
+            .unwrap();
+            assert_eq!(decoded, "n\n42\n");
+        }
+        #[cfg(feature = "json")]
+        {
+            config["destinationFormat"] = json!("NEWLINE_DELIMITED_JSON");
+            config["compression"] = json!("NONE");
+            destination.extract(&engine, "p", &config).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("bucket/out-000000000000.csv")).unwrap(),
+                "{\"n\":\"42\"}\n"
+            );
+        }
+        let sql =
+            "EXPORT DATA OPTIONS(uri='gs://bucket/query-*.csv', format='CSV') AS\nSELECT 42 AS n";
+        destination
+            .export_query(&engine, "p", sql, &json!({}))
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("bucket/query-000000000000.csv")).unwrap(),
+            "42\n"
+        );
+        assert!(
+            destination
+                .export_query(&engine, "p", sql, &json!({}))
+                .is_err()
+        );
+        config["compression"] = json!("BAD");
+        assert!(destination.extract(&engine, "p", &config).is_err());
+        #[cfg(feature = "avro")]
+        {
+            engine.create_table("p", "d", json!({"tableReference":{"tableId":"empty"},"schema":{"fields":[{"name":"n","type":"INTEGER"}]}})).unwrap();
+            config["sourceTable"]["tableId"] = json!("empty");
+            config["destinationFormat"] = json!("AVRO");
+            config["compression"] = json!("NONE");
+            destination.extract(&engine, "p", &config).unwrap();
+            let file =
+                std::fs::File::open(root.path().join("bucket/out-000000000000.csv")).unwrap();
+            assert_eq!(apache_avro::Reader::new(file).unwrap().count(), 0);
+            config["sourceTable"]["tableId"] = json!("t");
+        }
+        config["destinationUris"] = json!(["gs://bucket/../escape"]);
+        assert!(destination.extract(&engine, "p", &config).is_err());
+    }
+}

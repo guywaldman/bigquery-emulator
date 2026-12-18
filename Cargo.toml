@@ -1,0 +1,33 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[package]
+name = "bigquery-emulator"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[features]
+default = ["bundled", "rest", "grpc", "csv", "json", "avro", "parquet", "gzip", "gcs"]
+rest = ["dep:bq-rest", "dep:bq-export", "dep:axum"]
+csv = ["rest", "bq-rest/csv"]
+json = ["rest", "bq-rest/json"]
+avro = ["rest", "bq-rest/avro"]
+parquet = ["rest", "bq-rest/parquet"]
+gzip = ["rest", "bq-rest/gzip"]
+gcs = ["rest", "bq-rest/gcs"]
+grpc = ["dep:bq-storage"]
+bundled = ["bq-engine/bundled"]
+
+[dependencies]
+axum = { version = "0.8", optional = true }
+bq-engine = { path = "crates/engine" }
+bq-storage = { path = "crates/storage", optional = true }
+bq-rest = { path = "crates/rest", optional = true, default-features = false }
+bq-export = { path = "crates/export", optional = true, default-features = false }
+clap = { version = "4", features = ["derive", "env"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+
+[profile.dev]
+debug = 0
