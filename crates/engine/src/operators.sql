@@ -47,6 +47,9 @@ CREATE OR REPLACE MACRO bq_internal.aggregate_ge(a, b) AS
     CASE WHEN typeof(a) IN ('DOUBLE', 'FLOAT') THEN CAST(bq_internal.aggregate_numeric_text(a) AS DOUBLE) >= CAST(b AS DOUBLE)
          ELSE CAST(bq_big_scaled(bq_internal.aggregate_numeric_text(a)) AS BIGNUM) >= CAST(bq_big_scaled(CAST(b AS VARCHAR)) AS BIGNUM) END;
 CREATE OR REPLACE MACRO bq_internal.orderable
+    (a STRUCT(__bq_range_start DATE, __bq_range_end DATE), b STRUCT(__bq_range_start DATE, __bq_range_end DATE)) AS bq_internal.range_key(a),
+    (a STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP), b STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP)) AS bq_internal.range_key(a),
+    (a STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ), b STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ)) AS bq_internal.range_key(a),
     (a STRUCT(__bq_bignumeric VARCHAR), b) AS bq_internal.big_scaled(a),
     (a BIGINT, b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_scaled(a),
     (a, b) AS CASE WHEN typeof(a) = 'JSON' OR starts_with(typeof(a), 'STRUCT(') THEN error('type is not orderable') ELSE a END;

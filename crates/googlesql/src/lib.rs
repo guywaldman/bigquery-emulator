@@ -2143,6 +2143,23 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     ("ROUND", [value, places, mode]) => {
                         format!("bq_internal.`big_round`({value}, {places}, {mode})")
                     }
+                    ("MIN" | "MAX", [arg])
+                        if !window
+                            && (clause(arg, "HAVING MAX").is_some()
+                                || clause(arg, "HAVING MIN").is_some()) =>
+                    {
+                        let (value, key, key_direction) =
+                            if let Some((value, key)) = clause(arg, "HAVING MAX") {
+                                (value, key, "DESC")
+                            } else {
+                                let (value, key) = clause(arg, "HAVING MIN").unwrap();
+                                (value, key, "ASC")
+                            };
+                        let value_direction = if upper == "MIN" { "ASC" } else { "DESC" };
+                        format!(
+                            "CASE WHEN typeof(first({key})) IN ('FLOAT', 'DOUBLE') AND count_if(isnan(TRY_CAST({key} AS DOUBLE))) > 0 THEN NULL ELSE (arg_min(struct_pack(v := {value}), create_sort_key(bq_internal.`orderable`({key}, {key}), '{key_direction} NULLS LAST', CASE WHEN typeof({value}) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST({value} AS DOUBLE)) THEN 0 ELSE 1 END, 'ASC NULLS LAST', bq_internal.`orderable`({value}, {value}), '{value_direction} NULLS LAST')) FILTER (WHERE {key} IS NOT NULL)).v END"
+                        )
+                    }
                     ("SUM" | "AVG" | "MIN" | "MAX", [value])
                         if window
                             && (upper == "SUM"
