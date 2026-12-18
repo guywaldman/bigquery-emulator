@@ -237,3 +237,55 @@ fn parameterized_numeric_expressions_keep_numeric_semantics() {
         assert_eq!(parameterized.schema, plain.schema, "{expression}");
     }
 }
+
+#[test]
+fn nested_and_repeated_parameterized_numeric_writes() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    let schema = json!({"fields":[{"name":"r","type":"RECORD","fields":[{"name":"x","type":"NUMERIC","precision":"5","scale":"2"}]},{"name":"a","type":"NUMERIC","mode":"REPEATED","precision":"5","scale":"2"}]});
+    e.create_table(
+        "p",
+        "d",
+        json!({"tableReference":{"tableId":"nested"},"schema":schema}),
+    )
+    .unwrap();
+    e.insert(
+        "p",
+        "d",
+        "nested",
+        &[json!({"r":{"x":"1.125"},"a":["2.345","-3.455"]})],
+    )
+    .unwrap();
+    let r = e
+        .query("p", "SELECT r.x AS x, a FROM `p.d.nested`", &json!({}))
+        .unwrap();
+    assert_eq!(r.rows[0], json!({"x":"1.13","a":["2.35","-3.46"]}));
+    assert!(
+        e.insert("p", "d", "nested", &[json!({"r":{"x":"1000"},"a":[]})])
+            .is_err()
+    );
+    assert!(
+        e.insert("p", "d", "nested", &[json!({"r":{"x":"1"},"a":["1000"]})])
+            .is_err()
+    );
+    assert_eq!(e.table_row_count("p", "d", "nested").unwrap(), 1);
+    e.query(
+        "p",
+        "INSERT INTO `p.d.nested` VALUES (STRUCT(1.125 AS x), [2.345])",
+        &json!({}),
+    )
+    .unwrap();
+    let r = e
+        .query("p", "SELECT SUM(r.x) AS x FROM `p.d.nested`", &json!({}))
+        .unwrap();
+    assert_eq!(r.schema["fields"][0]["type"], "NUMERIC");
+    assert_eq!(r.rows[0]["x"], "2.260000000");
+    let mut changed = schema.clone();
+    changed["fields"][0]["fields"][0]["scale"] = json!("1");
+    assert!(
+        e.update_table("p", "d", "nested", json!({"schema":changed}), false)
+            .is_err()
+    );
+    assert_eq!(e.get_table("p", "d", "nested").unwrap()["schema"], schema);
+}

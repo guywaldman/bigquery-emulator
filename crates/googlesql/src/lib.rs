@@ -1493,6 +1493,26 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
             if matches!(upper.as_str(), "CAST" | "SAFE_CAST") && chars.get(open) == Some(&'(') {
                 let (args, end) = function_args(&chars, open)?;
                 let raw_arg: String = chars[open + 1..end - 1].iter().collect();
+                if let Some((value, typ)) = clause(&raw_arg, "AS")
+                    && value.trim().eq_ignore_ascii_case("NULL")
+                {
+                    let target = match typ.trim().to_ascii_uppercase().as_str() {
+                        "RANGE<DATE>" => Some("STRUCT(__bq_range_start DATE, __bq_range_end DATE)"),
+                        "RANGE<DATETIME>" => {
+                            Some("STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP)")
+                        }
+                        "RANGE<TIMESTAMP>" => {
+                            Some("STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ)")
+                        }
+                        "GEOGRAPHY" => Some("GEOMETRY"),
+                        _ => None,
+                    };
+                    if let Some(target) = target {
+                        out.push_str(&format!("CAST(NULL AS {target})"));
+                        i = end;
+                        continue;
+                    }
+                }
                 if upper == "CAST"
                     && let Some((value, typ)) = clause(&raw_arg, "AS")
                 {

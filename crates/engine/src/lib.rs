@@ -10,6 +10,8 @@ mod diagnostics;
 mod distance;
 #[cfg(feature = "geo")]
 mod geo;
+#[cfg(feature = "geo")]
+mod geo_info;
 mod hashes;
 mod history;
 mod jobs;

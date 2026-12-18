@@ -18,15 +18,6 @@ fn sql_type_inner(field: &Value, depth: usize) -> Result<String> {
                 "parameterized decimal type is unsupported".into(),
             ));
         }
-        if depth > 0
-            || field["mode"]
-                .as_str()
-                .is_some_and(|mode| mode.eq_ignore_ascii_case("REPEATED"))
-        {
-            return Err(Error::Invalid(
-                "parameterized nested decimal is unsupported".into(),
-            ));
-        }
         let parse = |value: &Value| {
             value
                 .as_u64()

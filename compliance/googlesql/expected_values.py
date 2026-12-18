@@ -25,6 +25,12 @@ class Sequence:
 
 
 @dataclass(frozen=True)
+class RangeValue:
+    start: str | None
+    end: str | None
+
+
+@dataclass(frozen=True)
 class JsonValue:
     value: object
 
@@ -105,7 +111,10 @@ def split_items(text):
         elif c in pairs:
             stack.append(pairs[c])
         elif c in ">]})":
-            if not stack or c != stack.pop():
+            if not stack:
+                raise Unsupported("unbalanced value")
+            expected = stack.pop()
+            if c != expected and not (c == ")" and expected == "]"):
                 raise Unsupported("unbalanced value")
         elif c == "," and not stack:
             pieces.append(text[start:i].strip())
@@ -137,6 +146,11 @@ def parse_type(text):
         return Type(kind, tuple(parse_type(x) for x in split_items(inner)), name)
     if kind == "ARRAY" and inner is not None:
         return Type(kind, (parse_type(inner),) if inner.strip() else (), name)
+    if kind == "RANGE" and inner is not None:
+        child = parse_type(inner)
+        if child.kind not in {"DATE", "DATETIME", "TIMESTAMP"} or child.name:
+            raise Unsupported("range element type")
+        return Type(kind, (child,), name)
     if inner is not None:
         raise Unsupported("unsupported composite type")
     if kind not in {
@@ -209,6 +223,20 @@ def parse_value(text, typ):
     text = text.strip()
     if text == "NULL":
         return None
+    if typ.kind == "RANGE":
+        match = re.fullmatch(r"\[\s*(.*?)\s*,\s*(.*?)\s*\)", text, re.S)
+        if not match:
+            raise Unsupported("range value")
+
+        def bound(value):
+            value = value.strip()
+            if value.upper() in {"NULL", "UNBOUNDED"}:
+                return None
+            if not value:
+                raise Unsupported("range boundary")
+            return value.strip("\"'")
+
+        return RangeValue(bound(match[1]), bound(match[2]))
     if typ.kind == "STRUCT":
         if not text.startswith("{") or not text.endswith("}"):
             raise Unsupported("struct")
@@ -351,6 +379,12 @@ def schema_matches(typ, field):
         )
     if field.get("type", "").upper() not in aliases.get(typ.kind, {typ.kind}):
         return False
+    if typ.kind == "RANGE":
+        return (
+            len(typ.children) == 1
+            and field.get("rangeElementType", {}).get("type", "").upper()
+            == typ.children[0].kind
+        )
     if typ.kind == "STRUCT":
         fields = field.get("fields", [])
         return len(fields) == len(typ.children) and all(
@@ -366,6 +400,51 @@ def value_matches(actual, expected, typ, field):
         return actual is None
     if actual is None:
         return False
+    if typ.kind == "RANGE":
+        if not isinstance(actual, str):
+            return False
+        match = re.fullmatch(r"\[\s*(.*?)\s*,\s*(.*?)\s*\)", actual, re.S)
+        if not match:
+            return False
+        kind = typ.children[0].kind
+
+        def normalize(value, actual_value):
+            value = value.strip()
+            if value.upper() in {"NULL", "UNBOUNDED"}:
+                return None
+            try:
+                fraction = re.search(r"\.(\d+)", value)
+                if (
+                    fraction
+                    and len(fraction[1]) > 6
+                    and any(c != "0" for c in fraction[1][6:])
+                ):
+                    raise Unsupported("range boundary precision")
+                if kind == "DATE":
+                    return datetime.date.fromisoformat(value)
+                if kind == "DATETIME":
+                    result = datetime.datetime.fromisoformat(value.replace("T", " "))
+                    if result.tzinfo is not None:
+                        raise Unsupported("range datetime timezone")
+                    return result
+                if actual_value:
+                    micros = Decimal(value) * 1_000_000
+                    if micros != micros.to_integral_value():
+                        raise Unsupported("range timestamp precision")
+                    return datetime.datetime(
+                        1970, 1, 1, tzinfo=datetime.timezone.utc
+                    ) + datetime.timedelta(microseconds=int(micros))
+                result = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+                if result.tzinfo is None:
+                    raise Unsupported("range timestamp timezone")
+                return result.astimezone(datetime.timezone.utc)
+            except (ValueError, OverflowError, InvalidOperation) as e:
+                raise Unsupported("range boundary representation") from e
+
+        return all(
+            normalize(a, True) == (None if e is None else normalize(e, False))
+            for a, e in zip(match.groups(), (expected.start, expected.end))
+        )
     if typ.kind == "STRUCT":
         fields = field.get("fields", [])
         values = actual.get("f", []) if isinstance(actual, dict) else []

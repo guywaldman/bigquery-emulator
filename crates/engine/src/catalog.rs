@@ -598,18 +598,6 @@ impl Engine {
                     .ok_or_else(|| Error::Invalid("missing schema".into()))?;
                 validate_fields(old, new, false)?;
                 for (before, after) in old.iter().zip(new) {
-                    if before["maxLength"] != after["maxLength"] {
-                        return Err(Error::Invalid(
-                            "changing maximum length is unsupported".into(),
-                        ));
-                    }
-                    if before["precision"] != after["precision"]
-                        || before["scale"] != after["scale"]
-                    {
-                        return Err(Error::Invalid(
-                            "changing decimal precision or scale is unsupported".into(),
-                        ));
-                    }
                     let old_children = before["fields"]
                         .as_array()
                         .map(Vec::as_slice)
@@ -1038,6 +1026,16 @@ fn validate_fields(old: &[Value], new: &[Value], nested: bool) -> Result<()> {
             || field_mode(before) != field_mode(after)
         {
             return Err(Error::Invalid("cannot change existing fields".into()));
+        }
+        if before["maxLength"] != after["maxLength"] {
+            return Err(Error::Invalid(
+                "changing maximum length is unsupported".into(),
+            ));
+        }
+        if before["precision"] != after["precision"] || before["scale"] != after["scale"] {
+            return Err(Error::Invalid(
+                "changing decimal precision or scale is unsupported".into(),
+            ));
         }
         let before = before["fields"]
             .as_array()

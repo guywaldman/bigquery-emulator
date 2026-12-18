@@ -111,6 +111,7 @@ pub(crate) fn name(value: &str) -> String {
         | "UINTEGER" | "UBIGINT" | "\"NULL\"" | "NULL" => "INT64",
         "DOUBLE" | "FLOAT" => "FLOAT64",
         "VARCHAR" => "STRING",
+        "GEOMETRY" => "GEOGRAPHY",
         "BLOB" => "BYTES",
         "BOOLEAN" => "BOOL",
         "TIMESTAMP" => "DATETIME",

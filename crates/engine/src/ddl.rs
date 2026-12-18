@@ -446,6 +446,21 @@ pub(super) fn execute(
             continue;
         }
         if !token.quoted
+            && ["NUMERIC", "DECIMAL"]
+                .iter()
+                .any(|name| token.text.eq_ignore_ascii_case(name))
+            && tokens.get(index + 1).is_some_and(|t| t.text == "(")
+            && (depth > 1
+                || tokens
+                    .get(index.wrapping_sub(1))
+                    .is_some_and(|t| t.text == "<")
+                || tokens
+                    .get(index.wrapping_sub(2))
+                    .is_some_and(|t| t.text == "<"))
+        {
+            return Err(invalid("parameterized nested decimal DDL is unsupported"));
+        }
+        if !token.quoted
             && (token.text.eq_ignore_ascii_case("STRING")
                 || token.text.eq_ignore_ascii_case("BYTES"))
             && tokens.get(index + 1).is_some_and(|t| t.text == "(")
@@ -459,21 +474,9 @@ pub(super) fn execute(
             ));
         }
         if !token.quoted
-            && ["NUMERIC", "DECIMAL", "BIGNUMERIC", "BIGDECIMAL"]
+            && ["BIGNUMERIC", "BIGDECIMAL"]
                 .iter()
                 .any(|name| token.text.eq_ignore_ascii_case(name))
-            && tokens.get(index + 1).is_some_and(|t| t.text == "(")
-            && (depth > 1
-                || tokens
-                    .get(index.wrapping_sub(1))
-                    .is_some_and(|t| t.text == "<"))
-        {
-            return Err(invalid("parameterized nested decimal is unsupported"));
-        }
-        if depth == 1
-            && !token.quoted
-            && (token.text.eq_ignore_ascii_case("BIGNUMERIC")
-                || token.text.eq_ignore_ascii_case("BIGDECIMAL"))
             && tokens.get(index + 1).is_some_and(|t| t.text == "(")
         {
             return Err(invalid("parameterized BIGNUMERIC is unsupported"));

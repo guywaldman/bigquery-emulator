@@ -102,7 +102,7 @@ With the `bq` CLI installed, run `python3 e2e/cli.py` after building to check CS
 
 The suite includes interrupted uploads, stream retries, crash recovery and a short concurrent workload. Use `python3 e2e/run.py --heavy` for 500,000 rows with eight workers. To tune the workload against a running local server, run `python3 e2e/stress.py --help`.
 
-With Terraform and `rustup component add llvm-tools-preview`, run `python3 scripts/coverage.py` to combine workspace and E2E coverage. It writes `target/cov/lcov.info` and checks 90% line coverage of Rust sources under `src` and `crates/*/src`. Pass `--system-duckdb` for dynamic linking.
+With Terraform and `rustup component add llvm-tools-preview`, run `python3 scripts/coverage.py` to combine workspace and E2E coverage. It writes `target/cov/lcov.info` and checks 90% line coverage of Rust sources under `src` and `crates/*/src`. Pass `--system-duckdb` for dynamic linking. To include the pinned GoogleSQL scalar and file suites, pass `--googlesql-checkout /path/to/googlesql`. This requires macOS `sandbox-exec` and writes the baseline separately to `target/cov/lcov-baseline.info`.
 
 Compare Docker images using the first as the baseline. The benchmark checks results and records request latency, PID 1 RSS and cgroup v2 memory. Add `--join` for a full self-join, `--types` for exact decimal and nested struct queries, or `--layout` for table creation and selective scans. Each image needs `cat` and must serve project `e2e` on port 9050 or the port given by `--port label=port`.
 

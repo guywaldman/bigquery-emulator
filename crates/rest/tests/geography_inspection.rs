@@ -1,0 +1,96 @@
+#![cfg(feature = "geo")]
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+#[tokio::test]
+async fn geography_inspection_null_and_wkb_values() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let sql = "SELECT ST_ISEMPTY(ST_GEOGFROMTEXT('POINT EMPTY')) e, ST_DIMENSION(ST_GEOGFROMTEXT('POINT EMPTY')) d, ST_NUMPOINTS(ST_GEOGFROMTEXT('LINESTRING(0 0,1 1)')) n, ST_NUMGEOMETRIES(ST_GEOGFROMTEXT('MULTIPOINT(0 0,1 1)')) m, ST_ASTEXT(ST_GEOGFROMWKB(ST_ASWKB(ST_GEOGPOINT(1,2)))) w, ST_DISTANCE(CAST(NULL AS GEOGRAPHY), ST_GEOGPOINT(0,0)) z";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["rows"][0]["f"],
+        json!([{"v":"true"},{"v":"-1"},{"v":"2"},{"v":"2"},{"v":"POINT(1 2)"},{"v":null}])
+    );
+    let types: Vec<_> = body["schema"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "BOOLEAN", "INTEGER", "INTEGER", "INTEGER", "STRING", "FLOAT"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn spherical_area_length_and_predicates() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let sql = "SELECT ST_LENGTH(ST_GEOGFROMTEXT('LINESTRING(0 0,90 0)')) l, ST_AREA(ST_GEOGFROMTEXT('POLYGON((0 0,90 0,0 90,0 0))')) a, ST_COVERS(ST_GEOGFROMTEXT('POLYGON((0 0,4 0,4 4,0 4,0 0))'),ST_GEOGPOINT(0,1)) c, ST_DISJOINT(ST_GEOGPOINT(1,2),ST_GEOGPOINT(2,2)) d";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = body["rows"][0]["f"].as_array().unwrap();
+    let radius = 6_371_008.8_f64;
+    assert!(
+        (row[0]["v"].as_str().unwrap().parse::<f64>().unwrap()
+            - std::f64::consts::FRAC_PI_2 * radius)
+            .abs()
+            < 0.01
+    );
+    assert!(
+        (row[1]["v"].as_str().unwrap().parse::<f64>().unwrap()
+            - std::f64::consts::FRAC_PI_2 * radius * radius)
+            .abs()
+            < 1.0
+    );
+    assert_eq!(row[2]["v"], "true");
+    assert_eq!(row[3]["v"], "true");
+    let types: Vec<_> = body["schema"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(types, ["FLOAT", "FLOAT", "BOOLEAN", "BOOLEAN"]);
+}

@@ -6,6 +6,7 @@ pub(crate) fn install(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE SCHEMA IF NOT EXISTS bq_geo; SET search_path='bq_geo,bq_internal,main'",
     )?;
+    crate::geo_info::install(db)?;
     db.execute_batch(include_str!("geo.sql"))?;
     Ok(())
 }

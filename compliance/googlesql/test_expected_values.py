@@ -173,6 +173,38 @@ class ExpectedValuesTest(unittest.TestCase):
         actual["rows"][0]["f"][0]["v"] = "0.1001"
         self.assertFalse(compare_response(actual, parsed))
 
+    def test_range_boundaries_and_element_type(self):
+        parsed = parse_expected(
+            "ARRAY<STRUCT<RANGE<DATE>>>[{[NULL, 2024-02-29)}, {[2024-03-01, NULL)}, {NULL}]"
+        )
+        field = {"type": "RANGE", "rangeElementType": {"type": "DATE"}}
+        actual = response(
+            [field],
+            [
+                {"f": [{"v": "[UNBOUNDED, 2024-02-29)"}]},
+                {"f": [{"v": "[2024-03-01, UNBOUNDED)"}]},
+                {"f": [{"v": None}]},
+            ],
+        )
+        self.assertTrue(compare_response(actual, parsed))
+        actual["rows"][0]["f"][0]["v"] = "[2024-01-01, 2024-02-29)"
+        self.assertFalse(compare_response(actual, parsed))
+        actual["rows"][0]["f"][0]["v"] = "[UNBOUNDED, 2024-02-28)"
+        self.assertFalse(compare_response(actual, parsed))
+        actual["rows"][0]["f"][0]["v"] = "[UNBOUNDED, 2024-02-29)"
+        field["rangeElementType"]["type"] = "DATETIME"
+        self.assertFalse(compare_response(actual, parsed))
+
+    def test_timestamp_range_uses_exact_utc_boundaries(self):
+        parsed = parse_expected(
+            "ARRAY<STRUCT<RANGE<TIMESTAMP>>>[{[2020-01-01 12:00:00.000001+02, NULL)}]"
+        )
+        field = {"type": "RANGE", "rangeElementType": {"type": "TIMESTAMP"}}
+        actual = response([field], [{"f": [{"v": "[1577872800.000001, UNBOUNDED)"}]}])
+        self.assertTrue(compare_response(actual, parsed))
+        actual["rows"][0]["f"][0]["v"] = "[1577872800.000002, UNBOUNDED)"
+        self.assertFalse(compare_response(actual, parsed))
+
     def test_incomplete_and_ambiguous(self):
         parsed = parse_expected("ARRAY<STRUCT<INT64>>[{1}]")
         with self.assertRaises(Unsupported):

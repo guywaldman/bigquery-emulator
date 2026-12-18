@@ -198,3 +198,64 @@ fn create_table_geography_preserves_schema() {
         .unwrap();
     assert_eq!(result.schema["fields"][1]["type"], "GEOGRAPHY");
 }
+
+#[test]
+fn geography_shape_properties_and_binary_roundtrip() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT ST_ISEMPTY(ST_GEOGFROMTEXT('POINT EMPTY')) AS empty, ST_DIMENSION(ST_GEOGFROMTEXT('POINT EMPTY')) AS d0, ST_DIMENSION(ST_GEOGPOINT(0,0)) AS d1, ST_NUMPOINTS(ST_GEOGFROMTEXT('LINESTRING(0 0,1 1,2 2)')) AS n, ST_NUMPOINTS(ST_GEOGFROMTEXT('POLYGON((0 0,1 0,1 1,0 0))')) AS np, ST_NUMGEOMETRIES(ST_GEOGFROMTEXT('MULTIPOINT(0 0,1 1)')) AS ng, ST_ASTEXT(ST_GEOGFROMWKB(ST_ASWKB(ST_GEOGPOINT(1,2)))) AS w, ST_ASTEXT(ST_GEOGFROMTEXT('POINT EMPTY')) AS ew";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            json!({"empty":true,"d0":-1,"d1":0,"n":3,"np":4,"ng":2,"w":"POINT(1 2)","ew":"GEOMETRYCOLLECTION EMPTY"})
+        ]
+    );
+}
+
+#[test]
+fn typed_null_geography_propagates() {
+    let e = Engine::open(None).unwrap();
+    let r=e.query("p","SELECT TYPEOF(CAST(NULL AS GEOGRAPHY)) AS t, ST_DISTANCE(CAST(NULL AS GEOGRAPHY), ST_GEOGPOINT(0,0)) AS d", &json!({})).unwrap();
+    assert_eq!(r.rows, vec![json!({"t":"GEOGRAPHY","d":null})]);
+    assert_eq!(r.schema["fields"][1]["type"], "FLOAT");
+}
+
+#[test]
+fn geography_collection_counts_and_dimension() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT ST_DIMENSION(ST_GEOGFROMTEXT('GEOMETRYCOLLECTION(POINT(10 10),LINESTRING(4 0,5 1),POLYGON((0 0,2 0,2 2,0 0)))')) d, ST_NUMPOINTS(ST_GEOGFROMTEXT('GEOMETRYCOLLECTION(POINT(10 10),LINESTRING(4 0,5 1),POLYGON((0 0,2 0,2 2,0 0)))')) n, ST_NUMGEOMETRIES(ST_GEOGFROMTEXT('GEOMETRYCOLLECTION(POINT(10 10),LINESTRING(4 0,5 1),POLYGON((0 0,2 0,2 2,0 0)))')) g, ST_ISEMPTY(CAST(NULL AS GEOGRAPHY)) nil";
+    assert_eq!(
+        e.query("p", sql, &json!({})).unwrap().rows,
+        vec![json!({"d":2,"n":7,"g":3,"nil":null})]
+    );
+}
+
+#[test]
+fn spherical_length_and_area() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT ST_LENGTH(ST_GEOGFROMTEXT('LINESTRING(0 0,90 0)')) AS l, ST_LENGTH(ST_GEOGPOINT(0,0)) AS point_length, ST_AREA(ST_GEOGFROMTEXT('POLYGON((0 0,90 0,0 90,0 0))')) AS a, ST_AREA(ST_GEOGPOINT(0,0)) AS point_area, ST_LENGTH(CAST(NULL AS GEOGRAPHY)) AS nil";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    let row = &r.rows[0];
+    let radius = 6_371_008.8_f64;
+    assert!((row["l"].as_f64().unwrap() - std::f64::consts::FRAC_PI_2 * radius).abs() < 0.01);
+    assert!(
+        (row["a"].as_f64().unwrap() - std::f64::consts::FRAC_PI_2 * radius * radius).abs() < 1.0
+    );
+    assert_eq!(row["point_length"], 0.0);
+    assert_eq!(row["point_area"], 0.0);
+    assert!(row["nil"].is_null());
+    assert!(
+        e.query("p", "SELECT ST_AREA(ST_GEOGPOINT(0,0), TRUE)", &json!({}))
+            .is_err()
+    );
+}
+
+#[test]
+fn geography_point_topology_and_polygon_boundary() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT ST_EQUALS(ST_GEOGPOINT(1,2),ST_GEOGPOINT(1,2)) AS e, ST_DISJOINT(ST_GEOGPOINT(1,2),ST_GEOGPOINT(2,2)) AS dj, ST_COVERS(ST_GEOGFROMTEXT('POLYGON((0 0,4 0,4 4,0 4,0 0))'),ST_GEOGPOINT(0,1)) AS cv, ST_WITHIN(ST_GEOGPOINT(1,1),ST_GEOGFROMTEXT('POLYGON((0 0,4 0,4 4,0 4,0 0))')) AS wi, ST_CONTAINS(ST_GEOGFROMTEXT('POLYGON((0 0,4 0,4 4,0 4,0 0))'),ST_GEOGPOINT(0,1)) AS cb";
+    assert_eq!(
+        e.query("p", sql, &json!({})).unwrap().rows,
+        vec![json!({"e":true,"dj":true,"cv":true,"wi":true,"cb":false})]
+    );
+}

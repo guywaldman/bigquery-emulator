@@ -7,6 +7,7 @@ CREATE OR REPLACE MACRO bq_geo.ST_GEOGPOINT(lon, lat) AS (
 );
 CREATE OR REPLACE MACRO bq_geo.ST_GEOGFROMTEXT(wkt) AS (
  CASE WHEN wkt IS NULL THEN NULL
+ WHEN ends_with(upper(trim(main.ST_AsText(wkt::GEOMETRY))), ' EMPTY') THEN 'GEOMETRYCOLLECTION EMPTY'
  WHEN json_extract_string(ST_AsGeoJSON(wkt::GEOMETRY), '$.type') = 'Point'
  THEN ST_GEOGPOINT((try_cast(json_extract(ST_AsGeoJSON(wkt::GEOMETRY), '$.coordinates') AS DOUBLE[]))[1], (try_cast(json_extract(ST_AsGeoJSON(wkt::GEOMETRY), '$.coordinates') AS DOUBLE[]))[2])
  ELSE ST_ASTEXT(wkt::GEOMETRY) END
@@ -32,3 +33,42 @@ CREATE OR REPLACE MACRO bq_geo.bq_polygon_point(poly, point, include_boundary) A
 );
 CREATE OR REPLACE MACRO bq_geo.ST_CONTAINS(a,b) AS (CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN json_extract_string(ST_AsGeoJSON(a::GEOMETRY),'$.type') = 'Polygon' AND json_extract_string(ST_AsGeoJSON(b::GEOMETRY),'$.type') = 'Point' THEN bq_polygon_point(a,b,false) ELSE error('ST_CONTAINS supports polygon, point only') END);
 CREATE OR REPLACE MACRO bq_geo.ST_INTERSECTS(a,b) AS (CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN json_extract_string(ST_AsGeoJSON(a::GEOMETRY),'$.type') = 'Polygon' AND json_extract_string(ST_AsGeoJSON(b::GEOMETRY),'$.type') = 'Point' THEN bq_polygon_point(a,b,true) WHEN json_extract_string(ST_AsGeoJSON(b::GEOMETRY),'$.type') = 'Polygon' AND json_extract_string(ST_AsGeoJSON(a::GEOMETRY),'$.type') = 'Point' THEN bq_polygon_point(b,a,true) WHEN json_extract_string(ST_AsGeoJSON(a::GEOMETRY),'$.type') = 'Point' AND json_extract_string(ST_AsGeoJSON(b::GEOMETRY),'$.type') = 'Point' THEN (try_cast(json_extract(ST_AsGeoJSON(a::GEOMETRY), '$.coordinates') AS DOUBLE[])) = (try_cast(json_extract(ST_AsGeoJSON(b::GEOMETRY), '$.coordinates') AS DOUBLE[])) ELSE error('ST_INTERSECTS supports polygon-point and point-point only') END);
+
+CREATE OR REPLACE MACRO bq_geo.ST_ASWKB(value) AS main.ST_AsWKB(value::GEOMETRY);
+CREATE OR REPLACE MACRO bq_geo.ST_GEOGFROMWKB(value) AS ST_GEOGFROMTEXT(main.ST_AsText(main.ST_GeomFromWKB(value)));
+CREATE OR REPLACE MACRO bq_geo.ST_DIMENSION(value) AS bq_geo_info(ST_ASGEOJSON(value), 0);
+CREATE OR REPLACE MACRO bq_geo.ST_NUMPOINTS(value) AS bq_geo_info(ST_ASGEOJSON(value), 1);
+CREATE OR REPLACE MACRO bq_geo.ST_NPOINTS(value) AS ST_NUMPOINTS(value);
+CREATE OR REPLACE MACRO bq_geo.ST_NUMGEOMETRIES(value) AS bq_geo_info(ST_ASGEOJSON(value), 2);
+CREATE OR REPLACE MACRO bq_geo.ST_ISEMPTY(value) AS (CASE WHEN value IS NULL THEN NULL ELSE ST_NUMPOINTS(value) = 0 END);
+
+CREATE OR REPLACE MACRO bq_geo.ST_LENGTH(value, use_spheroid := false) AS
+    CASE WHEN value IS NULL OR use_spheroid IS NULL THEN NULL
+         WHEN use_spheroid THEN error('spheroid length unsupported')
+         ELSE bq_geo_measure(ST_ASGEOJSON(value), false) END;
+CREATE OR REPLACE MACRO bq_geo.ST_AREA(value, use_spheroid := false) AS
+    CASE WHEN value IS NULL OR use_spheroid IS NULL THEN NULL
+         WHEN use_spheroid THEN error('spheroid area unsupported')
+         ELSE bq_geo_measure(ST_ASGEOJSON(value), true) END;
+
+CREATE OR REPLACE MACRO bq_geo.ST_COVERS(a, b) AS (
+ CASE WHEN a IS NULL OR b IS NULL THEN NULL
+      WHEN ST_ISEMPTY(a) OR ST_ISEMPTY(b) THEN false
+      WHEN json_extract_string(main.ST_AsGeoJSON(a::GEOMETRY), '$.type') = 'Polygon'
+       AND json_extract_string(main.ST_AsGeoJSON(b::GEOMETRY), '$.type') = 'Point'
+       THEN bq_polygon_point(a, b, true)
+      WHEN json_extract_string(main.ST_AsGeoJSON(a::GEOMETRY), '$.type') = 'Point'
+       AND json_extract_string(main.ST_AsGeoJSON(b::GEOMETRY), '$.type') = 'Point'
+       THEN ST_X(a) = ST_X(b) AND ST_Y(a) = ST_Y(b)
+      ELSE error('ST_COVERS supports polygon-point and point-point only') END
+);
+CREATE OR REPLACE MACRO bq_geo.ST_WITHIN(a, b) AS ST_CONTAINS(b, a);
+CREATE OR REPLACE MACRO bq_geo.ST_DISJOINT(a, b) AS (NOT ST_INTERSECTS(a, b));
+CREATE OR REPLACE MACRO bq_geo.ST_EQUALS(a, b) AS (
+ CASE WHEN a IS NULL OR b IS NULL THEN NULL
+      WHEN ST_ISEMPTY(a) OR ST_ISEMPTY(b) THEN ST_ISEMPTY(a) AND ST_ISEMPTY(b)
+      WHEN json_extract_string(main.ST_AsGeoJSON(a::GEOMETRY), '$.type') = 'Point'
+       AND json_extract_string(main.ST_AsGeoJSON(b::GEOMETRY), '$.type') = 'Point'
+       THEN ST_X(a) = ST_X(b) AND ST_Y(a) = ST_Y(b)
+      ELSE error('ST_EQUALS supports point-point only') END
+);

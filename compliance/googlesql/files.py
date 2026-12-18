@@ -1,6 +1,7 @@
 import argparse
 import collections
 import json
+import os
 import pathlib
 import re
 import signal
@@ -202,9 +203,12 @@ def may_mutate(sql):
 
 
 log = open(base / "final-server.log", "w+")
+server_env = os.environ.copy()
+server_env.pop("BQ_EMULATOR_TOKEN", None)
+server_env.pop("STORAGE_EMULATOR_HOST", None)
 p = subprocess.Popen(
     [
-        str(pathlib.Path.cwd() / "target/debug/bigquery-emulator"),
+        str(pathlib.Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug/bigquery-emulator"),
         "--port",
         "0",
         "--grpc-port",
@@ -216,6 +220,7 @@ p = subprocess.Popen(
     ],
     stdout=log,
     stderr=log,
+    env=server_env,
 )
 try:
     for _ in range(100):
