@@ -1,4 +1,6 @@
 mod catalog;
+#[cfg(feature = "geo")]
+mod geo;
 mod jobs;
 pub use jobs::schema_from_arrow;
 mod types;
@@ -56,6 +58,8 @@ impl Engine {
             None => Connection::open_in_memory()?,
         };
         db.execute_batch("SET enable_external_access=false; SET lock_configuration=true; CREATE TABLE IF NOT EXISTS bq_datasets (project VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,name)); CREATE TABLE IF NOT EXISTS bq_routines (project VARCHAR, dataset VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,dataset,name))")?;
+        #[cfg(feature = "geo")]
+        geo::install(&db)?;
         Ok(Self {
             db: Arc::new(Mutex::new(db)),
         })
@@ -64,6 +68,15 @@ impl Engine {
         self.db.lock().map_err(|e| Error::Internal(e.to_string()))
     }
     pub fn insert(&self, p: &str, d: &str, t: &str, rows: &[Value]) -> Result<()> {
+        self.insert_iter(p, d, t, rows.iter())
+    }
+    pub fn insert_iter<'a>(
+        &self,
+        p: &str,
+        d: &str,
+        t: &str,
+        rows: impl IntoIterator<Item = &'a Value>,
+    ) -> Result<()> {
         let meta = self.get_table(p, d, t)?;
         let fields = meta["schema"]["fields"].as_array().unwrap();
         let names: Vec<&str> = fields.iter().map(|f| f["name"].as_str().unwrap()).collect();
@@ -71,15 +84,36 @@ impl Engine {
         db.execute_batch("BEGIN")?;
         let result = (|| -> Result<()> {
             let mut appender = db.appender_to_db(t, &ns(p, d))?;
-            for row in rows {
-                let object = row
-                    .as_object()
-                    .ok_or_else(|| Error::Invalid("row must be an object".into()))?;
-                if let Some(name) = object.keys().find(|name| !names.contains(&name.as_str())) {
-                    return Err(Error::Invalid(format!("unknown field {name}")));
+            let mut rows = rows.into_iter();
+            loop {
+                let batch: Vec<&Value> = rows.by_ref().take(256).collect();
+                if batch.is_empty() {
+                    break;
                 }
-                let vals: Vec<duckdb::types::Value> =
-                    names
+                #[cfg(feature = "geo")]
+                let normalized = if fields.iter().any(geo::contains_geography) {
+                    let mut normalized: Vec<Value> =
+                        batch.iter().map(|row| (*row).clone()).collect();
+                    geo::normalize_batch(&db, fields, &mut normalized)?;
+                    Some(normalized)
+                } else {
+                    None
+                };
+                for (index, row) in batch.iter().enumerate() {
+                    #[cfg(feature = "geo")]
+                    let row = normalized.as_ref().map_or(*row, |rows| &rows[index]);
+                    #[cfg(not(feature = "geo"))]
+                    let row = {
+                        let _ = index;
+                        *row
+                    };
+                    let object = row
+                        .as_object()
+                        .ok_or_else(|| Error::Invalid("row must be an object".into()))?;
+                    if let Some(name) = object.keys().find(|name| !names.contains(&name.as_str())) {
+                        return Err(Error::Invalid(format!("unknown field {name}")));
+                    }
+                    let vals: Vec<duckdb::types::Value> = names
                         .iter()
                         .zip(fields)
                         .map(|(n, field)| -> Result<duckdb::types::Value> {
@@ -103,7 +137,8 @@ impl Engine {
                             })
                         })
                         .collect::<Result<_>>()?;
-                appender.append_row(duckdb::appender_params_from_iter(vals.iter()))?;
+                    appender.append_row(duckdb::appender_params_from_iter(vals.iter()))?;
+                }
             }
             appender.flush()?;
             Ok(())
@@ -115,33 +150,31 @@ impl Engine {
         }
         result
     }
-    fn bind(params: &[bq_sql::Parameter], config: &Value) -> Result<Vec<duckdb::types::Value>> {
-        let configured = config["queryParameters"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        params
-            .iter()
-            .map(|param| {
-                let param = match param {
-                    bq_sql::Parameter::Named(name) => configured
-                        .iter()
-                        .find(|v| v["name"] == *name)
-                        .ok_or_else(|| Error::Invalid(format!("missing parameter {name}")))?,
-                    bq_sql::Parameter::Positional(index) => configured
-                        .get(*index)
-                        .ok_or_else(|| Error::Invalid("missing positional parameter".into()))?,
-                };
-                types::parameter(&param["parameterType"], &param["parameterValue"])
-            })
-            .collect()
-    }
     pub fn stream(
         &self,
         p: &str,
         sql: &str,
         config: &Value,
-        mut consume: impl FnMut(arrow_array::RecordBatch) -> Result<()>,
+        consume: impl FnMut(arrow_array::RecordBatch) -> Result<()> + Send,
+    ) -> Result<()> {
+        self.stream_mode(p, sql, config, false, consume)
+    }
+    pub fn stream_native(
+        &self,
+        p: &str,
+        sql: &str,
+        config: &Value,
+        consume: impl FnMut(arrow_array::RecordBatch) -> Result<()> + Send,
+    ) -> Result<()> {
+        self.stream_mode(p, sql, config, true, consume)
+    }
+    fn stream_mode(
+        &self,
+        p: &str,
+        sql: &str,
+        config: &Value,
+        internal: bool,
+        mut consume: impl FnMut(arrow_array::RecordBatch) -> Result<()> + Send,
     ) -> Result<()> {
         let default = config
             .pointer("/defaultDataset/datasetId")
@@ -150,28 +183,102 @@ impl Engine {
             .pointer("/defaultDataset/projectId")
             .and_then(Value::as_str)
             .unwrap_or(p);
-        let (sql, params) = bq_sql::translate(default_project, default, sql)
-            .map_err(|e| Error::Invalid(e.into()))?;
-        let values = Self::bind(&params, config)?;
+        let configured = config["queryParameters"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut named = std::collections::HashMap::with_capacity(configured.len());
+        for entry in configured {
+            if let Some(name) = entry["name"].as_str()
+                && named.insert(name, entry).is_some()
+            {
+                return Err(Error::Invalid(format!("duplicate parameter {name}")));
+            }
+        }
+        let lookup = |parameter: &bq_sql::Parameter| match parameter {
+            bq_sql::Parameter::Named(name) => named.get(name.as_str()).copied(),
+            bq_sql::Parameter::Positional(index) => configured.get(*index),
+        };
+        let (sql, params) = if internal {
+            (sql.to_owned(), Vec::new())
+        } else {
+            bq_sql::translate_typed(default_project, default, sql, &|parameter| {
+                lookup(parameter)
+                    .map(|entry| types::parameter_sql_type(&entry["parameterType"], 0))
+                    .transpose()
+            })
+            .map_err(|e| Error::Invalid(e.into()))?
+        };
+        let values = params
+            .iter()
+            .map(|parameter| {
+                let entry = lookup(parameter).ok_or_else(|| {
+                    Error::Invalid(match parameter {
+                        bq_sql::Parameter::Named(name) => format!("missing parameter {name}"),
+                        bq_sql::Parameter::Positional(_) => "missing positional parameter".into(),
+                    })
+                })?;
+                types::parameter(&entry["parameterType"], &entry["parameterValue"])
+            })
+            .collect::<Result<Vec<_>>>()?;
         let db = self.lock()?.try_clone()?;
-        let mut stmt = db.prepare(&sql)?;
-        let batches = stmt.stream_arrow(duckdb::params_from_iter(values.iter()))?;
-        let schema = batches.get_schema();
-        let mut any = false;
-        for batch in batches {
-            any = true;
-            consume(batch?)?;
+        #[cfg(feature = "geo")]
+        geo::configure(&db)?;
+        let large_with = sql.len() > 1024
+            && sql
+                .as_bytes()
+                .windows(4)
+                .any(|w| w.eq_ignore_ascii_case(b"WITH"));
+        let mut depth = 0usize;
+        let deep = sql.bytes().any(|c| {
+            if c == b'(' {
+                depth += 1;
+            } else if c == b')' {
+                depth = depth.saturating_sub(1);
+            }
+            depth > 64
+        });
+        let mut execute = move || -> Result<()> {
+            let mut stmt = db.prepare(&sql)?;
+            let batches = stmt.stream_arrow(duckdb::params_from_iter(values.iter()))?;
+            let schema = batches.get_schema();
+            let mut any = false;
+            for batch in batches {
+                any = true;
+                consume(batch?)?;
+            }
+            if !any {
+                consume(arrow_array::RecordBatch::new_empty(schema))?;
+            }
+            Ok(())
+        };
+        if large_with || deep {
+            std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .stack_size(32 * 1024 * 1024)
+                    .spawn_scoped(scope, execute)
+                    .map_err(|e| Error::Internal(e.to_string()))?
+                    .join()
+                    .map_err(|_| Error::Internal("query worker panicked".into()))?
+            })
+        } else {
+            execute()
         }
-        if !any {
-            consume(arrow_array::RecordBatch::new_empty(schema))?
-        }
-        Ok(())
     }
     pub fn query(&self, p: &str, sql: &str, config: &Value) -> Result<QueryResult> {
+        self.query_mode(p, sql, config, false)
+    }
+    fn query_mode(
+        &self,
+        p: &str,
+        sql: &str,
+        config: &Value,
+        internal: bool,
+    ) -> Result<QueryResult> {
         let mut rows = Vec::new();
         let mut schema = json!({"fields":[]});
         let mut bytes = 0usize;
-        self.stream(p, sql, config, |batch| {
+        self.stream_mode(p, sql, config, internal, |batch| {
             let fields: Vec<Value> = batch
                 .schema()
                 .fields()
@@ -230,18 +337,20 @@ impl Engine {
         limit: usize,
     ) -> Result<QueryResult> {
         let metadata = self.get_table(p, d, t)?;
-        let count = self.query(
+        let count = self.query_mode(
             p,
             &format!("SELECT count(*) AS n FROM {}", tbl(p, d, t)),
             &json!({}),
+            true,
         )?;
         let total = count.rows[0]["n"]
             .as_u64()
             .ok_or_else(|| Error::Internal("invalid row count".into()))?;
-        let mut result = self.query(
+        let mut result = self.query_mode(
             p,
             &format!("{} LIMIT {} OFFSET {}", table_sql(p, d, t)?, limit, offset),
             &json!({}),
+            true,
         )?;
         result.total_rows = total;
         result.schema = metadata["schema"].clone();

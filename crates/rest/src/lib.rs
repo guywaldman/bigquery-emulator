@@ -158,7 +158,8 @@ pub fn router(engine: bq_engine::Engine, exports: bq_export::Destinations) -> Ro
             get(catalog::table)
                 .delete(catalog::delete_table)
                 .patch(catalog::patch_table)
-                .put(catalog::update_table),
+                .put(catalog::update_table)
+                .post(catalog::table_iam),
         )
         .route(
             &route_path("bigquery.projects.list"),
@@ -172,7 +173,8 @@ pub fn router(engine: bq_engine::Engine, exports: bq_export::Destinations) -> Ro
             &route_path("bigquery.routines.get"),
             get(catalog::routine)
                 .put(catalog::update_routine)
-                .delete(catalog::delete_routine),
+                .delete(catalog::delete_routine)
+                .post(catalog::routine_iam),
         )
         .route(&route_path("bigquery.tabledata.insertAll"), post(insert))
         .route(&route_path("bigquery.tabledata.list"), get(table_data))
@@ -186,6 +188,7 @@ pub fn router(engine: bq_engine::Engine, exports: bq_export::Destinations) -> Ro
             get(jobs::list_jobs).post(jobs::create_job),
         )
         .route(&route_path("bigquery.jobs.get"), get(jobs::get_job))
+        .route(&route_path("bigquery.jobs.cancel"), post(jobs::cancel_job))
         .route(
             &route_path("bigquery.jobs.delete"),
             axum::routing::delete(jobs::delete_job),
@@ -243,6 +246,8 @@ struct Params {
     page_token: Option<String>,
     start_index: Option<u64>,
     selected_fields: Option<String>,
+    filter: Option<String>,
+    all: Option<String>,
     delete_contents: Option<bool>,
     #[serde(
         default,
@@ -263,6 +268,7 @@ fn page<T: Clone>(values: &[T], q: &Params) -> (Vec<T>, Option<String>) {
         .page_token
         .as_deref()
         .and_then(|s| s.parse::<usize>().ok())
+        .or_else(|| q.start_index.and_then(|n| usize::try_from(n).ok()))
         .unwrap_or(0)
         .min(values.len());
     let end = start

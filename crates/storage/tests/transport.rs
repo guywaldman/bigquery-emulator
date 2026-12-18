@@ -321,14 +321,18 @@ async fn explicit_stream_visibility_and_offsets() {
         engine.read_table("p", "d", "t", 0, 10).unwrap().total_rows,
         3
     );
-    assert!(
-        client
-            .batch_commit_write_streams(api::BatchCommitWriteStreamsRequest {
-                parent: parent.into(),
-                write_streams: vec![streams[1].clone()]
-            })
-            .await
-            .is_err()
+    let retry = client
+        .batch_commit_write_streams(api::BatchCommitWriteStreamsRequest {
+            parent: parent.into(),
+            write_streams: vec![streams[1].clone()],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(retry.commit_time, commit.commit_time);
+    assert_eq!(
+        engine.read_table("p", "d", "t", 0, 10).unwrap().total_rows,
+        3
     );
     task.abort();
 }

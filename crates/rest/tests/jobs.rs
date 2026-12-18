@@ -288,3 +288,124 @@ async fn dataset_table_insert_and_query() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(result["error"]["errors"][0]["reason"], "notFound");
 }
+
+#[tokio::test]
+async fn query_job_metadata_and_cte_dry_run() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let base = "/bigquery/v2/projects/p";
+    let (_, query) = call(
+        &app,
+        "POST",
+        &format!("{base}/queries"),
+        json!({"query":"SELECT 1 AS n UNION ALL SELECT 2 AS n", "maxResults":1}),
+    )
+    .await;
+    let id = query["jobReference"]["jobId"].as_str().unwrap();
+    let (_, job) = call(&app, "GET", &format!("{base}/jobs/{id}"), Value::Null).await;
+    assert_eq!(
+        job["configuration"]["query"]["query"],
+        "SELECT 1 AS n UNION ALL SELECT 2 AS n"
+    );
+    assert_eq!(job["statistics"]["query"]["statementType"], "SELECT");
+    assert!(job["statistics"]["creationTime"].as_str().is_some());
+    let (_, second) = call(
+        &app,
+        "GET",
+        &format!("{base}/queries/{id}?startIndex=1&maxResults=1"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(second["rows"][0]["f"][0]["v"], "2");
+    let (status, cancelled) =
+        call(&app, "POST", &format!("{base}/jobs/{id}/cancel"), json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cancelled["job"]["status"]["state"], "DONE");
+    let (_, dry)=call(&app,"POST",&format!("{base}/jobs"),json!({"configuration":{"dryRun":true,"query":{"query":"WITH t AS (SELECT 3 AS n) SELECT n FROM t"}}})).await;
+    assert_eq!(dry["status"]["state"], "DONE");
+    assert!(dry["status"].get("errorResult").is_none(), "{dry}");
+}
+
+#[tokio::test]
+async fn multiple_source_copy_is_atomic() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let base = "/bigquery/v2/projects/p";
+    call(
+        &app,
+        "POST",
+        &format!("{base}/datasets"),
+        json!({"datasetReference":{"datasetId":"d"}}),
+    )
+    .await;
+    for name in ["one", "two", "dest"] {
+        call(&app,"POST",&format!("{base}/datasets/d/tables"),json!({"tableReference":{"tableId":name},"schema":{"fields":[{"name":"n","type":"INTEGER"}]}})).await;
+    }
+    for (name, value) in [("one", 1), ("two", 2), ("dest", 9)] {
+        call(
+            &app,
+            "POST",
+            &format!("{base}/datasets/d/tables/{name}/insertAll"),
+            json!({"rows":[{"json":{"n":value}}]}),
+        )
+        .await;
+    }
+    let config = |second: &str| json!({"configuration":{"copy":{"sourceTables":[{"datasetId":"d","tableId":"one"},{"datasetId":"d","tableId":second}],"destinationTable":{"datasetId":"d","tableId":"dest"},"writeDisposition":"WRITE_TRUNCATE"}}});
+    let (_, failed) = call(&app, "POST", &format!("{base}/jobs"), config("missing")).await;
+    assert!(failed["status"]["errorResult"].is_object());
+    let (_, before) = call(
+        &app,
+        "GET",
+        &format!("{base}/datasets/d/tables/dest/data"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(before["rows"][0]["f"][0]["v"], "9");
+    let (_, done) = call(&app, "POST", &format!("{base}/jobs"), config("two")).await;
+    assert!(done["status"].get("errorResult").is_none(), "{done}");
+    let (_, after) = call(
+        &app,
+        "GET",
+        &format!("{base}/datasets/d/tables/dest/data"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(after["totalRows"], "2");
+}
+
+#[tokio::test]
+async fn query_results_support_int64_timestamp_option() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let base = "/bigquery/v2/projects/p";
+    let (_,job)=call(&app,"POST",&format!("{base}/jobs"),json!({"configuration":{"query":{"query":"SELECT TIMESTAMPTZ '2024-02-29 12:34:56+00' AS ts"}}})).await;
+    let id = job["jobReference"]["jobId"].as_str().unwrap();
+    let (_, probe) = call(
+        &app,
+        "GET",
+        &format!("{base}/queries/{id}?maxResults=0"),
+        Value::Null,
+    )
+    .await;
+    assert!(probe["rows"].as_array().unwrap().is_empty());
+    let (_, result) = call(
+        &app,
+        "GET",
+        &format!("{base}/queries/{id}?formatOptions.useInt64Timestamp=True"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        result["rows"][0]["f"][0]["v"], "1709210096000000",
+        "{result}"
+    );
+}

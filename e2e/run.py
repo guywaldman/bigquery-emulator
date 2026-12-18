@@ -46,7 +46,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     subprocess.run(["cargo", "build", "--locked"], check=True)
     with emulator() as env:
-        for script in ["python.py", "analytics.py", "jobs.py", "exports.py", "storage.py"]:
+        for script in ["python.py", "analytics.py", "geography.py", "jobs.py", "exports.py", "storage.py"]:
             subprocess.run(["uv", "run", f"e2e/{script}"], env=env, check=True)
         subprocess.run(["go", "test", "-count=1", "./..."], cwd="e2e/go", env=env, check=True)
         subprocess.run(["cargo", "run", "--locked", "--manifest-path", "e2e/rust/Cargo.toml"], env=env, check=True)

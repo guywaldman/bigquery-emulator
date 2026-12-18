@@ -14,6 +14,7 @@ struct Options<'a> {
     header: bool,
     delimiter: &'a str,
     overwrite: bool,
+    native: bool,
 }
 
 #[cfg(any(feature = "csv", feature = "json"))]
@@ -93,6 +94,7 @@ impl Destinations {
                 header: config["printHeader"].as_bool().unwrap_or(true),
                 delimiter: config["fieldDelimiter"].as_str().unwrap_or(","),
                 overwrite: true,
+                native: true,
             },
             config,
         )
@@ -172,6 +174,7 @@ impl Destinations {
                 overwrite: options
                     .get("overwrite")
                     .is_some_and(|v| v.eq_ignore_ascii_case("true")),
+                native: false,
             },
             config,
         )
@@ -291,18 +294,19 @@ fn write_data(
         compression,
         header,
         delimiter,
+        native,
         ..
     } = options;
     #[cfg(not(feature = "csv"))]
     let _ = (header, delimiter);
     if format.eq_ignore_ascii_case("AVRO") {
         #[cfg(feature = "avro")]
-        write_avro(engine, project, sql, compression, config, temp)?;
+        write_avro(engine, project, sql, compression, config, temp, native)?;
         #[cfg(not(feature = "avro"))]
         return Err(Error::Invalid("Avro support is disabled".into()));
     } else if format.eq_ignore_ascii_case("PARQUET") {
         #[cfg(feature = "parquet")]
-        write_parquet(engine, project, sql, compression, config, temp)?;
+        write_parquet(engine, project, sql, compression, config, temp, native)?;
         #[cfg(not(feature = "parquet"))]
         return Err(Error::Invalid("parquet support is disabled".into()));
     } else {
@@ -327,7 +331,7 @@ fn write_data(
                         .with_delimiter(delimiter.as_bytes()[0])
                         .with_header(header)
                         .build(&mut out);
-                    engine.stream(project, sql, config, |batch| {
+                    stream(engine, project, sql, config, native, |batch| {
                         writer
                             .write(&batch)
                             .map_err(|e| Error::Internal(e.to_string()))
@@ -336,7 +340,7 @@ fn write_data(
                 #[cfg(feature = "json")]
                 "NEWLINE_DELIMITED_JSON" | "JSON" => {
                     let mut buffered = std::io::BufWriter::new(&mut out);
-                    engine.stream(project, sql, config, |batch| {
+                    stream(engine, project, sql, config, native, |batch| {
                         let mut writer = arrow_json::ArrayWriter::new(Vec::new());
                         writer
                             .write(&batch)
@@ -394,6 +398,27 @@ fn stringify_int64(value: &mut Value, data_type: &arrow_schema::DataType) {
     }
 }
 
+#[cfg(any(
+    feature = "csv",
+    feature = "json",
+    feature = "avro",
+    feature = "parquet"
+))]
+fn stream(
+    engine: &Engine,
+    project: &str,
+    sql: &str,
+    config: &Value,
+    native: bool,
+    consume: impl FnMut(arrow_array::RecordBatch) -> Result<()> + Send,
+) -> Result<()> {
+    if native {
+        engine.stream_native(project, sql, config, consume)
+    } else {
+        engine.stream(project, sql, config, consume)
+    }
+}
+
 #[cfg(feature = "avro")]
 fn write_avro(
     engine: &Engine,
@@ -402,8 +427,9 @@ fn write_avro(
     compression: &str,
     config: &Value,
     temp: &mut tempfile::NamedTempFile,
+    native: bool,
 ) -> Result<()> {
-    let schema_cell = std::cell::OnceCell::new();
+    let schema_cell = std::sync::OnceLock::new();
     let mut writer = None;
     let codec = match compression.to_ascii_uppercase().as_str() {
         "NONE" | "UNCOMPRESSED" => apache_avro::Codec::Null,
@@ -411,7 +437,7 @@ fn write_avro(
         "SNAPPY" => apache_avro::Codec::Snappy,
         _ => return Err(Error::Invalid("unsupported Avro compression".into())),
     };
-    engine.stream(project, sql, config, |batch| {
+    stream(engine, project, sql, config, native, |batch| {
         let fields = batch.schema();
         if writer.is_none() {
             let schema = avro::schema(&fields)?;
@@ -447,6 +473,7 @@ fn write_parquet(
     compression: &str,
     config: &Value,
     temp: &mut tempfile::NamedTempFile,
+    native: bool,
 ) -> Result<()> {
     use parquet::{arrow::ArrowWriter, basic::Compression, file::properties::WriterProperties};
     let codec = match compression.to_ascii_uppercase().as_str() {
@@ -458,7 +485,7 @@ fn write_parquet(
     };
     let props = WriterProperties::builder().set_compression(codec).build();
     let mut writer = None;
-    engine.stream(project, sql, config, |batch| {
+    stream(engine, project, sql, config, native, |batch| {
         if writer.is_none() {
             writer = Some(
                 ArrowWriter::try_new(
@@ -499,6 +526,7 @@ fn write_data(
         options.compression,
         options.header,
         options.delimiter,
+        options.native,
     );
     Err(Error::Invalid("export formats are disabled".into()))
 }

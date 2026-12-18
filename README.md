@@ -17,12 +17,24 @@ docker run --rm -p 127.0.0.1:9050:9050 -p 127.0.0.1:9060:9060 bigquery-emulator
 
 ## Supported flows
 
-- List projects and manage datasets, tables, views and SQL scalar routines. Dataset access, partitioning, clustering and expiration are metadata only.
+- List projects, filter datasets by label and manage tables, views and SQL scalar routines. Table and routine IAM policies support get/set with etags. Policies, dataset access, partitioning, clustering and expiration are metadata only.
 - Insert nested and repeated data with `tabledata.insertAll`, page through rows, run queries and manage query, load, copy and extract jobs. Loads accept multipart and resumable uploads or `gs://` objects.
-- Query with GoogleSQL table references, parameters, arrays, structs, joins, window functions and common DDL and DML including `MERGE`. Selected `INFORMATION_SCHEMA` columns are available for `TABLES`, `COLUMNS` and `SCHEMATA`.
-- Storage v1 serves one Arrow or Avro read stream per session with projection, row filters and offsets. Reads use current data. Write protobuf or Arrow batches to default, committed, pending or buffered streams.
+- Query with GoogleSQL table references, typed parameters, arrays, structs, CTEs, joins, window functions and common DDL and DML including `MERGE`. Selected `INFORMATION_SCHEMA` columns are available for `TABLES`, `COLUMNS`, `SCHEMATA` and `INDEXES`.
+- Storage v1 supports Arrow and Avro reads with projection, filters, offsets and stream splitting. Sessions that fit the shared 64 MiB snapshot budget support up to 32 parallel streams. Larger reads fall back to one stream over current data. Write protobuf or Arrow batches to default, committed, pending or buffered streams.
 
-GoogleSQL translation is partial. Use single quotes for strings. Jobs execute synchronously. Job history and stream state are in memory. JSON query results are limited to 10 MiB before REST encoding. Loads are limited to 64 MiB and 100,000 rows.
+GoogleSQL translation is partial. Parameters support common scalars, arrays and structs. `BIGNUMERIC`, `RANGE` and `INTERVAL` parameters are unsupported. The translator limits each query to 1,024 CTEs and 512 levels of parenthesis nesting.
+
+Jobs execute synchronously. Job history and stream state are in memory. Cancellation of running jobs is unsupported. For Storage reads of query results, specify a destination table. JSON query results are limited to 10 MiB before REST encoding. Loads are limited to 64 MiB and 100,000 rows.
+
+## Indexes and geography
+
+`CREATE SEARCH INDEX ix ON dataset.items (id)` creates a DuckDB adaptive radix tree index for selective lookups. Use `DROP SEARCH INDEX ix ON dataset.items` to remove it. Full-text search, analyzers and `ALL COLUMNS` are unsupported.
+
+```sh
+cargo run --release --locked -p bq-engine --features bundled --example index_bench
+```
+
+The `geo` feature stores `GEOGRAPHY` as WKT text and supports point construction, WKT and GeoJSON input, coordinates, spherical point distances and proximity. Geography expressions return strings. Polygon–point containment and intersection use planar edges. Polygons crossing the antimeridian are unsupported.
 
 ## Exports
 
@@ -56,7 +68,7 @@ provider "google" {
 
 ## Build and test
 
-All API and export features are enabled by default. Select a subset with `--no-default-features --features bundled,rest,csv,gzip`. Available features are `rest`, `grpc`, `csv`, `json`, `avro`, `parquet`, `gzip` and `gcs`. For dynamic linking, omit `bundled` from your feature list and point `DUCKDB_LIB_DIR` and `DUCKDB_INCLUDE_DIR` at DuckDB 2.0.0.
+All API and export features are enabled by default. Select a subset with `--no-default-features --features bundled,rest,csv,gzip`. Available features are `rest`, `grpc`, `csv`, `json`, `avro`, `parquet`, `gzip`, `gcs` and `geo`. For dynamic linking, omit `bundled` from your feature list and point `DUCKDB_LIB_DIR` and `DUCKDB_INCLUDE_DIR` at DuckDB 2.0.0.
 
 ```sh
 cargo test --locked --workspace

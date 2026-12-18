@@ -138,4 +138,28 @@ func TestSDK(t *testing.T) {
 	if batch.RowCount != 2 || len(batch.GetArrowRecordBatch().SerializedRecordBatch) == 0 {
 		t.Fatalf("unexpected batch: %v", batch)
 	}
+	split, err := reader.SplitReadStream(ctx, &pb.SplitReadStreamRequest{Name: session.Streams[0].Name, Fraction: 0.5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if split.PrimaryStream == nil || split.RemainderStream == nil {
+		t.Fatal("expected split streams")
+	}
+	for _, child := range []*pb.ReadStream{split.PrimaryStream, split.RemainderStream} {
+		rows, err := reader.ReadRows(ctx, &pb.ReadRowsRequest{ReadStream: child.Name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := rows.Recv()
+		if err != nil || result.RowCount != 1 {
+			t.Fatalf("unexpected split batch: %v, %v", result, err)
+		}
+	}
+	parallel, err := reader.CreateReadSession(ctx, &pb.CreateReadSessionRequest{Parent: "projects/" + project, ReadSession: &pb.ReadSession{Table: path, DataFormat: pb.DataFormat_ARROW}, MaxStreamCount: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parallel.Streams) != 2 {
+		t.Fatalf("expected two streams, got %d", len(parallel.Streams))
+	}
 }

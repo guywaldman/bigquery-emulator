@@ -182,3 +182,57 @@ fn table_metadata_survives_reopen_and_view_update() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn iam_policy_survives_reopen_and_resource_updates() {
+    let path = std::env::temp_dir().join(format!(
+        "bq-policy-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let policy;
+    {
+        let engine = Engine::open(Some(&path)).unwrap();
+        engine
+            .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+            .unwrap();
+        engine.create_routine("p","d",json!({"routineReference":{"routineId":"r"},"routineType":"SCALAR_FUNCTION","definitionBody":"1"})).unwrap();
+        policy = engine
+            .iam_policy(
+                "p",
+                "d",
+                "r",
+                true,
+                Some(
+                    json!({"bindings":[{"role":"roles/viewer","members":["user:a@example.com"]}]}),
+                ),
+            )
+            .unwrap();
+        engine
+            .update_routine(
+                "p",
+                "d",
+                "r",
+                json!({"routineType":"SCALAR_FUNCTION","definitionBody":"2"}),
+            )
+            .unwrap();
+        assert!(
+            engine.list_routines("p", "d").unwrap()[0]
+                .get("__iam")
+                .is_none()
+        );
+    }
+    {
+        let engine = Engine::open(Some(&path)).unwrap();
+        assert_eq!(
+            engine.iam_policy("p", "d", "r", true, None).unwrap(),
+            policy
+        );
+        engine.delete_routine("p", "d", "r").unwrap();
+        assert!(engine.iam_policy("p", "d", "r", true, None).is_err());
+    }
+    std::fs::remove_file(path).unwrap();
+}

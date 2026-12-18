@@ -50,9 +50,18 @@ impl Engine {
         destination: (&str, &str, &str),
         config: &Value,
     ) -> Result<()> {
-        let (sp, sd, st) = source;
+        self.copy_job_tables(&[source], destination, config)
+    }
+    pub fn copy_job_tables(
+        &self,
+        sources: &[(&str, &str, &str)],
+        destination: (&str, &str, &str),
+        config: &Value,
+    ) -> Result<()> {
+        if sources.is_empty() || sources.len() > 128 {
+            return Err(Error::Invalid("one to 128 source tables required".into()));
+        }
         let (p, d, t) = destination;
-        let source_table = self.get_table(sp, sd, st)?;
         self.get_dataset(p, d)?;
         let existing = match self.get_table(p, d, t) {
             Ok(table) => Some(table),
@@ -62,18 +71,34 @@ impl Engine {
         if existing.is_none() && config["createDisposition"] == "CREATE_NEVER" {
             return Err(Error::NotFound("destination table not found".into()));
         }
-        if let Some(dest) = &existing
-            && !same_fields(&source_table["schema"]["fields"], &dest["schema"]["fields"])
-        {
-            return Err(Error::Invalid(
-                "source and destination schemas differ".into(),
-            ));
+        let mut first_schema = None;
+        for &(sp, sd, st) in sources {
+            if (sp, sd, st) == destination {
+                return Err(Error::Invalid(
+                    "source and destination tables must differ".into(),
+                ));
+            }
+            let source = self.get_table(sp, sd, st)?;
+            let fields = source["schema"]["fields"].clone();
+            if let Some(first) = &first_schema
+                && !same_fields(first, &fields)
+            {
+                return Err(Error::Invalid("source schemas differ".into()));
+            }
+            if let Some(dest) = &existing
+                && !same_fields(&fields, &dest["schema"]["fields"])
+            {
+                return Err(Error::Invalid(
+                    "source and destination schemas differ".into(),
+                ));
+            }
+            first_schema = Some(fields);
         }
-        if sp == p && sd == d && st == t {
-            return Err(Error::Invalid(
-                "source and destination tables must differ".into(),
-            ));
-        }
+        let select = sources
+            .iter()
+            .map(|(sp, sd, st)| format!("SELECT * FROM {}", tbl(sp, sd, st)))
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
         let disposition = config["writeDisposition"].as_str().unwrap_or("WRITE_EMPTY");
         if !matches!(
             disposition,
@@ -97,17 +122,9 @@ impl Engine {
                 if disposition == "WRITE_TRUNCATE" {
                     db.execute_batch(&format!("DELETE FROM {}", tbl(p, d, t)))?;
                 }
-                db.execute_batch(&format!(
-                    "INSERT INTO {} SELECT * FROM {}",
-                    tbl(p, d, t),
-                    tbl(sp, sd, st)
-                ))?;
+                db.execute_batch(&format!("INSERT INTO {} {}", tbl(p, d, t), select))?;
             } else {
-                db.execute_batch(&format!(
-                    "CREATE TABLE {} AS SELECT * FROM {}",
-                    tbl(p, d, t),
-                    tbl(sp, sd, st)
-                ))?;
+                db.execute_batch(&format!("CREATE TABLE {} AS {}", tbl(p, d, t), select))?;
             }
             Ok(())
         })();

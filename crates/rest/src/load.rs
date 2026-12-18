@@ -127,6 +127,22 @@ pub(super) fn load(
                 }
                 .ok_or_else(|| Error::Invalid("invalid skipLeadingRows".into()))?
                     as usize;
+                if !config["nullMarker"].is_null() && !config["nullMarkers"].is_null() {
+                    return Err(Error::Invalid(
+                        "nullMarker and nullMarkers are mutually exclusive".into(),
+                    ));
+                }
+                let markers: Vec<&str> = if let Some(markers) = config["nullMarkers"].as_array() {
+                    markers
+                        .iter()
+                        .map(|v| {
+                            v.as_str()
+                                .ok_or_else(|| Error::Invalid("invalid null marker".into()))
+                        })
+                        .collect::<Result<_>>()?
+                } else {
+                    vec![config["nullMarker"].as_str().unwrap_or("")]
+                };
                 let fields = schema["fields"].as_array().cloned();
                 let mut header = Vec::new();
                 for (index, record) in reader.records().enumerate() {
@@ -167,11 +183,13 @@ pub(super) fn load(
                     rows.push(Value::Object(
                         names
                             .into_iter()
-                            .zip(
-                                record
-                                    .iter()
-                                    .map(|s| if s.is_empty() { Value::Null } else { json!(s) }),
-                            )
+                            .zip(record.iter().map(|s| {
+                                if markers.contains(&s) {
+                                    Value::Null
+                                } else {
+                                    json!(s)
+                                }
+                            }))
                             .collect(),
                     ));
                 }

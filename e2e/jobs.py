@@ -23,6 +23,9 @@ try:
     copied = table + "_copy"
     client.copy_table(table, copied).result()
     assert len(list(client.list_rows(copied))) == 3
+    combined = table + "_combined"
+    client.copy_table([table, copied], combined).result()
+    assert len(list(client.list_rows(combined))) == 6
     dest = table + "_query"
     query_config = bigquery.QueryJobConfig(destination=dest)
     client.query("SELECT 7 AS value", job_config=query_config).result()
@@ -45,6 +48,14 @@ try:
     assert [row.count for row in client.list_rows(auto_csv)] == [12]
     client.load_table_from_file(io.BytesIO(b"again,13\n"), auto_csv).result()
     assert len(list(client.list_rows(auto_csv))) == 2
+    nullable_table = table + "_nulls"
+    nulls = bigquery.LoadJobConfig(schema=[bigquery.SchemaField("name", "STRING"), bigquery.SchemaField("value", "INTEGER")], null_marker="NULL")
+    client.load_table_from_file(io.BytesIO(b"none,NULL\n"), nullable_table, job_config=nulls).result()
+    assert next(iter(client.list_rows(nullable_table))).value is None
+    nested = table + "_nested"
+    nested_schema = [bigquery.SchemaField("events", "RECORD", mode="REPEATED", fields=[bigquery.SchemaField("value", "INTEGER")])]
+    client.load_table_from_json([{"events": [{"value": 1}, {"value": 2}]}], nested, job_config=bigquery.LoadJobConfig(schema=nested_schema)).result()
+    assert [item["value"] for item in next(iter(client.list_rows(nested))).events] == [1, 2]
     import pandas as pd
     dataframe_table = table + "_dataframe"
     client.load_table_from_dataframe(pd.DataFrame({"name": ["delta"], "value": [9]}), dataframe_table).result()

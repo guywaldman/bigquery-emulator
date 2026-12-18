@@ -65,3 +65,11 @@ resource "google_bigquery_routine" "double" {
   }
   return_type = jsonencode({ typeKind = "INT64" })
 }
+
+resource "google_bigquery_table_iam_member" "reader" {
+  project    = "e2e"
+  dataset_id = google_bigquery_dataset.test.dataset_id
+  table_id   = google_bigquery_table.items.table_id
+  role       = "roles/bigquery.dataViewer"
+  member     = "user:reader@example.com"
+}

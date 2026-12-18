@@ -11,7 +11,46 @@ pub(super) async fn datasets(
     Path(p): Path<String>,
     Query(q): Query<Params>,
 ) -> Result<Json<Value>, ApiError> {
-    let v = run(move || a.engine.list_datasets(&p)).await?;
+    let mut v = run(move || a.engine.list_datasets(&p)).await?;
+    let show_all = match q.all.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        None | Some("false") => false,
+        Some("true") => true,
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "invalid all parameter",
+            ));
+        }
+    };
+    if !show_all {
+        v.retain(|item| {
+            !item["datasetReference"]["datasetId"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with('_')
+        });
+    }
+    if let Some(filter) = &q.filter {
+        for term in filter.split_whitespace() {
+            let (key, value) = term
+                .strip_prefix("labels.")
+                .and_then(|s| s.split_once(':'))
+                .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid",
+                        "invalid dataset label filter",
+                    )
+                })?;
+            v.retain(|item| {
+                item["labels"]
+                    .get(key)
+                    .is_some_and(|label| value == "*" || label.as_str() == Some(value))
+            });
+        }
+    }
     let (v, next) = page(&v, &q);
     Ok(Json(
         json!({"kind":"bigquery#datasetList", "datasets":v, "nextPageToken":next}),
@@ -167,4 +206,65 @@ pub(super) async fn delete_routine(
 ) -> Result<StatusCode, ApiError> {
     run(move || a.engine.delete_routine(&p, &d, &r)).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn iam(
+    a: App,
+    p: String,
+    d: String,
+    resource: String,
+    body: Value,
+    routine: bool,
+) -> Result<Json<Value>, ApiError> {
+    let (name, set) = if let Some(name) = resource.strip_suffix(":getIamPolicy") {
+        (name.to_owned(), false)
+    } else if let Some(name) = resource.strip_suffix(":setIamPolicy") {
+        (name.to_owned(), true)
+    } else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "notFound",
+            "unknown action",
+        ));
+    };
+    let policy =
+        if set {
+            Some(body.get("policy").cloned().ok_or_else(|| {
+                ApiError::new(StatusCode::BAD_REQUEST, "invalid", "missing policy")
+            })?)
+        } else {
+            None
+        };
+    Ok(Json(
+        run(move || a.engine.iam_policy(&p, &d, &name, routine, policy)).await?,
+    ))
+}
+pub(super) async fn table_iam(
+    State(a): State<App>,
+    Path((p, d, name)): Path<(String, String, String)>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let body = iam_body(&body)?;
+    iam(a, p, d, name, body, false).await
+}
+pub(super) async fn routine_iam(
+    State(a): State<App>,
+    Path((p, d, name)): Path<(String, String, String)>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let body = iam_body(&body)?;
+    iam(a, p, d, name, body, true).await
+}
+
+fn iam_body(body: &[u8]) -> Result<Value, ApiError> {
+    if body.is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice(body).map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            format!("invalid JSON: {e}"),
+        )
+    })
 }

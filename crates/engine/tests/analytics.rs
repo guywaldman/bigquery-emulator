@@ -26,6 +26,14 @@ fn nested_and_analytics() {
         )
         .unwrap();
     assert_eq!(result.rows, vec![json!({"tag":"a"}), json!({"tag":"b"})]);
+    let implicit = engine
+        .query(
+            "p",
+            "SELECT tag FROM `p.d.events`, UNNEST(tags) AS tag ORDER BY tag",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(implicit.rows, result.rows);
     let config = json!({"queryParameters":[{"name":"ids","parameterType":{"type":"ARRAY","arrayType":{"type":"INT64"}},"parameterValue":{"arrayValues":[{"value":"1"},{"value":"2"}]}}]});
     let result = engine
         .query("p", "SELECT x FROM UNNEST(@ids) AS x ORDER BY x", &config)
@@ -176,4 +184,124 @@ fn date_array_and_safe_functions() {
             .unwrap_or_else(|e| panic!("{query}: {e}"));
         assert_eq!(result.rows[0]["value"], expected, "{sql}");
     }
+}
+
+#[test]
+fn long_scoped_and_recursive_ctes() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    engine.create_table("p", "d", json!({"tableReference":{"tableId":"x"},"schema":{"fields":[{"name":"n","type":"INTEGER"}]}})).unwrap();
+    engine.insert("p", "d", "x", &[json!({"n":9})]).unwrap();
+    let cfg = json!({"defaultDataset":{"datasetId":"d"}});
+    let sql = "WITH outer_cte AS (WITH x AS (SELECT 1 AS n) SELECT n FROM x) SELECT n FROM x";
+    assert_eq!(
+        engine.query("p", sql, &cfg).unwrap().rows,
+        vec![json!({"n":9})]
+    );
+    let recursive = "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n+1 FROM r WHERE n<5) SELECT max(n) AS n FROM r";
+    assert_eq!(
+        engine.query("p", recursive, &cfg).unwrap().rows,
+        vec![json!({"n":5})]
+    );
+    let mut sql = String::from("WITH ");
+    for i in 0..500 {
+        if i > 0 {
+            sql.push_str(", ");
+        }
+        sql.push_str(&format!("c{i} AS (SELECT {i} AS n)"));
+    }
+    sql.push_str(" SELECT n FROM c499");
+    let start = std::time::Instant::now();
+    assert_eq!(
+        engine.query("p", &sql, &cfg).unwrap().rows,
+        vec![json!({"n":499})]
+    );
+    eprintln!("500 CTEs ({} bytes): {:?}", sql.len(), start.elapsed());
+    let mut chain = String::from("WITH c0 AS (SELECT 0 AS n)");
+    for i in 1..300 {
+        chain.push_str(&format!(", c{i} AS (SELECT n+1 AS n FROM c{})", i - 1));
+    }
+    chain.push_str(" SELECT n FROM c299");
+    let start = std::time::Instant::now();
+    assert_eq!(
+        engine.query("p", &chain, &cfg).unwrap().rows,
+        vec![json!({"n":299})]
+    );
+    eprintln!(
+        "300 CTE chain ({} bytes): {:?}",
+        chain.len(),
+        start.elapsed()
+    );
+}
+
+#[test]
+fn typed_query_parameters() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let params = json!({"queryParameters":[
+        {"name":"n","parameterType":{"type":"NUMERIC"},"parameterValue":{"value":"12345678901234567890.123456789"}},
+        {"name":"b","parameterType":{"type":"BYTES"},"parameterValue":{"value":"AAEC"}},
+        {"name":"d","parameterType":{"type":"DATE"},"parameterValue":{"value":"2024-02-29"}},
+        {"name":"t","parameterType":{"type":"TIME"},"parameterValue":{"value":"12:34:56.123456"}},
+        {"name":"dt","parameterType":{"type":"DATETIME"},"parameterValue":{"value":"2024-02-29T12:34:56"}},
+        {"name":"ts","parameterType":{"type":"TIMESTAMP"},"parameterValue":{"value":"2024-02-29T12:34:56+00:00"}},
+        {"name":"null","parameterType":{"type":"INT64"},"parameterValue":{"value":null}},
+        {"name":"arr","parameterType":{"type":"ARRAY","arrayType":{"type":"INT64"}},"parameterValue":{"arrayValues":[{"value":"1"},{"value":null},{"value":"3"}]}}
+    ]});
+    let result = engine.query("p", "SELECT @n AS n, @b AS b, @d AS d, @t AS t, @dt AS dt, @ts AS ts, @null AS nulle, @arr AS arr", &params).unwrap();
+    assert_eq!(result.rows[0]["n"], "12345678901234567890.123456789");
+    assert_eq!(result.rows[0]["b"], "AAEC");
+    assert_eq!(result.rows[0]["d"], "2024-02-29");
+    assert_eq!(result.rows[0]["arr"], json!([1, null, 3]));
+    let types: Vec<_> = result.schema["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "NUMERIC",
+            "BYTES",
+            "DATE",
+            "TIME",
+            "DATETIME",
+            "TIMESTAMP",
+            "INTEGER",
+            "INTEGER"
+        ]
+    );
+    assert_eq!(result.schema["fields"][7]["mode"], "REPEATED");
+    let invalid = json!({"queryParameters":[{"name":"n","parameterType":{"type":"BIGNUMERIC"},"parameterValue":{"value":"1"}}]});
+    assert!(engine.query("p", "SELECT @n", &invalid).is_err());
+}
+
+#[test]
+fn many_named_parameters_and_long_literal() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let mut sql = String::from("SELECT ");
+    let mut params = Vec::new();
+    for i in 0..1000 {
+        if i > 0 {
+            sql.push(',');
+        }
+        sql.push_str(&format!("@p{i} AS c{i}"));
+        params.push(json!({"name":format!("p{i}"),"parameterType":{"type":"INT64"},"parameterValue":{"value":i.to_string()}}));
+    }
+    let start = std::time::Instant::now();
+    let result = engine
+        .query("p", &sql, &json!({"queryParameters":params}))
+        .unwrap();
+    assert_eq!(result.rows[0]["c999"], 999);
+    eprintln!("1000 named parameters: {:?}", start.elapsed());
+    let text = "x".repeat(1_000_000);
+    let query = format!("SELECT length('{text}') AS n");
+    let start = std::time::Instant::now();
+    assert_eq!(
+        engine.query("p", &query, &json!({})).unwrap().rows[0]["n"],
+        1_000_000
+    );
+    eprintln!("1 MB literal: {:?}", start.elapsed());
 }

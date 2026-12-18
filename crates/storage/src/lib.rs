@@ -18,7 +18,25 @@ use std::{
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{Request, Response, Status};
 
-type Sessions = Arc<Mutex<HashMap<String, (String, String, Instant, Option<String>)>>>;
+const SESSION_LIFETIME: Duration = Duration::from_secs(21600);
+const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+
+struct Snapshot {
+    batches: Vec<arrow_array::RecordBatch>,
+    rows: usize,
+    bytes: usize,
+}
+#[derive(Clone)]
+struct ReadStream {
+    project: String,
+    sql: String,
+    created: Instant,
+    avro_schema: Option<String>,
+    snapshot: Option<Arc<Snapshot>>,
+    start: usize,
+    end: usize,
+}
+type Sessions = Arc<Mutex<HashMap<String, ReadStream>>>;
 
 #[derive(Clone)]
 struct Storage {
@@ -26,6 +44,7 @@ struct Storage {
     sessions: Sessions,
     writes: write::Writes,
     next: Arc<AtomicU64>,
+    snapshot_slots: Arc<tokio::sync::Semaphore>,
 }
 type Result<T> = std::result::Result<Response<T>, Status>;
 type StreamOf<T> = Pin<Box<dyn Stream<Item = std::result::Result<T, Status>> + Send>>;
@@ -93,6 +112,15 @@ impl api::big_query_read_server::BigQueryRead for Storage {
             return Err(Status::unimplemented("Avro reads are disabled"));
         }
         let (p, d, t) = table(&session.table)?;
+        let engine = self.engine.clone();
+        let (project, dataset, table_name) = (p.to_owned(), d.to_owned(), t.to_owned());
+        let resource = tokio::task::spawn_blocking(move || {
+            engine
+                .get_table(&project, &dataset, &table_name)
+                .map_err(status)
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
         let mut sql = bq_engine::table_sql(p, d, t).map_err(status)?;
         if let Some(o) = &session.read_options {
             if o.sample_percentage.is_some()
@@ -102,15 +130,6 @@ impl api::big_query_read_server::BigQueryRead for Storage {
                 return Err(Status::unimplemented("read options"));
             }
             if !o.selected_fields.is_empty() {
-                let engine = self.engine.clone();
-                let (project, dataset, table_name) = (p.to_owned(), d.to_owned(), t.to_owned());
-                let resource = tokio::task::spawn_blocking(move || {
-                    engine
-                        .get_table(&project, &dataset, &table_name)
-                        .map_err(status)
-                })
-                .await
-                .map_err(|e| Status::internal(e.to_string()))??;
                 let fields = resource["schema"]["fields"]
                     .as_array()
                     .ok_or_else(|| Status::internal("missing table schema"))?;
@@ -133,63 +152,142 @@ impl api::big_query_read_server::BigQueryRead for Storage {
                 if o.row_restriction.contains(';') {
                     return Err(Status::invalid_argument("invalid row restriction"));
                 }
+                let (restriction, params) = bq_sql::translate(p, None, &o.row_restriction)
+                    .map_err(Status::invalid_argument)?;
+                if !params.is_empty() {
+                    return Err(Status::invalid_argument(
+                        "parameters are not allowed in row restrictions",
+                    ));
+                }
                 sql.push_str(" WHERE ");
-                sql.push_str(&o.row_restriction);
+                sql.push_str(&restriction);
             }
         }
+        if req.max_stream_count < 0
+            || req.preferred_min_stream_count < 0
+            || (req.max_stream_count > 0 && req.preferred_min_stream_count > req.max_stream_count)
+        {
+            return Err(Status::invalid_argument("invalid stream count"));
+        }
+        let _permit = self
+            .snapshot_slots
+            .acquire()
+            .await
+            .map_err(|_| Status::unavailable("snapshot unavailable"))?;
         let engine = self.engine.clone();
         let project = p.to_owned();
-        let query = format!("SELECT * FROM ({sql}) AS read_session LIMIT 0");
-        let (schema, avro_schema) = tokio::task::spawn_blocking(move || {
+        let query = sql.clone();
+        let (schema, avro_schema, snapshot) = tokio::task::spawn_blocking(move || {
             let mut schema = None;
             #[allow(unused_mut)]
             let mut avro_schema = None;
-            engine
-                .stream(&project, &query, &serde_json::json!({}), |batch| {
-                    if schema.is_none() {
-                        #[cfg(feature = "avro")]
-                        if avro_format {
-                            avro_schema = Some(
-                                serde_json::to_string(&bq_export::avro::schema(&batch.schema())?)
-                                    .map_err(|e| bq_engine::Error::Internal(e.to_string()))?,
-                            );
-                        }
-                        schema = Some(
-                            ipc_schema(&batch)
+            let mut batches = Vec::new();
+            let mut bytes = 0usize;
+            let mut rows = 0usize;
+            let mut exceeded = false;
+            let result = engine.stream_native(&project, &query, &serde_json::json!({}), |batch| {
+                if schema.is_none() {
+                    #[cfg(feature = "avro")]
+                    if avro_format {
+                        avro_schema = Some(
+                            serde_json::to_string(&bq_export::avro::schema(&batch.schema())?)
                                 .map_err(|e| bq_engine::Error::Internal(e.to_string()))?,
                         );
                     }
-                    Ok(())
-                })
-                .map_err(status)?;
-            Ok::<_, Status>((schema, avro_schema))
+                    schema = Some(
+                        ipc_schema(&batch)
+                            .map_err(|e| bq_engine::Error::Internal(e.to_string()))?,
+                    );
+                }
+                bytes = bytes.saturating_add(batch.get_array_memory_size());
+                if bytes > MAX_SNAPSHOT_BYTES {
+                    exceeded = true;
+                    return Err(bq_engine::Error::Internal("snapshot limit exceeded".into()));
+                }
+                rows = rows.saturating_add(batch.num_rows());
+                batches.push(batch);
+                Ok(())
+            });
+            if !exceeded {
+                result.map_err(status)?;
+            }
+            Ok::<_, Status>((
+                schema.unwrap_or_default(),
+                avro_schema,
+                (!exceeded).then(|| {
+                    Arc::new(Snapshot {
+                        batches,
+                        rows,
+                        bytes,
+                    })
+                }),
+            ))
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
-        let stream = format!(
-            "{}/locations/us/sessions/{}/streams/0",
-            req.parent,
-            self.next.fetch_add(1, Ordering::Relaxed)
-        );
+        let created = Instant::now();
         let mut sessions = self
             .sessions
             .lock()
             .map_err(|_| Status::internal("session lock"))?;
-        sessions.retain(|_, v| v.2.elapsed() < Duration::from_secs(21600));
-        if sessions.len() >= 10000 {
+        sessions.retain(|_, v| v.created.elapsed() < SESSION_LIFETIME);
+        let mut unique = std::collections::HashSet::new();
+        let occupied = sessions
+            .values()
+            .filter_map(|v| v.snapshot.as_ref())
+            .filter(|v| unique.insert(Arc::as_ptr(v) as usize))
+            .map(|v| v.bytes)
+            .sum::<usize>();
+        let snapshot = snapshot.filter(|v| occupied.saturating_add(v.bytes) <= MAX_SNAPSHOT_BYTES);
+        let count = if let Some(snapshot) = &snapshot {
+            (req.max_stream_count.max(1) as usize)
+                .min(32)
+                .min(snapshot.rows.max(1))
+        } else {
+            1
+        };
+        if sessions.len().saturating_add(count) > 10000 {
             return Err(Status::resource_exhausted("too many sessions"));
         }
-        sessions.insert(
-            stream.clone(),
-            (p.to_owned(), sql, Instant::now(), avro_schema.clone()),
+        let session_name = format!(
+            "{}/locations/us/sessions/{}",
+            req.parent,
+            self.next.fetch_add(1, Ordering::Relaxed)
         );
-        session.name = stream.rsplit_once("/streams/").unwrap().0.to_owned();
-        session.streams = vec![api::ReadStream { name: stream }];
+        let total = snapshot.as_ref().map_or(0, |s| s.rows);
+        session.streams = (0..count)
+            .map(|index| {
+                let name = format!("{session_name}/streams/{index}");
+                sessions.insert(
+                    name.clone(),
+                    ReadStream {
+                        project: p.to_owned(),
+                        sql: sql.clone(),
+                        created,
+                        avro_schema: avro_schema.clone(),
+                        snapshot: snapshot.clone(),
+                        start: total * index / count,
+                        end: total * (index + 1) / count,
+                    },
+                );
+                api::ReadStream { name }
+            })
+            .collect();
+        session.name = session_name;
+        session.estimated_row_count = total as i64;
+        let expires = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            + SESSION_LIFETIME;
+        session.expire_time = Some(prost_types::Timestamp {
+            seconds: expires.as_secs() as i64,
+            nanos: expires.subsec_nanos() as i32,
+        });
         session.schema = Some(if let Some(schema) = avro_schema {
             api::read_session::Schema::AvroSchema(api::AvroSchema { schema })
         } else {
             api::read_session::Schema::ArrowSchema(api::ArrowSchema {
-                serialized_schema: schema.unwrap_or_default(),
+                serialized_schema: schema,
             })
         });
         Ok(Response::new(session))
@@ -203,21 +301,35 @@ impl api::big_query_read_server::BigQueryRead for Storage {
         if req.offset < 0 {
             return Err(Status::invalid_argument("negative offset"));
         }
-        let (project, sql, created, avro_schema) = self
+        let stream = self
             .sessions
             .lock()
             .map_err(|_| Status::internal("session lock"))?
             .get(&req.read_stream)
             .cloned()
             .ok_or_else(|| Status::not_found("stream not found"))?;
-        if created.elapsed() >= Duration::from_secs(21600) {
+        if stream.created.elapsed() >= SESSION_LIFETIME {
             return Err(Status::not_found("stream expired"));
         }
         let engine = self.engine.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(2);
         tokio::task::spawn_blocking(move || {
+            let avro_schema = stream.avro_schema.clone();
             let mut skip = req.offset as usize;
-            let result = engine.stream(&project, &sql, &serde_json::json!({}), |batch| {
+            let mut remaining = stream
+                .snapshot
+                .as_ref()
+                .map(|_| stream.end.saturating_sub(stream.start));
+            let mut prefix = stream.start;
+            let mut consume = |batch: arrow_array::RecordBatch| -> bq_engine::Result<()> {
+                let n = prefix.min(batch.num_rows());
+                prefix -= n;
+                let batch = batch.slice(n, batch.num_rows() - n);
+                let take = remaining.map_or(batch.num_rows(), |left| left.min(batch.num_rows()));
+                if let Some(left) = &mut remaining {
+                    *left -= take;
+                }
+                let batch = batch.slice(0, take);
                 let n = skip.min(batch.num_rows());
                 skip -= n;
                 let batch = batch.slice(n, batch.num_rows() - n);
@@ -254,7 +366,20 @@ impl api::big_query_read_server::BigQueryRead for Storage {
                 tx.blocking_send(Ok(response))
                     .map_err(|_| bq_engine::Error::Internal("reader disconnected".into()))?;
                 Ok(())
-            });
+            };
+            let result = if let Some(snapshot) = &stream.snapshot {
+                snapshot
+                    .batches
+                    .iter()
+                    .try_for_each(|batch| consume(batch.clone()))
+            } else {
+                engine.stream_native(
+                    &stream.project,
+                    &stream.sql,
+                    &serde_json::json!({}),
+                    consume,
+                )
+            };
             if let Err(e) = result {
                 let _ = tx.blocking_send(Err(status(e)));
             }
@@ -263,9 +388,49 @@ impl api::big_query_read_server::BigQueryRead for Storage {
     }
     async fn split_read_stream(
         &self,
-        _: Request<api::SplitReadStreamRequest>,
+        request: Request<api::SplitReadStreamRequest>,
     ) -> Result<api::SplitReadStreamResponse> {
-        Err(Status::unimplemented("split read stream"))
+        let req = request.into_inner();
+        if !req.fraction.is_finite() || !(0.0..1.0).contains(&req.fraction) || req.fraction == 0.0 {
+            return Err(Status::invalid_argument(
+                "fraction must be between zero and one",
+            ));
+        }
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| Status::internal("session lock"))?;
+        sessions.retain(|_, s| s.created.elapsed() < SESSION_LIFETIME);
+        let original = sessions
+            .get(&req.name)
+            .cloned()
+            .ok_or_else(|| Status::not_found("stream not found"))?;
+        let length = original.end.saturating_sub(original.start);
+        if original.snapshot.is_none() || length < 2 {
+            return Ok(Response::new(api::SplitReadStreamResponse::default()));
+        }
+        if sessions.len() + 2 > 10000 {
+            return Err(Status::resource_exhausted("too many sessions"));
+        }
+        let pivot = original.start + ((length as f64 * req.fraction) as usize).clamp(1, length - 1);
+        let prefix = req
+            .name
+            .rsplit_once("/streams/")
+            .ok_or_else(|| Status::invalid_argument("invalid stream name"))?
+            .0;
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let primary = format!("{prefix}/streams/split_{id}_0");
+        let remainder = format!("{prefix}/streams/split_{id}_1");
+        let mut left = original.clone();
+        left.end = pivot;
+        let mut right = original;
+        right.start = pivot;
+        sessions.insert(primary.clone(), left);
+        sessions.insert(remainder.clone(), right);
+        Ok(Response::new(api::SplitReadStreamResponse {
+            primary_stream: Some(api::ReadStream { name: primary }),
+            remainder_stream: Some(api::ReadStream { name: remainder }),
+        }))
     }
 }
 fn descriptor(schema: api::ProtoSchema) -> std::result::Result<MessageDescriptor, Status> {
@@ -408,6 +573,22 @@ impl api::big_query_write_server::BigQueryWrite for Storage {
                 if !request.write_stream.is_empty() {
                     stream = request.write_stream.clone();
                 }
+                if stream.is_empty() {
+                    let response = api::AppendRowsResponse {
+                        response: Some(api::append_rows_response::Response::Error(
+                            bq_api::google::rpc::Status {
+                                code: tonic::Code::InvalidArgument as i32,
+                                message: "write_stream required".into(),
+                                details: vec![],
+                            },
+                        )),
+                        ..Default::default()
+                    };
+                    if tx.send(Ok(response)).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 let target_stream = stream.clone();
                 let storage = storage.clone();
                 let worker = tokio::task::spawn_blocking(move || {
@@ -539,6 +720,7 @@ pub async fn serve(
         sessions: Default::default(),
         writes: Default::default(),
         next: Default::default(),
+        snapshot_slots: Arc::new(tokio::sync::Semaphore::new(2)),
     };
     tonic::transport::Server::builder()
         .add_service(

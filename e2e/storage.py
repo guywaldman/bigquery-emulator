@@ -62,11 +62,27 @@ try:
         pass
     assert visible() == ["row0", "row2"]
     assert write.finalize_write_stream(name=streams[3].name).row_count == 1
-    assert write.batch_commit_write_streams(request=commit_request).commit_time
+    committed = write.batch_commit_write_streams(request=commit_request).commit_time
+    assert committed
+    assert write.batch_commit_write_streams(request=commit_request).commit_time == committed
     assert visible() == ["row0", "row1", "row2", "row3"]
     session = read.create_read_session(parent=f"projects/{project}", read_session=stream.ReadSession(table=parent, data_format=stream.DataFormat.ARROW, read_options=stream.ReadSession.TableReadOptions(selected_fields=["name"], row_restriction="count > 0")), max_stream_count=1)
     rows = read.read_rows(session.streams[0].name, offset=1).rows(session).to_arrow().to_pylist()
     assert len(rows) == 2 and {r["name"] for r in rows}.issubset({"row1", "row2", "row3"})
+    quoted_session = read.create_read_session(parent=f"projects/{project}", read_session=stream.ReadSession(table=parent, data_format=stream.DataFormat.ARROW, read_options=stream.ReadSession.TableReadOptions(row_restriction='name = "row2"')), max_stream_count=1)
+    assert [row["name"] for row in read.read_rows(quoted_session.streams[0].name).rows(quoted_session).to_arrow().to_pylist()] == ["row2"]
+    split_session = read.create_read_session(parent=f"projects/{project}", read_session=stream.ReadSession(table=parent, data_format=stream.DataFormat.ARROW), max_stream_count=2)
+    assert len(split_session.streams) == 2
+    first, second = split_session.streams
+    children = read.split_read_stream(request=bigquery_storage_v1.types.SplitReadStreamRequest(name=first.name, fraction=0.5))
+    assert children.primary_stream.name and children.remainder_stream.name
+    first_rows = read.read_rows(children.primary_stream.name).rows(split_session).to_arrow().to_pylist()
+    last_rows = read.read_rows(children.remainder_stream.name).rows(split_session).to_arrow().to_pylist()
+    second_rows = read.read_rows(second.name).rows(split_session).to_arrow().to_pylist()
+    assert sorted(row["name"] for row in first_rows + last_rows + second_rows) == ["row0", "row1", "row2", "row3"]
+    assert len(read.read_rows(second.name, offset=1).rows(split_session).to_arrow().to_pylist()) == len(second_rows) - 1
+    assert not bq.insert_rows_json(table_id, [{"name":"later", "count":99}])
+    assert len(read.read_rows(second.name).rows(split_session).to_arrow().to_pylist()) == len(second_rows)
     import fastavro
     import io
     import json
@@ -76,7 +92,7 @@ try:
     for response in read.read_rows(avro_session.streams[0].name):
         buf = io.BytesIO(response.avro_rows.serialized_binary_rows)
         avro_rows.extend(fastavro.schemaless_reader(buf, avro_schema) for _ in range(response.row_count))
-    assert sorted(row["name"] for row in avro_rows) == ["row0", "row1", "row2", "row3"]
+    assert sorted(row["name"] for row in avro_rows) == ["later", "row0", "row1", "row2", "row3"]
     nested_table = f"{project}.{dataset_id}.nested"
     nested_schema = [bigquery.SchemaField("profile", "RECORD", fields=[bigquery.SchemaField("city", "STRING"), bigquery.SchemaField("scores", "INTEGER", mode="REPEATED")])]
     bq.create_table(bigquery.Table(nested_table, schema=nested_schema))

@@ -10,54 +10,61 @@ pub(super) async fn query(
         .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid", "query required"))?
         .to_owned();
     let project = p.clone();
+    let statement = statement_type(&sql);
+    let start_time = timestamp_millis();
     let limit = v["maxResults"].as_u64().map(|n| n as usize);
     let use_int64 = v["formatOptions"]["useInt64Timestamp"]
         .as_bool()
         .unwrap_or(false);
     let execution = a.clone();
     let dry_run = v["dryRun"].as_bool().unwrap_or(false);
-    let mut out = run(move || {
+    let (out, query_config) = run(move || {
         let a = execution;
-        if dry_run {
+        let out = if dry_run {
             validate_dry_run(&a.engine, &p, &sql, &v)?;
-            Ok(json!({"jobComplete":true,"totalBytesProcessed":"0"}))
+            json!({"jobComplete":true,"totalBytesProcessed":"0"})
         } else if sql
             .trim_start()
             .to_ascii_uppercase()
             .starts_with("EXPORT DATA")
         {
             a.exports.export_query(&a.engine, &p, &sql, &v)?;
-            Ok(json!({"jobComplete":true}))
+            json!({"jobComplete":true})
         } else {
-            Ok(result_json(a.engine.query(&p, &sql, &v)?))
-        }
+            result_json(a.engine.query(&p, &sql, &v)?)
+        };
+        Ok((out, v))
     })
     .await?;
     let id = new_job_id();
     let reference = json!({"projectId":project,"jobId":id});
-    let resource =
-        json!({"kind":"bigquery#job", "jobReference":reference, "status":{"state":"DONE"}});
-    let mut jobs = a.jobs.lock().unwrap();
-    put_job(&mut jobs, format!("{project}:{id}"), resource, out.clone())?;
-    if let Some(rows) = out["rows"].as_array() {
-        let (rows, next) = page(
-            rows,
-            &Params {
-                max_results: limit,
-                ..Default::default()
-            },
-        );
-        out["rows"] = json!(rows);
-        if let Some(next) = next {
-            out["pageToken"] = json!(next);
-        }
+    let mut resource = json!({"kind":"bigquery#job", "jobReference":reference, "configuration":{"query":query_config}, "status":{"state":"DONE"}, "statistics":{"creationTime":start_time,"startTime":start_time,"endTime":timestamp_millis(),"query":{"statementType":statement}}});
+    if let Some(count) = out.get("numDmlAffectedRows") {
+        resource["statistics"]["query"]["numDmlAffectedRows"] = count.clone();
     }
+    let key = format!("{project}:{id}");
+    let mut jobs = a.jobs.lock().unwrap();
+    put_job(&mut jobs, key.clone(), resource, out)?;
+    let mut out = paged_result(
+        &jobs[&key].result,
+        &Params {
+            max_results: limit,
+            ..Default::default()
+        },
+    );
     if use_int64 {
         use_int64_timestamps(&mut out);
     }
     out["jobReference"] = reference;
     out["kind"] = json!("bigquery#queryResponse");
     Ok(Json(out))
+}
+fn timestamp_millis() -> String {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .to_string()
 }
 fn new_job_id() -> String {
     format!(
@@ -83,6 +90,25 @@ pub(super) async fn get_job(
             .clone(),
     ))
 }
+fn paged_result(value: &Value, q: &Params) -> Value {
+    let mut result = Value::Object(
+        value
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| key.as_str() != "rows")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    );
+    if let Some(rows) = value["rows"].as_array() {
+        let (rows, next) = page(rows, q);
+        result["rows"] = json!(rows);
+        if let Some(next) = next {
+            result["pageToken"] = json!(next);
+        }
+    }
+    result
+}
 pub(super) async fn query_results(
     State(a): State<App>,
     Path((p, id)): Path<(String, String)>,
@@ -91,28 +117,18 @@ pub(super) async fn query_results(
     let jobs = a.jobs.lock().unwrap();
     let v = jobs.get(&format!("{p}:{id}")).ok_or_else(missing_job)?;
     if v.result.is_null() {
-        return Ok(Json(
-            json!({"jobComplete": false, "jobReference": v.resource["jobReference"]}),
-        ));
-    }
-    let mut result = Value::Object(
-        v.result
-            .as_object()
-            .unwrap()
-            .iter()
-            .filter(|(k, _)| k.as_str() != "rows")
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
-    );
-    if let Some(rows) = v.result["rows"].as_array() {
-        let (rows, next) = page(rows, &q);
-        result["rows"] = json!(rows);
-        if let Some(next) = next {
-            result["pageToken"] = json!(next);
+        let mut result = json!({"jobComplete":v.resource["status"]["state"] == "DONE", "jobReference":v.resource["jobReference"]});
+        if let Some(errors) = v.resource["status"].get("errors") {
+            result["errors"] = errors.clone();
         }
+        return Ok(Json(result));
     }
+    let mut result = paged_result(&v.result, &q);
     if q.use_int64_timestamp {
         use_int64_timestamps(&mut result);
+    }
+    if let Some(errors) = v.resource["status"].get("errors") {
+        result["errors"] = errors.clone();
     }
     result["jobReference"] = v.resource["jobReference"].clone();
     result["kind"] = json!("bigquery#getQueryResultsResponse");
@@ -134,9 +150,11 @@ fn validate_dry_run(
 ) -> bq_engine::Result<()> {
     let trimmed = sql.trim_start();
     let first = trimmed.split_whitespace().next().unwrap_or("");
-    if !first.eq_ignore_ascii_case("SELECT") || trimmed.contains(';') {
+    if !(first.eq_ignore_ascii_case("SELECT") || first.eq_ignore_ascii_case("WITH"))
+        || trimmed.contains(';')
+    {
         return Err(bq_engine::Error::Invalid(
-            "dry run supports a single SELECT statement".into(),
+            "dry run supports a single SELECT or WITH statement".into(),
         ));
     }
     engine.query(project, &format!("EXPLAIN {trimmed}"), config)?;
@@ -191,6 +209,7 @@ pub(super) async fn execute_job(
         .map(str::to_owned)
         .unwrap_or_else(new_job_id);
     let key = format!("{p}:{id}");
+    let start_time = timestamp_millis();
     {
         let mut jobs = a.jobs.lock().unwrap();
         if jobs.contains_key(&key) {
@@ -222,24 +241,16 @@ pub(super) async fn execute_job(
             let stats = crate::load::load(&engine, &exports, &project, load_config, upload)?;
             Ok((json!({"jobComplete":true}), json!({"load":stats})))
         } else if let Some(copy) = config.get("copy") {
-            let source = copy
-                .get("sourceTable")
-                .or_else(|| {
-                    copy["sourceTables"]
-                        .as_array()
-                        .and_then(|items| (items.len() == 1).then(|| &items[0]))
-                })
-                .ok_or_else(|| {
-                    bq_engine::Error::Invalid("exactly one source table is required".into())
-                })?;
+            let sources: Vec<&Value> = if let Some(source) = copy.get("sourceTable") {
+                vec![source]
+            } else {
+                copy["sourceTables"]
+                    .as_array()
+                    .ok_or_else(|| bq_engine::Error::Invalid("source tables required".into()))?
+                    .iter()
+                    .collect()
+            };
             let dest = &copy["destinationTable"];
-            let sp = source["projectId"].as_str().unwrap_or(&project);
-            let sd = source["datasetId"]
-                .as_str()
-                .ok_or_else(|| bq_engine::Error::Invalid("source dataset required".into()))?;
-            let st = source["tableId"]
-                .as_str()
-                .ok_or_else(|| bq_engine::Error::Invalid("source table required".into()))?;
             let dp = dest["projectId"].as_str().unwrap_or(&project);
             let dd = dest["datasetId"]
                 .as_str()
@@ -247,7 +258,21 @@ pub(super) async fn execute_job(
             let dt = dest["tableId"]
                 .as_str()
                 .ok_or_else(|| bq_engine::Error::Invalid("destination table required".into()))?;
-            engine.copy_job_table((sp, sd, st), (dp, dd, dt), copy)?;
+            let sources = sources
+                .iter()
+                .map(|source| {
+                    Ok((
+                        source["projectId"].as_str().unwrap_or(&project),
+                        source["datasetId"].as_str().ok_or_else(|| {
+                            bq_engine::Error::Invalid("source dataset required".into())
+                        })?,
+                        source["tableId"].as_str().ok_or_else(|| {
+                            bq_engine::Error::Invalid("source table required".into())
+                        })?,
+                    ))
+                })
+                .collect::<bq_engine::Result<Vec<_>>>()?;
+            engine.copy_job_tables(&sources, (dp, dd, dt), copy)?;
             Ok((json!({"jobComplete":true}), json!({"copy":{}})))
         } else {
             let q = &config["query"];
@@ -310,6 +335,9 @@ pub(super) async fn execute_job(
         job["status"]["errors"] = json!([error]);
     }
     job["statistics"] = statistics;
+    job["statistics"]["creationTime"] = json!(start_time);
+    job["statistics"]["startTime"] = job["statistics"]["creationTime"].clone();
+    job["statistics"]["endTime"] = json!(timestamp_millis());
 
     let mut jobs = a.jobs.lock().unwrap();
     if let Err(error) = put_job(&mut jobs, key.clone(), job.clone(), result) {
@@ -329,15 +357,44 @@ pub(super) async fn list_jobs(
     let mut values = jobs
         .values()
         .filter(|j| j.resource["jobReference"]["projectId"] == p)
-        .map(|j| j.resource.clone())
         .collect::<Vec<_>>();
     values.sort_by(|a, b| {
-        a["jobReference"]["jobId"]
+        a.resource["jobReference"]["jobId"]
             .as_str()
-            .cmp(&b["jobReference"]["jobId"].as_str())
+            .cmp(&b.resource["jobReference"]["jobId"].as_str())
     });
-    let (values, next) = page(&values, &q);
+    let start = q
+        .page_token
+        .as_deref()
+        .and_then(|token| token.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(values.len());
+    let end = start
+        .saturating_add(q.max_results.unwrap_or(100).clamp(1, 10000))
+        .min(values.len());
+    let next = (end < values.len()).then(|| end.to_string());
+    let values = values[start..end]
+        .iter()
+        .map(|job| job.resource.clone())
+        .collect::<Vec<_>>();
     Json(json!({"kind":"bigquery#jobList","jobs":values,"nextPageToken":next}))
+}
+pub(super) async fn cancel_job(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let jobs = a.jobs.lock().unwrap();
+    let job = jobs.get(&format!("{p}:{id}")).ok_or_else(missing_job)?;
+    if job.resource["status"]["state"] != "DONE" {
+        return Err(ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "notImplemented",
+            "cancelling running jobs is not supported",
+        ));
+    }
+    Ok(Json(
+        json!({"kind":"bigquery#jobCancelResponse","job":job.resource}),
+    ))
 }
 pub(super) async fn delete_job(
     State(a): State<App>,

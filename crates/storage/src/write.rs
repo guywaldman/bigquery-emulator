@@ -218,9 +218,11 @@ pub(crate) fn commit(
     names: &[String],
 ) -> Result<api::BatchCommitWriteStreamsResponse, Status> {
     let (p, d, t) = table(parent)?;
+    if names.is_empty() {
+        return Err(Status::invalid_argument("at least one stream is required"));
+    }
     let mut state = writes.lock().map_err(|_| Status::internal("write lock"))?;
     let mut unique = HashSet::new();
-    let mut rows = Vec::new();
     for name in names {
         if !unique.insert(name) {
             return Err(Status::invalid_argument("duplicate stream"));
@@ -232,15 +234,40 @@ pub(crate) fn commit(
         if name.rsplit_once("/streams/").map(|v| v.0) != Some(parent)
             || s.info.r#type != api::write_stream::Type::Pending as i32
             || !s.finalized
-            || s.committed
         {
             return Err(Status::failed_precondition(
                 "streams must be finalized, pending, and uncommitted for this table",
             ));
         }
-        rows.extend(s.rows.iter().cloned());
     }
-    engine.insert(p, d, t, &rows).map_err(status)?;
+    if names.iter().all(|name| state.streams[name].committed) {
+        let time = state.streams[&names[0]].info.commit_time;
+        if names
+            .iter()
+            .all(|name| state.streams[name].info.commit_time == time)
+        {
+            return Ok(api::BatchCommitWriteStreamsResponse {
+                commit_time: time,
+                stream_errors: Vec::new(),
+            });
+        }
+        return Err(Status::failed_precondition(
+            "streams were committed separately",
+        ));
+    }
+    if names.iter().any(|name| state.streams[name].committed) {
+        return Err(Status::failed_precondition("streams are already committed"));
+    }
+    engine
+        .insert_iter(
+            p,
+            d,
+            t,
+            names
+                .iter()
+                .flat_map(|name| state.streams[name].rows.iter()),
+        )
+        .map_err(status)?;
     let time = timestamp();
     for name in names {
         let s = state.streams.get_mut(name).unwrap();

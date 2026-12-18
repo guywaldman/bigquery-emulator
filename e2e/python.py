@@ -32,6 +32,15 @@ try:
     assert not bq.insert_rows_json(table, [{"name": "Ada", "count": 1}])
     result = list(bq.query(f"SELECT name, count FROM `{table_id}`").result())
     assert [(r.name, r.count) for r in result] == [("Ada", 1)]
+    other = bq.create_dataset(f"{project}.{dataset_id}_other")
+    try:
+        bq.create_dataset(other.reference, exists_ok=True)
+        twin = bq.create_table(bigquery.Table(other.table("items"), schema=table.schema))
+        assert not bq.insert_rows_json(twin, [{"name": "Lin", "count": 2}])
+        for resource, expected_name in [(table, "Ada"), (twin, "Lin")]:
+            assert [row.name for row in bq.list_rows(resource)] == [expected_name]
+    finally:
+        bq.delete_dataset(other.reference, delete_contents=True)
 
     typed_id = f"{project}.{dataset_id}.typed"
     typed_schema = [

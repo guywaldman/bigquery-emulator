@@ -123,6 +123,7 @@ impl Engine {
             .and_then(Value::as_str)
             .ok_or_else(|| Error::Invalid("missing routineId".into()))?
             .to_owned();
+        v.as_object_mut().unwrap().remove("__iam");
         v["routineReference"] = json!({"projectId":p,"datasetId":d,"routineId":name});
         v["creationTime"] = json!(now_ms());
         v["lastModifiedTime"] = v["creationTime"].clone();
@@ -161,7 +162,10 @@ impl Engine {
         let row = rows
             .next()?
             .ok_or_else(|| Error::NotFound("routine not found".into()))?;
-        serde_json::from_str(&row.get::<_, String>(0)?).map_err(|e| Error::Internal(e.to_string()))
+        let mut value: Value = serde_json::from_str(&row.get::<_, String>(0)?)
+            .map_err(|e| Error::Internal(e.to_string()))?;
+        value.as_object_mut().unwrap().remove("__iam");
+        Ok(value)
     }
     pub fn list_routines(&self, p: &str, d: &str) -> Result<Vec<Value>> {
         self.get_dataset(p, d)?;
@@ -170,14 +174,20 @@ impl Engine {
             "SELECT resource FROM bq_routines WHERE project=? AND dataset=? ORDER BY name",
         )?;
         let rows = stmt.query_map(params![p, d], |r| r.get::<_, String>(0))?;
-        rows.map(|r| serde_json::from_str(&r?).map_err(|e| Error::Internal(e.to_string())))
-            .collect()
+        rows.map(|r| {
+            let mut value: Value =
+                serde_json::from_str(&r?).map_err(|e| Error::Internal(e.to_string()))?;
+            value.as_object_mut().unwrap().remove("__iam");
+            Ok(value)
+        })
+        .collect()
     }
     pub fn update_routine(&self, p: &str, d: &str, name: &str, mut value: Value) -> Result<Value> {
         let current = self.get_routine(p, d, name)?;
         if !value.is_object() {
             return Err(Error::Invalid("resource must be an object".into()));
         }
+        value.as_object_mut().unwrap().remove("__iam");
         value["routineReference"] = current["routineReference"].clone();
         value["creationTime"] = current["creationTime"].clone();
         value["lastModifiedTime"] = json!(now_ms());
@@ -186,6 +196,16 @@ impl Engine {
         db.execute_batch("BEGIN")?;
         let result = (|| -> Result<()> {
             db.execute_batch(&sql)?;
+            let raw: String = db.query_row(
+                "SELECT resource FROM bq_routines WHERE project=? AND dataset=? AND name=?",
+                params![p, d, name],
+                |r| r.get(0),
+            )?;
+            let raw: Value =
+                serde_json::from_str(&raw).map_err(|e| Error::Internal(e.to_string()))?;
+            if let Some(policy) = raw.get("__iam") {
+                value["__iam"] = policy.clone();
+            }
             db.execute(
                 "UPDATE bq_routines SET resource=? WHERE project=? AND dataset=? AND name=?",
                 params![value.to_string(), p, d, name],
@@ -198,6 +218,7 @@ impl Engine {
             db.execute_batch("ROLLBACK")?
         }
         result?;
+        value.as_object_mut().unwrap().remove("__iam");
         Ok(value)
     }
     pub fn delete_routine(&self, p: &str, d: &str, name: &str) -> Result<()> {
@@ -245,6 +266,7 @@ impl Engine {
                 .collect::<Result<_>>()?;
             format!("CREATE TABLE {} ({})", tbl(p, d, &t), cols.join(","))
         };
+        v.as_object_mut().unwrap().remove("__iam");
         v["tableReference"] = json!({"projectId":p,"datasetId":d,"tableId":t});
         v["id"] = json!(format!("{p}:{d}.{t}"));
         v["kind"] = json!("bigquery#table");
@@ -316,6 +338,7 @@ impl Engine {
                 json!({"kind":"bigquery#table","id":format!("{p}:{d}.{t}"),"selfLink":format!("https://www.googleapis.com/bigquery/v2/projects/{p}/datasets/{d}/tables/{t}"),"type":if kind == "VIEW" {"VIEW"} else {"TABLE"},"tableReference":{"projectId":p,"datasetId":d,"tableId":t}})
             }
         };
+        resource.as_object_mut().unwrap().remove("__iam");
         let existing = resource
             .pointer("/schema/fields")
             .and_then(Value::as_array)
@@ -383,6 +406,7 @@ impl Engine {
         let current = self.get_table(p, d, t)?;
         let mut updated = if replace { json!({}) } else { current.clone() };
         merge(&mut updated, patch)?;
+        updated.as_object_mut().unwrap().remove("__iam");
         for key in [
             "id",
             "kind",
@@ -398,6 +422,11 @@ impl Engine {
         let db = self.lock()?;
         db.execute_batch("BEGIN")?;
         let result = (|| -> Result<()> {
+            if let Some(raw) = table_resource(&db, p, d, t, current["type"] == "VIEW")?
+                && let Some(policy) = raw.get("__iam")
+            {
+                updated["__iam"] = policy.clone();
+            }
             if current["type"] == "VIEW" {
                 if updated["view"]["query"] != current["view"]["query"] {
                     let query = updated["view"]["query"]
@@ -586,4 +615,96 @@ fn normalize_type(typ: &str) -> String {
         .filter(|c| !c.is_whitespace() && *c != '"')
         .flat_map(char::to_uppercase)
         .collect()
+}
+
+fn table_resource(
+    db: &duckdb::Connection,
+    p: &str,
+    d: &str,
+    t: &str,
+    view: bool,
+) -> Result<Option<Value>> {
+    let sql = if view {
+        "SELECT comment FROM duckdb_views() WHERE schema_name=? AND view_name=?"
+    } else {
+        "SELECT comment FROM duckdb_tables() WHERE schema_name=? AND table_name=?"
+    };
+    let comment: Option<String> = db.query_row(sql, params![ns(p, d), t], |r| r.get(0))?;
+    comment
+        .as_deref()
+        .and_then(|s| s.strip_prefix("bq-emulator:"))
+        .map(|s| serde_json::from_str(s).map_err(|e| Error::Internal(e.to_string())))
+        .transpose()
+}
+
+impl Engine {
+    pub fn iam_policy(
+        &self,
+        p: &str,
+        d: &str,
+        name: &str,
+        routine: bool,
+        policy: Option<Value>,
+    ) -> Result<Value> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let resource = if routine {
+            self.get_routine(p, d, name)?
+        } else {
+            self.get_table(p, d, name)?
+        };
+        let db = self.lock()?;
+        let mut raw = if routine {
+            let s: String = db.query_row(
+                "SELECT resource FROM bq_routines WHERE project=? AND dataset=? AND name=?",
+                params![p, d, name],
+                |r| r.get(0),
+            )?;
+            serde_json::from_str::<Value>(&s).map_err(|e| Error::Internal(e.to_string()))?
+        } else {
+            table_resource(&db, p, d, name, resource["type"] == "VIEW")?.unwrap_or(resource.clone())
+        };
+        let current = raw
+            .get("__iam")
+            .cloned()
+            .unwrap_or_else(|| json!({"version":1,"bindings":[],"etag":"AA=="}));
+        let Some(mut policy) = policy else {
+            return Ok(current);
+        };
+        if !policy.is_object() || (!policy["bindings"].is_null() && !policy["bindings"].is_array())
+        {
+            return Err(Error::Invalid("invalid IAM policy".into()));
+        }
+        if let Some(etag) = policy["etag"].as_str()
+            && etag != current["etag"].as_str().unwrap_or("")
+        {
+            return Err(Error::Conflict("IAM policy etag mismatch".into()));
+        }
+        if policy["version"].is_null() {
+            policy["version"] = json!(1);
+        }
+        if policy["bindings"].is_null() {
+            policy["bindings"] = json!([]);
+        }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let stamp = format!(
+            "{}:{}:{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        policy["etag"] = json!(STANDARD.encode(stamp));
+        raw["__iam"] = policy.clone();
+        if routine {
+            db.execute(
+                "UPDATE bq_routines SET resource=? WHERE project=? AND dataset=? AND name=?",
+                params![raw.to_string(), p, d, name],
+            )?;
+        } else {
+            set_resource(&db, p, d, name, resource["type"] == "VIEW", &raw)?;
+        }
+        Ok(policy)
+    }
 }

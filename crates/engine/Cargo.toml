@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
+geo = []
 bundled = ["duckdb/bundled", "duckdb/json"]
 
 [dependencies]
@@ -14,3 +15,4 @@ arrow-array = "60"
 arrow-json = "60"
 arrow-schema = "60"
 base64 = "0.23"
+chrono = "0.4"

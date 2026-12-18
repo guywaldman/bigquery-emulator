@@ -1,6 +1,7 @@
 #![no_std]
 extern crate alloc;
 use alloc::{
+    collections::{BTreeMap, BTreeSet},
     format,
     string::{String, ToString},
     vec::Vec,
@@ -28,21 +29,35 @@ pub fn translate(
     default: Option<&str>,
     sql: &str,
 ) -> Result<(String, Vec<Parameter>), &'static str> {
+    translate_typed(project, default, sql, &|_| Ok(None))
+}
+pub fn translate_typed(
+    project: &str,
+    default: Option<&str>,
+    sql: &str,
+    parameter_type: &dyn Fn(&Parameter) -> Result<Option<String>, &'static str>,
+) -> Result<(String, Vec<Parameter>), &'static str> {
+    if let Some(index) = translate_index(project, default, sql)? {
+        return Ok((index, Vec::new()));
+    }
     let rewritten = rewrite_functions(sql, 0)?;
     let chars: Vec<char> = rewritten.chars().collect();
     let mut out = String::new();
     let mut params = Vec::new();
     let mut i = 0;
     let mut table = false;
-    let mut ctes: Vec<String> = Vec::new();
+    let mut ctes: Vec<(String, usize)> = Vec::new();
+    let mut cte_names: BTreeMap<String, usize> = BTreeMap::new();
     let mut cte_next = false;
-    let mut cte_depth = None;
+    let mut cte_count = 0usize;
+    let mut cte_depth = Vec::new();
     let mut depth = 0usize;
     let mut positional = 0;
     let mut unnest_depth = None;
     let mut unnest_alias = false;
     let mut last_word = String::new();
     let mut merge = false;
+    let mut from_depths = BTreeSet::new();
     while i < chars.len() {
         let c = chars[i];
         if c == '-' && chars.get(i + 1) == Some(&'-') || c == '#' {
@@ -107,6 +122,18 @@ pub fn translate(
                 return Err("unterminated quoted string or identifier");
             }
             if c == '`' {
+                if cte_next {
+                    if follows_cte_as(&chars, i) {
+                        let name = value.to_ascii_uppercase();
+                        *cte_names.entry(name.clone()).or_default() += 1;
+                        cte_count += 1;
+                        if cte_count > 1024 {
+                            return Err("CTE limit exceeded");
+                        }
+                        ctes.push((name, depth));
+                    }
+                    cte_next = false;
+                }
                 if table && chars.get(i) == Some(&'.') {
                     let start = i;
                     i += 1;
@@ -118,10 +145,19 @@ pub fn translate(
                     value.extend(chars[start..i].iter());
                 }
                 if table || (value.contains('.') && chars.get(i) == Some(&'(')) {
-                    out.push_str(&table_name(project, default, &value, &ctes));
+                    out.push_str(&table_name(project, default, &value, &cte_names));
                 } else {
                     out.push_str(&ident(&value));
                 }
+            } else if c == '"' {
+                out.push('\'');
+                out.push_str(
+                    &value
+                        .replace("\"\"", "\"")
+                        .replace("\\\"", "\"")
+                        .replace('\'', "''"),
+                );
+                out.push('\'');
             } else {
                 out.push(c);
                 out.push_str(&value);
@@ -132,7 +168,7 @@ pub fn translate(
         }
         if c == '@' || c == '?' {
             i += 1;
-            if c == '@' {
+            let parameter = if c == '@' {
                 let start = i;
                 while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
                     i += 1;
@@ -140,12 +176,18 @@ pub fn translate(
                 if start == i {
                     return Err("invalid named parameter");
                 }
-                params.push(Parameter::Named(chars[start..i].iter().collect()));
+                Parameter::Named(chars[start..i].iter().collect())
             } else {
-                params.push(Parameter::Positional(positional));
+                let result = Parameter::Positional(positional);
                 positional += 1;
+                result
+            };
+            if let Some(typ) = parameter_type(&parameter)? {
+                out.push_str(&format!("CAST(? AS {typ})"));
+            } else {
+                out.push('?');
             }
-            out.push('?');
+            params.push(parameter);
             table = false;
             continue;
         }
@@ -200,18 +242,29 @@ pub fn translate(
                 unnest_alias = false;
                 continue;
             }
-            if upper == "UNNEST" && table {
+            if upper == "UNNEST"
+                && (table || (from_depths.contains(&depth) && out.trim_end().ends_with(',')))
+            {
                 unnest_depth = Some(depth);
             }
-            if cte_next {
-                let mut j = i;
-                while chars.get(j).is_some_and(|c| c.is_whitespace()) {
-                    j += 1;
-                }
-                if chars.get(j).is_some_and(|c| *c == 'A' || *c == 'a')
-                    && chars.get(j + 1).is_some_and(|c| *c == 'S' || *c == 's')
-                {
-                    ctes.push(word.clone());
+            if upper == "FROM" {
+                from_depths.insert(depth);
+            }
+            if matches!(
+                upper.as_str(),
+                "WHERE" | "GROUP" | "HAVING" | "QUALIFY" | "ORDER" | "LIMIT" | "UNION"
+            ) {
+                from_depths.remove(&depth);
+            }
+            if cte_next && upper != "RECURSIVE" {
+                if follows_cte_as(&chars, i) {
+                    let name = word.to_ascii_uppercase();
+                    *cte_names.entry(name.clone()).or_default() += 1;
+                    cte_count += 1;
+                    if cte_count > 1024 {
+                        return Err("CTE limit exceeded");
+                    }
+                    ctes.push((name, depth));
                 }
                 cte_next = false;
             }
@@ -219,11 +272,11 @@ pub fn translate(
                 if chars.get(i) == Some(&'(') {
                     out.push_str(&word);
                 } else {
-                    out.push_str(&table_name(project, default, &word, &ctes));
+                    out.push_str(&table_name(project, default, &word, &cte_names));
                 }
                 table = false;
             } else if word.contains('.') && chars.get(i) == Some(&'(') {
-                out.push_str(&table_name(project, default, &word, &ctes));
+                out.push_str(&table_name(project, default, &word, &cte_names));
             } else {
                 match upper.as_str() {
                     "INT64" => out.push_str("BIGINT"),
@@ -239,9 +292,9 @@ pub fn translate(
                     || (upper == "USING" && merge);
                 if upper == "WITH" {
                     cte_next = true;
-                    cte_depth = Some(depth);
-                } else if upper == "SELECT" && cte_depth == Some(depth) {
-                    cte_depth = None;
+                    cte_depth.push(depth);
+                } else if upper == "SELECT" && cte_depth.last() == Some(&depth) {
+                    cte_depth.pop();
                 }
             }
             continue;
@@ -250,14 +303,31 @@ pub fn translate(
         i += 1;
         if c == '(' {
             depth += 1;
+            if depth > 512 {
+                return Err("SQL nesting limit exceeded");
+            }
         } else if c == ')' {
             depth = depth.saturating_sub(1);
+            while ctes.last().is_some_and(|(_, level)| *level > depth) {
+                let (name, _) = ctes.pop().unwrap();
+                let count = cte_names.get_mut(&name).unwrap();
+                *count -= 1;
+                if *count == 0 {
+                    cte_names.remove(&name);
+                }
+            }
+            while cte_depth.last().is_some_and(|level| *level > depth) {
+                cte_depth.pop();
+            }
+            while from_depths.last().is_some_and(|level| *level > depth) {
+                from_depths.pop_last();
+            }
             if unnest_depth == Some(depth) {
                 unnest_depth = None;
                 unnest_alias = true;
             }
         }
-        if c == ',' && cte_depth == Some(depth) {
+        if c == ',' && cte_depth.last() == Some(&depth) {
             cte_next = true;
         }
         if !c.is_whitespace() {
@@ -269,7 +339,37 @@ pub fn translate(
     }
     Ok((out, params))
 }
-fn table_name(project: &str, default: Option<&str>, name: &str, ctes: &[String]) -> String {
+fn follows_cte_as(chars: &[char], mut i: usize) -> bool {
+    while chars.get(i).is_some_and(|c| c.is_whitespace()) {
+        i += 1;
+    }
+    if chars.get(i) == Some(&'(') {
+        i += 1;
+        while chars.get(i).is_some_and(|c| *c != ')') {
+            i += 1;
+        }
+        if chars.get(i) != Some(&')') {
+            return false;
+        }
+        i += 1;
+        while chars.get(i).is_some_and(|c| c.is_whitespace()) {
+            i += 1;
+        }
+    }
+    chars.get(i).is_some_and(|c| c.eq_ignore_ascii_case(&'a'))
+        && chars
+            .get(i + 1)
+            .is_some_and(|c| c.eq_ignore_ascii_case(&'s'))
+        && chars
+            .get(i + 2)
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != '_')
+}
+fn table_name(
+    project: &str,
+    default: Option<&str>,
+    name: &str,
+    ctes: &BTreeMap<String, usize>,
+) -> String {
     let parts: Vec<_> = name.split('.').collect();
     let info = match parts.as_slice() {
         [dataset, info, view] if info.eq_ignore_ascii_case("INFORMATION_SCHEMA") => {
@@ -304,6 +404,11 @@ fn table_name(project: &str, default: Option<&str>, name: &str, ctes: &[String])
                 "(SELECT {p} AS table_catalog, {d} AS table_schema, table_name, column_name, ordinal_position, is_nullable, CASE WHEN data_type IN ('BIGINT','INTEGER','SMALLINT','TINYINT') THEN 'INT64' WHEN data_type='VARCHAR' THEN 'STRING' WHEN data_type='DOUBLE' THEN 'FLOAT64' WHEN data_type='BOOLEAN' THEN 'BOOL' ELSE data_type END AS data_type FROM information_schema.columns WHERE table_schema={encoded})"
             );
         }
+        if view.eq_ignore_ascii_case("INDEXES") {
+            return format!(
+                "(SELECT {p} AS table_catalog, {d} AS table_schema, table_name, split_part(index_name, ':', 1) AS index_name, 'SEARCH' AS index_type, 'ACTIVE' AS index_status FROM duckdb_indexes() WHERE schema_name={encoded} AND contains(index_name, ':'))"
+            );
+        }
         if view.eq_ignore_ascii_case("SCHEMATA") {
             return format!(
                 "(SELECT {p} AS catalog_name, {d} AS schema_name FROM information_schema.schemata WHERE schema_name={encoded})"
@@ -313,7 +418,7 @@ fn table_name(project: &str, default: Option<&str>, name: &str, ctes: &[String])
     match parts.as_slice() {
         [p, d, t] => tbl(p, d, t),
         [d, t] => tbl(project, d, t),
-        [t] if default.is_some() && !ctes.iter().any(|c| c.eq_ignore_ascii_case(t)) => {
+        [t] if default.is_some() && !ctes.contains_key(&t.to_ascii_uppercase()) => {
             tbl(project, default.unwrap(), t)
         }
         [t] => ident(t),
@@ -388,6 +493,7 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                 && matches!(
                     upper.as_str(),
                     "SAFE_DIVIDE"
+                        | "ST_ASGEOJSON"
                         | "REGEXP_CONTAINS"
                         | "STRUCT"
                         | "DATE_DIFF"
@@ -436,6 +542,7 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                     .collect::<Result<_, _>>()?;
                 let value = match (upper.as_str(), args.as_slice()) {
                     ("SAFE_DIVIDE", [a, b]) => format!("TRY({a} / NULLIF({b}, 0))"),
+                    ("ST_ASGEOJSON", [value]) => format!("CAST(ST_ASGEOJSON({value}) AS VARCHAR)"),
                     ("SAFE_ADD", [a, b]) => format!("TRY({a} + {b})"),
                     ("SAFE_SUBTRACT", [a, b]) => format!("TRY({a} - {b})"),
                     ("SAFE_MULTIPLY", [a, b]) => format!("TRY({a} * {b})"),
@@ -602,4 +709,107 @@ pub fn is_dml(mut sql: &str) -> bool {
     ["INSERT", "UPDATE", "DELETE", "MERGE"]
         .iter()
         .any(|v| word.eq_ignore_ascii_case(v))
+}
+
+fn translate_index(
+    project: &str,
+    default: Option<&str>,
+    sql: &str,
+) -> Result<Option<String>, &'static str> {
+    fn keyword<'a>(sql: &'a str, word: &str) -> Option<&'a str> {
+        let (first, rest) = sql.split_at_checked(word.len())?;
+        (first.eq_ignore_ascii_case(word) && rest.starts_with(char::is_whitespace))
+            .then(|| rest.trim_start())
+    }
+    let input = sql.trim_start();
+    let (create, rest) = if let Some(rest) = keyword(input, "CREATE") {
+        (true, rest)
+    } else if let Some(rest) = keyword(input, "DROP") {
+        (false, rest)
+    } else {
+        return Ok(None);
+    };
+    let search = keyword(rest, "SEARCH");
+    let Some(rest) = keyword(search.unwrap_or(rest), "INDEX") else {
+        return Ok(None);
+    };
+    if !create && search.is_none() {
+        return Ok(None);
+    }
+    let (guard, rest) = if let Some(rest) = keyword(rest, "IF") {
+        let rest = if create {
+            keyword(rest, "NOT").ok_or("expected IF NOT EXISTS")?
+        } else {
+            rest
+        };
+        (
+            if create {
+                "IF NOT EXISTS "
+            } else {
+                "IF EXISTS "
+            },
+            keyword(rest, "EXISTS").ok_or("expected EXISTS")?,
+        )
+    } else {
+        ("", rest)
+    };
+    let (index, rest) = rest
+        .split_once(char::is_whitespace)
+        .ok_or("invalid index definition")?;
+    let name = index.trim_matches('`');
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err("invalid index name");
+    }
+    let rest = keyword(rest.trim_start(), "ON")
+        .ok_or("index requires ON table")?
+        .trim_end()
+        .trim_end_matches(';')
+        .trim_end();
+    let (table, tail) = if let Some(rest) = rest.strip_prefix('`') {
+        let end = rest.find('`').ok_or("unterminated table name")?;
+        (&rest[..end], rest[end + 1..].trim())
+    } else {
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == '(')
+            .unwrap_or(rest.len());
+        (&rest[..end], rest[end..].trim())
+    };
+    let parts: Vec<_> = table.split('.').collect();
+    let (p, d, t) = match parts.as_slice() {
+        [p, d, t] => (*p, *d, *t),
+        [d, t] => (project, *d, *t),
+        [t] if default.is_some() => (project, default.unwrap(), *t),
+        _ => return Err("index table requires a dataset"),
+    };
+    // DuckDB index names are schema-scoped, while search index names are table-scoped.
+    let name = match search {
+        Some(_) => ident(&format!("{name}:{t}")),
+        None => ident(name),
+    };
+    if !create {
+        if !tail.is_empty() {
+            return Err("unsupported DROP SEARCH INDEX options");
+        }
+        return Ok(Some(format!(
+            "DROP INDEX {guard}{}.{name}",
+            ident(&ns(p, d))
+        )));
+    }
+    if !tail.starts_with('(') || !tail.ends_with(')') {
+        return Err("index requires explicit column list");
+    }
+    let columns = &tail[1..tail.len() - 1];
+    let mut result = Vec::new();
+    for col in columns.split(',') {
+        let col = col.trim().trim_matches('`');
+        if col.is_empty() || !col.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err("unsupported index column");
+        }
+        result.push(ident(col));
+    }
+    Ok(Some(format!(
+        "CREATE INDEX {guard}{name} ON {} ({})",
+        tbl(p, d, t),
+        result.join(", ")
+    )))
 }

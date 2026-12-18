@@ -2,6 +2,8 @@
 # dependencies = ["google-cloud-bigquery", "google-auth"]
 # ///
 import os
+import datetime
+import decimal
 import uuid
 
 from google.api_core.client_options import ClientOptions
@@ -38,6 +40,17 @@ try:
     config = bigquery.QueryJobConfig(default_dataset=f"{project}.{dataset_id}", query_parameters=[struct])
     result = list(other_project.query("SELECT @p.id AS id, @p.name AS name, REGEXP_CONTAINS('a1', r'\\d+') AS ok FROM events -- @ignored\n", job_config=config).result())
     assert [(row.id, row.name, row.ok) for row in result] == [(7, "Ada", True)]
+    typed = bigquery.QueryJobConfig(query_parameters=[
+        bigquery.ScalarQueryParameter("n", "NUMERIC", decimal.Decimal("12345678901234567890.123456789")),
+        bigquery.ScalarQueryParameter("b", "BYTES", b"\x00\x01\x02"),
+        bigquery.ScalarQueryParameter("ts", "TIMESTAMP", datetime.datetime(2024, 2, 29, 12, 34, 56, tzinfo=datetime.timezone.utc)),
+        bigquery.ScalarQueryParameter("nil", "INT64", None),
+        bigquery.ArrayQueryParameter("arr", "INT64", [1, None, 3]),
+    ])
+    row = next(iter(client.query('SELECT @n AS n, @b AS b, @ts AS ts, @nil AS nil, (SELECT COUNTIF(x IS NULL) FROM UNNEST(@arr) AS x) AS nulls, "hello" AS text', job_config=typed).result()))
+    assert row.n == decimal.Decimal("12345678901234567890.123456789")
+    assert row.b == b"\x00\x01\x02" and row.ts == datetime.datetime(2024, 2, 29, 12, 34, 56, tzinfo=datetime.timezone.utc)
+    assert row.nil is None and row.nulls == 1 and row.text == "hello"
     target = f"{project}.{dataset_id}.target"
     source = f"{project}.{dataset_id}.source"
     for name in (target, source):
