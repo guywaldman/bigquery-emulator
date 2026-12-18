@@ -300,12 +300,15 @@ impl VArrowScalar for JsonFloat64 {
                 return Err("invalid wide number mode".into());
             }
             let text = values.value(i).trim();
-            let is_number = text.len() <= 2 * 1024 * 1024
-                && serde_json::from_str::<&serde_json::value::RawValue>(text).is_ok()
-                && text
-                    .as_bytes()
-                    .first()
-                    .is_some_and(|b| *b == b'-' || b.is_ascii_digit());
+            if text.len() > 2 * 1024 * 1024 {
+                return Err("JSON number exceeds size limit".into());
+            }
+            serde_json::from_str::<&serde_json::value::RawValue>(text)
+                .map_err(|_| "invalid JSON value")?;
+            let is_number = text
+                .as_bytes()
+                .first()
+                .is_some_and(|b| *b == b'-' || b.is_ascii_digit());
             let parsed = is_number
                 .then(|| text.parse::<f64>().ok().filter(|v| v.is_finite()))
                 .flatten();

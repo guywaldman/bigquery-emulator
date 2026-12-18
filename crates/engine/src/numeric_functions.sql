@@ -181,3 +181,13 @@ CREATE OR REPLACE MACRO bq_internal.percentile_respect_cont(values, q) AS
                  WHEN list_extract(a, main."+"(CAST(ceil(pos) AS BIGINT), 1)) IS NULL THEN list_extract(a, main."+"(CAST(floor(pos) AS BIGINT), 1))
                  ELSE main."+"(main."*"(list_extract(a, main."+"(CAST(floor(pos) AS BIGINT), 1)), main."-"(ceil(pos), pos)), main."*"(list_extract(a, main."+"(CAST(ceil(pos) AS BIGINT), 1)), main."-"(pos, floor(pos)))) END), 1)
         END), 1);
+CREATE OR REPLACE MACRO bq_internal.variance_pop_checked
+    (n DECIMAL(38,9)) AS bq_internal.variance_pop(n),
+    (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.variance_pop(n),
+    (n DOUBLE) AS CASE WHEN count_if(NOT isfinite(n)) > 0 THEN 'NaN'::DOUBLE ELSE main.var_pop(n) END,
+    (n) AS main.var_pop(n);
+CREATE OR REPLACE MACRO bq_internal.variance_samp_checked
+    (n DECIMAL(38,9)) AS CASE WHEN count(n) < 2 THEN NULL ELSE main."*"(bq_internal.variance_pop(n), main."/"(CAST(count(n) AS DOUBLE), CAST(main."-"(count(n), 1::BIGINT) AS DOUBLE))) END,
+    (n STRUCT(__bq_bignumeric VARCHAR)) AS CASE WHEN count(n) < 2 THEN NULL ELSE main."*"(bq_internal.variance_pop(n), main."/"(CAST(count(n) AS DOUBLE), CAST(main."-"(count(n), 1::BIGINT) AS DOUBLE))) END,
+    (n DOUBLE) AS CASE WHEN count(n) < 2 THEN NULL WHEN count_if(NOT isfinite(n)) > 0 THEN 'NaN'::DOUBLE ELSE main.var_samp(n) END,
+    (n) AS main.var_samp(n);

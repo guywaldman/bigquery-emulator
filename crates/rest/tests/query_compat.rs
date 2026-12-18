@@ -949,3 +949,25 @@ async fn grouping_sets_evaluate_expressions_from_grouped_columns() {
         json!([{"f":[{"v":null},{"v":null},{"v":"2"}]},{"f":[{"v":"10"},{"v":"11"},{"v":"2"}]}])
     );
 }
+
+#[tokio::test]
+async fn numeric_variance_preserves_high_precision_and_nonfinite_semantics() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(&app, "SELECT VAR_SAMP(x) AS v, STDDEV_POP(x) AS s FROM UNNEST([NUMERIC '100000000000000000.1', NUMERIC '100000000000000000.2']) x").await;
+    assert_eq!(status, StatusCode::OK);
+    let row = body["rows"][0]["f"].as_array().unwrap();
+    assert!((row[0]["v"].as_str().unwrap().parse::<f64>().unwrap() - 0.005).abs() < 1e-14);
+    assert!((row[1]["v"].as_str().unwrap().parse::<f64>().unwrap() - 0.05).abs() < 1e-14);
+    assert_eq!(body["schema"]["fields"][0]["type"], "FLOAT");
+    let (status, body) = query(
+        &app,
+        "SELECT IS_NAN(VAR_POP(CAST('inf' AS FLOAT64))) AS n FROM UNNEST([1])",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["rows"][0]["f"][0]["v"], "true");
+}

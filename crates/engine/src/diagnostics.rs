@@ -98,6 +98,7 @@ pub(crate) fn query(
         "JSON_VALUE_ARRAY cannot return an array containing NULL",
         "invalid JSON conversion to INT64",
         "JSON number has a fractional part",
+        "JSON number is out of INT64 range",
         "JSON input is not an integer",
         "JSON input is not an array",
         "JSON input is not a boolean",

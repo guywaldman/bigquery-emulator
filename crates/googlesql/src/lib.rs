@@ -17,10 +17,14 @@ mod group_all;
 mod grouping_projection;
 mod lexer;
 mod literals;
+mod offset_ident;
 mod pipe;
+mod pipe_if;
 mod quantified;
 mod range_sessionize;
 mod recursive_sets;
+mod stat_aggregation;
+mod unpivot;
 mod value_table;
 mod window_range;
 use alloc::{
@@ -90,6 +94,8 @@ pub fn translate_typed(
     let sql = gap_fill::rewrite(&sql)?;
     let sql = range_sessionize::rewrite(&sql)?;
     let sql = pipe::rewrite(&sql)?;
+    let sql = offset_ident::rewrite(&sql)?;
+    let sql = unpivot::rewrite(&sql)?;
     cancellation::check()?;
     let sql = window_range::rewrite(&sql)?;
     let sql = quantified::rewrite(&sql)?;
@@ -367,6 +373,7 @@ pub fn translate_typed(
                         | "QUALIFY"
                         | "HAVING"
                         | "UNION"
+                        | "TABLESAMPLE"
                 )
             {
                 unnest_alias = false;
@@ -1981,6 +1988,11 @@ fn rewrite_functions_mode(
                         | "NORMALIZE_AND_CASEFOLD"
                         | "CORR"
                         | "VAR_POP"
+                        | "VAR_SAMP"
+                        | "VARIANCE"
+                        | "STDDEV"
+                        | "STDDEV_POP"
+                        | "STDDEV_SAMP"
                         | "TO_CODE_POINTS"
                         | "EUCLIDEAN_DISTANCE"
                         | "COSINE_DISTANCE"
@@ -2193,6 +2205,11 @@ fn rewrite_functions_mode(
                     && chars
                         .get(next + 4)
                         .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != '_');
+                let safe_stat_operand = matches!(
+                    upper.as_str(),
+                    "VAR_POP" | "VAR_SAMP" | "VARIANCE" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP"
+                ) && args.len() == 1
+                    && stat_aggregation::safe_operand(&args[0]);
                 let args: Vec<String> = args
                     .iter()
                     .enumerate()
@@ -2765,6 +2782,29 @@ fn rewrite_functions_mode(
                     ("EUCLIDEAN_DISTANCE" | "COSINE_DISTANCE", [a, b]) => {
                         format!("bq_internal.`{}`({a}, {b})", upper.to_ascii_lowercase())
                     }
+                    (
+                        "VAR_POP" | "VAR_SAMP" | "VARIANCE" | "STDDEV" | "STDDEV_POP"
+                        | "STDDEV_SAMP",
+                        [value],
+                    ) if safe_stat_operand
+                        && !window
+                        && !sql.to_ascii_uppercase().contains("PIVOT")
+                        && !offset_word(&chars, end, false)
+                            .is_some_and(|(word, _)| word.eq_ignore_ascii_case("FILTER")) =>
+                    {
+                        let population = matches!(upper.as_str(), "VAR_POP" | "STDDEV_POP");
+                        let function = if population {
+                            "variance_pop_checked"
+                        } else {
+                            "variance_samp_checked"
+                        };
+                        let variance = format!("bq_internal.`{function}`({value})");
+                        if upper.starts_with("STDDEV") {
+                            format!("sqrt({variance})")
+                        } else {
+                            variance
+                        }
+                    }
                     ("VAR_POP", [value])
                         if !value
                             .trim_start()
@@ -2777,6 +2817,12 @@ fn rewrite_functions_mode(
                         format!("CAST(bq_internal.`variance_pop`({value}) AS DOUBLE)")
                     }
                     ("VAR_POP", [value]) => format!("var_pop({value})"),
+                    (
+                        "VAR_SAMP" | "VARIANCE" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP",
+                        [value],
+                    ) => {
+                        format!("{upper}({value})")
+                    }
                     (
                         "TO_CODE_POINTS" | "CODE_POINTS_TO_STRING" | "CODE_POINTS_TO_BYTES",
                         [value],
@@ -4244,8 +4290,14 @@ fn simple_operand_start(out: &str) -> Option<usize> {
     subscript_operand(out).map(|v| v.0)
 }
 fn offset_word(chars: &[char], mut i: usize, allow_as: bool) -> Option<(String, usize)> {
-    while chars.get(i).is_some_and(|c| c.is_whitespace()) {
-        i += 1;
+    loop {
+        if chars.get(i).is_some_and(|c| c.is_whitespace()) {
+            i += 1;
+        } else if let Some(end) = lexer::skip_comment(chars, i).ok()? {
+            i = end;
+        } else {
+            break;
+        }
     }
     let start = i;
     if chars.get(i) == Some(&'`') {

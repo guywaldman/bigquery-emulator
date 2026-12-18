@@ -66,7 +66,7 @@ CREATE OR REPLACE MACRO bq_internal.json_int64(v, safe := false) AS
               THEN error('JSON number has a fractional part')
          WHEN NOT safe AND typeof(v) = 'JSON' AND json_type(v) NOT IN ('BIGINT', 'UBIGINT', 'DOUBLE')
               THEN error('JSON input is not an integer')
-         WHEN NOT safe THEN error('invalid JSON conversion to INT64') END;
+         WHEN NOT safe THEN error('JSON number is out of INT64 range') END;
 CREATE OR REPLACE MACRO bq_internal.json_bool(v, safe := false) AS
     CASE WHEN typeof(v) <> 'JSON' THEN error('BOOL requires JSON')
          WHEN v IS NULL THEN NULL

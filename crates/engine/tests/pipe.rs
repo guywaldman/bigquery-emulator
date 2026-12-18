@@ -41,3 +41,69 @@ fn basic_pipe_stages() {
         .unwrap();
     assert_eq!(result.rows, vec![json!({"a":2,"b":1})]);
 }
+
+#[test]
+fn pipe_set_operators_and_windows() {
+    let engine = Engine::open(None).unwrap();
+    for (sql, rows) in [
+        (
+            "SELECT 1 AS x |> UNION ALL (SELECT 2), (SELECT 3) |> WHERE x > 1 |> ORDER BY x",
+            vec![json!({"x":2}), json!({"x":3})],
+        ),
+        (
+            "FROM UNNEST([1, 1, 2]) x |> INTERSECT ALL (SELECT 1 UNION ALL SELECT 1) |> ORDER BY x",
+            vec![json!({"x":1}), json!({"x":1})],
+        ),
+        (
+            "FROM UNNEST([1, 1, 2]) x |> EXCEPT DISTINCT (SELECT 1)",
+            vec![json!({"x":2})],
+        ),
+        (
+            "FROM UNNEST([2, 1]) x |> WINDOW RANK() OVER (ORDER BY x) AS r |> ORDER BY x",
+            vec![json!({"x":1,"r":1}), json!({"x":2,"r":2})],
+        ),
+    ] {
+        assert_eq!(
+            engine.query("p", sql, &json!({})).unwrap().rows,
+            rows,
+            "{sql}"
+        );
+    }
+    let named = engine.query("p", "FROM UNNEST([2, 1]) x |> SELECT x, RANK() OVER w AS r WINDOW w AS (ORDER BY x) |> ORDER BY x", &json!({})).unwrap();
+    assert_eq!(named.rows, vec![json!({"x":1,"r":1}), json!({"x":2,"r":2})]);
+    assert!(
+        engine
+            .query("p", "SELECT 1 x |> UNION ALL ,, (SELECT 2)", &json!({}))
+            .is_err()
+    );
+}
+
+#[test]
+fn pipe_if_only_runs_selected_branch() {
+    let engine = Engine::open(None).unwrap();
+    let sql = "FROM UNNEST([1, 2]) x |> IF false THEN ( |> SELECT ERROR('unselected') ) ELSEIF true THEN ( |> EXTEND x * 10 AS y |> IF false THEN ( |> SELECT missing ) ELSE ( |> WHERE x = 2 ) ) ELSE ( |> SELECT missing )";
+    assert_eq!(
+        engine.query("p", sql, &json!({})).unwrap().rows,
+        vec![json!({"x":2,"y":20})]
+    );
+    assert_eq!(
+        engine
+            .query(
+                "p",
+                "SELECT 1 AS x |> IF false THEN ( |> SELECT missing )",
+                &json!({})
+            )
+            .unwrap()
+            .rows,
+        vec![json!({"x":1})]
+    );
+    assert!(
+        engine
+            .query(
+                "p",
+                "SELECT 1 AS x |> IF true THEN ( SELECT 2 )",
+                &json!({})
+            )
+            .is_err()
+    );
+}

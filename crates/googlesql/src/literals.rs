@@ -150,6 +150,7 @@ pub(super) fn type_numbers(sql: &str) -> Result<(String, bool), &'static str> {
     let mut order_by = false;
     let mut next_cancel_check = 0;
     let mut bignumeric_numbers = alloc::collections::BTreeMap::new();
+    let mut sample_method = false;
     while i < chars.len() {
         if i >= next_cancel_check {
             crate::cancellation::check()?;
@@ -195,6 +196,8 @@ pub(super) fn type_numbers(sql: &str) -> Result<(String, bool), &'static str> {
             }
             let word: String = chars[start..i].iter().collect();
             let upper = word.to_ascii_uppercase();
+            sample_method = last_word == "TABLESAMPLE"
+                && matches!(upper.as_str(), "SYSTEM" | "BERNOULLI" | "RESERVOIR");
             if upper == "ARRAY" {
                 bignumeric_array_numbers(&chars, i, &mut bignumeric_numbers)?;
             }
@@ -221,17 +224,20 @@ pub(super) fn type_numbers(sql: &str) -> Result<(String, bool), &'static str> {
         }
         if c == '(' {
             type_depth.push(
-                matches!(
-                    last_word.as_str(),
-                    "NUMERIC"
-                        | "DECIMAL"
-                        | "BIGNUMERIC"
-                        | "BIGDECIMAL"
-                        | "STRING"
-                        | "BYTES"
-                        | "TIMESTAMP"
-                ) || type_depth.last().copied().unwrap_or(false),
+                sample_method
+                    || matches!(
+                        last_word.as_str(),
+                        "NUMERIC"
+                            | "DECIMAL"
+                            | "BIGNUMERIC"
+                            | "BIGDECIMAL"
+                            | "STRING"
+                            | "BYTES"
+                            | "TIMESTAMP"
+                    )
+                    || type_depth.last().copied().unwrap_or(false),
             );
+            sample_method = false;
             order_stack.push(order_by);
             order_by = false;
             last_word.clear();

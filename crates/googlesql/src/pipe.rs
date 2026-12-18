@@ -7,7 +7,11 @@ use alloc::{
 };
 
 pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
-    nested(sql, 0)
+    let sql = super::pipe_if::rewrite(sql, 0)?;
+    match sql {
+        Cow::Borrowed(sql) => nested(sql, 0),
+        Cow::Owned(sql) => Ok(Cow::Owned(nested(&sql, 0)?.into_owned())),
+    }
 }
 
 fn nested(sql: &str, depth: usize) -> Result<Cow<'_, str>, &'static str> {
@@ -203,10 +207,68 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                 format!("SELECT * REPLACE ({}) FROM (", replacements.join(", ")),
                 String::new(),
             ));
-        } else if kind.eq_ignore_ascii_case("SELECT") {
-            wrappers.push((format!("SELECT {rest}\nFROM ("), String::new()));
-        } else if kind.eq_ignore_ascii_case("EXTEND") {
-            wrappers.push((format!("SELECT *, {rest}\nFROM ("), String::new()));
+        } else if kind.eq_ignore_ascii_case("UNION")
+            || kind.eq_ignore_ascii_case("INTERSECT")
+            || kind.eq_ignore_ascii_case("EXCEPT")
+        {
+            let mode_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let (mode, operands) = rest.split_at(mode_end);
+            if !mode.eq_ignore_ascii_case("ALL") && !mode.eq_ignore_ascii_case("DISTINCT") {
+                return Ok(Cow::Borrowed(sql));
+            }
+            let chars: Vec<char> = operands.trim().chars().collect();
+            let mut position = 0;
+            let mut suffix = String::new();
+            while position < chars.len() {
+                while chars.get(position).is_some_and(|c| c.is_whitespace()) {
+                    position += 1;
+                }
+                if position == chars.len() {
+                    break;
+                }
+                if chars[position] != '(' {
+                    return Ok(Cow::Borrowed(sql));
+                }
+                let end = crate::lexer::parenthesis_end(&chars, position)?;
+                let operand: String = chars[position + 1..end - 1].iter().collect();
+                let operand = operand.trim();
+                let prefix = if operand
+                    .get(..4)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("FROM"))
+                {
+                    "SELECT * "
+                } else {
+                    ""
+                };
+                suffix.push_str(&format!(" {kind} {mode} ({prefix}{operand})"));
+                position = end;
+                while chars.get(position).is_some_and(|c| c.is_whitespace()) {
+                    position += 1;
+                }
+                if position < chars.len() {
+                    if chars[position] != ',' {
+                        return Ok(Cow::Borrowed(sql));
+                    }
+                    position += 1;
+                }
+            }
+            if suffix.is_empty() {
+                return Ok(Cow::Borrowed(sql));
+            }
+            wrappers.push((String::from("SELECT * FROM ("), suffix));
+        } else if kind.eq_ignore_ascii_case("WINDOW") {
+            wrappers.push((format!("SELECT *, {rest} FROM ("), String::new()));
+        } else if kind.eq_ignore_ascii_case("SELECT") || kind.eq_ignore_ascii_case("EXTEND") {
+            let (projection, window) = super::clause(rest, "WINDOW")
+                .map_or((rest, String::new()), |(projection, window)| {
+                    (projection, format!(" WINDOW {window}\n"))
+                });
+            let prefix = if kind.eq_ignore_ascii_case("EXTEND") {
+                "*, "
+            } else {
+                ""
+            };
+            wrappers.push((format!("SELECT {prefix}{projection}\nFROM ("), window));
         } else if kind.eq_ignore_ascii_case("DROP") {
             wrappers.push((format!("SELECT * EXCLUDE ({rest}\n) FROM ("), String::new()));
         } else if kind.eq_ignore_ascii_case("RENAME") {

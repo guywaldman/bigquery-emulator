@@ -67,6 +67,27 @@ def verified_error(expected, status, response):
         re.I,
     ):
         return message == "JSON input is not an integer"
+    json_int_error = re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*The provided JSON number:\s*([^\s]+)\s+cannot be converted to an int64\s*",
+        expected,
+        re.I,
+    )
+    if json_int_error:
+        try:
+            number = Decimal(json_int_error[1])
+            if not number.is_finite():
+                return False
+            if number == number.to_integral_value() and (
+                number < -(1 << 63) or number > (1 << 63) - 1
+            ):
+                return message == "JSON number is out of INT64 range"
+            if (-(1 << 63) <= number <= (1 << 63) - 1
+                    and number != number.to_integral_value()
+                    and not float(number).is_integer()):
+                return message == "JSON number has a fractional part"
+        except (InvalidOperation, ValueError):
+            pass
+        return False
     json_type_error = re.fullmatch(
         r"ERROR:\s*generic::out_of_range:\s*The provided JSON input is not an? (array|boolean|string|number)\s*",
         expected,
@@ -207,11 +228,15 @@ def parse_type(text):
     text = text.strip()
     # Field names precede the type; nested type expressions never contain a
     # top-level space before their own closing angle bracket.
-    m = re.match(r"^(?:`[^`]+`|[A-Za-z_][\w]*)\s+(.+)$", text, re.S)
+    m = re.match(
+        r"^(`[^`]+`|[^<>,\[\]{}()]+?)\s+([A-Za-z0-9_]+(?:<.*>)?)$",
+        text,
+        re.I | re.S,
+    )
     name = None
     if m:
-        name = text[: m.start(1)].strip().strip("`")
-        text = m[1].strip()
+        name = m[1].strip().strip("`")
+        text = m[2].strip()
     m = re.fullmatch(r"([A-Za-z0-9_]+)(?:<(.*)>)?", text, re.S)
     if not m:
         raise Unsupported("type syntax")
@@ -345,6 +370,12 @@ def parse_value(text, typ):
 
 
 def parse_dml_expected(text):
+    text = text.strip()
+    note = "NOTE: Reference implementation reports non-determinism."
+    if text.endswith(note):
+        text = text[: -len(note)].rstrip()
+    elif "\nNOTE:" in text:
+        raise Unsupported("unrecognized note")
     match = re.fullmatch(
         r"\s*STRUCT\s*<\s*num_rows_modified\s+INT64\s*,\s*all_rows\s+ARRAY\s*<>\s*(,\s*returning_rows\s+ARRAY\s*<>\s*)?>\s*\{(.*)\}\s*",
         text,
@@ -358,13 +389,14 @@ def parse_dml_expected(text):
     parsed = []
     for value in values[1:]:
         rows = parse_value(value, Type("ARRAY"))
-        if (
-            not isinstance(rows, Sequence)
-            or rows.element_type is None
-            or rows.element_type.kind != "STRUCT"
-        ):
+        if not isinstance(rows, Sequence) or rows.element_type is None:
             raise Unsupported("DML row type")
-        parsed.append((rows.element_type, rows))
+        if rows.element_type.kind != "STRUCT":
+            row_type = Type("STRUCT", (rows.element_type,))
+            rows = Sequence(tuple((value,) for value in rows.values), rows.unordered, row_type)
+        else:
+            row_type = rows.element_type
+        parsed.append((row_type, rows))
     return int(values[0]), parsed[0], parsed[1] if len(parsed) == 2 else None
 
 
@@ -661,6 +693,13 @@ def type_mapped(typ, values):
             type_mapped(child, value) for child, value in zip(typ.children, values)
         )
     return False
+
+
+def explicit_aliases(sql):
+    matches = re.findall(r"\bAS\s+(?:`((?:\\.|[^`])+)`|([A-Za-z_][A-Za-z_0-9]*))", sql, re.I)
+    if any("\\" in quoted for quoted, _ in matches):
+        raise Unsupported("escaped alias name")
+    return [quoted or bare for quoted, bare in matches]
 
 
 def explicit_names(typ, aliases):

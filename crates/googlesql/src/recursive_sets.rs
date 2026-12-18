@@ -6,11 +6,11 @@ use alloc::{
 };
 
 #[derive(Clone)]
-struct Token {
-    start: usize,
-    end: usize,
-    depth: usize,
-    word: String,
+pub(super) struct Token {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) depth: usize,
+    pub(super) word: String,
 }
 struct Relation {
     sql: String,
@@ -26,7 +26,7 @@ struct Op {
     corresponding: bool,
 }
 
-fn tokens(chars: &[char]) -> Result<Vec<Token>, &'static str> {
+pub(super) fn tokens(chars: &[char]) -> Result<Vec<Token>, &'static str> {
     crate::cancellation::check()?;
     let mut out = Vec::new();
     let mut depth = 0usize;
@@ -70,7 +70,7 @@ fn tokens(chars: &[char]) -> Result<Vec<Token>, &'static str> {
     }
     Ok(out)
 }
-fn gap(chars: &[char], a: &Token, b: &Token) -> bool {
+pub(super) fn gap(chars: &[char], a: &Token, b: &Token) -> bool {
     let mut i = a.end;
     while i < b.start {
         if chars[i].is_whitespace() {
@@ -87,7 +87,7 @@ fn gap(chars: &[char], a: &Token, b: &Token) -> bool {
     true
 }
 
-fn skip_trivia(chars: &[char], mut cursor: usize) -> Result<usize, &'static str> {
+pub(super) fn skip_trivia(chars: &[char], mut cursor: usize) -> Result<usize, &'static str> {
     while cursor < chars.len() {
         if chars[cursor].is_whitespace() {
             cursor += 1;

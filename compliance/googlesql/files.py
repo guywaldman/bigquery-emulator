@@ -14,6 +14,7 @@ import urllib.request
 from expected_values import (
     Unsupported,
     compare_response,
+    explicit_aliases,
     parse_dml_expected,
     parse_expected,
     parse_null_array_expected,
@@ -180,7 +181,7 @@ def safety(sql):
 
 def fixture_name(sql):
     match = re.match(
-        r"\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(?:AGGREGATE\s+)?(?:TABLE\s+FUNCTION|TABLE|VIEW|FUNCTION)\s+(?:IF\s+NOT\s+EXISTS\s+)?(`[^`]+`|[\w.]+)",
+        r"\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(?:AGGREGATE\s+)?(?:TABLE\s+FUNCTION|TABLE|VIEW|FUNCTION|CONSTANT)\s+(?:IF\s+NOT\s+EXISTS\s+)?(`[^`]+`|[\w.]+)",
         sql,
         re.I,
     )
@@ -519,9 +520,7 @@ try:
                             flags["mapped_numeric_type"] = type_mapped(*returning)
                     else:
                         parsed = parse_expected(ex)
-                        aliases = re.findall(
-                            r"\bAS\s+`?([A-Za-z_][A-Za-z_0-9]*)`?", sql, re.I
-                        )
+                        aliases = explicit_aliases(sql)
                         matches = compare_response(fetch_pages(url, j), parsed, aliases)
                     flags["mapped_numeric_type"] = flags.get("mapped_numeric_type", False) or type_mapped(*parsed)
                     flags["nondeterministic_golden"] = (

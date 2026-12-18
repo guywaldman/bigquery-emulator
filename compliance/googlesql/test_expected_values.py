@@ -3,6 +3,7 @@ import unittest
 from expected_values import (
     Unsupported,
     compare_response,
+    explicit_aliases,
     parse_dml_expected,
     parse_expected,
     parse_null_array_expected,
@@ -130,6 +131,27 @@ class ExpectedValuesTest(unittest.TestCase):
         actual["schema"]["fields"][0]["type"] = "FLOAT"
         self.assertFalse(compare_response(actual, parsed))
 
+    def test_special_field_names_remain_checked(self):
+        self.assertEqual(explicit_aliases("SELECT 1 AS `a b`, 2 AS c"), ["a b", "c"])
+        with self.assertRaises(Unsupported):
+            explicit_aliases(r"SELECT 1 AS `a\`b`")
+        parsed = parse_expected('ARRAY<STRUCT<GROUPING SETS INT64, b.c JSON>>[{1, {"x":2}}]')
+        actual = response(
+            [{"name": "GROUPING SETS", "type": "INTEGER"}, {"name": "b.c", "type": "JSON"}],
+            [{"f": [{"v": "1"}, {"v": '{"x":2}'}]}],
+        )
+        self.assertTrue(compare_response(actual, parsed))
+        actual["schema"]["fields"][0]["name"] = "GROUPING"
+        self.assertFalse(compare_response(actual, parsed))
+        actual["schema"]["fields"][0]["name"] = "GROUPING SETS"
+        actual["schema"]["fields"][1]["type"] = "STRING"
+        self.assertFalse(compare_response(actual, parsed))
+        nested = parse_expected("ARRAY<STRUCT<parent STRUCT<a b INT64>>>[{{1}}]")
+        actual = response([{"name": "parent", "type": "RECORD", "fields": [{"name": "a b", "type": "INTEGER"}]}], [{"f": [{"v": {"f": [{"v": "1"}]}}]}])
+        self.assertTrue(compare_response(actual, nested, ["parent", "a b"]))
+        actual["schema"]["fields"][0]["fields"][0]["name"] = "wrong"
+        self.assertFalse(compare_response(actual, nested, ["parent", "a b"]))
+
     def test_dml_returning_requires_typed_rows_and_names(self):
         count, table, returning = parse_dml_expected(
             "STRUCT<num_rows_modified INT64, all_rows ARRAY<>, returning_rows ARRAY<>>"
@@ -150,6 +172,24 @@ class ExpectedValuesTest(unittest.TestCase):
         result["schema"]["fields"][0]["name"] = "wrong"
         self.assertFalse(compare_response(result, returning))
 
+    def test_dml_scalar_value_table_and_nondeterminism_note(self):
+        count, parsed, returning = parse_dml_expected(
+            "STRUCT<num_rows_modified INT64, all_rows ARRAY<>>{1, "
+            "ARRAY<INT64>[unknown order:10, NULL, 20]}\n"
+            "NOTE: Reference implementation reports non-determinism."
+        )
+        self.assertEqual(count, 1)
+        self.assertIsNone(returning)
+        result = response([{"name": "value", "type": "INTEGER"}], [
+            {"f": [{"v": "20"}]}, {"f": [{"v": None}]}, {"f": [{"v": "10"}]}
+        ])
+        self.assertTrue(compare_response(result, parsed))
+        result["rows"][2]["f"][0]["v"] = "11"
+        self.assertFalse(compare_response(result, parsed))
+        result["rows"][2]["f"][0]["v"] = "10"
+        result["schema"]["fields"][0]["type"] = "STRING"
+        self.assertFalse(compare_response(result, parsed))
+
     def test_verified_json_and_separator_errors_are_specific(self):
         def error(message):
             return {"error": {"message": message, "errors": [{"reason": "invalidQuery"}]}}
@@ -161,6 +201,14 @@ class ExpectedValuesTest(unittest.TestCase):
         wrong_reason = error("JSON input is not an integer")
         wrong_reason["error"]["errors"][0]["reason"] = "notFound"
         self.assertFalse(verified_error(json_expected, 400, wrong_reason))
+        fractional = "ERROR: generic::out_of_range: The provided JSON number: 1.1 cannot be converted to an int64"
+        overflow = "ERROR: generic::out_of_range: The provided JSON number: 1e100 cannot be converted to an int64"
+        self.assertTrue(verified_error(fractional, 400, error("JSON number has a fractional part")))
+        self.assertFalse(verified_error(fractional, 400, error("JSON number is out of INT64 range")))
+        self.assertTrue(verified_error(overflow, 400, error("JSON number is out of INT64 range")))
+        self.assertFalse(verified_error(overflow, 400, error("JSON number has a fractional part")))
+        self.assertFalse(verified_error(overflow, 400, error("Invalid query")))
+        self.assertFalse(verified_error(overflow, 500, error("JSON number is out of INT64 range")))
         for kind in ("array", "boolean", "string", "number"):
             article = "an" if kind == "array" else "a"
             expected = f"ERROR: generic::out_of_range: The provided JSON input is not {article} {kind}"

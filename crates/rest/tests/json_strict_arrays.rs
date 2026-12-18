@@ -73,6 +73,14 @@ async fn strict_json_array_error_causes_are_distinct() {
             "JSON input is not an integer",
         ),
         (
+            "SELECT INT64_ARRAY(JSON '[1.1]')",
+            "JSON number has a fractional part",
+        ),
+        (
+            "SELECT INT64_ARRAY(JSON '[1e100]')",
+            "JSON number is out of INT64 range",
+        ),
+        (
             "SELECT BOOL_ARRAY(JSON '[1]')",
             "JSON input is not a boolean",
         ),

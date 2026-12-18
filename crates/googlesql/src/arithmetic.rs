@@ -245,6 +245,7 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
                 "BIG_MAX",
                 "STDDEV_SAMP",
                 "VARIANCE_POP",
+                "VARIANCE_SAMP_CHECKED",
                 "WINDOW_NUMERIC",
                 " OVER(",
                 " OVER (",
@@ -334,6 +335,7 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
         let v = v.to_ascii_uppercase();
         v.starts_with("STDDEV_SAMP(")
             || v.contains("VARIANCE_POP")
+            || v.contains("VARIANCE_SAMP_CHECKED")
             || v.starts_with("CORR(")
             || (approximate && v.ends_with(" AS DOUBLE)"))
     }) || (approximate && operators.contains(&'/'));
@@ -373,6 +375,8 @@ fn rewrite_aggregate_arithmetic(sql: &str) -> Option<String> {
     if !sql.contains("big_")
         && ![
             "STDDEV_SAMP",
+            "variance_samp_checked",
+            "variance_pop_checked",
             "CORR",
             "APPROX_COUNT_DISTINCT",
             "approx_quantiles",

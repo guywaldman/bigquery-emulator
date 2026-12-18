@@ -692,6 +692,7 @@ fn rewrite_inner(sql: String, depth: usize) -> Result<String, &'static str> {
                     "CORR(",
                     "APPROX_COUNT_DISTINCT(",
                     "VARIANCE_POP",
+                    "VARIANCE_SAMP_CHECKED",
                 ]
                 .iter()
                 .any(|name| value.to_ascii_uppercase().contains(name))

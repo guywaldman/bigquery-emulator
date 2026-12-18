@@ -11,7 +11,7 @@ async fn multiway_unnest_returns_typed_columns_and_offsets() {
         bq_engine::Engine::open(None).unwrap(),
         bq_export::Destinations::new(dir.path().to_owned(), None),
     );
-    let sql = "SELECT * FROM UNNEST([1,2] AS a, ['x'] AS b) WITH OFFSET ORDER BY 3";
+    let sql = "SELECT * FROM UNNEST([1,2] AS a, ['x'] AS b) WITH OFFSET ORDER BY offset";
     let response = app
         .oneshot(
             Request::post("/bigquery/v2/projects/p/queries")
