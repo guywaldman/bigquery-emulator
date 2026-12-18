@@ -1,4 +1,4 @@
-use super::{Engine, Error, Result};
+use super::{Engine, Error, Result, transaction};
 use bq_sql::{ns, tbl};
 use serde_json::{Value, json};
 
@@ -96,20 +96,22 @@ impl Engine {
                 ));
             }
             let source = self.get_table(sp, sd, st)?;
-            let fields = source["schema"]["fields"].clone();
+            let fields = &source["schema"]["fields"];
             if let Some(first) = &first_schema
-                && !same_fields(first, &fields)
+                && !same_fields(first, fields)
             {
                 return Err(Error::Invalid("source schemas differ".into()));
             }
             if let Some(dest) = &existing
-                && !same_fields(&fields, &dest["schema"]["fields"])
+                && !same_fields(fields, &dest["schema"]["fields"])
             {
                 return Err(Error::Invalid(
                     "source and destination schemas differ".into(),
                 ));
             }
-            first_schema = Some(fields);
+            if first_schema.is_none() {
+                first_schema = Some(fields.clone());
+            }
         }
         let select = sources
             .iter()
@@ -152,16 +154,6 @@ fn prepare_existing(db: &duckdb::Connection, table: &str, disposition: &str) -> 
         db.execute_batch(&format!("DELETE FROM {table}"))?;
     }
     Ok(())
-}
-fn transaction(db: &duckdb::Connection, operation: impl FnOnce() -> Result<()>) -> Result<()> {
-    db.execute_batch("BEGIN")?;
-    let result = operation();
-    if result.is_ok() {
-        db.execute_batch("COMMIT")?;
-    } else {
-        db.execute_batch("ROLLBACK")?;
-    }
-    result
 }
 
 fn same_fields(a: &Value, b: &Value) -> bool {

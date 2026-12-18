@@ -5,45 +5,30 @@ pub(super) async fn query(
     Path(p): Path<String>,
     Json(v): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let sql = v["query"]
-        .as_str()
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid", "query required"))?
-        .to_owned();
-    let project = p.clone();
-    let statement = statement_type(&sql);
     let start_time = timestamp_millis();
     let limit = v["maxResults"].as_u64().map(|n| n as usize);
     let use_int64 = v["formatOptions"]["useInt64Timestamp"]
         .as_bool()
         .unwrap_or(false);
-    let execution = a.clone();
+    let jobs = a.jobs;
     let dry_run = v["dryRun"].as_bool().unwrap_or(false);
-    let (out, query_config) = run(move || {
-        let a = execution;
-        let out = if dry_run {
-            validate_dry_run(&a.engine, &p, &sql, &v)?;
-            json!({"jobComplete":true,"totalBytesProcessed":"0"})
-        } else if sql
-            .trim_start()
-            .to_ascii_uppercase()
-            .starts_with("EXPORT DATA")
-        {
-            a.exports.export_query(&a.engine, &p, &sql, &v)?;
-            json!({"jobComplete":true})
-        } else {
-            result_json(a.engine.query(&p, &sql, &v)?)
-        };
-        Ok((out, v))
+    let (out, query_config, project, mut stats) = run(move || {
+        let (mut out, stats) = execute_query(&a.engine, &a.exports, &p, &v, dry_run, false)?;
+        if dry_run {
+            out["totalBytesProcessed"] = json!("0");
+        }
+        Ok((out, v, p, stats))
     })
     .await?;
     let id = new_job_id();
     let reference = json!({"projectId":project,"jobId":id});
-    let mut resource = json!({"kind":"bigquery#job", "jobReference":reference, "configuration":{"query":query_config}, "status":{"state":"DONE"}, "statistics":{"creationTime":start_time,"startTime":start_time,"endTime":timestamp_millis(),"query":{"statementType":statement}}});
-    if let Some(count) = out.get("numDmlAffectedRows") {
-        resource["statistics"]["query"]["numDmlAffectedRows"] = count.clone();
-    }
+    record_times(&mut stats, start_time);
+    let mut resource =
+        json!({"kind":"bigquery#job", "jobReference":reference, "status":{"state":"DONE"}});
+    resource["configuration"]["query"] = query_config;
+    resource["statistics"] = stats;
     let key = format!("{project}:{id}");
-    let mut jobs = a.jobs.lock().unwrap();
+    let mut jobs = jobs.lock().unwrap();
     put_job(&mut jobs, key.clone(), resource, out)?;
     let mut out = paged_result(
         &jobs[&key].result,
@@ -59,6 +44,12 @@ pub(super) async fn query(
     out["kind"] = json!("bigquery#queryResponse");
     Ok(Json(out))
 }
+fn record_times(stats: &mut Value, start_time: String) {
+    stats["startTime"] = json!(start_time);
+    stats["creationTime"] = Value::String(start_time);
+    stats["endTime"] = Value::String(timestamp_millis());
+}
+
 fn timestamp_millis() -> String {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -102,7 +93,7 @@ fn paged_result(value: &Value, q: &Params) -> Value {
     );
     if let Some(rows) = value["rows"].as_array() {
         let (rows, next) = page(rows, q);
-        result["rows"] = json!(rows);
+        result["rows"] = Value::Array(rows);
         if let Some(next) = next {
             result["pageToken"] = json!(next);
         }
@@ -179,6 +170,50 @@ fn statement_type(sql: &str) -> &'static str {
         "EXPORT" => "EXPORT_DATA",
         _ => "UNKNOWN",
     }
+}
+
+fn execute_query(
+    engine: &bq_engine::Engine,
+    exports: &bq_export::Destinations,
+    project: &str,
+    q: &Value,
+    dry_run: bool,
+    write_destination: bool,
+) -> bq_engine::Result<(Value, Value)> {
+    let sql = q["query"]
+        .as_str()
+        .ok_or_else(|| bq_engine::Error::Invalid("query required".into()))?;
+    let statement_type = statement_type(sql);
+    if dry_run {
+        validate_dry_run(engine, project, sql, q)?;
+        return Ok((
+            json!({"jobComplete":true}),
+            json!({"query":{"totalBytesProcessed":"0","statementType":statement_type}}),
+        ));
+    }
+    if statement_type == "EXPORT_DATA" {
+        exports.export_query(engine, project, sql, q)?;
+        return Ok((
+            json!({"jobComplete":true}),
+            json!({"query":{"statementType":statement_type}}),
+        ));
+    }
+    let result = engine.query(project, sql, q)?;
+    if write_destination && let Some(dest) = q.get("destinationTable") {
+        let dp = dest["projectId"].as_str().unwrap_or(project);
+        let dd = dest["datasetId"]
+            .as_str()
+            .ok_or_else(|| bq_engine::Error::Invalid("destination dataset required".into()))?;
+        let dt = dest["tableId"]
+            .as_str()
+            .ok_or_else(|| bq_engine::Error::Invalid("destination table required".into()))?;
+        engine.write_job_rows(dp, dd, dt, &result.schema, &result.rows, q)?;
+    }
+    let mut stats = json!({"query":{"totalBytesProcessed":"0","statementType":statement_type}});
+    if let Some(count) = result.dml_affected_rows {
+        stats["query"]["numDmlAffectedRows"] = json!(count.to_string());
+    }
+    Ok((result_json(result), stats))
 }
 
 pub(super) async fn execute_job(
@@ -275,50 +310,18 @@ pub(super) async fn execute_job(
             engine.copy_job_tables(&sources, (dp, dd, dt), copy)?;
             Ok((json!({"jobComplete":true}), json!({"copy":{}})))
         } else {
-            let q = &config["query"];
-            let sql = q["query"]
-                .as_str()
-                .ok_or_else(|| bq_engine::Error::Invalid("query required".into()))?;
-            let statement_type = statement_type(sql);
-            if config["dryRun"].as_bool().unwrap_or(false) {
-                validate_dry_run(&engine, &project, sql, q)?;
-                Ok((
-                    json!({"jobComplete":true}),
-                    json!({"query":{"totalBytesProcessed":"0","statementType":statement_type}}),
-                ))
-            } else if sql
-                .trim_start()
-                .to_ascii_uppercase()
-                .starts_with("EXPORT DATA")
-            {
-                exports.export_query(&engine, &project, sql, q)?;
-                Ok((
-                    json!({"jobComplete":true}),
-                    json!({"query":{"statementType":statement_type}}),
-                ))
-            } else {
-                let result = engine.query(&project, sql, q)?;
-                if let Some(dest) = q.get("destinationTable") {
-                    let dp = dest["projectId"].as_str().unwrap_or(&project);
-                    let dd = dest["datasetId"].as_str().ok_or_else(|| {
-                        bq_engine::Error::Invalid("destination dataset required".into())
-                    })?;
-                    let dt = dest["tableId"].as_str().ok_or_else(|| {
-                        bq_engine::Error::Invalid("destination table required".into())
-                    })?;
-                    engine.write_job_rows(dp, dd, dt, &result.schema, &result.rows, q)?;
-                }
-                let mut stats =
-                    json!({"query":{"totalBytesProcessed":"0","statementType":statement_type}});
-                if let Some(count) = result.dml_affected_rows {
-                    stats["query"]["numDmlAffectedRows"] = json!(count.to_string());
-                }
-                Ok((result_json(result), stats))
-            }
+            execute_query(
+                &engine,
+                &exports,
+                &project,
+                &config["query"],
+                config["dryRun"].as_bool().unwrap_or(false),
+                true,
+            )
         }
     })
     .await;
-    let (result, statistics, error) = match result {
+    let (result, mut statistics, error) = match result {
         Ok((value, stats)) => (value, stats, None),
         Err(error) => (
             json!({"jobComplete":true}),
@@ -334,10 +337,8 @@ pub(super) async fn execute_job(
         job["status"]["errorResult"] = error.clone();
         job["status"]["errors"] = json!([error]);
     }
+    record_times(&mut statistics, start_time);
     job["statistics"] = statistics;
-    job["statistics"]["creationTime"] = json!(start_time);
-    job["statistics"]["startTime"] = job["statistics"]["creationTime"].clone();
-    job["statistics"]["endTime"] = json!(timestamp_millis());
 
     let mut jobs = a.jobs.lock().unwrap();
     if let Err(error) = put_job(&mut jobs, key.clone(), job.clone(), result) {

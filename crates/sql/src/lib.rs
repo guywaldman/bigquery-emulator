@@ -11,10 +11,19 @@ pub fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 pub fn ns(p: &str, d: &str) -> String {
-    fn hex(s: &str) -> String {
-        s.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut name = String::with_capacity(4 + 2 * (p.len() + d.len()));
+    name.push_str("bq_");
+    for (i, part) in [p, d].iter().enumerate() {
+        if i != 0 {
+            name.push('_');
+        }
+        for byte in part.bytes() {
+            name.push(HEX[(byte >> 4) as usize] as char);
+            name.push(HEX[(byte & 15) as usize] as char);
+        }
     }
-    format!("bq_{}_{}", hex(p), hex(d))
+    name
 }
 pub fn tbl(p: &str, d: &str, t: &str) -> String {
     format!("{}.{}", ident(&ns(p, d)), ident(t))
@@ -31,6 +40,7 @@ pub fn translate(
 ) -> Result<(String, Vec<Parameter>), &'static str> {
     translate_typed(project, default, sql, &|_| Ok(None))
 }
+/// Translates SQL and records parameter order, using the supplied parameter types.
 pub fn translate_typed(
     project: &str,
     default: Option<&str>,
@@ -61,34 +71,9 @@ pub fn translate_typed(
     let mut from_depths = BTreeSet::new();
     while i < chars.len() {
         let c = chars[i];
-        if c == '-' && chars.get(i + 1) == Some(&'-') || c == '#' {
-            while i < chars.len() {
-                let ch = chars[i];
-                out.push(ch);
-                i += 1;
-                if ch == '\n' {
-                    break;
-                }
-            }
-            continue;
-        }
-        if c == '/' && chars.get(i + 1) == Some(&'*') {
-            out.push_str("/*");
-            i += 2;
-            let mut closed = false;
-            while i < chars.len() {
-                if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
-                    out.push_str("*/");
-                    i += 2;
-                    closed = true;
-                    break;
-                }
-                out.push(chars[i]);
-                i += 1;
-            }
-            if !closed {
-                return Err("unterminated comment");
-            }
+        if let Some(end) = skip_comment(&chars, i)? {
+            out.extend(chars[i..end].iter());
+            i = end;
             continue;
         }
         if (c == 'b' || c == 'B') && matches!(chars.get(i + 1), Some('\'') | Some('"')) {
@@ -566,46 +551,15 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                 continue;
             }
         }
-        if c == '\'' || c == '"' || c == '`' {
-            let start = i;
-            i += 1;
-            while i < chars.len() {
-                if chars[i] == '\\' && i + 1 < chars.len() {
-                    i += 2;
-                    continue;
-                }
-                if chars[i] == c {
-                    i += 1;
-                    if chars.get(i) == Some(&c) {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += 1;
-            }
-            out.extend(chars[start..i].iter());
+        if matches!(c, '\'' | '"' | '`') {
+            let end = skip_quoted(&chars, i).unwrap_or(chars.len());
+            out.extend(chars[i..end].iter());
+            i = end;
             continue;
         }
-        if c == '-' && chars.get(i + 1) == Some(&'-') || c == '#' {
-            let start = i;
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
-            }
-            out.extend(chars[start..i].iter());
-            continue;
-        }
-        if c == '/' && chars.get(i + 1) == Some(&'*') {
-            let start = i;
-            i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
-            }
-            if i + 1 >= chars.len() {
-                return Err("unterminated comment");
-            }
-            i += 2;
-            out.extend(chars[start..i].iter());
+        if let Some(end) = skip_comment(&chars, i)? {
+            out.extend(chars[i..end].iter());
+            i = end;
             continue;
         }
         if c.is_ascii_alphabetic() || c == '_' {
@@ -1124,26 +1078,55 @@ fn subscript_operand(out: &str) -> Option<(usize, bool)> {
         None
     }
 }
+fn skip_comment(chars: &[char], start: usize) -> Result<Option<usize>, &'static str> {
+    let c = chars[start];
+    if c == '#' || c == '-' && chars.get(start + 1) == Some(&'-') {
+        let mut end = start + 1;
+        while end < chars.len() && chars[end] != '\n' {
+            end += 1;
+        }
+        Ok(Some(end))
+    } else if c == '/' && chars.get(start + 1) == Some(&'*') {
+        let mut end = start + 2;
+        while end + 1 < chars.len() && !(chars[end] == '*' && chars[end + 1] == '/') {
+            end += 1;
+        }
+        if end + 1 >= chars.len() {
+            return Err("unterminated comment");
+        }
+        Ok(Some(end + 2))
+    } else {
+        Ok(None)
+    }
+}
+
+fn skip_quoted(chars: &[char], start: usize) -> Option<usize> {
+    let quote = chars[start];
+    let mut i = start + 1;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            i += 2;
+        } else if chars[i] == quote {
+            if chars.get(i + 1) == Some(&quote) {
+                i += 2;
+            } else {
+                return Some(i + 1);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 fn subscript_content(chars: &[char], open: usize) -> Option<(String, usize)> {
     let mut depth = 1;
-    let mut quote = None;
     let mut i = open + 1;
     while i < chars.len() {
         let c = chars[i];
-        if let Some(q) = quote {
-            if c == '\\' && i + 1 < chars.len() {
-                i += 2;
-                continue;
-            }
-            if c == q {
-                if chars.get(i + 1) == Some(&q) {
-                    i += 2;
-                    continue;
-                }
-                quote = None;
-            }
-        } else if c == '\'' || c == '"' || c == '`' {
-            quote = Some(c);
+        if matches!(c, '\'' | '"' | '`') {
+            i = skip_quoted(chars, i).unwrap_or(chars.len());
+            continue;
         } else if c == '[' {
             depth += 1;
         } else if c == ']' {
@@ -1172,51 +1155,15 @@ fn rewrite_bitwise(sql: &str, depth: usize) -> Result<String, &'static str> {
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        if c == '\'' || c == '"' || c == '`' {
-            let start = i;
-            i += 1;
-            let mut closed = false;
-            while i < chars.len() {
-                if chars[i] == '\\' && i + 1 < chars.len() {
-                    i += 2;
-                    continue;
-                }
-                if chars[i] == c {
-                    i += 1;
-                    if chars.get(i) == Some(&c) {
-                        i += 1;
-                        continue;
-                    }
-                    closed = true;
-                    break;
-                }
-                i += 1;
-            }
-            if !closed {
-                return Err("unterminated quoted string or identifier");
-            }
-            part.extend(chars[start..i].iter());
+        if matches!(c, '\'' | '"' | '`') {
+            let end = skip_quoted(&chars, i).ok_or("unterminated quoted string or identifier")?;
+            part.extend(chars[i..end].iter());
+            i = end;
             continue;
         }
-        if c == '-' && chars.get(i + 1) == Some(&'-') || c == '#' {
-            let start = i;
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
-            }
-            part.extend(chars[start..i].iter());
-            continue;
-        }
-        if c == '/' && chars.get(i + 1) == Some(&'*') {
-            let start = i;
-            i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
-            }
-            if i + 1 >= chars.len() {
-                return Err("unterminated comment");
-            }
-            i += 2;
-            part.extend(chars[start..i].iter());
+        if let Some(end) = skip_comment(&chars, i)? {
+            part.extend(chars[i..end].iter());
+            i = end;
             continue;
         }
         if c == '(' || c == '[' {
@@ -1224,38 +1171,14 @@ fn rewrite_bitwise(sql: &str, depth: usize) -> Result<String, &'static str> {
             let start = i + 1;
             let mut j = start;
             let mut level = 1usize;
-            let mut quote = None;
             while j < chars.len() {
                 let ch = chars[j];
-                if let Some(q) = quote {
-                    if ch == '\\' && j + 1 < chars.len() {
-                        j += 2;
-                        continue;
-                    }
-                    if ch == q {
-                        if chars.get(j + 1) == Some(&q) {
-                            j += 2;
-                            continue;
-                        }
-                        quote = None;
-                    }
-                } else if ch == '-' && chars.get(j + 1) == Some(&'-') || ch == '#' {
-                    while j < chars.len() && chars[j] != '\n' {
-                        j += 1;
-                    }
+                if matches!(ch, '\'' | '"' | '`') {
+                    j = skip_quoted(&chars, j).unwrap_or(chars.len());
                     continue;
-                } else if ch == '/' && chars.get(j + 1) == Some(&'*') {
-                    j += 2;
-                    while j + 1 < chars.len() && !(chars[j] == '*' && chars[j + 1] == '/') {
-                        j += 1;
-                    }
-                    if j + 1 >= chars.len() {
-                        return Err("unterminated comment");
-                    }
-                    j += 2;
+                } else if let Some(end) = skip_comment(&chars, j)? {
+                    j = end;
                     continue;
-                } else if ch == '\'' || ch == '"' || ch == '`' {
-                    quote = Some(ch);
                 } else if ch == c {
                     level += 1;
                 } else if ch == close {
@@ -1421,38 +1344,14 @@ fn function_args(chars: &[char], open: usize) -> Result<(Vec<String>, usize), &'
     let mut start = open + 1;
     let mut i = start;
     let mut depth = 0usize;
-    let mut quote = None;
     while i < chars.len() {
         let c = chars[i];
-        if let Some(q) = quote {
-            if c == '\\' && i + 1 < chars.len() {
-                i += 2;
-                continue;
-            }
-            if c == q {
-                if chars.get(i + 1) == Some(&q) {
-                    i += 2;
-                    continue;
-                }
-                quote = None;
-            }
-        } else if c == '-' && chars.get(i + 1) == Some(&'-') || c == '#' {
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
-            }
+        if matches!(c, '\'' | '"' | '`') {
+            i = skip_quoted(chars, i).unwrap_or(chars.len());
             continue;
-        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
-            i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
-            }
-            if i + 1 >= chars.len() {
-                return Err("unterminated comment");
-            }
-            i += 2;
+        } else if let Some(end) = skip_comment(chars, i)? {
+            i = end;
             continue;
-        } else if c == '\'' || c == '"' || c == '`' {
-            quote = Some(c);
         } else if c == '(' || c == '[' {
             depth += 1;
         } else if c == ')' {
@@ -1608,5 +1507,25 @@ fn normalize_interval(interval: &str) -> String {
         format!("- INTERVAL {}", rest.trim_start())
     } else {
         trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod scanner_tests {
+    use super::{function_args, subscript_content};
+    use alloc::{string::String, vec::Vec};
+
+    #[test]
+    fn delimiters_inside_quotes_do_not_end_arguments_or_subscripts() {
+        let chars: Vec<char> = r#"('a,''),[', nested("x,]"), `a``)b`)"#.chars().collect();
+        let (args, end) = function_args(&chars, 0).unwrap();
+        assert_eq!(args.len(), 3);
+        assert_eq!(end, chars.len());
+
+        let chars: Vec<char> = r#"['a]'',x', nested["z]"]]"#.chars().collect();
+        let (content, end) = subscript_content(&chars, 0).unwrap();
+        assert_eq!(content, String::from(r#"'a]'',x', nested["z]"]"#));
+        assert_eq!(end, chars.len());
+        assert!(subscript_content(&['[', '\'', ']'], 0).is_none());
     }
 }

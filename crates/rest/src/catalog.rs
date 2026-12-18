@@ -132,40 +132,32 @@ pub(super) async fn projects(
         json!({"kind":"bigquery#projectList","projects":projects,"nextPageToken":next,"totalItems":projects.len()}),
     ))
 }
-pub(super) async fn patch_dataset(
-    State(a): State<App>,
-    Path((p, d)): Path<(String, String)>,
-    Json(v): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(
-        run(move || a.engine.update_dataset(&p, &d, v, false)).await?,
-    ))
-}
 pub(super) async fn update_dataset(
     State(a): State<App>,
     Path((p, d)): Path<(String, String)>,
+    method: axum::http::Method,
     Json(v): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     Ok(Json(
-        run(move || a.engine.update_dataset(&p, &d, v, true)).await?,
-    ))
-}
-pub(super) async fn patch_table(
-    State(a): State<App>,
-    Path((p, d, t)): Path<(String, String, String)>,
-    Json(v): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(
-        run(move || a.engine.update_table(&p, &d, &t, v, false)).await?,
+        run(move || {
+            a.engine
+                .update_dataset(&p, &d, v, method == axum::http::Method::PUT)
+        })
+        .await?,
     ))
 }
 pub(super) async fn update_table(
     State(a): State<App>,
     Path((p, d, t)): Path<(String, String, String)>,
+    method: axum::http::Method,
     Json(v): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     Ok(Json(
-        run(move || a.engine.update_table(&p, &d, &t, v, true)).await?,
+        run(move || {
+            a.engine
+                .update_table(&p, &d, &t, v, method == axum::http::Method::PUT)
+        })
+        .await?,
     ))
 }
 
@@ -279,7 +271,13 @@ pub(super) async fn dataset_post(
             "method not allowed",
         ));
     }
-    patch_dataset(State(a), Path((p, d)), Json(parse_body(&body)?)).await
+    update_dataset(
+        State(a),
+        Path((p, d)),
+        axum::http::Method::PATCH,
+        Json(parse_body(&body)?),
+    )
+    .await
 }
 pub(super) async fn table_post(
     State(a): State<App>,
@@ -288,7 +286,13 @@ pub(super) async fn table_post(
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
     if is_patch_override(&headers) && !name.contains(':') {
-        return patch_table(State(a), Path((p, d, name)), Json(parse_body(&body)?)).await;
+        return update_table(
+            State(a),
+            Path((p, d, name)),
+            axum::http::Method::PATCH,
+            Json(parse_body(&body)?),
+        )
+        .await;
     }
     iam(a, p, d, name, parse_body(&body)?, false).await
 }

@@ -99,6 +99,7 @@ impl Destinations {
             config,
         )
     }
+    /// Executes an EXPORT DATA statement against the configured destination.
     pub fn export_query(
         &self,
         engine: &Engine,

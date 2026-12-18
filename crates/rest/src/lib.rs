@@ -131,6 +131,7 @@ fn put_job(
     Ok(())
 }
 
+/// Builds the BigQuery REST API router.
 pub fn router(engine: bq_engine::Engine, exports: bq_export::Destinations) -> Router {
     let app = App {
         engine,
@@ -150,7 +151,7 @@ pub fn router(engine: bq_engine::Engine, exports: bq_export::Destinations) -> Ro
             &route_path("bigquery.datasets.get"),
             get(catalog::dataset)
                 .delete(catalog::delete_dataset)
-                .patch(catalog::patch_dataset)
+                .patch(catalog::update_dataset)
                 .put(catalog::update_dataset)
                 .post(catalog::dataset_post),
         )
@@ -162,7 +163,7 @@ pub fn router(engine: bq_engine::Engine, exports: bq_export::Destinations) -> Ro
             &route_path("bigquery.tables.get"),
             get(catalog::table)
                 .delete(catalog::delete_table)
-                .patch(catalog::patch_table)
+                .patch(catalog::update_table)
                 .put(catalog::update_table)
                 .post(catalog::table_post),
         )

@@ -13,19 +13,6 @@ fn sql_type_inner(field: &Value, depth: usize) -> Result<String> {
         .unwrap_or("STRING")
         .to_ascii_uppercase();
     let typ = match name.as_str() {
-        "STRING" => "VARCHAR".into(),
-        "INTEGER" | "INT64" => "BIGINT".into(),
-        "FLOAT" | "FLOAT64" => "DOUBLE".into(),
-        "BOOLEAN" | "BOOL" => "BOOLEAN".into(),
-        "BYTES" => "BLOB".into(),
-        "DATE" => "DATE".into(),
-        "TIME" => "TIME".into(),
-        "TIMESTAMP" => "TIMESTAMPTZ".into(),
-        "DATETIME" => "TIMESTAMP".into(),
-        "NUMERIC" | "DECIMAL" => "DECIMAL(38,9)".into(),
-        "JSON" => "JSON".into(),
-        #[cfg(feature = "geo")]
-        "GEOGRAPHY" => "VARCHAR".into(),
         "RECORD" | "STRUCT" => {
             let fields = field["fields"]
                 .as_array()
@@ -44,7 +31,9 @@ fn sql_type_inner(field: &Value, depth: usize) -> Result<String> {
             }
             format!("STRUCT({})", children.join(", "))
         }
-        _ => return Err(Error::Invalid(format!("unsupported field type {name}"))),
+        _ => scalar_sql_type(&name)
+            .ok_or_else(|| Error::Invalid(format!("unsupported field type {name}")))?
+            .into(),
     };
     match field["mode"]
         .as_str()
@@ -249,7 +238,16 @@ pub(crate) fn parameter_sql_type(
             .collect::<std::result::Result<Vec<_>, &'static str>>()?;
         return Ok(format!("STRUCT({})", fields.join(", ")));
     }
-    Ok(match name.as_str() {
+    if matches!(name.as_str(), "BIGNUMERIC" | "BIGDECIMAL") {
+        return Err("BIGNUMERIC parameters are unsupported");
+    }
+    scalar_sql_type(&name)
+        .map(str::to_owned)
+        .ok_or("unsupported parameter type")
+}
+
+fn scalar_sql_type(name: &str) -> Option<&'static str> {
+    Some(match name {
         "STRING" => "VARCHAR",
         #[cfg(feature = "geo")]
         "GEOGRAPHY" => "VARCHAR",
@@ -263,8 +261,6 @@ pub(crate) fn parameter_sql_type(
         "TIMESTAMP" => "TIMESTAMPTZ",
         "NUMERIC" | "DECIMAL" => "DECIMAL(38,9)",
         "JSON" => "JSON",
-        "BIGNUMERIC" | "BIGDECIMAL" => return Err("BIGNUMERIC parameters are unsupported"),
-        _ => return Err("unsupported parameter type"),
-    }
-    .into())
+        _ => return None,
+    })
 }

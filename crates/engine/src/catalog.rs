@@ -1,4 +1,4 @@
-use crate::{Engine, Error, Result};
+use crate::{Engine, Error, Result, transaction};
 use bq_sql::{ident, ns, tbl};
 use duckdb::params;
 use serde_json::{Value, json};
@@ -22,8 +22,7 @@ impl Engine {
         v["creationTime"] = json!(now_ms());
         v["lastModifiedTime"] = v["creationTime"].clone();
         let db = self.lock()?;
-        db.execute_batch("BEGIN")?;
-        let result = (|| -> Result<()> {
+        transaction(&db, || {
             let exists: i64 = db.query_row(
                 "SELECT count(*) FROM bq_datasets WHERE project=? AND name=?",
                 params![p, d],
@@ -38,13 +37,7 @@ impl Engine {
             )?;
             db.execute_batch(&format!("CREATE SCHEMA {}", ident(&ns(p, &d))))?;
             Ok(())
-        })();
-        if result.is_ok() {
-            db.execute_batch("COMMIT")?
-        } else {
-            db.execute_batch("ROLLBACK")?
-        }
-        result?;
+        })?;
         Ok(v)
     }
     pub fn get_dataset(&self, p: &str, d: &str) -> Result<Value> {
@@ -92,8 +85,7 @@ impl Engine {
     pub fn delete_dataset(&self, p: &str, d: &str, cascade: bool) -> Result<()> {
         self.get_dataset(p, d)?;
         let db = self.lock()?;
-        db.execute_batch("BEGIN")?;
-        let result = (|| -> Result<()> {
+        transaction(&db, || {
             db.execute_batch(&format!(
                 "DROP SCHEMA {} {}",
                 ident(&ns(p, d)),
@@ -108,13 +100,7 @@ impl Engine {
                 params![p, d],
             )?;
             Ok(())
-        })();
-        if result.is_ok() {
-            db.execute_batch("COMMIT")?
-        } else {
-            db.execute_batch("ROLLBACK")?
-        }
-        result
+        })
     }
     pub fn create_routine(&self, p: &str, d: &str, mut v: Value) -> Result<Value> {
         self.get_dataset(p, d)?;
@@ -137,21 +123,14 @@ impl Engine {
         if count != 0 {
             return Err(Error::Conflict("routine already exists".into()));
         }
-        db.execute_batch("BEGIN")?;
-        let result = (|| -> Result<()> {
+        transaction(&db, || {
             db.execute_batch(&sql)?;
             db.execute(
                 "INSERT INTO bq_routines VALUES (?,?,?,?)",
                 params![p, d, name, v.to_string()],
             )?;
             Ok(())
-        })();
-        if result.is_ok() {
-            db.execute_batch("COMMIT")?
-        } else {
-            db.execute_batch("ROLLBACK")?
-        }
-        result?;
+        })?;
         Ok(v)
     }
     pub fn get_routine(&self, p: &str, d: &str, name: &str) -> Result<Value> {
@@ -193,8 +172,7 @@ impl Engine {
         value["lastModifiedTime"] = json!(now_ms());
         let sql = routine_sql(p, d, name, &value, true)?;
         let db = self.lock()?;
-        db.execute_batch("BEGIN")?;
-        let result = (|| -> Result<()> {
+        transaction(&db, || {
             db.execute_batch(&sql)?;
             let raw: String = db.query_row(
                 "SELECT resource FROM bq_routines WHERE project=? AND dataset=? AND name=?",
@@ -211,34 +189,21 @@ impl Engine {
                 params![value.to_string(), p, d, name],
             )?;
             Ok(())
-        })();
-        if result.is_ok() {
-            db.execute_batch("COMMIT")?
-        } else {
-            db.execute_batch("ROLLBACK")?
-        }
-        result?;
+        })?;
         value.as_object_mut().unwrap().remove("__iam");
         Ok(value)
     }
     pub fn delete_routine(&self, p: &str, d: &str, name: &str) -> Result<()> {
         self.get_routine(p, d, name)?;
         let db = self.lock()?;
-        db.execute_batch("BEGIN")?;
-        let result = (|| -> Result<()> {
+        transaction(&db, || {
             db.execute_batch(&format!("DROP MACRO {}", tbl(p, d, name)))?;
             db.execute(
                 "DELETE FROM bq_routines WHERE project=? AND dataset=? AND name=?",
                 params![p, d, name],
             )?;
             Ok(())
-        })();
-        if result.is_ok() {
-            db.execute_batch("COMMIT")?
-        } else {
-            db.execute_batch("ROLLBACK")?
-        }
-        result
+        })
     }
     pub fn create_table(&self, p: &str, d: &str, mut v: Value) -> Result<Value> {
         self.get_dataset(p, d)?;
@@ -288,18 +253,11 @@ impl Engine {
         if exists != 0 {
             return Err(Error::Conflict("table already exists".into()));
         }
-        db.execute_batch("BEGIN")?;
-        let result = (|| -> Result<()> {
+        transaction(&db, || {
             db.execute_batch(&sql)?;
             set_resource(&db, p, d, &t, view, &v)?;
             Ok(())
-        })();
-        if result.is_ok() {
-            db.execute_batch("COMMIT")?
-        } else {
-            db.execute_batch("ROLLBACK")?
-        }
-        result?;
+        })?;
         Ok(v)
     }
     pub fn get_table(&self, p: &str, d: &str, t: &str) -> Result<Value> {
@@ -315,47 +273,35 @@ impl Engine {
         if columns.is_empty() {
             return Err(Error::NotFound("table not found".into()));
         }
-        let comment: Option<String> = if kind == "VIEW" {
-            db.query_row(
-                "SELECT comment FROM duckdb_views() WHERE schema_name=? AND view_name=?",
-                params![ns(p, d), t],
-                |r| r.get(0),
-            )?
-        } else {
-            db.query_row(
-                "SELECT comment FROM duckdb_tables() WHERE schema_name=? AND table_name=?",
-                params![ns(p, d), t],
-                |r| r.get(0),
-            )?
-        };
-        let mut resource = match comment
-            .as_deref()
-            .and_then(|s| s.strip_prefix("bq-emulator:"))
-        {
-            Some(resource) => serde_json::from_str::<Value>(resource)
-                .map_err(|e| Error::Internal(e.to_string()))?,
-            None => {
-                json!({"kind":"bigquery#table","id":format!("{p}:{d}.{t}"),"selfLink":format!("https://www.googleapis.com/bigquery/v2/projects/{p}/datasets/{d}/tables/{t}"),"type":if kind == "VIEW" {"VIEW"} else {"TABLE"},"tableReference":{"projectId":p,"datasetId":d,"tableId":t}})
-            }
-        };
+        let mut resource = table_resource(&db, p, d, t, kind == "VIEW")?.unwrap_or_else(|| {
+            json!({"kind":"bigquery#table","id":format!("{p}:{d}.{t}"),"selfLink":format!("https://www.googleapis.com/bigquery/v2/projects/{p}/datasets/{d}/tables/{t}"),"type":if kind == "VIEW" {"VIEW"} else {"TABLE"},"tableReference":{"projectId":p,"datasetId":d,"tableId":t}})
+        });
         resource.as_object_mut().unwrap().remove("__iam");
-        let existing = resource
+        let mut existing = std::collections::HashMap::<&str, Vec<&Value>>::new();
+        for field in resource
             .pointer("/schema/fields")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let matches = |field: &&Value, name: &str, typ: &str, nullable: &str| {
-            field["name"] == name
-                && crate::types::sql_type(field).is_ok_and(|physical| {
-                    normalize_type(&physical) == normalize_type(typ)
-                        && ((field["mode"] == "REQUIRED") == (nullable == "NO"))
+            .into_iter()
+            .flatten()
+        {
+            if let Some(name) = field["name"].as_str() {
+                existing.entry(name).or_default().push(field);
+            }
+        }
+        let matched: Vec<_> = columns
+            .iter()
+            .map(|(name, typ, nullable)| {
+                existing.get(name.as_str()).and_then(|fields| {
+                    fields.iter().copied().find(|field| {
+                        crate::types::sql_type(field).is_ok_and(|physical| {
+                            normalize_type(&physical) == normalize_type(typ)
+                                && ((field["mode"] == "REQUIRED") == (nullable == "NO"))
+                        })
+                    })
                 })
-        };
-        let missing = columns.iter().any(|(name, typ, nullable)| {
-            !existing
-                .iter()
-                .any(|field| matches(&field, name, typ, nullable))
-        });
+            })
+            .collect();
+        let missing = matched.iter().any(Option::is_none);
         let inferred = if missing {
             let mut stmt = db.prepare(&format!("SELECT * FROM {} LIMIT 0", tbl(p, d, t)))?;
             let stream = stmt.stream_arrow([])?;
@@ -366,11 +312,8 @@ impl Engine {
         let fields: Vec<Value> = columns
             .iter()
             .enumerate()
-            .map(|(index, (name, typ, nullable))| {
-                if let Some(field) = existing
-                    .iter()
-                    .find(|field| matches(field, name, typ, nullable))
-                {
+            .map(|(index, (_name, typ, nullable))| {
+                if let Some(field) = matched[index] {
                     return field.clone();
                 }
                 let mut field = crate::types::arrow_field(inferred.as_ref().unwrap().field(index));
@@ -420,8 +363,7 @@ impl Engine {
         }
         updated["lastModifiedTime"] = json!(now_ms());
         let db = self.lock()?;
-        db.execute_batch("BEGIN")?;
-        let result = (|| -> Result<()> {
+        transaction(&db, || {
             if let Some(raw) = table_resource(&db, p, d, t, current["type"] == "VIEW")?
                 && let Some(policy) = raw.get("__iam")
             {
@@ -485,13 +427,7 @@ impl Engine {
             }
             set_resource(&db, p, d, t, current["type"] == "VIEW", &updated)?;
             Ok(())
-        })();
-        if result.is_ok() {
-            db.execute_batch("COMMIT")?
-        } else {
-            db.execute_batch("ROLLBACK")?
-        }
-        result?;
+        })?;
         drop(db);
         self.get_table(p, d, t)
     }
@@ -507,8 +443,7 @@ impl Engine {
     pub fn delete_table(&self, p: &str, d: &str, t: &str) -> Result<()> {
         let table = self.get_table(p, d, t)?;
         let db = self.lock()?;
-        db.execute_batch("BEGIN")?;
-        let result = (|| -> Result<()> {
+        transaction(&db, || {
             db.execute_batch(&format!(
                 "DROP {} {}",
                 if table["type"] == "VIEW" {
@@ -519,13 +454,7 @@ impl Engine {
                 tbl(p, d, t)
             ))?;
             Ok(())
-        })();
-        if result.is_ok() {
-            db.execute_batch("COMMIT")?
-        } else {
-            db.execute_batch("ROLLBACK")?
-        }
-        result
+        })
     }
 }
 

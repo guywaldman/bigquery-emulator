@@ -38,6 +38,7 @@ impl From<duckdb::Error> for Error {
         Self::Invalid(e.to_string())
     }
 }
+/// Shared DuckDB-backed catalog and query engine.
 #[derive(Clone)]
 pub struct Engine {
     db: Arc<Mutex<Connection>>,
@@ -91,14 +92,7 @@ impl Engine {
         let meta = self.get_table(p, d, t)?;
         let fields = meta["schema"]["fields"].as_array().unwrap();
         let db = self.lock()?;
-        db.execute_batch("BEGIN")?;
-        let result = Self::append_rows(&db, &ns(p, d), t, fields, rows);
-        if result.is_ok() {
-            db.execute_batch("COMMIT")?
-        } else {
-            db.execute_batch("ROLLBACK")?
-        }
-        result
+        transaction(&db, || Self::append_rows(&db, &ns(p, d), t, fields, rows))
     }
     fn append_rows<'a>(
         db: &Connection,
@@ -172,6 +166,7 @@ impl Engine {
         appender.flush()?;
         Ok(())
     }
+    /// Executes a query and delivers Arrow batches, including an empty batch for an empty result.
     pub fn stream(
         &self,
         p: &str,
@@ -339,16 +334,12 @@ impl Engine {
         internal: bool,
     ) -> Result<QueryResult> {
         let mut rows = Vec::new();
-        let mut schema = json!({"fields":[]});
+        let mut schema = None;
         let mut bytes = 0usize;
         self.stream_mode(p, sql, config, internal, |batch| {
-            let fields: Vec<Value> = batch
-                .schema()
-                .fields()
-                .iter()
-                .map(|field| types::arrow_field(field))
-                .collect();
-            schema = json!({"fields":fields});
+            if schema.is_none() {
+                schema = Some(schema_from_arrow(&batch.schema()));
+            }
             let mut writer: arrow_json::ArrayWriter<_> = arrow_json::WriterBuilder::new()
                 .with_explicit_nulls(true)
                 .build(Vec::new());
@@ -378,14 +369,14 @@ impl Engine {
                 .and_then(Value::as_u64)
                 .ok_or_else(|| Error::Internal("missing DML row count".into()))?;
             rows.clear();
-            schema = json!({"fields":[]});
+            schema = Some(json!({"fields":[]}));
             Some(count)
         } else {
             None
         };
         let total_rows = rows.len() as u64;
         Ok(QueryResult {
-            schema,
+            schema: schema.unwrap_or_else(|| json!({"fields":[]})),
             rows,
             total_rows,
             dml_affected_rows,
@@ -419,6 +410,17 @@ impl Engine {
         result.schema = metadata["schema"].clone();
         Ok(result)
     }
+}
+
+fn transaction(db: &Connection, operation: impl FnOnce() -> Result<()>) -> Result<()> {
+    db.execute_batch("BEGIN")?;
+    let result = operation();
+    if result.is_ok() {
+        db.execute_batch("COMMIT")?;
+    } else {
+        db.execute_batch("ROLLBACK")?;
+    }
+    result
 }
 
 fn json_batch(batch: &arrow_array::RecordBatch) -> Result<arrow_array::RecordBatch> {
