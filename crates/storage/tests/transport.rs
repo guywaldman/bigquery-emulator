@@ -47,7 +47,7 @@ async fn write_and_read_over_grpc() {
         ],
     };
     let req = api::AppendRowsRequest {
-        write_stream: "projects/p/datasets/d/tables/t/streams/_default".into(),
+        write_stream: "projects/p/datasets/d/tables/t/_default".into(),
         rows: Some(api::append_rows_request::Rows::ProtoRows(
             api::append_rows_request::ProtoData {
                 writer_schema: Some(schema),
@@ -131,7 +131,7 @@ async fn write_and_read_over_grpc() {
         responses.message().await.unwrap().unwrap().response,
         Some(api::append_rows_response::Response::AppendResult(_))
     ));
-    let mut read = api::big_query_read_client::BigQueryReadClient::connect(endpoint)
+    let mut read = api::big_query_read_client::BigQueryReadClient::connect(endpoint.clone())
         .await
         .unwrap();
     let session = read
@@ -147,6 +147,52 @@ async fn write_and_read_over_grpc() {
         .await
         .unwrap()
         .into_inner();
+    let mut beta = bq_api::google::cloud::bigquery::storage::v1beta2::big_query_read_client::BigQueryReadClient::connect(endpoint.clone()).await.unwrap();
+    let beta_session = beta
+        .create_read_session(
+            bq_api::google::cloud::bigquery::storage::v1beta2::CreateReadSessionRequest {
+                parent: "projects/p".into(),
+                read_session: Some(
+                    bq_api::google::cloud::bigquery::storage::v1beta2::ReadSession {
+                        table: "projects/p/datasets/d/tables/t".into(),
+                        data_format: 2,
+                        ..Default::default()
+                    },
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let mut beta_rows = beta
+        .read_rows(
+            bq_api::google::cloud::bigquery::storage::v1beta2::ReadRowsRequest {
+                read_stream: beta_session.streams[0].name.clone(),
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let beta_response = beta_rows.message().await.unwrap().unwrap();
+    assert_eq!(beta_response.row_count, 2);
+    assert!(beta_response.schema.is_some());
+    let mut empty = read
+        .read_rows(api::ReadRowsRequest {
+            read_stream: session.streams[0].name.clone(),
+            offset: 2,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let empty_response = empty.message().await.unwrap().unwrap();
+    assert_eq!(empty_response.row_count, 0);
+    assert!(empty_response.schema.is_some());
+    assert!(
+        matches!(empty_response.rows, Some(api::read_rows_response::Rows::ArrowRecordBatch(ref batch)) if !batch.serialized_record_batch.is_empty())
+    );
     let schema = match session.schema.unwrap() {
         api::read_session::Schema::ArrowSchema(s) => s.serialized_schema,
         _ => panic!(),
@@ -194,6 +240,10 @@ async fn write_and_read_over_grpc() {
         .unwrap()
         .into_inner();
     let response = stream.message().await.unwrap().unwrap();
+    assert!(matches!(
+        response.schema,
+        Some(api::read_rows_response::Schema::ArrowSchema(_))
+    ));
     assert_eq!(response.row_count, 2);
     let batch = match response.rows.unwrap() {
         api::read_rows_response::Rows::ArrowRecordBatch(b) => b.serialized_record_batch,

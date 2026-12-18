@@ -31,6 +31,9 @@ pub mod google {
     pub mod cloud {
         pub mod bigquery {
             pub mod storage {
+                pub mod v1beta2 {
+                    tonic::include_proto!("google.cloud.bigquery.storage.v1beta2");
+                }
                 pub mod v1 {
                     tonic::include_proto!("google.cloud.bigquery.storage.v1");
                 }

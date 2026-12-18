@@ -121,15 +121,24 @@ async fn query_function_results_are_serialized_as_bigquery_json() {
 }
 
 #[tokio::test]
-async fn synchronous_query_missing_table_is_invalid_query() {
+async fn synchronous_query_missing_resources_return_not_found() {
     let dir = tempfile::tempdir().unwrap();
     let app = bq_rest::router(
         bq_engine::Engine::open(None).unwrap(),
         bq_export::Destinations::new(dir.path().to_owned(), None),
     );
-    let (status, body) = query(&app, "SELECT * FROM `p.missing.no_table`").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["error"]["errors"][0]["reason"], "invalidQuery");
+    let (status, body) = query(&app, "CREATE SCHEMA present").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for sql in [
+        "SELECT * FROM `p.missing.no_table`",
+        "SELECT * FROM `p.present.no_table`",
+    ] {
+        let (status, body) = query(&app, sql).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"]["code"], 404);
+        assert!(body["error"]["message"].is_string());
+        assert_eq!(body["error"]["errors"][0]["reason"], "notFound");
+    }
 }
 
 #[tokio::test]

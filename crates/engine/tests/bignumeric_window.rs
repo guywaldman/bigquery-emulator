@@ -135,12 +135,12 @@ fn positional_reordered_arguments() {
         .query("p", "SELECT DATE_DIFF(?, ?, DAY) AS n", &config)
         .unwrap();
     assert_eq!(r.rows[0]["n"], 4);
-    let (_, params) = bq_sql::translate("p", None, "SELECT DATE_DIFF(?, ?, DAY)").unwrap();
+    let (_, params) = googlesql::translate("p", None, "SELECT DATE_DIFF(?, ?, DAY)").unwrap();
     assert_eq!(
         params,
         vec![
-            bq_sql::Parameter::Positional(1),
-            bq_sql::Parameter::Positional(0)
+            googlesql::Parameter::Positional(1),
+            googlesql::Parameter::Positional(0)
         ]
     );
 }

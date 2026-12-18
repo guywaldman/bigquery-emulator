@@ -61,6 +61,53 @@ pub(crate) fn has_repeated(field: &Value) -> bool {
             .is_some_and(|fields| fields.iter().any(has_repeated))
 }
 
+pub(crate) fn has_nested_bytes(field: &Value) -> bool {
+    (repeated(field) && field["type"] == "BYTES")
+        || field["fields"].as_array().is_some_and(|fields| {
+            fields
+                .iter()
+                .any(|field| field["type"] == "BYTES" || has_nested_bytes(field))
+        })
+}
+
+pub(crate) fn normalize_nested_bytes(
+    value: &mut Value,
+    field: &Value,
+    is_repeated: bool,
+) -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    if value.is_null() {
+        return Ok(());
+    }
+    if is_repeated {
+        for value in value
+            .as_array_mut()
+            .ok_or_else(|| Error::Invalid("expected array".into()))?
+        {
+            normalize_nested_bytes(value, field, false)?;
+        }
+    } else if field["type"] == "BYTES" {
+        let encoded = value
+            .as_str()
+            .ok_or_else(|| Error::Invalid("invalid bytes".into()))?;
+        let encoded: String = encoded
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let bytes = STANDARD
+            .decode(encoded)
+            .map_err(|_| Error::Invalid("invalid bytes".into()))?;
+        *value = Value::String(bytes.iter().map(|b| format!("\\x{b:02X}")).collect());
+    } else if let (Some(fields), Some(object)) = (field["fields"].as_array(), value.as_object_mut())
+    {
+        for child in fields {
+            if let Some(value) = child["name"].as_str().and_then(|name| object.get_mut(name)) {
+                normalize_nested_bytes(value, child, repeated(child))?;
+            }
+        }
+    }
+    Ok(())
+}
 pub(crate) fn normalize_repeated(rows: &mut [Value], fields: &[Value]) -> Result<()> {
     for row in rows {
         normalize_record(row, fields)?;
@@ -118,7 +165,10 @@ pub(crate) fn validate_record(row: &Value, fields: &[Value], prefix: &str) -> Re
             continue;
         };
         let value = &row[name];
-        if field["mode"] == "REQUIRED" && value.is_null() {
+        if field["mode"] == "REQUIRED"
+            && value.is_null()
+            && !(object.get(name).is_none() && field["defaultValueExpression"].is_string())
+        {
             return Err(Error::Invalid(format!(
                 "Required field {prefix}{name} cannot be null"
             )));

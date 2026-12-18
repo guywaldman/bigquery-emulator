@@ -1,4 +1,4 @@
-use bq_sql::{Parameter, translate, translate_typed};
+use googlesql::{Parameter, translate, translate_typed};
 
 #[test]
 fn rejects_invalid_sql_constructs() {
@@ -184,4 +184,21 @@ fn aggregate_comparisons_preserve_parameter_occurrences() {
         assert_eq!(rewritten.matches('?').count(), 1, "{rewritten}");
         assert!(rewritten.contains("aggregate_gt"), "{rewritten}");
     }
+}
+
+#[test]
+fn quoted_named_parameter() {
+    let (sql, params) = translate("p", None, "SELECT @`boolval`").unwrap();
+    assert_eq!(sql, "SELECT ?");
+    assert_eq!(params, vec![Parameter::Named("boolval".into())]);
+}
+
+#[test]
+fn escaped_backtick_parameter() {
+    let (sql, params) = translate("p", None, r#"SELECT @`a "very" weird \`name\``"#).unwrap();
+    assert_eq!(sql, "SELECT ?");
+    assert_eq!(
+        params,
+        vec![Parameter::Named("a \"very\" weird `name`".into())]
+    );
 }

@@ -615,3 +615,80 @@ fn query_errors_preserve_safe_function_diagnostics() {
         assert_eq!(error, expected, "{sql}");
     }
 }
+
+#[test]
+fn load_interval_bytes_timestamp_and_range_values() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.create_table("p", "d", json!({"tableReference":{"tableId":"typed"},"schema":{"fields":[
+        {"name":"duration","type":"INTERVAL"}, {"name":"bytes","type":"BYTES"},
+        {"name":"ts","type":"TIMESTAMP"}, {"name":"r","type":"RANGE","rangeElementType":{"type":"DATE"}}
+    ]}})).unwrap();
+    e.insert("p", "d", "typed", &[json!({"duration":"P7Y11M9DT4H15M37.123456S","bytes":"DQo=\n","ts":1565357902.017896,"r":"[2020-01-01, 2020-02-01)"})]).unwrap();
+    let result = e
+        .query(
+            "p",
+            "SELECT bytes, ts, RANGE_START(r) AS start FROM `p.d.typed`",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.rows[0]["bytes"], "DQo=");
+    assert_eq!(result.rows[0]["start"], "2020-01-01");
+    e.insert(
+        "p",
+        "d",
+        "typed",
+        &[json!({"duration":"P-10000Y0M-3660000DT-87840000H0M0S"})],
+    )
+    .unwrap();
+    let result = e
+        .query(
+            "p",
+            "SELECT EXTRACT(HOUR FROM duration) AS h FROM `p.d.typed` WHERE bytes IS NULL",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(result.rows[0]["h"], -87840000);
+    let rows = e.read_table("p", "d", "typed", 0, 10).unwrap();
+    assert_eq!(rows.schema["fields"][0]["type"], "INTERVAL");
+    assert_eq!(rows.rows[0]["duration"], "7-11 9 4:15:37.123456");
+    assert_eq!(rows.rows[1]["duration"], "-10000-0 -3660000 -87840000:0:0");
+}
+
+#[test]
+fn omitted_fields_use_column_defaults() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.create_table(
+        "p",
+        "d",
+        json!({"tableReference":{"tableId":"defaults"},"schema":{"fields":[
+            {"name":"username","type":"STRING","defaultValueExpression":"'FOO'"},
+            {"name":"created","type":"TIMESTAMP","defaultValueExpression":"CURRENT_TIMESTAMP"}
+        ]}}),
+    )
+    .unwrap();
+    let table = e.get_table("p", "d", "defaults").unwrap();
+    assert_eq!(
+        table["schema"]["fields"][1]["defaultValueExpression"],
+        "CURRENT_TIMESTAMP"
+    );
+    e.insert(
+        "p",
+        "d",
+        "defaults",
+        &[
+            json!({"username":"john"}),
+            json!({"created":"2015-12-01 00:00:00+00"}),
+            json!({"username":null}),
+        ],
+    )
+    .unwrap();
+    let rows = e.read_table("p", "d", "defaults", 0, 10).unwrap().rows;
+    assert!(!rows[0]["created"].is_null());
+    assert_eq!(rows[1]["username"], "FOO");
+    assert!(rows[2]["username"].is_null());
+}

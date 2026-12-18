@@ -13,26 +13,28 @@ pub(super) async fn query(
     let jobs = a.jobs.clone();
     let engine = a.engine.clone();
     let dry_run = v["dryRun"].as_bool().unwrap_or(false);
-    let (out, batches, query_config, project, mut stats) = run(move || {
-        let (out, stats, batches) = execute_query(&a.engine, &a.exports, &p, &v, dry_run, false)
-            .map_err(|error| match error {
-                bq_engine::Error::NotFound(message) if message.starts_with("Not found: Table ") => {
-                    bq_engine::Error::InvalidQuery(message)
-                }
-                other => other,
-            })?;
-        Ok((out, batches, v, p, stats))
+    let (out, batches, query_config, project, mut stats, location) = run(move || {
+        let (out, stats, batches) = execute_query(&a.engine, &a.exports, &p, &v, dry_run, false)?;
+        let location = v["location"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| a.engine.infer_query_location(&p, v["query"].as_str()?, &v))
+            .unwrap_or_else(|| "US".into());
+        Ok((out, batches, v, p, stats, location))
     })
     .await?;
     if dry_run {
-        return Ok(Json(
-            json!({"kind":"bigquery#queryResponse","jobComplete":true,
+        let mut result = json!({"kind":"bigquery#queryResponse","jobComplete":true,
             "totalBytesProcessed":stats["query"]["totalBytesProcessed"],
-            "statementType":stats["query"]["statementType"]}),
-        ));
+            "statementType":stats["query"]["statementType"]});
+        if stats["query"]["statementType"] == "SELECT" {
+            result["jobReference"] =
+                json!({"projectId":project,"jobId":new_job_id(),"location":location});
+            result["schema"] = stats["query"]["schema"].clone();
+        }
+        return Ok(Json(result));
     }
     let id = new_job_id();
-    let location = query_config["location"].as_str().unwrap_or("US");
     let reference = json!({"projectId":project,"jobId":id,"location":location});
     record_times(&mut stats, start_time);
     let mut resource =
@@ -50,14 +52,31 @@ pub(super) async fn query(
         register_anonymous(&engine, &jobs[&key])?;
         jobs[&key].clone()
     };
-    let mut out = paged_result(
-        &job,
-        &Params {
-            max_results: limit,
-            ..Default::default()
-        },
-    )?;
-    if use_int64 {
+    let arrow = job.resource["configuration"]["query"]["queryResultsFormat"] == "ARROW";
+    let mut out = if arrow {
+        if let Some(snapshot) = &job.anonymous {
+            if let Some(batch) = snapshot.batches.first() {
+                use base64::{Engine as _, engine::general_purpose::STANDARD};
+                let count = batch.num_rows().min(limit.unwrap_or(100).min(10000));
+                let batch = bq_engine::external_arrow_batch(&batch.slice(0, count))?;
+                let mut out = json!({"schema":snapshot.schema,"totalRows":snapshot.total_rows.to_string(),"jobComplete":true});
+                out["arrowSchema"] =
+                    json!({"serializedSchema":STANDARD.encode(bq_engine::ipc::schema(&batch)?)});
+                out["arrowRecordBatch"] = json!({"serializedRecordBatch":STANDARD.encode(bq_engine::ipc::batch(&batch, None)?),"rowCount":count.to_string()});
+                if count < snapshot.total_rows {
+                    out["pageToken"] = json!(count.to_string());
+                }
+                Some(out)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }.map_or_else(|| paged_result(&job, &Params { max_results: limit, ..Default::default() }), Ok)?;
+    if use_int64 && !arrow {
         use_int64_timestamps(&mut out);
     }
     out["location"] = reference["location"].clone();
@@ -71,6 +90,20 @@ fn record_times(stats: &mut Value, start_time: String) {
     stats["startTime"] = json!(start_time);
     stats["creationTime"] = Value::String(start_time);
     stats["endTime"] = Value::String(timestamp_millis());
+}
+fn normalize_parameter_values(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            if let Some(value @ Value::Number(_)) = object.get_mut("value") {
+                *value = Value::String(value.to_string());
+            }
+            for value in object.values_mut() {
+                normalize_parameter_values(value);
+            }
+        }
+        Value::Array(values) => values.iter_mut().for_each(normalize_parameter_values),
+        _ => {}
+    }
 }
 
 fn timestamp_millis() -> String {
@@ -293,7 +326,7 @@ pub(super) async fn create_job(
 }
 
 fn statement_type(sql: &str) -> &'static str {
-    let (keyword, rest) = bq_sql::split_keyword(sql);
+    let (keyword, rest) = googlesql::split_keyword(sql);
     match keyword.to_ascii_uppercase().as_str() {
         "SELECT" | "WITH" => "SELECT",
         "INSERT" => "INSERT",
@@ -302,7 +335,7 @@ fn statement_type(sql: &str) -> &'static str {
         "MERGE" => "MERGE",
         "CREATE" | "DROP" => match (
             keyword.eq_ignore_ascii_case("CREATE"),
-            bq_sql::first_keyword(rest).to_ascii_uppercase().as_str(),
+            googlesql::first_keyword(rest).to_ascii_uppercase().as_str(),
         ) {
             (true, "SCHEMA") => "CREATE_SCHEMA",
             (false, "SCHEMA") => "DROP_SCHEMA",
@@ -330,9 +363,14 @@ fn execute_query(
     let statement_type = statement_type(sql);
     if dry_run {
         engine.validate_query(project, sql, q)?;
+        let (schema, bytes) = if statement_type == "SELECT" {
+            engine.describe_query(project, sql, q)?
+        } else {
+            (Value::Null, 0)
+        };
         return Ok((
             json!({"jobComplete":true}),
-            json!({"query":{"totalBytesProcessed":"0","statementType":statement_type}}),
+            json!({"query":{"totalBytesProcessed":bytes.to_string(),"statementType":statement_type,"schema":schema}}),
             vec![],
         ));
     }
@@ -380,6 +418,13 @@ fn execute_query(
     let mut stats = json!({"query":{"totalBytesProcessed":"0","statementType":statement_type}});
     if let Some(count) = result.dml_affected_rows {
         stats["query"]["numDmlAffectedRows"] = json!(count.to_string());
+        if matches!(statement_type, "INSERT" | "UPDATE" | "DELETE") {
+            stats["query"]["dmlStats"] = json!({
+                "insertedRowCount": if statement_type == "INSERT" { count } else { 0 }.to_string(),
+                "updatedRowCount": if statement_type == "UPDATE" { count } else { 0 }.to_string(),
+                "deletedRowCount": if statement_type == "DELETE" { count } else { 0 }.to_string(),
+            });
+        }
     }
     Ok((result_json(result), stats, vec![]))
 }
@@ -426,7 +471,19 @@ pub(super) async fn execute_job(
         }
         _ => return Err(invalid_upload("Invalid job ID")),
     };
-    let location = reference["location"].as_str().unwrap_or("US");
+    let location = if let Some(location) = reference["location"].as_str() {
+        location.to_owned()
+    } else if let Some(sql) = v["configuration"]["query"]["query"].as_str() {
+        let engine = a.engine.clone();
+        let project = p.clone();
+        let sql = sql.to_owned();
+        let config = v["configuration"]["query"].clone();
+        run(move || Ok(engine.infer_query_location(&project, &sql, &config)))
+            .await?
+            .unwrap_or_else(|| "US".into())
+    } else {
+        "US".into()
+    };
     let reference = json!({"projectId":p,"jobId":id,"location":location});
     let key = format!("{p}:{id}");
     let start_time = timestamp_millis();
@@ -517,6 +574,7 @@ pub(super) async fn execute_job(
         }
     };
     let mut job = v;
+    normalize_parameter_values(&mut job["configuration"]["query"]["queryParameters"]);
     job["kind"] = json!("bigquery#job");
     job["jobReference"] = reference;
     if !batches.is_empty() {

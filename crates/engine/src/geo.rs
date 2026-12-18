@@ -86,7 +86,7 @@ pub(crate) fn normalize_batch(
     if values.is_empty() {
         return Ok(());
     }
-    let mut stmt = db.prepare("SELECT ST_GEOGFROMTEXT(value) FROM UNNEST(?) AS t(value)")?;
+    let mut stmt = db.prepare("SELECT CASE WHEN starts_with(ltrim(value), '{') THEN ST_GEOGFROMGEOJSON(value) WHEN regexp_full_match(value, '[0-9A-Fa-f]+') AND length(value) % 2 = 0 THEN ST_GEOGFROMTEXT(ST_AsText(ST_GeomFromWKB(from_hex(value)))) ELSE ST_GEOGFROMTEXT(value) END FROM UNNEST(?) AS t(value)")?;
     for chunk in values.chunks_mut(1024) {
         let input = DbValue::List(
             chunk

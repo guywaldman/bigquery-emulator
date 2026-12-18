@@ -109,7 +109,13 @@ fn avro_schema_rejects_unsupported_arrow_types() {
         Field::new("text", DataType::Utf8, true),
     ]);
     assert!(bq_export::avro::schema(&supported).is_ok());
-    let unsupported = Schema::new(vec![Field::new("date", DataType::Date32, true)]);
+    let date = Schema::new(vec![Field::new("date", DataType::Date32, true)]);
+    assert!(format!("{:?}", bq_export::avro::schema(&date).unwrap()).contains("Date"));
+    let unsupported = Schema::new(vec![Field::new(
+        "duration",
+        DataType::Duration(arrow_schema::TimeUnit::Second),
+        true,
+    )]);
     assert!(bq_export::avro::schema(&unsupported).is_err());
     let invalid_name = Schema::new(vec![Field::new("bad name", DataType::Utf8, true)]);
     assert!(bq_export::avro::schema(&invalid_name).is_err());

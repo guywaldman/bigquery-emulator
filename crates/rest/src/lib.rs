@@ -612,14 +612,19 @@ fn cell_scalar(v: &Value, field: &Value) -> Value {
         return v["__bq_bignumeric"].clone();
     }
     if field["type"] == "RANGE" {
-        let bound = |key: &str| {
-            let value = cell_scalar(&v[key], &field["rangeElementType"]);
+        let bound = |key: &str, external: &str| {
+            let value = cell_scalar(
+                v.get(key)
+                    .or_else(|| v.get(external))
+                    .unwrap_or(&Value::Null),
+                &field["rangeElementType"],
+            );
             value.as_str().unwrap_or("UNBOUNDED").to_owned()
         };
         return Value::String(format!(
             "[{}, {})",
-            bound("__bq_range_start"),
-            bound("__bq_range_end")
+            bound("__bq_range_start", "start"),
+            bound("__bq_range_end", "end")
         ));
     }
     if let Some(fields) = field["fields"].as_array() {

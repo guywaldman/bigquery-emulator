@@ -24,8 +24,8 @@ fn points_distance_and_geography_storage() {
     assert_eq!(row["nearby"], true);
     let result=engine.query("p","SELECT ST_X(ST_GEOGPOINT(181,20)) AS x, ST_GEOGFROMTEXT('POINT (10 20)') AS wkt, ST_GEOGFROMGEOJSON('{\"type\":\"Point\",\"coordinates\":[10,20]}') AS geojson, ST_GEOGPOINT(NULL, 1) AS nil",&json!({})).unwrap();
     assert_eq!(result.rows[0]["x"], -179.0);
-    assert_eq!(result.rows[0]["wkt"], "POINT (10 20)");
-    assert_eq!(result.rows[0]["geojson"], "POINT (10 20)");
+    assert_eq!(result.rows[0]["wkt"], "POINT(10 20)");
+    assert_eq!(result.rows[0]["geojson"], "POINT(10 20)");
     assert!(result.rows[0]["nil"].is_null());
     assert!(
         engine
@@ -84,7 +84,7 @@ fn nested_geography_and_failed_load_are_atomic() {
             "p",
             "d",
             "t",
-            &[json!({"positions":["POINT (181 0)"],"place":{"point":"POINT (1 2)"}})],
+            &[json!({"positions":["POINT (181 0)"],"place":{"point":"POINT(1 2)"}})],
         )
         .unwrap();
     let config = json!({"writeDisposition":"WRITE_APPEND"});
@@ -164,9 +164,37 @@ fn geography_uses_reserved_schema_without_overwriting_user_macros() {
 fn wkt_and_geojson_functions_accept_expression_values() {
     let engine = Engine::open(None).unwrap();
     let row=&engine.query("p","SELECT ST_ASTEXT(ST_GEOGPOINT(1,2)) AS wkt, ST_ASGEOJSON(ST_GEOGPOINT(1,2)) AS geojson",&json!({})).unwrap().rows[0];
-    assert_eq!(row["wkt"], "POINT (1 2)");
+    assert_eq!(row["wkt"], "POINT(1 2)");
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(row["geojson"].as_str().unwrap()).unwrap()["coordinates"],
         json!([1.0, 2.0])
     );
+}
+
+#[test]
+fn create_table_geography_preserves_schema() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset(
+            "p",
+            serde_json::json!({"datasetReference":{"datasetId":"d"}}),
+        )
+        .unwrap();
+    engine
+        .query(
+            "p",
+            "CREATE TABLE d.places (name STRING, point GEOGRAPHY)",
+            &serde_json::json!({}),
+        )
+        .unwrap();
+    let table = engine.get_table("p", "d", "places").unwrap();
+    assert_eq!(table["schema"]["fields"][1]["type"], "GEOGRAPHY");
+    let result = engine
+        .query(
+            "p",
+            "SELECT * FROM d.places ORDER BY name",
+            &serde_json::json!({}),
+        )
+        .unwrap();
+    assert_eq!(result.schema["fields"][1]["type"], "GEOGRAPHY");
 }

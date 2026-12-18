@@ -81,3 +81,36 @@ fn rejects_values_outside_arrow_precision() {
         .unwrap_err();
     assert!(err.to_string().contains("precision 76"));
 }
+
+#[test]
+fn exports_range_field_names() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    engine.create_table("p", "d", json!({"tableReference":{"tableId":"ranges"},"schema":{"fields":[{"name":"r","type":"RANGE","rangeElementType":{"type":"DATE"}}]}})).unwrap();
+    engine
+        .insert(
+            "p",
+            "d",
+            "ranges",
+            &[json!({"r":"[2020-01-01, 2020-02-01)"})],
+        )
+        .unwrap();
+    engine
+        .stream_native(
+            "p",
+            &bq_engine::table_sql("p", "d", "ranges").unwrap(),
+            &json!({}),
+            |batch| {
+                let batch = bq_engine::external_arrow_batch(&batch)?;
+                let DataType::Struct(fields) = batch.schema().field(0).data_type().clone() else {
+                    panic!("expected range struct")
+                };
+                assert_eq!(fields[0].name(), "start");
+                assert_eq!(fields[1].name(), "end");
+                Ok(())
+            },
+        )
+        .unwrap();
+}

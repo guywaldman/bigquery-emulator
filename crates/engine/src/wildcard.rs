@@ -1,6 +1,6 @@
 use crate::{Error, Result};
-use bq_sql::ident;
 use duckdb::{Connection, params};
+use googlesql::ident;
 use std::collections::HashMap;
 
 use crate::lex::tokens;

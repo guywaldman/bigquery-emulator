@@ -11,7 +11,7 @@ avro = ["dep:bq-export"]
 [dependencies]
 bq-api = { path = "../api", default-features = false, features = ["grpc"] }
 bq-engine = { path = "../engine" }
-bq-sql = { path = "../sql" }
+googlesql = { path = "../googlesql" }
 arrow-array = "60"
 arrow-ipc = "60"
 arrow-select = "60"

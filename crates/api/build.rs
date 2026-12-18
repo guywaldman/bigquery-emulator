@@ -27,7 +27,10 @@ fn main() {
         }
         tonic_build::configure()
             .compile_protos(
-                &[proto.join("google/cloud/bigquery/storage/v1/storage.proto")],
+                &[
+                    proto.join("google/cloud/bigquery/storage/v1/storage.proto"),
+                    proto.join("google/cloud/bigquery/storage/v1beta2/storage.proto"),
+                ],
                 &[proto],
             )
             .unwrap();

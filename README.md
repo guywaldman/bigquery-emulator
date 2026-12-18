@@ -31,7 +31,7 @@ Parameters include `BIGNUMERIC`, `INTERVAL` and ranges of `DATE`, `DATETIME` or 
 
 Discovery lists the full upstream API. Dataset undelete and models are unsupported. Row access policies are stored as metadata and do not restrict reads. IAM permission checks return requested permissions for existing tables and routines without evaluating policies. Service account lookup returns a synthetic address under `emulator.invalid`. Adding a repeated field inside an existing record is unsupported.
 
-Jobs run synchronously and cannot be cancelled. Dry runs validate a single query or DML statement and report zero bytes processed. The in-memory job cache holds up to 1,024 jobs or 64 MiB. SELECT results without a destination are available through REST and Storage Read until their job is deleted or evicted. These temporary tables support top-level field selection and sampling. Row restrictions require a physical table. Queries with explicit destinations have a 10 MiB JSON limit. Loads are limited to 64 MiB and 100,000 rows.
+Jobs run synchronously and cannot be cancelled. Dry runs validate a single query or DML statement. SELECT dry-run byte counts approximate DuckDB scan cardinalities using fixed column widths; other statements report zero. The in-memory job cache holds up to 1,024 jobs or 64 MiB. SELECT results without a destination are available through REST and Storage Read until their job is deleted or evicted. These temporary tables support top-level field selection and sampling. Row restrictions require a physical table. Queries with explicit destinations have a 10 MiB JSON limit. Loads are limited to 64 MiB and 100,000 rows.
 
 ## Indexes and geography
 

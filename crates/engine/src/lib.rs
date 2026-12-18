@@ -31,6 +31,8 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
+pub mod ipc;
+
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 pub enum Error {
@@ -84,7 +86,7 @@ pub struct QueryResult {
     pub total_rows: u64,
     pub dml_affected_rows: Option<u64>,
 }
-use bq_sql::{ns, tbl};
+use googlesql::{ns, tbl};
 pub fn table_sql(p: &str, d: &str, t: &str) -> Result<String> {
     Ok(format!("SELECT * FROM {}", tbl(p, d, t)))
 }
@@ -225,6 +227,7 @@ impl Engine {
     ) -> Result<()> {
         let names: Vec<&str> = fields.iter().map(|f| f["name"].as_str().unwrap()).collect();
         let repeated = fields.iter().any(rows::has_repeated);
+        let nested_bytes = fields.iter().any(rows::has_nested_bytes);
         let bignumeric_fields: Vec<bool> = fields.iter().map(rows::has_bignumeric).collect();
         #[cfg(feature = "geo")]
         let geography = fields.iter().any(geo::contains_geography);
@@ -237,10 +240,25 @@ impl Engine {
             if batch.is_empty() {
                 break;
             }
-            let normalized = if repeated || geography {
+            let normalized = if repeated || geography || nested_bytes {
                 let mut normalized: Vec<Value> = batch.iter().map(|row| (*row).clone()).collect();
                 if repeated {
                     rows::normalize_repeated(&mut normalized, fields)?;
+                }
+                if nested_bytes {
+                    for row in &mut normalized {
+                        for field in fields.iter().filter(|field| rows::has_nested_bytes(field)) {
+                            if let Some(value) =
+                                field["name"].as_str().and_then(|name| row.get_mut(name))
+                            {
+                                rows::normalize_nested_bytes(
+                                    value,
+                                    field,
+                                    field["mode"] == "REPEATED",
+                                )?;
+                            }
+                        }
+                    }
                 }
                 #[cfg(feature = "geo")]
                 if geography {
@@ -281,6 +299,21 @@ impl Engine {
                                     )
                                 }
                                 Value::Bool(x) => (*x).into(),
+                                Value::Number(x) if field["type"] == "TIMESTAMP" => {
+                                    let micros = x.as_f64().unwrap() * 1_000_000.0;
+                                    if !micros.is_finite()
+                                        || micros < i64::MIN as f64
+                                        || micros >= i64::MAX as f64
+                                    {
+                                        return Err(Error::Invalid(
+                                            "Invalid timestamp value".into(),
+                                        ));
+                                    }
+                                    duckdb::types::Value::Timestamp(
+                                        duckdb::types::TimeUnit::Microsecond,
+                                        micros.round() as i64,
+                                    )
+                                }
                                 Value::Number(x) => {
                                     if let Some(i) = x.as_i64() {
                                         i.into()
@@ -289,13 +322,34 @@ impl Engine {
                                     }
                                 }
                                 Value::String(x) if field["type"] == "BYTES" => {
-                                    duckdb::types::Value::Blob(STANDARD.decode(x).map_err(
-                                        |_| {
+                                    let text = if x.bytes().any(|b| b.is_ascii_whitespace()) {
+                                        std::borrow::Cow::Owned(
+                                            x.chars()
+                                                .filter(|c| !c.is_ascii_whitespace())
+                                                .collect::<String>(),
+                                        )
+                                    } else {
+                                        std::borrow::Cow::Borrowed(x.as_str())
+                                    };
+                                    duckdb::types::Value::Blob(
+                                        STANDARD.decode(text.as_bytes()).map_err(|_| {
                                             Error::Invalid(format!(
                                                 "Invalid base64 value for field {n}"
                                             ))
-                                        },
-                                    )?)
+                                        })?,
+                                    )
+                                }
+                                Value::String(x)
+                                    if field["type"] == "INTERVAL" && x.starts_with('P') =>
+                                {
+                                    types::interval_parameter(x)?
+                                }
+                                Value::String(x) if field["type"] == "RANGE" => {
+                                    let inner = x.strip_prefix('[').and_then(|s| s.strip_suffix(')'))
+                                        .ok_or_else(|| Error::Invalid("Invalid range value".into()))?;
+                                    let (start, end) = inner.split_once(',').ok_or_else(|| Error::Invalid("Invalid range value".into()))?;
+                                    let endpoint = |s: &str| if s.trim().eq_ignore_ascii_case("UNBOUNDED") { Value::Null } else { serde_json::json!({"value": s.trim()}) };
+                                    types::parameter(field, &serde_json::json!({"rangeValue":{"start":endpoint(start),"end":endpoint(end)}}))?
                                 }
                                 Value::String(x) => x.clone().into(),
                                 x => x.to_string().into(),
@@ -303,9 +357,61 @@ impl Engine {
                         },
                     )
                     .collect::<Result<_>>()?;
-                appender
-                    .append_row(duckdb::appender_params_from_iter(vals.iter()))
+                let omitted_defaults = fields.iter().any(|field| {
+                    field["defaultValueExpression"].is_string()
+                        && row.get(field["name"].as_str().unwrap()).is_none()
+                });
+                if omitted_defaults
+                    || fields.iter().zip(&vals).any(|(field, value)| {
+                        field["type"] == "INTERVAL"
+                            && matches!(value, duckdb::types::Value::Text(_))
+                    })
+                {
+                    appender
+                        .flush()
+                        .map_err(|_| Error::Invalid("Invalid row value".into()))?;
+                    let selected: Vec<_> = fields
+                        .iter()
+                        .zip(&vals)
+                        .filter(|(field, _)| {
+                            !field["defaultValueExpression"].is_string()
+                                || row.get(field["name"].as_str().unwrap()).is_some()
+                        })
+                        .collect();
+                    let placeholders = selected
+                        .iter()
+                        .map(|(field, value)| {
+                            if field["type"] == "INTERVAL"
+                                && matches!(value, duckdb::types::Value::Text(_))
+                            {
+                                "CAST(? AS INTERVAL)"
+                            } else {
+                                "?"
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let target = format!("{}.{}", googlesql::ident(schema), googlesql::ident(t));
+                    let sql = if selected.is_empty() {
+                        format!("INSERT INTO {target} DEFAULT VALUES")
+                    } else {
+                        let columns = selected
+                            .iter()
+                            .map(|(field, _)| googlesql::ident(field["name"].as_str().unwrap()))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        format!("INSERT INTO {target} ({columns}) VALUES ({placeholders})")
+                    };
+                    db.execute(
+                        &sql,
+                        duckdb::params_from_iter(selected.iter().map(|(_, value)| *value)),
+                    )
                     .map_err(|_| Error::Invalid("Invalid row value".into()))?;
+                } else {
+                    appender
+                        .append_row(duckdb::appender_params_from_iter(vals.iter()))
+                        .map_err(|_| Error::Invalid("Invalid row value".into()))?;
+                }
             }
         }
         appender
@@ -334,16 +440,118 @@ impl Engine {
     }
     /// Binds one query or DML statement without executing it.
     pub fn validate_query(&self, p: &str, sql: &str, config: &Value) -> Result<()> {
-        let keyword = bq_sql::first_keyword(sql);
+        let keyword = googlesql::first_keyword(sql);
         if !keyword.eq_ignore_ascii_case("SELECT")
             && !keyword.eq_ignore_ascii_case("WITH")
-            && !bq_sql::is_dml(sql)
+            && !googlesql::is_dml(sql)
         {
             return Err(Error::InvalidQuery(
                 "Expected a query or DML statement".into(),
             ));
         }
         self.stream_mode(p, sql, config, QueryMode::DryRun, |_| Ok(()))
+    }
+    pub fn describe_query(&self, p: &str, sql: &str, config: &Value) -> Result<(Value, u64)> {
+        let default = config["defaultDataset"]["datasetId"].as_str();
+        let project = config["defaultDataset"]["projectId"].as_str().unwrap_or(p);
+        let (sql, values) = bind_sql(project, default, sql, config)?;
+        let db = self.lock()?.try_clone()?;
+        #[cfg(feature = "geo")]
+        geo::configure(&db)?;
+        #[cfg(not(feature = "geo"))]
+        db.execute_batch("SET search_path='bq_internal,main'")?;
+        let sql = wildcard::expand(&db, sql)?;
+        let sql = sql.trim().trim_end_matches(';');
+        let mut stmt = db.prepare(&format!("DESCRIBE {sql}"))?;
+        let columns = stmt
+            .query_map(duckdb::params_from_iter(values.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let fields: Vec<Value> = columns
+            .iter()
+            .map(|(name, typ)| {
+                let typ = type_names::name(typ);
+                json!({"name":name,"type":typ,"mode":"NULLABLE"})
+            })
+            .collect();
+        let mut explain = db.prepare(&format!("EXPLAIN (FORMAT JSON) {sql}"))?;
+        let plan: String =
+            explain.query_row(duckdb::params_from_iter(values.iter()), |row| row.get(1))?;
+        fn scan_rows(node: &Value) -> u64 {
+            let own = if node["name"]
+                .as_str()
+                .is_some_and(|name| matches!(name.trim(), "SEQ_SCAN" | "TABLE_SCAN"))
+            {
+                node["extra_info"]["Estimated Cardinality"]
+                    .as_str()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            node["children"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .fold(own, |sum, child| sum.saturating_add(scan_rows(child)))
+        }
+        let plan: Value =
+            serde_json::from_str(&plan).map_err(|e| Error::Internal(e.to_string()))?;
+        let rows = plan
+            .as_array()
+            .into_iter()
+            .flatten()
+            .fold(0u64, |sum, node| sum.saturating_add(scan_rows(node)));
+        let width: u64 = columns
+            .iter()
+            .map(|(_, typ)| match typ.as_str() {
+                "BOOLEAN" | "TINYINT" | "UTINYINT" => 1,
+                "SMALLINT" | "USMALLINT" => 2,
+                "INTEGER" | "UINTEGER" | "FLOAT" | "DATE" => 4,
+                "BIGINT"
+                | "UBIGINT"
+                | "DOUBLE"
+                | "TIME"
+                | "TIMESTAMP"
+                | "TIMESTAMP WITH TIME ZONE" => 8,
+                _ => 16,
+            })
+            .sum();
+        Ok((json!({"fields":fields}), rows.saturating_mul(width)))
+    }
+    pub fn infer_query_location(&self, p: &str, sql: &str, config: &Value) -> Option<String> {
+        let default = config["defaultDataset"]["datasetId"].as_str();
+        let project = config["defaultDataset"]["projectId"].as_str().unwrap_or(p);
+        let tokens = lex::tokens(sql, true);
+        let mut location = None;
+        for (i, token) in tokens.iter().enumerate() {
+            if token.quoted
+                || !(token.text.eq_ignore_ascii_case("FROM")
+                    || token.text.eq_ignore_ascii_case("JOIN"))
+            {
+                continue;
+            }
+            let Some(((p, d, _), _)) = lex::table_reference(&tokens, i + 1, project, default)
+            else {
+                continue;
+            };
+            let Some(found) = self
+                .get_dataset(p, d)
+                .ok()
+                .and_then(|d| d["location"].as_str().map(str::to_owned))
+            else {
+                continue;
+            };
+            if location
+                .as_ref()
+                .is_some_and(|previous: &String| !previous.eq_ignore_ascii_case(&found))
+            {
+                return None;
+            }
+            location = Some(found);
+        }
+        location
     }
     fn stream_mode(
         &self,
@@ -368,6 +576,42 @@ impl Engine {
         }
         let location = config["location"].as_str().unwrap_or("US").to_owned();
         let original_sql = sql.to_owned();
+        let direct_geography = if !internal
+            && sql
+                .trim_start()
+                .get(..6)
+                .is_some_and(|word| word.eq_ignore_ascii_case("SELECT"))
+        {
+            let tokens = lex::tokens(sql, true);
+            if tokens.len() >= 4
+                && tokens[0].text.eq_ignore_ascii_case("SELECT")
+                && tokens[1].text == "*"
+                && tokens[2].text.eq_ignore_ascii_case("FROM")
+            {
+                if let Some(((p, d, t), next)) =
+                    lex::table_reference(&tokens, 3, default_project, default)
+                {
+                    let tail = &tokens[next..];
+                    let direct = tail.is_empty()
+                        || (tail.len() >= 3
+                            && tail[0].text.eq_ignore_ascii_case("ORDER")
+                            && tail[1].text.eq_ignore_ascii_case("BY")
+                            && !tail.iter().any(|t| t.text.eq_ignore_ascii_case("JOIN")));
+                    if direct {
+                        let db = self.lock()?;
+                        catalog::geography_fields(&db, p, d, t)?
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         tracing::trace!(stage = "translation", "query stage");
         let (sql, values) = if internal {
             (sql.to_owned(), Vec::new())
@@ -463,9 +707,16 @@ impl Engine {
                     .zip(names)
                     .map(|((field, json), name)| {
                         let mut field = field.as_ref().clone().with_name(name);
-                        if *json {
+                        if *json
+                            || direct_geography
+                                .iter()
+                                .any(|name| name.eq_ignore_ascii_case(field.name()))
+                        {
                             let mut metadata = field.metadata().clone();
-                            metadata.insert("bq.logical_type", "JSON");
+                            metadata.insert(
+                                "bq.logical_type",
+                                if *json { "JSON" } else { "GEOGRAPHY" },
+                            );
                             field = field.with_metadata(metadata);
                         }
                         field
@@ -544,7 +795,7 @@ impl Engine {
             rows.append(&mut batch_rows);
             Ok(())
         })?;
-        let dml_affected_rows = if bq_sql::is_dml(sql) {
+        let dml_affected_rows = if googlesql::is_dml(sql) {
             let count = rows
                 .first()
                 .and_then(|row| row.get("Count"))
@@ -582,9 +833,24 @@ impl Engine {
         let total = count.rows[0]["n"]
             .as_u64()
             .ok_or_else(|| Error::Internal("invalid row count".into()))?;
+        let fields = metadata["schema"]["fields"]
+            .as_array()
+            .ok_or_else(|| Error::Internal("missing table schema".into()))?;
+        let projection = fields.iter().map(|field| {
+            let name = googlesql::ident(field["name"].as_str().unwrap_or(""));
+            if field["type"] != "INTERVAL" || field["mode"] == "REPEATED" { return name; }
+            let part = |unit: &str| format!("extract({unit} from {name})");
+            let (year, month, day, hour, minute, micros) = (part("year"), part("month"), part("day"), part("hour"), part("minute"), part("microsecond"));
+            format!("CASE WHEN {name} IS NULL THEN NULL ELSE printf('%s%d-%d %d %s%d:%d:%s', CASE WHEN {year}<0 OR {month}<0 THEN '-' ELSE '' END, abs({year}), abs({month}), {day}, CASE WHEN {hour}<0 OR {minute}<0 OR {micros}<0 THEN '-' ELSE '' END, abs({hour}), abs({minute}), rtrim(rtrim(printf('%.6f', abs({micros}) / 1000000.0), '0'), '.')) END AS {name}")
+        }).collect::<Vec<_>>().join(", ");
         let mut result = self.query_mode(
             p,
-            &format!("{} LIMIT {} OFFSET {}", table_sql(p, d, t)?, limit, offset),
+            &format!(
+                "SELECT {projection} FROM {} LIMIT {} OFFSET {}",
+                tbl(p, d, t),
+                limit,
+                offset
+            ),
             &json!({}),
             QueryMode::Native,
         )?;
@@ -612,11 +878,11 @@ fn bind_sql(
             return Err(Error::Invalid(format!("duplicate parameter {name}")));
         }
     }
-    let lookup = |parameter: &bq_sql::Parameter| match parameter {
-        bq_sql::Parameter::Named(name) => named.get(name.as_str()).copied(),
-        bq_sql::Parameter::Positional(index) => configured.get(*index),
+    let lookup = |parameter: &googlesql::Parameter| match parameter {
+        googlesql::Parameter::Named(name) => named.get(name.as_str()).copied(),
+        googlesql::Parameter::Positional(index) => configured.get(*index),
     };
-    let (sql, params) = bq_sql::translate_typed(project, default, sql, &|parameter| {
+    let (sql, params) = googlesql::translate_typed(project, default, sql, &|parameter| {
         lookup(parameter)
             .map(|entry| types::parameter_sql_type(&entry["parameterType"], 0))
             .transpose()
@@ -627,8 +893,8 @@ fn bind_sql(
         .map(|parameter| {
             let entry = lookup(parameter).ok_or_else(|| {
                 Error::Invalid(match parameter {
-                    bq_sql::Parameter::Named(name) => format!("missing parameter {name}"),
-                    bq_sql::Parameter::Positional(_) => "missing positional parameter".into(),
+                    googlesql::Parameter::Named(name) => format!("missing parameter {name}"),
+                    googlesql::Parameter::Positional(_) => "missing positional parameter".into(),
                 })
             })?;
             types::parameter(&entry["parameterType"], &entry["parameterValue"])
@@ -650,13 +916,17 @@ fn transaction(db: &Connection, operation: impl FnOnce() -> Result<()>) -> Resul
 
 /// Preserve decimal precision and non-finite floating-point values in JSON.
 pub fn json_rows_writer() -> arrow_json::ArrayWriter<Vec<u8>> {
+    json_rows_writer_impl(false)
+}
+
+fn json_rows_writer_impl(base64_binary: bool) -> arrow_json::ArrayWriter<Vec<u8>> {
     use arrow_json::writer::{
         Encoder, EncoderFactory, EncoderOptions, NullableEncoder, make_encoder,
     };
     use arrow_schema::{ArrowError, DataType, FieldRef};
 
     #[derive(Debug)]
-    struct Numbers;
+    struct Numbers(bool);
     struct Float<'a>(&'a arrow_array::Float64Array, NullableEncoder<'a>);
     impl Encoder for Float<'_> {
         fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
@@ -670,6 +940,23 @@ pub fn json_rows_writer() -> arrow_json::ArrayWriter<Vec<u8>> {
             } else {
                 out.extend_from_slice(br#""Infinity""#);
             }
+        }
+    }
+    enum Binary<'a> {
+        Normal(&'a arrow_array::BinaryArray),
+        Large(&'a arrow_array::LargeBinaryArray),
+        View(&'a arrow_array::BinaryViewArray),
+    }
+    impl Encoder for Binary<'_> {
+        fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+            let value = match self {
+                Self::Normal(a) => a.value(idx),
+                Self::Large(a) => a.value(idx),
+                Self::View(a) => a.value(idx),
+            };
+            out.push(b'"');
+            out.extend_from_slice(STANDARD.encode(value).as_bytes());
+            out.push(b'"');
         }
     }
     struct Quoted<'a>(NullableEncoder<'a>);
@@ -690,6 +977,15 @@ pub fn json_rows_writer() -> arrow_json::ArrayWriter<Vec<u8>> {
             static OPTIONS: std::sync::LazyLock<EncoderOptions> =
                 std::sync::LazyLock::new(EncoderOptions::default);
             let encoder: Box<dyn Encoder + 'a> = match array.data_type() {
+                DataType::Binary if self.0 => {
+                    Box::new(Binary::Normal(array.as_any().downcast_ref().unwrap()))
+                }
+                DataType::LargeBinary if self.0 => {
+                    Box::new(Binary::Large(array.as_any().downcast_ref().unwrap()))
+                }
+                DataType::BinaryView if self.0 => {
+                    Box::new(Binary::View(array.as_any().downcast_ref().unwrap()))
+                }
                 DataType::Decimal128(..) | DataType::Decimal256(..) => {
                     Box::new(Quoted(make_encoder(field, array, &OPTIONS)?))
                 }
@@ -703,14 +999,15 @@ pub fn json_rows_writer() -> arrow_json::ArrayWriter<Vec<u8>> {
         }
     }
     arrow_json::WriterBuilder::new()
-        .with_encoder_factory(Arc::new(Numbers))
+        .with_encoder_factory(Arc::new(Numbers(base64_binary)))
         .with_explicit_nulls(true)
         .build(Vec::new())
 }
 
 pub fn encode_json_rows(batch: &arrow_array::RecordBatch) -> Result<Vec<u8>> {
-    let mut writer = json_rows_writer();
-    let batch = json_batch(batch)?;
+    let mut writer = json_rows_writer_impl(true);
+    let batch = external_arrow::anonymous_names_batch(batch)?;
+    let batch = json_batch(&batch)?;
     writer
         .write_batches(&[&batch])
         .map_err(|e| Error::Internal(e.to_string()))?;

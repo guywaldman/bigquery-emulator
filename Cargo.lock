@@ -681,14 +681,15 @@ name = "bq-engine"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
+ "arrow-ipc",
  "arrow-json",
  "arrow-schema",
  "base64 0.23.1",
- "bq-sql",
  "chrono",
  "chrono-tz",
  "duckdb",
  "farmhash",
+ "googlesql",
  "md-5",
  "num-bigint 0.4.8",
  "proptest",
@@ -709,6 +710,7 @@ dependencies = [
  "arrow-csv",
  "arrow-schema",
  "bq-engine",
+ "chrono",
  "flate2",
  "num-bigint 0.4.8",
  "parquet",
@@ -724,14 +726,15 @@ dependencies = [
  "apache-avro",
  "arrow-array",
  "axum 0.8.9",
+ "base64 0.23.1",
  "bq-api",
  "bq-engine",
  "bq-export",
- "bq-sql",
  "chrono",
  "csv",
  "flate2",
  "futures-util",
+ "googlesql",
  "num-bigint 0.4.8",
  "parquet",
  "serde",
@@ -744,10 +747,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bq-sql"
-version = "0.1.0"
-
-[[package]]
 name = "bq-storage"
 version = "0.1.0"
 dependencies = [
@@ -757,8 +756,8 @@ dependencies = [
  "bq-api",
  "bq-engine",
  "bq-export",
- "bq-sql",
  "futures-core",
+ "googlesql",
  "lz4_flex",
  "prost",
  "prost-reflect",
@@ -1329,6 +1328,10 @@ dependencies = [
  "rand_core 0.10.1",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "googlesql"
+version = "0.1.0"
 
 [[package]]
 name = "h2"

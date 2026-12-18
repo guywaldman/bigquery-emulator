@@ -130,7 +130,10 @@ pub(crate) fn get(
     engine: &Engine,
     name: &str,
 ) -> Result<api::WriteStream, Status> {
-    if let Some(parent) = name.strip_suffix("/streams/_default") {
+    if let Some(parent) = name
+        .strip_suffix("/streams/_default")
+        .or_else(|| name.strip_suffix("/_default"))
+    {
         return Ok(api::WriteStream {
             name: name.into(),
             r#type: api::write_stream::Type::Committed as i32,
@@ -153,7 +156,10 @@ pub(crate) fn append(
     offset: Option<i64>,
     rows: Vec<Value>,
 ) -> Result<Option<i64>, Status> {
-    if let Some(parent) = name.strip_suffix("/streams/_default") {
+    if let Some(parent) = name
+        .strip_suffix("/streams/_default")
+        .or_else(|| name.strip_suffix("/_default"))
+    {
         if offset.is_some() {
             return Err(Status::invalid_argument(
                 "offset is not allowed for default stream",

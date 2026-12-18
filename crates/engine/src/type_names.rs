@@ -8,7 +8,7 @@ use duckdb::{
 };
 use std::{error::Error, sync::Arc};
 
-fn name(value: &str) -> String {
+pub(crate) fn name(value: &str) -> String {
     if let Some(inner) = value.strip_suffix("[]") {
         return format!("ARRAY<{}>", name(inner));
     }

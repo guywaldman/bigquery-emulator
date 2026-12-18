@@ -13,6 +13,7 @@ fn sql_type_inner(field: &Value, depth: usize) -> Result<String> {
         .unwrap_or("STRING")
         .to_ascii_uppercase();
     let typ = match name.as_str() {
+        "RANGE" => parameter_sql_type(field, depth).map_err(|e| Error::Invalid(e.into()))?,
         "RECORD" | "STRUCT" => {
             let fields = field["fields"]
                 .as_array()
@@ -25,7 +26,7 @@ fn sql_type_inner(field: &Value, depth: usize) -> Result<String> {
                     .ok_or_else(|| Error::Invalid("missing field name".into()))?;
                 children.push(format!(
                     "{} {}",
-                    bq_sql::ident(name),
+                    googlesql::ident(name),
                     sql_type_inner(child, depth + 1)?
                 ));
             }
@@ -48,7 +49,17 @@ fn sql_type_inner(field: &Value, depth: usize) -> Result<String> {
 }
 
 pub(crate) fn arrow_field(field: &arrow_schema::Field) -> Value {
+    arrow_field_inner(field, false)
+}
+
+fn arrow_field_inner(field: &arrow_schema::Field, nested: bool) -> Value {
     use arrow_schema::DataType;
+    let name_out = if nested {
+        crate::external_arrow::anonymous_name(field.name())
+    } else {
+        None
+    }
+    .unwrap_or_else(|| field.name().clone());
     let (typ, mode) = match field.data_type() {
         DataType::List(child) | DataType::LargeList(child) => (child.data_type(), "REPEATED"),
         other => (other, "NULLABLE"),
@@ -57,7 +68,7 @@ pub(crate) fn arrow_field(field: &arrow_schema::Field) -> Value {
         && fields.len() == 1
         && fields[0].name() == "__bq_bignumeric"
     {
-        return serde_json::json!({"name":field.name(),"type":"BIGNUMERIC","mode":mode});
+        return serde_json::json!({"name":name_out,"type":"BIGNUMERIC","mode":mode});
     }
     if let DataType::Struct(fields) = typ
         && fields.len() == 2
@@ -65,14 +76,14 @@ pub(crate) fn arrow_field(field: &arrow_schema::Field) -> Value {
         && fields[1].name() == "__bq_range_end"
     {
         let element = arrow_field(&fields[0]);
-        return serde_json::json!({"name":field.name(),"type":"RANGE","mode":mode,"rangeElementType":{"type":element["type"]}});
+        return serde_json::json!({"name":name_out,"type":"RANGE","mode":mode,"rangeElementType":{"type":element["type"]}});
     }
-    let name = if field
+    let name = if let Some(name) = field
         .metadata()
         .get("bq.logical_type")
-        .is_some_and(|name| name == "JSON")
+        .filter(|name| matches!(name.as_str(), "JSON" | "GEOGRAPHY"))
     {
-        "JSON"
+        name.as_str()
     } else {
         match typ {
             DataType::Boolean => "BOOLEAN",
@@ -101,9 +112,9 @@ pub(crate) fn arrow_field(field: &arrow_schema::Field) -> Value {
             _ => "STRING",
         }
     };
-    let mut result = serde_json::json!({"name":field.name(),"type":name,"mode":mode});
+    let mut result = serde_json::json!({"name":name_out,"type":name,"mode":mode});
     if let DataType::Struct(fields) = typ {
-        result["fields"] = fields.iter().map(|f| arrow_field(f)).collect();
+        result["fields"] = fields.iter().map(|f| arrow_field_inner(f, true)).collect();
     }
     result
 }
@@ -193,6 +204,9 @@ fn parameter_inner(typ: &Value, value: &Value, depth: usize) -> Result<duckdb::t
         return Ok(V::Null);
     }
     let invalid = || Error::Invalid(format!("Invalid {name} parameter value"));
+    if matches!(name.as_str(), "FLOAT64" | "FLOAT") && raw.is_number() {
+        return raw.as_f64().map(Into::into).ok_or_else(invalid);
+    }
     let value = raw.as_str().ok_or_else(invalid)?;
     match name.as_str() {
         "INT64" | "INTEGER" => value.parse::<i64>().map(Into::into).map_err(|_| invalid()),
@@ -333,9 +347,60 @@ pub(crate) fn bignumeric(value: &str) -> Result<String> {
     Ok(out)
 }
 
-fn interval_parameter(value: &str) -> Result<duckdb::types::Value> {
+pub(crate) fn interval_parameter(value: &str) -> Result<duckdb::types::Value> {
     use duckdb::types::Value;
     let invalid = || Error::Invalid("invalid interval parameter".into());
+    if value.starts_with('P') {
+        static ISO: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let re = ISO.get_or_init(|| regex::Regex::new(r"^P(?:(-?\d+)Y)?(?:(-?\d+)M)?(?:(-?\d+)D)?(?:T(?:(-?\d+)H)?(?:(-?\d+)M)?(?:(-?\d+)(?:\.(\d{1,6}))?S)?)?$").unwrap());
+        let c = re.captures(value).ok_or_else(invalid)?;
+        if (1..=7).all(|i| c.get(i).is_none()) || value.ends_with('T') {
+            return Err(invalid());
+        }
+        let part = |i| -> Result<i64> {
+            c.get(i)
+                .map_or(Ok(0), |v| v.as_str().parse().map_err(|_| invalid()))
+        };
+        let months = part(1)?
+            .checked_mul(12)
+            .and_then(|v| v.checked_add(part(2).ok()?))
+            .and_then(|v| i32::try_from(v).ok())
+            .ok_or_else(invalid)?;
+        let seconds = part(4)?
+            .checked_mul(3600)
+            .and_then(|v| v.checked_add(part(5).ok()?.checked_mul(60)?))
+            .and_then(|v| v.checked_add(part(6).ok()?))
+            .ok_or_else(invalid)?;
+        let days = i32::try_from(part(3)?).map_err(|_| invalid())?;
+        let fraction = c.get(7).map_or(Ok(0), |v| {
+            v.as_str()
+                .parse::<i64>()
+                .map(|n| n * 10_i64.pow(9 - v.len() as u32))
+                .map_err(|_| invalid())
+        })?;
+        let fraction = if c.get(6).is_some_and(|v| v.as_str().starts_with('-')) {
+            -fraction
+        } else {
+            fraction
+        };
+        let Some(nanos) = seconds
+            .checked_mul(1_000_000_000)
+            .and_then(|v| v.checked_add(fraction))
+        else {
+            let micros = seconds
+                .checked_mul(1_000_000)
+                .and_then(|v| v.checked_add(fraction / 1000))
+                .ok_or_else(invalid)?;
+            return Ok(Value::Text(format!(
+                "{months} months {days} days {micros} microseconds"
+            )));
+        };
+        return Ok(Value::Interval {
+            months,
+            days,
+            nanos,
+        });
+    }
     let mut parts = value.split_whitespace();
     let year_month = parts.next().ok_or_else(invalid)?;
     let days: i32 = parts
@@ -462,7 +527,7 @@ pub(crate) fn parameter_sql_type(
                     .ok_or("missing struct parameter field name")?;
                 Ok(format!(
                     "{} {}",
-                    bq_sql::ident(name),
+                    googlesql::ident(name),
                     parameter_sql_type(&field["type"], depth + 1)?
                 ))
             })

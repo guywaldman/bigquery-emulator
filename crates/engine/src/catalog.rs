@@ -1,6 +1,6 @@
 use crate::{Engine, Error, Result, transaction};
-use bq_sql::{ident, ns, tbl};
 use duckdb::params;
+use googlesql::{ident, ns, tbl};
 use serde_json::{Value, json};
 
 fn validate_dataset_id(d: &str) -> Result<()> {
@@ -229,8 +229,8 @@ impl Engine {
             let query = v["view"]["query"]
                 .as_str()
                 .ok_or_else(|| Error::Invalid("missing view query".into()))?;
-            let (query, _) =
-                bq_sql::translate(p, Some(d), query).map_err(|e| Error::InvalidQuery(e.into()))?;
+            let (query, _) = googlesql::translate(p, Some(d), query)
+                .map_err(|e| Error::InvalidQuery(e.into()))?;
             format!("CREATE VIEW {} AS {}", tbl(p, d, &t), query)
         } else {
             let fields = v
@@ -373,6 +373,23 @@ impl Engine {
         let current = self.get_table(p, d, t)?;
         let mut updated = if replace { json!({}) } else { current.clone() };
         merge(&mut updated, patch)?;
+        fn remove_empty_policy_tags(fields: &mut [Value]) {
+            for field in fields {
+                if field["policyTags"]["names"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+                    && let Some(object) = field.as_object_mut()
+                {
+                    object.remove("policyTags");
+                }
+                if let Some(children) = field["fields"].as_array_mut() {
+                    remove_empty_policy_tags(children);
+                }
+            }
+        }
+        if let Some(fields) = updated["schema"]["fields"].as_array_mut() {
+            remove_empty_policy_tags(fields);
+        }
         updated.as_object_mut().unwrap().remove("__iam");
         updated.as_object_mut().unwrap().remove("__row_policies");
         for key in [
@@ -402,7 +419,7 @@ impl Engine {
                         .as_str()
                         .ok_or_else(|| Error::Invalid("missing view query".into()))?;
                     let original_query = query;
-                    let (query, _) = bq_sql::translate(p, Some(d), query)
+                    let (query, _) = googlesql::translate(p, Some(d), query)
                         .map_err(|e| Error::InvalidQuery(e.into()))?;
                     db.execute_batch(&format!(
                         "CREATE OR REPLACE VIEW {} AS {}",
@@ -519,10 +536,44 @@ pub(super) fn column_definition(field: &Value) -> Result<String> {
         .as_str()
         .ok_or_else(|| Error::Invalid("missing field name".into()))?;
     let typ = crate::types::sql_type(field)?;
+    let default = if let Some(expr) = field["defaultValueExpression"].as_str() {
+        let text = expr.trim();
+        let valid_string = text.starts_with('\'') && text.ends_with('\'') && text.len() >= 2 && {
+            let inner = &text[1..text.len() - 1];
+            let mut chars = inner.chars();
+            let mut valid = true;
+            while let Some(c) = chars.next() {
+                if c == '\'' && chars.next() != Some('\'') {
+                    valid = false;
+                    break;
+                }
+            }
+            valid
+        };
+        if !valid_string
+            && !text.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
+            && !text.eq_ignore_ascii_case("CURRENT_TIMESTAMP()")
+        {
+            return Err(Error::Invalid(
+                "Unsupported default value expression".into(),
+            ));
+        }
+        format!(
+            " DEFAULT {}",
+            if text.eq_ignore_ascii_case("CURRENT_TIMESTAMP()") {
+                "CURRENT_TIMESTAMP"
+            } else {
+                text
+            }
+        )
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "{} {}{}",
+        "{} {}{}{}",
         ident(name),
         typ,
+        default,
         if field["mode"] == "REQUIRED" {
             " NOT NULL"
         } else {
@@ -555,7 +606,7 @@ fn routine_sql(p: &str, d: &str, name: &str, value: &Value, replace: bool) -> Re
         })
         .collect::<Result<Vec<_>>>()?;
     let (body, params) =
-        bq_sql::translate(p, Some(d), body).map_err(|e| Error::Invalid(e.into()))?;
+        googlesql::translate(p, Some(d), body).map_err(|e| Error::Invalid(e.into()))?;
     if !params.is_empty() {
         return Err(Error::Invalid(
             "routine body cannot contain query parameters".into(),
@@ -591,7 +642,8 @@ fn normalize_type(typ: &str) -> String {
     typ.chars()
         .filter(|c| !c.is_whitespace() && *c != '"')
         .flat_map(char::to_uppercase)
-        .collect()
+        .collect::<String>()
+        .replace("TIMESTAMPWITHTIMEZONE", "TIMESTAMPTZ")
 }
 
 fn table_resource(
@@ -612,6 +664,37 @@ fn table_resource(
         .and_then(|s| s.strip_prefix("bq-emulator:"))
         .map(|s| serde_json::from_str(s).map_err(|e| Error::Internal(e.to_string())))
         .transpose()
+}
+
+pub(super) fn geography_fields(
+    db: &duckdb::Connection,
+    p: &str,
+    d: &str,
+    t: &str,
+) -> Result<Vec<String>> {
+    use duckdb::OptionalExt;
+    let comment: Option<Option<String>> = db
+        .query_row(
+            "SELECT comment FROM duckdb_tables() WHERE schema_name=? AND table_name=?",
+            params![ns(p, d), t],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(text) = comment
+        .flatten()
+        .and_then(|s| s.strip_prefix("bq-emulator:").map(str::to_owned))
+    else {
+        return Ok(Vec::new());
+    };
+    let resource: Value =
+        serde_json::from_str(&text).map_err(|e| Error::Internal(e.to_string()))?;
+    Ok(resource["schema"]["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|field| field["type"] == "GEOGRAPHY")
+        .filter_map(|field| field["name"].as_str().map(str::to_owned))
+        .collect())
 }
 
 impl Engine {

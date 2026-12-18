@@ -1,15 +1,15 @@
-CREATE OR REPLACE MACRO bq_geo.ST_ASTEXT(value) AS main.ST_AsText(value::GEOMETRY);
+CREATE OR REPLACE MACRO bq_geo.ST_ASTEXT(value) AS regexp_replace(main.ST_AsText(value::GEOMETRY), '^([A-Z]+) \(', '\1(');
 CREATE OR REPLACE MACRO bq_geo.ST_ASGEOJSON(value) AS main.ST_AsGeoJSON(value::GEOMETRY)::VARCHAR;
 CREATE OR REPLACE MACRO bq_geo.ST_GEOGPOINT(lon, lat) AS (
  CASE WHEN lon IS NULL OR lat IS NULL THEN NULL
       WHEN NOT isfinite(lon::DOUBLE) OR NOT isfinite(lat::DOUBLE) OR lat::DOUBLE < -90 OR lat::DOUBLE > 90 THEN error('invalid longitude or latitude')
-      ELSE ST_AsText(printf('POINT (%s %s)', ((((lon::DOUBLE + 180) % 360 + 360) % 360) - 180)::VARCHAR, lat::VARCHAR)::GEOMETRY) END
+      ELSE replace(ST_AsText(printf('POINT (%s %s)', (CASE WHEN lon::DOUBLE BETWEEN -180 AND 180 THEN lon::DOUBLE ELSE (((lon::DOUBLE + 180) % 360 + 360) % 360) - 180 END)::VARCHAR, lat::VARCHAR)::GEOMETRY), 'POINT (', 'POINT(') END
 );
 CREATE OR REPLACE MACRO bq_geo.ST_GEOGFROMTEXT(wkt) AS (
  CASE WHEN wkt IS NULL THEN NULL
  WHEN json_extract_string(ST_AsGeoJSON(wkt::GEOMETRY), '$.type') = 'Point'
  THEN ST_GEOGPOINT((try_cast(json_extract(ST_AsGeoJSON(wkt::GEOMETRY), '$.coordinates') AS DOUBLE[]))[1], (try_cast(json_extract(ST_AsGeoJSON(wkt::GEOMETRY), '$.coordinates') AS DOUBLE[]))[2])
- ELSE ST_AsText(wkt::GEOMETRY) END
+ ELSE ST_ASTEXT(wkt::GEOMETRY) END
 );
 CREATE OR REPLACE MACRO bq_geo.ST_GEOGFROMGEOJSON(value) AS (ST_GEOGFROMTEXT(ST_AsText(ST_GeomFromGeoJSON(value::VARCHAR))));
 CREATE OR REPLACE MACRO bq_geo.ST_X(g) AS (CASE WHEN g IS NULL THEN NULL WHEN json_extract_string(ST_AsGeoJSON(g::GEOMETRY), '$.type') <> 'Point' THEN error('ST_X requires a point') ELSE (json_extract(ST_AsGeoJSON(g::GEOMETRY), '$.coordinates')::DOUBLE[])[1] END);

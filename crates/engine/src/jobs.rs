@@ -1,5 +1,5 @@
 use super::{Engine, Error, Result, transaction};
-use bq_sql::{ns, tbl};
+use googlesql::{ns, tbl};
 use serde_json::{Value, json};
 
 impl Engine {

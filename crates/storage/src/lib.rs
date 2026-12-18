@@ -1,8 +1,7 @@
 #![allow(clippy::result_large_err)]
 mod write;
 
-use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions, write_message};
-use bq_api::google::cloud::bigquery::storage::v1 as api;
+use bq_api::google::cloud::bigquery::storage::{v1 as api, v1beta2 as beta};
 use bq_engine::Engine;
 use futures_core::Stream;
 use prost::Message;
@@ -16,7 +15,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tokio_stream::{
+    StreamExt,
+    wrappers::{ReceiverStream, TcpListenerStream},
+};
 use tonic::{Request, Response, Status};
 
 const SESSION_LIFETIME: Duration = Duration::from_secs(21600);
@@ -35,6 +37,7 @@ struct ReadStream {
     avro_schema: Option<String>,
     arrow_compression: Option<arrow_ipc::CompressionType>,
     response_compression: bool,
+    job_schema: Option<api::read_rows_response::Schema>,
     snapshot: Option<Arc<Snapshot>>,
     start: usize,
     end: usize,
@@ -118,19 +121,6 @@ fn table(name: &str) -> std::result::Result<(&str, &str, &str), Status> {
         _ => Err(Status::invalid_argument("invalid table name")),
     }
 }
-fn ipc_schema(batch: &arrow_array::RecordBatch) -> std::result::Result<Vec<u8>, Status> {
-    let options = IpcWriteOptions::default();
-    let generator = IpcDataGenerator::default();
-    let mut tracker = DictionaryTracker::new(false);
-    let mut bytes = Vec::new();
-    write_message(
-        &mut bytes,
-        generator.schema_to_bytes_with_dictionary_tracker(&batch.schema(), &mut tracker, &options),
-        &options,
-    )
-    .map_err(|_| Status::internal("Internal error"))?;
-    Ok(bytes)
-}
 fn compress_rows(rows: &mut api::read_rows_response::Rows) -> i64 {
     let bytes = match rows {
         api::read_rows_response::Rows::AvroRows(rows) => &mut rows.serialized_binary_rows,
@@ -149,25 +139,6 @@ fn compress_rows(rows: &mut api::read_rows_response::Rows) -> i64 {
     -1
 }
 
-fn ipc_batch(
-    batch: &arrow_array::RecordBatch,
-    compression: Option<arrow_ipc::CompressionType>,
-) -> std::result::Result<Vec<u8>, Status> {
-    let options = IpcWriteOptions::default()
-        .try_with_compression(compression)
-        .map_err(|_| Status::internal("Internal error"))?;
-    let generator = IpcDataGenerator::default();
-    let mut tracker = DictionaryTracker::new(false);
-    let mut bytes = Vec::new();
-    let (dicts, encoded) = generator
-        .encode(batch, &mut tracker, &options, &mut Default::default())
-        .map_err(|_| Status::internal("Internal error"))?;
-    if !dicts.is_empty() {
-        return Err(Status::unimplemented("dictionary encoded Arrow columns"));
-    }
-    write_message(&mut bytes, encoded, &options).map_err(|_| Status::internal("Internal error"))?;
-    Ok(bytes)
-}
 fn projection(
     fields: &[serde_json::Value],
     paths: &[&str],
@@ -189,7 +160,7 @@ fn projection(
         if !whole && children.is_empty() {
             continue;
         }
-        let key = bq_sql::ident(name);
+        let key = googlesql::ident(name);
         let source = format!("{parent}{key}");
         let value = if whole {
             matched += 1;
@@ -381,7 +352,7 @@ impl Storage {
                 if o.row_restriction.contains(';') {
                     return Err(Status::invalid_argument("invalid row restriction"));
                 }
-                let (restriction, params) = bq_sql::translate(p, None, &o.row_restriction)
+                let (restriction, params) = googlesql::translate(p, None, &o.row_restriction)
                     .map_err(|_| Status::invalid_argument("invalid row restriction"))?;
                 if !params.is_empty() {
                     return Err(Status::invalid_argument(
@@ -457,7 +428,8 @@ impl Storage {
                 } else {
                     bq_engine::external_arrow_batch(first).map_err(status)?
                 };
-                let schema = ipc_schema(&schema_batch)?;
+                let schema = bq_engine::ipc::schema(&schema_batch)
+                    .map_err(|_| Status::internal("Internal error"))?;
                 let bytes = batches
                     .iter()
                     .map(|batch| batch.get_array_memory_size())
@@ -501,7 +473,8 @@ impl Storage {
                                 bq_engine::external_arrow_batch(&batch)?
                             };
                             schema = Some(
-                                ipc_schema(&schema_batch)
+                                bq_engine::ipc::schema(&schema_batch)
+                                    .map_err(|_| Status::internal("Internal error"))
                                     .map_err(|e| bq_engine::Error::Internal(e.to_string()))?,
                             );
                         }
@@ -586,6 +559,15 @@ impl Storage {
                         avro_schema: avro_schema.clone(),
                         arrow_compression,
                         response_compression,
+                        job_schema: Some(if let Some(schema) = &avro_schema {
+                            api::read_rows_response::Schema::AvroSchema(api::AvroSchema {
+                                schema: schema.clone(),
+                            })
+                        } else {
+                            api::read_rows_response::Schema::ArrowSchema(api::ArrowSchema {
+                                serialized_schema: schema.clone(),
+                            })
+                        }),
                         snapshot: snapshot.clone(),
                         start: total * index / count,
                         end: total * (index + 1) / count,
@@ -623,6 +605,57 @@ impl Storage {
             if req.offset < 0 {
                 return Err(Status::invalid_argument("negative offset"));
             }
+            let parts: Vec<_> = req.read_stream.split('/').collect();
+            if let [
+                "projects",
+                project,
+                "locations",
+                _,
+                "jobs",
+                job,
+                "streams",
+                "_default",
+            ] = parts.as_slice()
+            {
+                let result = self
+                    .engine
+                    .anonymous(project, &format!("_anon_{job}"), "result")
+                    .map_err(status)?
+                    .ok_or_else(|| Status::not_found("stream not found"))?;
+                let compression = match req.output_format_serialization_options {
+                    Some(api::read_rows_request::OutputFormatSerializationOptions::ArrowSerializationOptions(o)) => match o.buffer_compression {
+                        0 => None, 1 => Some(arrow_ipc::CompressionType::LZ4_FRAME), 2 => Some(arrow_ipc::CompressionType::ZSTD),
+                        _ => return Err(Status::invalid_argument("invalid Arrow compression codec")),
+                    },
+                    None => None,
+                };
+                let batch = result
+                    .batches
+                    .first()
+                    .ok_or_else(|| Status::not_found("empty query result"))?;
+                let batch = bq_engine::external_arrow_batch(batch).map_err(status)?;
+                let schema = bq_engine::ipc::schema(&batch).map_err(status)?;
+                return Ok(ReadStream {
+                    project: project.to_string(),
+                    sql: String::new(),
+                    created: Instant::now(),
+                    avro_schema: None,
+                    arrow_compression: compression,
+                    response_compression: false,
+                    job_schema: Some(api::read_rows_response::Schema::ArrowSchema(
+                        api::ArrowSchema {
+                            serialized_schema: schema,
+                        },
+                    )),
+                    snapshot: Some(Arc::new(Snapshot {
+                        batches: result.batches.clone(),
+                        rows: result.total_rows,
+                        bytes: 0,
+                    })),
+                    start: 0,
+                    end: result.total_rows,
+                });
+            }
             let stream = self
                 .sessions
                 .lock()
@@ -646,6 +679,7 @@ impl Storage {
         let (tx, rx) = tokio::sync::mpsc::channel(2);
         tokio::task::spawn_blocking(move || {
             let avro_schema = stream.avro_schema.clone();
+            let mut job_schema = stream.job_schema.clone();
             let mut skip = req.offset as usize;
             let mut remaining = stream
                 .snapshot
@@ -682,7 +716,8 @@ impl Storage {
                     }
                 } else {
                     let batch = bq_engine::external_arrow_batch(&batch)?;
-                    let bytes = ipc_batch(&batch, stream.arrow_compression)
+                    let bytes = bq_engine::ipc::batch(&batch, stream.arrow_compression)
+                        .map_err(|_| Status::internal("Internal error"))
                         .map_err(|e| bq_engine::Error::Internal(e.to_string()))?;
                     #[allow(deprecated)]
                     api::read_rows_response::Rows::ArrowRecordBatch(api::ArrowRecordBatch {
@@ -697,6 +732,7 @@ impl Storage {
                     rows: Some(rows),
                     uncompressed_byte_size,
                     row_count: batch.num_rows() as i64,
+                    schema: job_schema.take(),
                     ..Default::default()
                 };
                 tx.blocking_send(Ok(response))
@@ -716,6 +752,40 @@ impl Storage {
                     consume,
                 )
             };
+            if result.is_ok()
+                && let Some(schema) = job_schema.take()
+            {
+                let empty_response = (|| -> std::result::Result<_, Status> {
+                    let rows = match &schema {
+                        api::read_rows_response::Schema::ArrowSchema(arrow) => {
+                            let mut bytes = arrow.serialized_schema.clone();
+                            bytes.extend_from_slice(&[255, 255, 255, 255, 0, 0, 0, 0]);
+                            let reader = arrow_ipc::reader::StreamReader::try_new(
+                                std::io::Cursor::new(bytes),
+                                None,
+                            )
+                            .map_err(|_| Status::internal("Invalid Arrow schema"))?;
+                            let batch = arrow_array::RecordBatch::new_empty(reader.schema());
+                            let serialized_record_batch =
+                                bq_engine::ipc::batch(&batch, stream.arrow_compression)
+                                    .map_err(status)?;
+                            api::read_rows_response::Rows::ArrowRecordBatch(api::ArrowRecordBatch {
+                                serialized_record_batch,
+                                ..Default::default()
+                            })
+                        }
+                        api::read_rows_response::Schema::AvroSchema(_) => {
+                            api::read_rows_response::Rows::AvroRows(api::AvroRows::default())
+                        }
+                    };
+                    Ok(api::ReadRowsResponse {
+                        schema: Some(schema),
+                        rows: Some(rows),
+                        ..Default::default()
+                    })
+                })();
+                let _ = tx.blocking_send(empty_response);
+            }
             let code = match result {
                 Ok(()) => tonic::Code::Ok,
                 Err(_) if tx.is_closed() => tonic::Code::Cancelled,
@@ -1176,6 +1246,76 @@ impl api::big_query_read_server::BigQueryRead for Storage {
     }
 }
 
+fn convert<A: Message, B: Message + Default>(value: A) -> std::result::Result<B, Status> {
+    B::decode(value.encode_to_vec().as_slice())
+        .map_err(|_| Status::internal("Invalid Storage protocol message"))
+}
+
+#[tonic::async_trait]
+impl beta::big_query_read_server::BigQueryRead for Storage {
+    type ReadRowsStream = StreamOf<beta::ReadRowsResponse>;
+    async fn create_read_session(
+        &self,
+        request: Request<beta::CreateReadSessionRequest>,
+    ) -> Result<beta::ReadSession> {
+        let response =
+            Storage::create_read_session(self, Request::new(convert(request.into_inner())?))
+                .await?;
+        Ok(Response::new(convert(response.into_inner())?))
+    }
+    async fn read_rows(
+        &self,
+        request: Request<beta::ReadRowsRequest>,
+    ) -> Result<Self::ReadRowsStream> {
+        let response =
+            Storage::read_rows(self, Request::new(convert(request.into_inner())?)).await?;
+        Ok(Response::new(Box::pin(response.into_inner().map(|item| {
+            item.and_then(|value| {
+                use api::read_rows_response::{Rows, Schema};
+                Ok(beta::ReadRowsResponse {
+                    row_count: value.row_count,
+                    stats: value.stats.map(convert).transpose()?,
+                    throttle_state: value.throttle_state.map(convert).transpose()?,
+                    rows: value.rows.map(|rows| match rows {
+                        Rows::AvroRows(v) => {
+                            beta::read_rows_response::Rows::AvroRows(beta::AvroRows {
+                                serialized_binary_rows: v.serialized_binary_rows,
+                            })
+                        }
+                        Rows::ArrowRecordBatch(v) => {
+                            beta::read_rows_response::Rows::ArrowRecordBatch(
+                                beta::ArrowRecordBatch {
+                                    serialized_record_batch: v.serialized_record_batch,
+                                },
+                            )
+                        }
+                    }),
+                    schema: value.schema.map(|schema| match schema {
+                        Schema::AvroSchema(v) => {
+                            beta::read_rows_response::Schema::AvroSchema(beta::AvroSchema {
+                                schema: v.schema,
+                            })
+                        }
+                        Schema::ArrowSchema(v) => {
+                            beta::read_rows_response::Schema::ArrowSchema(beta::ArrowSchema {
+                                serialized_schema: v.serialized_schema,
+                            })
+                        }
+                    }),
+                })
+            })
+        }))))
+    }
+    async fn split_read_stream(
+        &self,
+        request: Request<beta::SplitReadStreamRequest>,
+    ) -> Result<beta::SplitReadStreamResponse> {
+        let response =
+            Storage::split_read_stream(self, Request::new(convert(request.into_inner())?)).await?;
+        Ok(Response::new(convert(response.into_inner())?))
+    }
+}
+
 #[tonic::async_trait]
 impl api::big_query_write_server::BigQueryWrite for Storage {
     type AppendRowsStream = StreamOf<api::AppendRowsResponse>;
@@ -1258,6 +1398,12 @@ pub async fn serve(
     tonic::transport::Server::builder()
         .add_service(
             api::big_query_read_server::BigQueryReadServer::with_interceptor(
+                service.clone(),
+                authorize.clone(),
+            ),
+        )
+        .add_service(
+            beta::big_query_read_server::BigQueryReadServer::with_interceptor(
                 service.clone(),
                 authorize.clone(),
             ),
@@ -1396,6 +1542,7 @@ mod tests {
                 avro_schema: None,
                 arrow_compression: None,
                 response_compression: false,
+                job_schema: None,
                 snapshot: None,
                 start: 0,
                 end: 0,

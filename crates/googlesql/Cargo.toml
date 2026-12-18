@@ -1,4 +1,4 @@
 [package]
-name = "bq-sql"
+name = "googlesql"
 version = "0.1.0"
 edition = "2024"

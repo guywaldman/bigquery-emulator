@@ -6,7 +6,7 @@ tmp=$(mktemp -d "$root/vendor/.sync-XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 git clone --filter=blob:none --sparse https://github.com/googleapis/googleapis.git "$tmp/googleapis"
 if [ "$#" -gt 0 ]; then git -C "$tmp/googleapis" checkout "$1"; fi
-git -C "$tmp/googleapis" sparse-checkout set google/cloud/bigquery/storage/v1 google/api google/rpc
+git -C "$tmp/googleapis" sparse-checkout set google/cloud/bigquery/storage/v1 google/cloud/bigquery/storage/v1beta2 google/api google/rpc
 mkdir "$tmp/protos"
 git -C "$tmp/googleapis" rev-parse HEAD > "$tmp/protos/REVISION"
 curl -fsSL 'https://bigquery.googleapis.com/$discovery/rest?version=v2' -o "$tmp/bigquery-v2.json"
@@ -18,7 +18,7 @@ PYJSON
 python3 - "$tmp/googleapis" "$tmp/protos" <<'PY'
 import pathlib, re, shutil, sys
 source, dest = map(pathlib.Path, sys.argv[1:])
-todo = list((source / 'google/cloud/bigquery/storage/v1').glob('*.proto'))
+todo = [path for version in ('v1', 'v1beta2') for path in (source / 'google/cloud/bigquery/storage' / version).glob('*.proto')]
 if not todo:
     raise SystemExit("No Storage v1 protos found")
 seen = set()

@@ -246,3 +246,8 @@ CREATE OR REPLACE MACRO bq_internal.safe_divide
     (a, b) AS list_extract(list_transform([struct_pack(x := a, y := b)], lambda v:
         CASE WHEN v.x IS NULL OR v.y IS NULL THEN NULL WHEN v.y = 0 THEN NULL
              ELSE bq_internal.checked_float(v.x, v.y, main."/"(v.x, v.y), true) END), 1);
+CREATE OR REPLACE MACRO bq_internal.concat_one
+    (a INTEGER) AS CASE WHEN a IS NULL THEN NULL ELSE concat(a) END,
+    (a VARCHAR) AS a,
+    (a BLOB) AS a,
+    (a) AS CASE WHEN a IS NULL THEN NULL ELSE concat(a) END;

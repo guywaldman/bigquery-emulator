@@ -90,7 +90,7 @@ fn temporal_arithmetic_truncation_and_arrays() {
         assert!(
             engine.query("p", &sql, &json!({})).is_ok(),
             "{expr}: {:?}",
-            bq_sql::translate("p", None, &sql)
+            googlesql::translate("p", None, &sql)
         );
     }
     let result = engine.query("p", "SELECT DATETIME_ADD(DATETIME '2024-01-31 12:34:56', INTERVAL 1 MONTH) AS dt, TIME_ADD(TIME '23:30:00', INTERVAL 1 HOUR) AS t, TIMESTAMP_ADD(TIMESTAMP '2024-01-01 00:00:00+00', INTERVAL 1 HOUR) AS ts, DATETIME_TRUNC(DATETIME '2024-01-02 12:34:56', HOUR) AS dtr, TIME_TRUNC(TIME '12:34:56', MINUTE) AS tr, TIMESTAMP_TRUNC(TIMESTAMP '2024-01-01 01:23:00+00', DAY, 'America/Los_Angeles') AS tsr, GENERATE_DATE_ARRAY(DATE '2024-01-01', DATE '2024-01-03') AS dates, GENERATE_TIMESTAMP_ARRAY(TIMESTAMP '2024-01-01 00:00:00+00', TIMESTAMP '2024-01-01 02:00:00+00', INTERVAL 1 HOUR) AS timestamps", &json!({})).unwrap();

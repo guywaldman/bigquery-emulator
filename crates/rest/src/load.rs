@@ -127,9 +127,16 @@ pub(super) fn load(
                 if !quote.is_ascii() || quote.len() > 1 {
                     return Err(Error::Invalid("invalid CSV quote character".into()));
                 }
-                if !config["allowQuotedNewlines"].as_bool().unwrap_or(false) && !quote.is_empty() {
-                    reject_quoted_newlines(&data, delimiter.as_bytes()[0], quote.as_bytes()[0])?;
-                }
+                let csv_data = if let Some(&quote) = quote.as_bytes().first() {
+                    prepare_csv_records(
+                        &data,
+                        delimiter.as_bytes()[0],
+                        quote,
+                        config["allowQuotedNewlines"].as_bool().unwrap_or(false),
+                    )?
+                } else {
+                    std::borrow::Cow::Borrowed(data.as_slice())
+                };
                 let jagged = config["allowJaggedRows"].as_bool().unwrap_or(false);
                 let ignore_extra = config["ignoreUnknownValues"].as_bool().unwrap_or(false);
                 let mut builder = csv::ReaderBuilder::new();
@@ -142,7 +149,7 @@ pub(super) fn load(
                 } else {
                     builder.quote(quote.as_bytes()[0]);
                 }
-                let mut reader = builder.from_reader(data.as_slice());
+                let mut reader = builder.from_reader(csv_data.as_ref());
                 let skip = match &config["skipLeadingRows"] {
                     Value::Null => Some(0),
                     Value::Number(n) => n.as_u64(),
@@ -600,36 +607,85 @@ fn avro_json(value: &apache_avro::types::Value, schema: &Value) -> Result<Value>
 }
 
 #[cfg(feature = "csv")]
-fn reject_quoted_newlines(data: &[u8], delimiter: u8, quote: u8) -> Result<()> {
-    let mut quoted = false;
-    let mut at_start = true;
-    let mut index = 0;
-    while index < data.len() {
-        let byte = data[index];
-        if quoted {
-            if byte == quote {
-                if data.get(index + 1) == Some(&quote) {
-                    index += 1;
-                } else {
-                    quoted = false;
-                }
-            } else if byte == b'\n' || byte == b'\r' {
-                return Err(Error::Invalid("quoted newlines are not allowed".into()));
-            }
-        } else if at_start && byte == quote {
-            quoted = true;
-            at_start = false;
-        } else {
-            at_start = byte == delimiter || byte == b'\n' || byte == b'\r';
+fn prepare_csv_records(
+    data: &[u8],
+    delimiter: u8,
+    quote: u8,
+    allow_quoted_newlines: bool,
+) -> Result<std::borrow::Cow<'_, [u8]>> {
+    let mut output: Option<Vec<u8>> = None;
+    let (mut quoted, mut at_field_start, mut at_record_start) = (false, true, true);
+    let mut i = 0;
+    while i < data.len() {
+        let b = data[i];
+        if quoted && (b == b'\n' || b == b'\r') && !allow_quoted_newlines {
+            return Err(Error::Invalid("quoted newlines are not allowed".into()));
         }
-        index += 1;
+        if !quoted && at_record_start && (b == b'\n' || b == b'\r') {
+            output
+                .get_or_insert_with(|| data[..i].to_vec())
+                .extend_from_slice(&[quote, quote]);
+        }
+        if let Some(output) = &mut output {
+            output.push(b);
+        }
+        if quoted && b == quote {
+            if data.get(i + 1) == Some(&quote) {
+                i += 1;
+                if let Some(output) = &mut output {
+                    output.push(quote);
+                }
+            } else {
+                quoted = false;
+            }
+        } else if !quoted && at_field_start && b == quote {
+            quoted = true;
+            at_field_start = false;
+        } else if !quoted && (b == b'\n' || b == b'\r') {
+            if b == b'\r' && data.get(i + 1) == Some(&b'\n') {
+                i += 1;
+                if let Some(output) = &mut output {
+                    output.push(b'\n');
+                }
+            }
+            at_field_start = true;
+            at_record_start = true;
+            i += 1;
+            continue;
+        } else if !quoted {
+            at_field_start = b == delimiter;
+        }
+        at_record_start = false;
+        i += 1;
     }
-    Ok(())
+    Ok(output.map_or(std::borrow::Cow::Borrowed(data), std::borrow::Cow::Owned))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "csv")]
+    #[test]
+    fn preserves_blank_records_outside_quoted_fields() {
+        assert!(matches!(
+            prepare_csv_records(b"a,b\n", b',', b'"', false).unwrap(),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(prepare_csv_records(b"\"a\nb\"\n", b',', b'"', false).is_err());
+        assert_eq!(
+            prepare_csv_records(b"a\n\n\"x\n\ny\"\n\n", b',', b'"', true)
+                .unwrap()
+                .as_ref(),
+            b"a\n\"\"\n\"x\n\ny\"\n\"\"\n"
+        );
+        assert_eq!(
+            prepare_csv_records(b"a\r\n\r\n", b',', b'"', true)
+                .unwrap()
+                .as_ref(),
+            b"a\r\n\"\"\r\n"
+        );
+    }
 
     #[test]
     fn rejects_invalid_load_options() {

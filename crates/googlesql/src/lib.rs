@@ -1,8 +1,11 @@
 #![no_std]
 extern crate alloc;
 mod arithmetic;
+mod bitwise;
 mod coercion;
 mod comparisons;
+mod functions;
+mod lexer;
 mod literals;
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -10,6 +13,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
+use lexer::{function_args, skip_comment, skip_quoted, subscript_content};
 
 pub fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
@@ -66,7 +70,7 @@ pub fn translate_typed(
     let (sql, numbered_parameters) = literals::type_numbers(&sql)?;
     let rewritten = rewrite_functions(&sql, 0)?;
     let rewritten = comparisons::rewrite(rewritten)?;
-    let rewritten = rewrite_bitwise(&rewritten, 0)?;
+    let rewritten = bitwise::rewrite(&rewritten, 0)?;
     let chars: Vec<char> = rewritten.chars().collect();
     let mut out = String::new();
     let mut params = Vec::new();
@@ -184,14 +188,22 @@ pub fn translate_typed(
         }
         if c == '@' {
             i += 1;
-            let start = i;
-            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
-                i += 1;
-            }
-            if start == i {
+            let name: String = if chars.get(i) == Some(&'`') {
+                let end = skip_quoted(&chars, i).ok_or("invalid named parameter")?;
+                let name: String = chars[i + 1..end - 1].iter().collect();
+                let name = name.replace("\\`", "`");
+                i = end;
+                name
+            } else {
+                let start = i;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                chars[start..i].iter().collect()
+            };
+            if name.is_empty() {
                 return Err("invalid named parameter");
             }
-            let name: String = chars[start..i].iter().collect();
             let parameter = if numbered_parameters {
                 let index = name
                     .strip_prefix("__bq_positional_")
@@ -513,10 +525,21 @@ fn table_name(
 }
 
 fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
+    rewrite_functions_mode(sql, depth, true)
+}
+
+fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<String, &'static str> {
     if depth > 64 {
         return Err("function nesting limit exceeded");
     }
     let chars: Vec<char> = sql.chars().collect();
+    let named_array = sql.trim_start().strip_prefix('[').is_some_and(|items| {
+        let items = items.trim_start();
+        items
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("STRUCT"))
+            && items[6..].trim_start().starts_with(['(', '<'])
+    });
     let mut out = String::new();
     let max_output = sql
         .len()
@@ -529,6 +552,46 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
             return Err("SQL rewrite expansion limit exceeded");
         }
         let c = chars[i];
+        if c == '(' {
+            let prefix = out.trim_end();
+            let after_select = prefix
+                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("SELECT"));
+            let in_array = prefix.ends_with('[')
+                || prefix.ends_with(',')
+                    && prefix
+                        .rfind('[')
+                        .is_some_and(|open| prefix.rfind(']').is_none_or(|close| open > close));
+            if tuples
+                && (after_select || (depth > 0 && prefix.is_empty()) || (in_array && !named_array))
+            {
+                let (fields, end) = function_args(&chars, i)?;
+                let suffix: String = chars[end..].iter().collect();
+                if fields.len() > 1
+                    && !suffix.trim_start().to_ascii_uppercase().starts_with("IN ")
+                    && !fields[0]
+                        .trim_start()
+                        .to_ascii_uppercase()
+                        .starts_with("SELECT ")
+                {
+                    let fields = fields
+                        .iter()
+                        .enumerate()
+                        .map(|(index, field)| {
+                            Ok(format!(
+                                "_field_{} := {}",
+                                index + 1,
+                                rewrite_functions(field, depth + 1)?
+                            ))
+                        })
+                        .collect::<Result<Vec<_>, &'static str>>()?;
+                    out.push_str(&format!("struct_pack({})", fields.join(", ")));
+                    i = end;
+                    continue;
+                }
+            }
+        }
         if c == '['
             && i > 0
             && !chars[i - 1].is_whitespace()
@@ -672,6 +735,48 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
             while chars.get(open).is_some_and(|c| c.is_whitespace()) {
                 open += 1;
             }
+            if upper == "RANGE" && chars.get(open) == Some(&'<') {
+                let mut type_end = open + 1;
+                while chars.get(type_end).is_some_and(|c| c.is_ascii_alphabetic()) {
+                    type_end += 1;
+                }
+                let typ: String = chars[open + 1..type_end].iter().collect();
+                if chars.get(type_end) == Some(&'>')
+                    && ["DATE", "DATETIME", "TIMESTAMP"]
+                        .iter()
+                        .any(|t| typ.eq_ignore_ascii_case(t))
+                {
+                    let mut literal = type_end + 1;
+                    while chars.get(literal).is_some_and(|c| c.is_whitespace()) {
+                        literal += 1;
+                    }
+                    if matches!(chars.get(literal), Some('\'' | '"')) {
+                        let end =
+                            skip_quoted(&chars, literal).ok_or("unterminated range literal")?;
+                        let content: String = chars[literal + 1..end - 1].iter().collect();
+                        let content = content
+                            .strip_prefix('[')
+                            .and_then(|s| s.strip_suffix(')'))
+                            .ok_or("invalid range literal")?;
+                        let (start, finish) =
+                            content.split_once(',').ok_or("invalid range literal")?;
+                        let bound = |v: &str| {
+                            let v = v.trim();
+                            if v.eq_ignore_ascii_case("UNBOUNDED") || v.eq_ignore_ascii_case("NULL")
+                            {
+                                format!("CAST(NULL AS {typ})")
+                            } else {
+                                format!("CAST('{}' AS {typ})", v.replace('\'', "''"))
+                            }
+                        };
+                        let start = bound(start);
+                        let finish = bound(finish);
+                        out.push_str(&format!("CASE WHEN {start} IS NOT NULL AND {finish} IS NOT NULL AND {start} >= {finish} THEN error('Invalid range bounds') ELSE struct_pack(__bq_range_start := {start}, __bq_range_end := {finish}) END"));
+                        i = end;
+                        continue;
+                    }
+                }
+            }
             if upper == "ARRAY" && chars.get(open) == Some(&'<') {
                 let mut end_type = open + 1;
                 let mut nesting = 1usize;
@@ -717,7 +822,7 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                             return Err("unterminated array");
                         }
                         let value: String = chars[literal..end].iter().collect();
-                        let value = rewrite_functions(&value, depth + 1)?;
+                        let value = rewrite_functions_mode(&value, depth + 1, false)?;
                         out.push_str(&format!("CAST({value} AS {translated}[])"));
                         i = end;
                         continue;
@@ -810,6 +915,48 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                         sign = end;
                     } else {
                         break;
+                    }
+                }
+                if chars
+                    .get(sign)
+                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
+                {
+                    let mut end = sign + 1;
+                    while chars
+                        .get(end)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                    {
+                        end += 1;
+                    }
+                    let mut unit = end;
+                    while chars.get(unit).is_some_and(|c| c.is_whitespace()) {
+                        unit += 1;
+                    }
+                    let mut unit_end = unit;
+                    while chars.get(unit_end).is_some_and(|c| c.is_ascii_alphabetic()) {
+                        unit_end += 1;
+                    }
+                    let part: String = chars[unit..unit_end].iter().collect();
+                    if [
+                        "YEAR",
+                        "QUARTER",
+                        "MONTH",
+                        "WEEK",
+                        "DAY",
+                        "HOUR",
+                        "MINUTE",
+                        "SECOND",
+                        "MILLISECOND",
+                        "MICROSECOND",
+                    ]
+                    .iter()
+                    .any(|p| part.eq_ignore_ascii_case(p))
+                    {
+                        out.push_str("INTERVAL (");
+                        out.extend(chars[sign..end].iter());
+                        out.push(')');
+                        i = end;
+                        continue;
                     }
                 }
                 if chars.get(sign) == Some(&'-') {
@@ -1155,12 +1302,13 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                 if args.len() != 1 {
                     return Err("invalid UNNEST arguments");
                 }
-                let arg = rewrite_functions(&args[0], depth + 1)?;
+                let arg = rewrite_functions_mode(&args[0], depth + 1, false)?;
                 out.push_str(&format!("(SELECT UNNEST({arg}))"));
                 i = end;
                 continue;
             }
             if chars.get(open) == Some(&'(')
+                && !(upper == "REPLACE" && out.trim_end().ends_with('*'))
                 && matches!(
                     upper.as_str(),
                     "CURRENT_DATE"
@@ -1186,6 +1334,19 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                         | "SAFE_DIVIDE"
                         | "ST_ASGEOJSON"
                         | "REGEXP_INSTR"
+                        | "INSTR"
+                        | "SOUNDEX"
+                        | "INITCAP"
+                        | "EDIT_DISTANCE"
+                        | "REPLACE"
+                        | "TRIM"
+                        | "LTRIM"
+                        | "RTRIM"
+                        | "STARTS_WITH"
+                        | "ENDS_WITH"
+                        | "STRPOS"
+                        | "LEFT"
+                        | "RIGHT"
                         | "NORMALIZE"
                         | "CHR"
                         | "SAFE_CONVERT_BYTES_TO_STRING"
@@ -1338,7 +1499,9 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                         }
                     }
                     ("DATE", [value]) => format!("CAST({value} AS DATE)"),
-                    ("TIME", [value]) => format!("CAST({value} AS TIME)"),
+                    ("TIME", [value]) => format!(
+                        "(SELECT CASE WHEN typeof(v) = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(v AS DATETIME) AS TIME) ELSE CAST(v AS TIME) END FROM (SELECT {value} AS v))"
+                    ),
                     ("DATETIME", [value]) => format!("CAST({value} AS DATETIME)"),
                     ("TIMESTAMP", [value]) => {
                         let parsed = timestamp_from_micros(&format!(
@@ -1605,6 +1768,38 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                         format!("bq_normalize({value}, '{}')", mode.to_ascii_uppercase())
                     }
                     ("SAFE_CONVERT_BYTES_TO_STRING", [value]) => format!("bq_safe_utf8({value})"),
+                    ("REPLACE", [value, pattern, replacement]) => {
+                        format!("bq_replace({value}, {pattern}, {replacement})")
+                    }
+                    ("TRIM", [value, characters]) => format!("bq_trim({value}, {characters})"),
+                    ("LTRIM", [value, characters]) => format!("bq_ltrim({value}, {characters})"),
+                    ("RTRIM", [value, characters]) => format!("bq_rtrim({value}, {characters})"),
+                    ("TRIM" | "LTRIM" | "RTRIM", [value]) => {
+                        format!("{}({value})", upper.to_ascii_lowercase())
+                    }
+                    ("STARTS_WITH", [value, pattern]) => {
+                        format!("bq_starts_with({value}, {pattern})")
+                    }
+                    ("ENDS_WITH", [value, pattern]) => format!("bq_ends_with({value}, {pattern})"),
+                    ("STRPOS", [value, pattern]) => format!("bq_instr({value}, {pattern}, 1, 1)"),
+                    ("LEFT", [value, length]) => format!("bq_substr({value}, 1, {length})"),
+                    ("RIGHT", [value, length]) => {
+                        format!("bq_substr({value}, -({length}), {length})")
+                    }
+                    ("SOUNDEX", [value]) => format!("bq_soundex({value})"),
+                    ("INITCAP", [value]) => format!(
+                        "bq_initcap({value}, ' \t\n\r[](){{}} /|\\\\<>!?@\"^#$&~_,.:;*%+-')"
+                    ),
+                    ("INITCAP", [value, delimiters]) => {
+                        format!("bq_initcap({value}, {delimiters})")
+                    }
+                    ("EDIT_DISTANCE", [a, b]) => format!("bq_edit_distance({a}, {b})"),
+                    ("EDIT_DISTANCE", [a, b, limit]) => format!(
+                        "CASE WHEN {limit} IS NULL THEN NULL WHEN {limit} < 0 THEN error('Invalid EDIT_DISTANCE maximum') ELSE least(bq_edit_distance({a}, {b}), {limit}) END"
+                    ),
+                    ("INSTR", _) => functions::Instr::parse(&args)
+                        .ok_or("Invalid INSTR arguments")?
+                        .render(),
                     ("REGEXP_INSTR", [value, pattern]) => {
                         format!("bq_regexp_instr({value}, {pattern}, 1, 1, 0)")
                     }
@@ -1617,7 +1812,7 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                     ("REGEXP_INSTR", [value, pattern, position, occurrence, end]) => format!(
                         "bq_regexp_instr({value}, {pattern}, {position}, {occurrence}, {end})"
                     ),
-                    ("REGEXP_CONTAINS", [a, b]) => format!("regexp_matches({a}, {b})"),
+                    ("REGEXP_CONTAINS", [a, b]) => format!("bq_regexp_contains({a}, {b})"),
                     ("REGEXP_EXTRACT_ALL", [value, pattern]) => format!(
                         "(SELECT CASE WHEN _bq_v IS NULL OR _bq_r IS NULL THEN NULL WHEN bq_regex_capture_count(_bq_r) = 0 THEN regexp_extract_all(_bq_v, _bq_r, 0) ELSE regexp_extract_all(_bq_v, _bq_r, 1) END FROM (SELECT {value} AS _bq_v, {pattern} AS _bq_r))"
                     ),
@@ -1633,10 +1828,12 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                     ) => regex_extract(value, pattern, position, occurrence, safe),
                     ("LOGICAL_AND", [value]) => format!("bool_and({value})"),
                     ("LOGICAL_OR", [value]) => format!("bool_or({value})"),
-                    ("FORMAT", [_, ..]) => format!("printf({})", args.join(", ")),
+                    ("FORMAT", [_, ..]) => functions::grouped_format(&args)
+                        .or_else(|| functions::text_format(&args))
+                        .unwrap_or_else(|| format!("printf({})", args.join(", "))),
                     ("SPLIT", [value]) => format!("string_split({value}, ',')"),
                     ("SPLIT", [value, delimiter]) => format!("string_split({value}, {delimiter})"),
-                    ("CONCAT", [_]) => format!("concat({})", args[0]),
+                    ("CONCAT", [value]) => format!("bq_internal.`concat_one`({value})"),
                     ("CONCAT", [_, _, ..]) => format!("(({}))", args.join(") || (")),
                     ("ARRAY_FIRST" | "ARRAY_LAST", [value]) => {
                         let index = if upper == "ARRAY_FIRST" { 1 } else { -1 };
@@ -2362,269 +2559,6 @@ fn subscript_operand(out: &str) -> Option<(usize, bool)> {
     }
     (start != out.len()).then_some((start, false))
 }
-fn skip_comment(chars: &[char], start: usize) -> Result<Option<usize>, &'static str> {
-    let Some(&c) = chars.get(start) else {
-        return Ok(None);
-    };
-    if c == '#' || c == '-' && chars.get(start + 1) == Some(&'-') {
-        let mut end = start + 1;
-        while end < chars.len() && chars[end] != '\n' {
-            end += 1;
-        }
-        Ok(Some(end))
-    } else if c == '/' && chars.get(start + 1) == Some(&'*') {
-        let mut end = start + 2;
-        while end + 1 < chars.len() && !(chars[end] == '*' && chars[end + 1] == '/') {
-            end += 1;
-        }
-        if end + 1 >= chars.len() {
-            return Err("unterminated comment");
-        }
-        Ok(Some(end + 2))
-    } else {
-        Ok(None)
-    }
-}
-
-fn skip_quoted(chars: &[char], start: usize) -> Option<usize> {
-    let quote = chars[start];
-    let mut i = start + 1;
-    while i < chars.len() {
-        if chars[i] == '\\' && i + 1 < chars.len() {
-            i += 2;
-        } else if chars[i] == quote {
-            if chars.get(i + 1) == Some(&quote) {
-                i += 2;
-            } else {
-                return Some(i + 1);
-            }
-        } else {
-            i += 1;
-        }
-    }
-    None
-}
-
-fn subscript_content(chars: &[char], open: usize) -> Option<(String, usize)> {
-    let mut depth = 1;
-    let mut i = open + 1;
-    while i < chars.len() {
-        let c = chars[i];
-        if matches!(c, '\'' | '"' | '`') {
-            i = skip_quoted(chars, i).unwrap_or(chars.len());
-            continue;
-        } else if c == '[' {
-            depth += 1;
-        } else if c == ']' {
-            depth -= 1;
-            if depth == 0 {
-                return Some((chars[open + 1..i].iter().collect(), i + 1));
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn rewrite_bitwise(sql: &str, depth: usize) -> Result<String, &'static str> {
-    if !sql.bytes().any(|b| matches!(b, b'&' | b'|' | b'^')) {
-        return Ok(sql.to_string());
-    }
-    if depth > 128 {
-        return Err("bitwise expression nesting limit exceeded");
-    }
-    let chars: Vec<char> = sql.chars().collect();
-    let mut out = String::new();
-    let mut part = String::new();
-    let mut parts = Vec::new();
-    let mut ops = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if matches!(c, '\'' | '"' | '`') {
-            let end = skip_quoted(&chars, i).ok_or("unterminated quoted string or identifier")?;
-            part.extend(chars[i..end].iter());
-            i = end;
-            continue;
-        }
-        if let Some(end) = skip_comment(&chars, i)? {
-            part.extend(chars[i..end].iter());
-            i = end;
-            continue;
-        }
-        if c == '(' || c == '[' {
-            let close = if c == '(' { ')' } else { ']' };
-            let start = i + 1;
-            let mut j = start;
-            let mut level = 1usize;
-            while j < chars.len() {
-                let ch = chars[j];
-                if matches!(ch, '\'' | '"' | '`') {
-                    j = skip_quoted(&chars, j).unwrap_or(chars.len());
-                    continue;
-                } else if let Some(end) = skip_comment(&chars, j)? {
-                    j = end;
-                    continue;
-                } else if ch == c {
-                    level += 1;
-                } else if ch == close {
-                    level -= 1;
-                    if level == 0 {
-                        break;
-                    }
-                }
-                j += 1;
-            }
-            if level != 0 {
-                return Err("unterminated grouping");
-            }
-            let inner: String = chars[start..j].iter().collect();
-            part.push(c);
-            part.push_str(&rewrite_bitwise(&inner, depth + 1)?);
-            part.push(close);
-            i = j + 1;
-            continue;
-        }
-        if c.is_ascii_alphabetic() || c == '_' {
-            let start = i;
-            i += 1;
-            while i < chars.len()
-                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '.')
-            {
-                i += 1;
-            }
-            let word: String = chars[start..i].iter().collect();
-            if matches!(
-                word.to_ascii_uppercase().as_str(),
-                "SELECT"
-                    | "FROM"
-                    | "WHERE"
-                    | "AS"
-                    | "AND"
-                    | "OR"
-                    | "NOT"
-                    | "IN"
-                    | "LIKE"
-                    | "BETWEEN"
-                    | "IS"
-                    | "WHEN"
-                    | "THEN"
-                    | "ELSE"
-                    | "END"
-                    | "HAVING"
-                    | "QUALIFY"
-                    | "ON"
-                    | "BY"
-                    | "LIMIT"
-                    | "OFFSET"
-                    | "JOIN"
-                    | "USING"
-                    | "VALUES"
-                    | "SET"
-                    | "RETURNING"
-                    | "UNION"
-            ) {
-                flush_bitwise(&mut out, &mut part, &mut parts, &mut ops)?;
-                out.push_str(&word);
-            } else {
-                part.push_str(&word);
-            }
-            continue;
-        }
-        if c == '|' && chars.get(i + 1) == Some(&'|') {
-            part.push_str("||");
-            i += 2;
-            continue;
-        }
-        if matches!(c, '|' | '^' | '&') {
-            parts.push(core::mem::take(&mut part));
-            ops.push(c);
-            i += 1;
-            continue;
-        }
-        if matches!(c, ',' | ';' | '=' | '!' | '<' | '>') {
-            if (c == '<' || c == '>') && chars.get(i + 1) == Some(&c) {
-                part.push(c);
-                part.push(c);
-                i += 2;
-                continue;
-            }
-            flush_bitwise(&mut out, &mut part, &mut parts, &mut ops)?;
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        part.push(c);
-        i += 1;
-    }
-    flush_bitwise(&mut out, &mut part, &mut parts, &mut ops)?;
-    Ok(out)
-}
-fn flush_bitwise(
-    out: &mut String,
-    part: &mut String,
-    parts: &mut Vec<String>,
-    ops: &mut Vec<char>,
-) -> Result<(), &'static str> {
-    if ops.is_empty() {
-        out.push_str(part);
-        part.clear();
-        return Ok(());
-    }
-    parts.push(core::mem::take(part));
-    if parts.iter().any(|p| p.trim().is_empty()) {
-        return Err("invalid bitwise expression");
-    }
-    let mut opens = alloc::vec![0u8; parts.len()];
-    let mut closes = alloc::vec![0u8; parts.len()];
-    let mut i = 0;
-    while i < ops.len() {
-        if ops[i] == '&' {
-            let start = i;
-            while i < ops.len() && ops[i] == '&' {
-                i += 1;
-            }
-            opens[start] += 1;
-            closes[i] += 1;
-        } else {
-            i += 1;
-        }
-    }
-    i = 0;
-    while i < ops.len() {
-        let start = i;
-        let mut has_xor = false;
-        while i < ops.len() && ops[i] != '|' {
-            has_xor |= ops[i] == '^';
-            i += 1;
-        }
-        if has_xor {
-            opens[start] += 1;
-            closes[i] += 1;
-        }
-        if i < ops.len() {
-            i += 1;
-        }
-    }
-    for (i, value) in parts.drain(..).enumerate() {
-        for _ in 0..opens[i] {
-            out.push('(');
-        }
-        out.push('(');
-        out.push_str(&value);
-        out.push(')');
-        for _ in 0..closes[i] {
-            out.push(')');
-        }
-        if let Some(op) = ops.get(i) {
-            out.push(' ');
-            out.push(*op);
-            out.push(' ');
-        }
-    }
-    ops.clear();
-    Ok(())
-}
 fn regex_extract(
     value: &str,
     pattern: &str,
@@ -2632,54 +2566,12 @@ fn regex_extract(
     occurrence: &str,
     safe: bool,
 ) -> String {
-    let expression = format!(
-        "(SELECT CASE WHEN _bq_v IS NULL OR _bq_r IS NULL OR _bq_p IS NULL OR _bq_n IS NULL THEN NULL WHEN _bq_p < 1 OR _bq_n < 1 THEN error('Position and occurrence must be positive') WHEN bq_regex_capture_count(_bq_r) = 0 THEN CASE WHEN _bq_p > length(_bq_v) THEN NULL ELSE list_extract(regexp_extract_all(substring(_bq_v, _bq_p), _bq_r, 0), _bq_n) END WHEN _bq_p > length(_bq_v) THEN NULL ELSE list_extract(regexp_extract_all(substring(_bq_v, _bq_p), _bq_r, 1), _bq_n) END FROM (SELECT {value} AS _bq_v, {pattern} AS _bq_r, {position} AS _bq_p, {occurrence} AS _bq_n))"
-    );
+    let expression = format!("bq_regexp_extract({value}, {pattern}, {position}, {occurrence})");
     if safe {
-        expression
-            .replace("error('Position and occurrence must be positive')", "NULL")
-            .replacen("(SELECT CASE", "(SELECT TRY(CASE", 1)
-            .replacen(" END FROM (SELECT", " END) FROM (SELECT", 1)
+        format!("TRY({expression})")
     } else {
         expression
     }
-}
-
-fn function_args(chars: &[char], open: usize) -> Result<(Vec<String>, usize), &'static str> {
-    let closing = if chars.get(open) == Some(&'[') {
-        ']'
-    } else {
-        ')'
-    };
-    let mut args = Vec::new();
-    let mut start = open + 1;
-    let mut i = start;
-    let mut depth = 0usize;
-    while i < chars.len() {
-        let c = chars[i];
-        if matches!(c, '\'' | '"' | '`') {
-            i = skip_quoted(chars, i).unwrap_or(chars.len());
-            continue;
-        } else if let Some(end) = skip_comment(chars, i)? {
-            i = end;
-            continue;
-        } else if c == '(' || c == '[' {
-            depth += 1;
-        } else if c == closing && depth == 0 {
-            let value: String = chars[start..i].iter().collect();
-            if !value.trim().is_empty() {
-                args.push(value);
-            }
-            return Ok((args, i + 1));
-        } else if c == ')' || c == ']' {
-            depth = depth.saturating_sub(1);
-        } else if c == ',' && depth == 0 {
-            args.push(chars[start..i].iter().collect());
-            start = i + 1;
-        }
-        i += 1;
-    }
-    Err("unterminated function call")
 }
 
 pub fn first_keyword(sql: &str) -> &str {
@@ -2913,7 +2805,15 @@ fn structured_type(ty: &str, depth: usize) -> Result<String, &'static str> {
 }
 
 fn struct_scalar_type(ty: &str) -> Option<&'static str> {
-    match ty.to_ascii_uppercase().as_str() {
+    let upper = ty.to_ascii_uppercase();
+    if let Some((kind, size)) = upper.split_once('(')
+        && matches!(kind, "STRING" | "BYTES")
+        && let Some(size) = size.strip_suffix(')')
+        && size.parse::<u64>().is_ok_and(|size| size > 0)
+    {
+        return Some(if kind == "STRING" { "VARCHAR" } else { "BLOB" });
+    }
+    match upper.as_str() {
         "INT64" | "BIGINT" => Some("BIGINT"),
         "FLOAT64" | "DOUBLE" => Some("DOUBLE"),
         "STRING" | "VARCHAR" => Some("VARCHAR"),

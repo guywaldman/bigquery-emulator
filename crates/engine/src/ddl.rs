@@ -68,7 +68,7 @@ fn partition_metadata<'a>(
             resource["rangePartitioning"] = json!({"field":field,"range":{"start":numbers[0].to_string(),"end":numbers[1].to_string(),"interval":step.to_string()}});
             partition_type = Some((field, "BIGINT"));
             let (start, end) = (numbers[0], numbers[1]);
-            let column = bq_sql::ident(field);
+            let column = googlesql::ident(field);
             keys.push(format!("CASE WHEN {column} >= {start} AND {column} < {end} THEN (CAST({column} AS HUGEINT) - ({start})) // {step} END"));
         } else {
             let (field, granularity, expected) = if expr.eq_ignore_ascii_case("_PARTITIONDATE") {
@@ -122,7 +122,7 @@ fn partition_metadata<'a>(
             if let Some(field) = field {
                 resource["timePartitioning"]["field"] = json!(field);
                 partition_type = Some((field, expected));
-                let column = bq_sql::ident(field);
+                let column = googlesql::ident(field);
                 keys.push(format!(
                     "date_trunc('{granularity}', CAST({column} AS TIMESTAMP))"
                 ));
@@ -139,7 +139,7 @@ pub(super) fn execute(
     sql: &str,
     config: &Value,
 ) -> Result<bool> {
-    let first = bq_sql::first_keyword(sql);
+    let first = googlesql::first_keyword(sql);
     let is_create = first.eq_ignore_ascii_case("CREATE");
     let is_drop = first.eq_ignore_ascii_case("DROP");
     if !is_create && !is_drop {
@@ -253,11 +253,20 @@ pub(super) fn execute(
             _ => {}
         }
     }
-    let Some(first) = words
+    let first = match words
         .iter()
         .position(|(_, _, kind)| *kind == "PARTITION BY" || *kind == "CLUSTER BY")
-    else {
-        return Ok(false);
+    {
+        Some(index) => index,
+        None if tokens
+            .iter()
+            .any(|token| !token.quoted && token.text.eq_ignore_ascii_case("GEOGRAPHY"))
+            && !words.iter().any(|(_, _, kind)| *kind == "AS") =>
+        {
+            words.push((sql.len(), sql.len(), "END"));
+            words.len() - 1
+        }
+        None => return Ok(false),
     };
     if words.iter().take(first).any(|(_, _, kind)| *kind == "AS") {
         return Ok(false);
@@ -318,6 +327,7 @@ pub(super) fn execute(
                 partition = Some(value)
             }
             "CLUSTER BY" if clustering.is_none() => clustering = Some(value),
+            "END" => {}
             _ => return Err(invalid("duplicate partition or cluster clause")),
         }
     }
@@ -350,7 +360,42 @@ pub(super) fn execute(
     if !fields.is_empty() {
         resource["clustering"] = json!({"fields":fields});
     }
-    let (mut native, mut values) = bind_sql(project, default, &sql[..words[first].0], config)?;
+    let mut ddl_sql = sql[..words[first].0].to_owned();
+    let mut geo_fields = Vec::new();
+    let mut replacements = Vec::new();
+    let mut depth = 0usize;
+    for (index, token) in tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| token.start >= name_end && token.end <= ddl_sql.len())
+    {
+        if token.text == "(" && !token.quoted {
+            depth += 1;
+            continue;
+        }
+        if token.text == ")" && !token.quoted {
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if depth == 1
+            && !token.quoted
+            && token.text.eq_ignore_ascii_case("GEOGRAPHY")
+            && index >= 2
+            && matches!(tokens[index - 2].text.as_str(), "(" | ",")
+        {
+            geo_fields.push(
+                json!({"name": tokens[index - 1].text, "type": "GEOGRAPHY", "mode": "NULLABLE"}),
+            );
+            replacements.push((token.start, token.end));
+        }
+    }
+    for (start, end) in replacements.into_iter().rev() {
+        ddl_sql.replace_range(start..end, "STRING");
+    }
+    if !geo_fields.is_empty() {
+        resource["schema"]["fields"] = json!(geo_fields);
+    }
+    let (mut native, mut values) = bind_sql(project, default, &ddl_sql, config)?;
     if let Some(start) = query_start {
         let end = tokens
             .last()
@@ -358,7 +403,7 @@ pub(super) fn execute(
             .map_or(sql.len(), |t| t.start);
         let (query, params) = bind_sql(project, default, &sql[start..end], config)?;
         // Sort after LIMIT so row-group pruning doesn't change which rows are materialized.
-        keys.extend(fields.iter().map(|name| bq_sql::ident(name)));
+        keys.extend(fields.iter().map(|name| googlesql::ident(name)));
         let order = keys.join(", ");
         native.push_str(&format!("\nAS SELECT * FROM ({query}\n) ORDER BY {order}"));
         values.extend(params);

@@ -6,6 +6,13 @@ pub(crate) fn avro_type(data_type: &arrow_schema::DataType, counter: &mut usize)
     use arrow_schema::DataType;
     Ok(match data_type {
         DataType::Boolean => json!("boolean"),
+        DataType::Date32 => json!({"type":"int", "logicalType":"date"}),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => json!("bytes"),
+        DataType::Timestamp(_, Some(_)) => json!({"type":"long", "logicalType":"timestamp-micros"}),
+        DataType::Timestamp(_, None) => json!("string"),
+        DataType::Time32(_) | DataType::Time64(_) => {
+            json!({"type":"long", "logicalType":"time-micros"})
+        }
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => json!("long"),
         DataType::Float32 | DataType::Float64 => json!("double"),
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => json!("string"),
@@ -46,6 +53,50 @@ pub(crate) fn avro_value(
     let invalid = || Error::Invalid("Invalid Avro field value".into());
     let inner = match data_type {
         DataType::Boolean => Avro::Boolean(value.as_bool().ok_or_else(invalid)?),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+            let text = value.as_str().ok_or_else(invalid)?;
+            if text.len() % 2 != 0 || !text.is_ascii() {
+                return Err(invalid());
+            }
+            let bytes = text
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| {
+                    let digit = |b: u8| (b as char).to_digit(16).ok_or_else(invalid);
+                    Ok((digit(pair[0])? * 16 + digit(pair[1])?) as u8)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Avro::Bytes(bytes)
+        }
+        DataType::Timestamp(_, Some(_)) => {
+            let text = value.as_str().ok_or_else(invalid)?;
+            let dt = chrono::DateTime::parse_from_rfc3339(text).map_err(|_| invalid())?;
+            Avro::TimestampMicros(dt.timestamp_micros())
+        }
+        DataType::Timestamp(_, None) => {
+            Avro::String(value.as_str().ok_or_else(invalid)?.to_owned())
+        }
+        DataType::Time32(_) | DataType::Time64(_) => {
+            use chrono::Timelike;
+            let time = chrono::NaiveTime::parse_from_str(
+                value.as_str().ok_or_else(invalid)?,
+                "%H:%M:%S%.f",
+            )
+            .map_err(|_| invalid())?;
+            Avro::TimeMicros(
+                i64::from(time.num_seconds_from_midnight()) * 1_000_000
+                    + i64::from(time.nanosecond()) / 1000,
+            )
+        }
+        DataType::Date32 => {
+            let date =
+                chrono::NaiveDate::parse_from_str(value.as_str().ok_or_else(invalid)?, "%Y-%m-%d")
+                    .map_err(|_| invalid())?;
+            let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+            Avro::Date(i32::try_from((date - epoch).num_days()).map_err(|_| invalid())?)
+        }
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
             Avro::Long(value.as_i64().ok_or_else(invalid)?)
         }
@@ -113,7 +164,9 @@ pub(crate) fn for_each_row(
             .map(|field| {
                 Ok((
                     field.name().clone(),
-                    avro_value(&row[field.name()], field.data_type())?,
+                    avro_value(&row[field.name()], field.data_type()).map_err(|e| {
+                        Error::Invalid(format!("{} ({:?}): {e}", field.name(), field.data_type()))
+                    })?,
                 ))
             })
             .collect::<Result<_>>()?;

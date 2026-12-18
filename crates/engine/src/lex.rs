@@ -5,6 +5,34 @@ pub(super) struct Token {
     pub(super) quoted: bool,
 }
 
+pub(super) fn table_reference<'a>(
+    tokens: &'a [Token],
+    start: usize,
+    project: &'a str,
+    default: Option<&'a str>,
+) -> Option<((&'a str, &'a str, &'a str), usize)> {
+    let first = tokens.get(start)?;
+    if first.text == "(" {
+        return None;
+    }
+    let mut parts: Vec<&str> = first.text.split('.').collect();
+    let mut index = start;
+    while tokens.get(index + 1).is_some_and(|t| t.text == ".") {
+        index += 2;
+        parts.push(&tokens.get(index)?.text);
+    }
+    if parts.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    let table = match parts.as_slice() {
+        [p, d, t] => (*p, *d, *t),
+        [d, t] => (project, *d, *t),
+        [t] => (project, default?, *t),
+        _ => return None,
+    };
+    Some((table, index + 1))
+}
+
 // Only on a failed bind. DuckDB reports the byte position of a native list_extract
 // that received a STRUCT, even for nested calls or mixed array and record columns.
 pub(super) fn struct_subscripts(db: &duckdb::Connection, sql: &str) -> Option<String> {

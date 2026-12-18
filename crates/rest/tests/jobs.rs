@@ -244,6 +244,30 @@ async fn dry_run_and_failed_load_preserve_table() {
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(result["statementType"], "DELETE");
     assert!(result.get("jobReference").is_none());
+    let (status, select) = call(
+        &app,
+        "POST",
+        &format!("{base}/queries"),
+        json!({"dryRun":true,"query":"SELECT * FROM `p.d.t`"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{select}");
+    assert_eq!(select["schema"]["fields"][0]["name"], "n");
+    assert!(
+        select["totalBytesProcessed"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+    let job_id = select["jobReference"]["jobId"].as_str().unwrap();
+    assert_eq!(
+        call(&app, "GET", &format!("{base}/jobs/{job_id}"), Value::Null)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
     let (_, data) = call(
         &app,
         "GET",
@@ -1436,4 +1460,38 @@ async fn lists_jobs_with_filters_and_pagination() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn range_tabledata_preserves_bounds() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let base = "/bigquery/v2/projects/p";
+    call(
+        &app,
+        "POST",
+        &format!("{base}/datasets"),
+        json!({"datasetReference":{"datasetId":"d"}}),
+    )
+    .await;
+    call(&app, "POST", &format!("{base}/datasets/d/tables"), json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"r","type":"RANGE","rangeElementType":{"type":"DATE"}}]}})).await;
+    call(
+        &app,
+        "POST",
+        &format!("{base}/datasets/d/tables/t/insertAll"),
+        json!({"rows":[{"json":{"r":"[2020-01-01, 2020-02-01)"}}]}),
+    )
+    .await;
+    let (status, result) = call(
+        &app,
+        "GET",
+        &format!("{base}/datasets/d/tables/t/data"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["rows"][0]["f"][0]["v"], "[2020-01-01, 2020-02-01)");
 }

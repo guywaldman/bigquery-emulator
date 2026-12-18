@@ -1,0 +1,212 @@
+import argparse
+import subprocess
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument(
+    "checkout", type=Path, help="GoogleSQL checkout at the pinned revision"
+)
+parser.add_argument("--output", type=Path, required=True)
+parser.add_argument(
+    "--legacy-bytes",
+    action="store_true",
+    help="reproduce the original baseline literal encoding",
+)
+options = parser.parse_args()
+revision = subprocess.check_output(
+    ["git", "-C", str(options.checkout), "rev-parse", "HEAD"], text=True
+).strip()
+if revision != "0a80a3b976a6e2e3f892ed615e63ee9c72ea8a3e":
+    raise SystemExit(f"Unexpected GoogleSQL revision: {revision}")
+import base64
+import collections
+import glob
+import importlib.util
+import json
+import math
+import re
+import urllib.error
+import urllib.request
+
+spec = importlib.util.spec_from_file_location("runner", "e2e/run.py")
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+files = sorted(
+    glob.glob(str(options.checkout / "googlesql/compliance/functions_testlib*.cc"))
+)
+if not files:
+    raise SystemExit("No GoogleSQL function files found")
+string = r'"(?:[^"\\\n]|\\["\\nt r])*"'.replace(" r", "r")
+num = r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?:ll|LL)?"
+base = rf"(?:{string}|{num}|true|false)"
+scalar = rf"(?:{base}|(?:Int64|Double|String|Bytes|Bool)\(\s*{base}\s*\)|Null(?:String|Bytes|Int64|Double|Bool)\(\))"
+pat = re.compile(
+    rf'\{{\s*"([a-z_][a-z_0-9]*)"\s*,\s*\{{\s*({scalar}(?:\s*,\s*{scalar})*)\s*\}}\s*,\s*({scalar})\s*\}}'
+)
+comments = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'')
+
+
+def remove_comments(s):
+    return comments.sub(
+        lambda m: (
+            m.group() if m.group()[0] in "\"'" else re.sub(r"[^\n]", " ", m.group())
+        ),
+        s,
+    )
+
+
+def parse(x):
+    x = x.strip()
+    null = re.fullmatch(r"Null(String|Bytes|Int64|Double|Bool)\(\)", x)
+    if null:
+        return (
+            dict(
+                String="STRING",
+                Bytes="BYTES",
+                Int64="INTEGER",
+                Double="FLOAT",
+                Bool="BOOLEAN",
+            )[null[1]],
+            None,
+        )
+    wrap = re.fullmatch(r"(Int64|Double|String|Bytes|Bool)\(\s*(.*?)\s*\)", x)
+    t = wrap[1] if wrap else None
+    x = wrap[2] if wrap else x
+    if x.startswith('"'):
+        v = json.loads(x)
+        typ = "STRING"
+    elif x in ("true", "false"):
+        v = x == "true"
+        typ = "BOOLEAN"
+    elif re.search(r"[.eE]", x):
+        v = float(x)
+        typ = "FLOAT"
+    else:
+        v = int(re.sub(r"[lL]+$", "", x))
+        typ = "INTEGER"
+    if t:
+        typ = {
+            "String": "STRING",
+            "Bytes": "BYTES",
+            "Int64": "INTEGER",
+            "Double": "FLOAT",
+            "Bool": "BOOLEAN",
+        }[t]
+    if typ == "FLOAT":
+        v = float(v)
+    return typ, v
+
+
+def literal(tv):
+    t, v = tv
+    sqltype = {
+        "INTEGER": "INT64",
+        "FLOAT": "FLOAT64",
+        "BOOLEAN": "BOOL",
+        "STRING": "STRING",
+        "BYTES": "BYTES",
+    }[t]
+    if v is None:
+        return "CAST(NULL AS " + sqltype + ")"
+    if t in ("STRING", "BYTES"):
+        s = (
+            "'"
+            + v.replace("\\", "\\\\")
+            .replace("'", "\\'")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\t", "\\t")
+            + "'"
+        )
+        if t == "BYTES" and not options.legacy_bytes:
+            s = (
+                "'"
+                + "".join(
+                    chr(b) if 32 <= b < 127 and b not in (39, 92) else "\\x%02x" % b
+                    for b in v.encode("utf-8")
+                )
+                + "'"
+            )
+        return ("b" if t == "BYTES" else "") + s
+    if t == "BOOLEAN":
+        return str(v).upper()
+    return ("CAST(" + str(v) + " AS FLOAT64)") if t == "FLOAT" else str(v)
+
+
+cases = []
+for f in files:
+    src = remove_comments(open(f).read())
+    for match in pat.finditer(src):
+        try:
+            args = [parse(x.group()) for x in re.finditer(scalar, match.group(2))]
+            want = parse(match.group(3))
+            cases.append(
+                dict(
+                    file=f.split("/")[-1],
+                    line=src.count("\n", 0, match.start()) + 1,
+                    function=match.group(1),
+                    args=args,
+                    expected=want,
+                )
+            )
+        except (ValueError, OverflowError):
+            pass
+print(
+    "files",
+    len(files),
+    "represented",
+    len({c["file"] for c in cases}),
+    "cases",
+    len(cases),
+    flush=True,
+)
+counts = collections.Counter()
+with m.server(log_level="info") as (env, proc):
+    for c in cases:
+        c["sql"] = "SELECT %s(%s) AS x" % (
+            c["function"],
+            ",".join(map(literal, c["args"])),
+        )
+        req = urllib.request.Request(
+            env["BIGQUERY_ENDPOINT"] + "/bigquery/v2/projects/test/queries",
+            data=json.dumps({"query": c["sql"], "useLegacySql": False}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.load(resp)
+            typ = data["schema"]["fields"][0]["type"]
+            got = data["rows"][0]["f"][0]["v"]
+            t, want = c["expected"]
+            c["actual"] = [typ, got]
+            if got is None or want is None:
+                equal = got is None and want is None
+            elif t == "FLOAT":
+                equal = math.isclose(float(got), want, rel_tol=1e-6, abs_tol=1e-9)
+            elif t == "INTEGER":
+                equal = int(got) == want
+            elif t == "BOOLEAN":
+                equal = str(got).lower() == str(want).lower()
+            elif t == "BYTES":
+                equal = base64.b64decode(got) == want.encode()
+            else:
+                equal = got == want
+            c["status"] = "pass" if typ == t and equal else "mismatch"
+        except urllib.error.HTTPError as e:
+            c["status"] = "http_error"
+            c["actual"] = [e.code, e.read().decode(errors="replace")]
+        except Exception as e:
+            c["status"] = "harness_error"
+            c["actual"] = str(e)
+        counts[c["status"]] += 1
+options.output.write_text(
+    json.dumps(
+        {
+            "counts": counts,
+            "represented_files": sorted({c["file"] for c in cases}),
+            "cases": cases,
+        },
+        indent=2,
+    )
+)
+print(counts)
