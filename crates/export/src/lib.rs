@@ -115,22 +115,31 @@ impl Destinations {
         let rest = rest
             .strip_prefix('(')
             .ok_or_else(|| Error::Invalid("invalid EXPORT DATA options".into()))?;
-        let mut quoted = false;
+        let mut quote = None;
         let mut end = None;
         let mut start = 0;
         let mut options = std::collections::HashMap::new();
         for (index, c) in rest.char_indices() {
-            if c == '\'' {
-                quoted = !quoted;
+            if let Some(delimiter) = quote {
+                if c == delimiter {
+                    quote = None;
+                }
+                continue;
             }
-            if !quoted && (c == ',' || c == ')') {
+            if matches!(c, '\'' | '"') {
+                quote = Some(c);
+            } else if c == ',' || c == ')' {
                 let (key, value) = rest[start..index]
                     .split_once('=')
                     .ok_or_else(|| Error::Invalid("invalid EXPORT DATA option".into()))?;
-                options.insert(
-                    key.trim().to_ascii_lowercase(),
-                    value.trim().trim_matches('\'').to_owned(),
-                );
+                let value = value.trim();
+                let value = match value.chars().next() {
+                    Some(q @ ('\'' | '"')) => value[1..]
+                        .strip_suffix(q)
+                        .ok_or_else(|| Error::Invalid("invalid quoted option".into()))?,
+                    _ => value,
+                };
+                options.insert(key.trim().to_ascii_lowercase(), value.to_owned());
                 start = index + 1;
                 if c == ')' {
                     end = Some(index);
@@ -249,7 +258,7 @@ impl Destinations {
                     request = request.query(&[("ifGenerationMatch", "0")]);
                 }
                 let response = request
-                    .body(reqwest::blocking::Body::new(file))
+                    .body(file)
                     .send()
                     .map_err(|e| Error::Internal(e.to_string()))?;
                 if !response.status().is_success() {

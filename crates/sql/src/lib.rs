@@ -127,6 +127,17 @@ pub fn translate_typed(
             if !closed {
                 return Err("unterminated quoted string or identifier");
             }
+            if c != '`'
+                && out
+                    .trim_end()
+                    .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                    .next_back()
+                    == Some("TIMESTAMPTZ")
+                && let Some((_, fraction)) = value.split_once('.')
+                && fraction.bytes().take_while(u8::is_ascii_digit).count() > 6
+            {
+                return Err("timestamp precision exceeds microseconds");
+            }
             if c == '`' {
                 if cte_next {
                     if follows_cte_as(&chars, i) {
@@ -216,8 +227,14 @@ pub fn translate_typed(
                 continue;
             }
             let prior = core::mem::replace(&mut last_word, upper.clone());
+            if table && prior == "MERGE" && upper == "INTO" {
+                continue;
+            }
             if upper == "MERGE" {
+                out.push_str("MERGE INTO");
+                table = true;
                 merge = true;
+                continue;
             }
             if unnest_alias
                 && matches!(
@@ -312,6 +329,9 @@ pub fn translate_typed(
                 }
             }
             continue;
+        }
+        if matches!(c, '-' | '+') && out.ends_with(['=', '<', '>']) {
+            out.push(' ');
         }
         out.push(c);
         i += 1;
@@ -676,6 +696,21 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                     continue;
                 }
             }
+            if matches!(upper.as_str(), "CAST" | "SAFE_CAST") && chars.get(open) == Some(&'(') {
+                let (args, end) = function_args(&chars, open)?;
+                if let [arg] = args.as_slice()
+                    && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
+                    && typ.eq_ignore_ascii_case("BYTES")
+                    && let Some((value, keyword)) =
+                        before_type.trim_end().rsplit_once(char::is_whitespace)
+                    && keyword.eq_ignore_ascii_case("AS")
+                {
+                    let value = rewrite_functions(value.trim(), depth + 1)?;
+                    out.push_str(&format!("bq_internal.`to_bytes`({value})"));
+                    i = end;
+                    continue;
+                }
+            }
             if upper == "UNNEST"
                 && chars.get(open) == Some(&'(')
                 && out
@@ -701,6 +736,8 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                         | "REGEXP_CONTAINS"
                         | "STRUCT"
                         | "DATE_DIFF"
+                        | "DATETIME_DIFF"
+                        | "TO_HEX"
                         | "FORMAT_DATE"
                         | "UNIX_SECONDS"
                         | "JSON_VALUE"
@@ -708,6 +745,8 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                         | "LAX_INT64"
                         | "ARRAY_AGG"
                         | "STRING_AGG"
+                        | "BYTE_LENGTH"
+                        | "BIT_LENGTH"
                         | "DATE_ADD"
                         | "DATE_SUB"
                         | "DATE_TRUNC"
@@ -759,6 +798,9 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                     .map(|s| rewrite_functions(s, depth + 1))
                     .collect::<Result<_, _>>()?;
                 let value = match (upper.as_str(), args.as_slice()) {
+                    ("BYTE_LENGTH", [value]) => format!("bq_internal.`byte_length`({value})"),
+                    ("BIT_LENGTH", [value]) => format!("(bq_internal.`byte_length`({value}) * 8)"),
+                    ("TO_HEX", [value]) => format!("lower(hex({value}))"),
                     ("SAFE_DIVIDE", [a, b]) => format!("TRY(main.`/`({a}, NULLIF({b}, 0)))"),
                     ("ST_ASGEOJSON", [value]) => format!("CAST(ST_ASGEOJSON({value}) AS VARCHAR)"),
                     ("SAFE_ADD", [a, b]) => format!("TRY({a} + {b})"),
@@ -802,7 +844,7 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                     ("TO_JSON_STRING", [value]) => format!("CAST(to_json({value}) AS VARCHAR)"),
                     ("REGEXP_CONTAINS", [a, b]) => format!("regexp_matches({a}, {b})"),
                     ("FORMAT_DATE", [fmt, date]) => format!("strftime({date}, {fmt})"),
-                    ("DATE_DIFF", [end, start, part]) => {
+                    ("DATE_DIFF" | "DATETIME_DIFF", [end, start, part]) => {
                         if let Some(offset) = week_offset(part) {
                             let start = week_start(start, offset);
                             let end = week_start(end, offset);
@@ -825,10 +867,10 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                         format!("((epoch_us({end}) - epoch_us({start})) // {divisor})")
                     }
                     ("DATE_ADD", [date, interval]) => {
-                        format!("CAST(({date} + {interval}) AS DATE)")
+                        format!("CAST(({date} + {}) AS DATE)", normalize_interval(interval))
                     }
                     ("DATE_SUB", [date, interval]) => {
-                        format!("CAST(({date} - {interval}) AS DATE)")
+                        format!("CAST(({date} - {}) AS DATE)", normalize_interval(interval))
                     }
                     ("DATE_TRUNC", [date, part]) => {
                         if let Some(offset) = week_offset(part) {
@@ -1554,4 +1596,17 @@ fn translate_index(
         tbl(p, d, t),
         result.join(", ")
     )))
+}
+
+fn normalize_interval(interval: &str) -> String {
+    let trimmed = interval.trim();
+    if let Some((keyword, rest)) = trimmed.split_once(char::is_whitespace)
+        && keyword.eq_ignore_ascii_case("INTERVAL")
+        && let Some(rest) = rest.trim_start().strip_prefix('-')
+        && !rest.starts_with('-')
+    {
+        format!("- INTERVAL {}", rest.trim_start())
+    } else {
+        trimmed.to_string()
+    }
 }

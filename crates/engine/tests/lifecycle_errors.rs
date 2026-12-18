@@ -1,0 +1,406 @@
+use bq_engine::Engine;
+use serde_json::json;
+
+#[test]
+fn dataset_and_routine_lifecycle_errors() {
+    let e = Engine::open(None).unwrap();
+    assert!(e.create_dataset("p", json!({})).is_err());
+    assert!(e.get_dataset("p", "d").is_err());
+    e.create_dataset(
+        "p",
+        json!({"datasetReference":{"datasetId":"d"},"description":"old"}),
+    )
+    .unwrap();
+    assert!(
+        e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+            .is_err()
+    );
+    let updated = e
+        .update_dataset(
+            "p",
+            "d",
+            json!({"description":"new","location":"EU"}),
+            false,
+        )
+        .unwrap();
+    assert_eq!(updated["description"], "new");
+    assert_eq!(updated["location"], "US");
+    assert_eq!(e.list_projects().unwrap().len(), 1);
+    assert_eq!(e.list_datasets("p").unwrap().len(), 1);
+    assert!(e.create_routine("p", "d", json!({})).is_err());
+    let routine = json!({"routineReference":{"routineId":"r"},"routineType":"SCALAR_FUNCTION","definitionBody":"1"});
+    e.create_routine("p", "d", routine.clone()).unwrap();
+    assert!(e.create_routine("p", "d", routine).is_err());
+    assert!(e.update_routine("p", "d", "r", json!(null)).is_err());
+    assert_eq!(e.list_routines("p", "d").unwrap().len(), 1);
+    e.delete_routine("p", "d", "r").unwrap();
+    assert!(e.get_routine("p", "d", "r").is_err());
+    e.create_table("p", "d", json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"n","type":"INTEGER"}]}})).unwrap();
+    assert!(e.delete_dataset("p", "d", false).is_err());
+    assert!(e.get_table("p", "d", "t").is_ok());
+    e.delete_dataset("p", "d", true).unwrap();
+    assert!(e.get_dataset("p", "d").is_err());
+}
+
+#[test]
+fn job_dispositions_and_schema_failures() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    let schema = json!({"fields":[{"name":"n","type":"INTEGER"}]});
+    let rows = [json!({"n":1})];
+    let dest = ("p", "d", "t");
+    assert!(
+        e.write_job_rows(
+            "p",
+            "d",
+            "t",
+            &schema,
+            &rows,
+            &json!({"createDisposition":"CREATE_NEVER"})
+        )
+        .is_err()
+    );
+    assert!(
+        e.write_job_rows("p", "d", "t", &json!({}), &rows, &json!({}))
+            .is_err()
+    );
+    assert!(
+        e.write_job_rows(
+            "p",
+            "d",
+            "t",
+            &schema,
+            &rows,
+            &json!({"writeDisposition":"invalid"})
+        )
+        .is_err()
+    );
+    e.write_job_rows("p", "d", "t", &schema, &rows, &json!({}))
+        .unwrap();
+    assert!(
+        e.write_job_rows("p", "d", "t", &schema, &rows, &json!({}))
+            .is_err()
+    );
+    assert_eq!(e.table_row_count("p", "d", "t").unwrap(), 1);
+    e.write_job_rows(
+        "p",
+        "d",
+        "t",
+        &schema,
+        &rows,
+        &json!({"writeDisposition":"WRITE_APPEND"}),
+    )
+    .unwrap();
+    assert_eq!(e.table_row_count("p", "d", "t").unwrap(), 2);
+    e.write_job_rows(
+        "p",
+        "d",
+        "t",
+        &schema,
+        &rows,
+        &json!({"writeDisposition":"WRITE_TRUNCATE"}),
+    )
+    .unwrap();
+    assert_eq!(e.table_row_count("p", "d", "t").unwrap(), 1);
+    assert!(
+        e.write_job_rows(
+            "p",
+            "d",
+            "t",
+            &json!({"fields":[{"name":"x","type":"STRING"}]}),
+            &rows,
+            &json!({})
+        )
+        .is_err()
+    );
+    assert!(e.copy_job_tables(&[], dest, &json!({})).is_err());
+    assert!(e.copy_job_table(dest, dest, &json!({})).is_err());
+    assert!(
+        e.copy_job_table(
+            dest,
+            ("p", "d", "missing"),
+            &json!({"createDisposition":"CREATE_NEVER"})
+        )
+        .is_err()
+    );
+    e.copy_job_table(dest, ("p", "d", "copy"), &json!({}))
+        .unwrap();
+    assert_eq!(e.table_row_count("p", "d", "copy").unwrap(), 1);
+}
+
+#[test]
+fn table_schema_and_policy_errors_preserve_state() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    for resource in [
+        json!({}),
+        json!({"tableReference":{"tableId":"bad"}}),
+        json!({"tableReference":{"tableId":"v"},"view":{}}),
+        json!({"tableReference":{"tableId":"bad"},"schema":{"fields":[{"type":"INTEGER"}]}}),
+    ] {
+        assert!(e.create_table("p", "d", resource).is_err());
+    }
+    let table = json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"n","type":"INTEGER"}]}});
+    e.create_table("p", "d", table.clone()).unwrap();
+    assert!(e.create_table("p", "d", table).is_err());
+    assert!(
+        e.update_table("p", "d", "t", json!({"schema":{"fields":[]}}), false)
+            .is_err()
+    );
+    assert_eq!(
+        e.get_table("p", "d", "t").unwrap()["schema"]["fields"][0]["name"],
+        "n"
+    );
+    assert!(
+        e.iam_policy("p", "d", "t", false, Some(json!({"bindings":"invalid"})))
+            .is_err()
+    );
+    assert!(
+        e.iam_policy("p", "d", "t", false, Some(json!({"etag":"stale"})))
+            .is_err()
+    );
+    let policy = e
+        .iam_policy("p", "d", "t", false, Some(json!({"bindings":[]})))
+        .unwrap();
+    assert_eq!(e.iam_policy("p", "d", "t", false, None).unwrap(), policy);
+    e.delete_table("p", "d", "t").unwrap();
+    assert!(e.delete_table("p", "d", "t").is_err());
+}
+
+#[test]
+fn invalid_rows_roll_back_batch() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.create_table("p", "d", json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"n","type":"INTEGER"},{"name":"bytes","type":"BYTES"}]}})).unwrap();
+    for bad in [json!({"unexpected":1}), json!(5), json!({"bytes":"%%%"})] {
+        assert!(e.insert("p", "d", "t", &[json!({"n":1}), bad]).is_err());
+        assert_eq!(e.table_row_count("p", "d", "t").unwrap(), 0);
+    }
+    e.insert("p", "d", "t", &[json!({"n":2,"bytes":"aGk="})])
+        .unwrap();
+    assert_eq!(e.table_row_count("p", "d", "t").unwrap(), 1);
+}
+
+#[test]
+fn dataset_names_and_repeated_table_lifecycle_are_isolated() {
+    let e = Engine::open(None).unwrap();
+    for d in ["ai", "ml", "obj", "mysql"] {
+        e.create_dataset("p", json!({"datasetReference":{"datasetId":d}}))
+            .unwrap();
+        for n in 0..3 {
+            e.query(
+                "p",
+                &format!("CREATE TABLE `p.{d}.t` AS SELECT {n} AS n"),
+                &json!({}),
+            )
+            .unwrap();
+            assert_eq!(
+                e.query("p", &format!("SELECT n FROM `p.{d}.t`"), &json!({}))
+                    .unwrap()
+                    .rows,
+                vec![json!({"n":n})]
+            );
+            e.query("p", &format!("DROP TABLE `p.{d}.t`"), &json!({}))
+                .unwrap();
+        }
+        e.query(
+            "p",
+            &format!("CREATE TABLE `p.{d}.t` AS SELECT '{d}' AS name"),
+            &json!({}),
+        )
+        .unwrap();
+    }
+    for d in ["ai", "ml", "obj", "mysql"] {
+        assert_eq!(
+            e.query("p", &format!("SELECT name FROM `p.{d}.t`"), &json!({}))
+                .unwrap()
+                .rows,
+            vec![json!({"name":d})]
+        );
+    }
+}
+
+#[test]
+fn schema_validation_and_numeric_values() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    for field in [
+        json!({"name":"n","type":"BOGUS"}),
+        json!({"name":"n","type":"INTEGER","mode":"BOGUS"}),
+        json!({"name":"n","type":"RECORD"}),
+        json!({"name":"n","type":"RECORD","fields":[{"type":"INTEGER"}]}),
+    ] {
+        assert!(
+            e.create_table(
+                "p",
+                "d",
+                json!({"tableReference":{"tableId":"bad"},"schema":{"fields":[field]}})
+            )
+            .is_err()
+        );
+    }
+    let schema = json!({"fields":[{"name":"n","type":"FLOAT"},{"name":"t","type":"TIME"}]});
+    e.create_table(
+        "p",
+        "d",
+        json!({"tableReference":{"tableId":"t"},"schema":schema}),
+    )
+    .unwrap();
+    e.insert("p", "d", "t", &[json!({"n":3,"t":"12:34:56"})])
+        .unwrap();
+    let result = e.query("p", "SELECT n FROM `p.d.t`", &json!({})).unwrap();
+    assert_eq!(result.rows[0]["n"], 3.0);
+    e.update_table("p", "d", "t", json!({"schema":{"fields":[{"name":"n","type":"FLOAT"},{"name":"t","type":"TIME"},{"name":"extra","type":"STRING"}]}}), false).unwrap();
+    assert_eq!(
+        e.get_table("p", "d", "t").unwrap()["schema"]["fields"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn invalid_query_parameter_values_are_rejected() {
+    let e = Engine::open(None).unwrap();
+    for (kind, value) in [
+        ("INT64", "x"),
+        ("FLOAT64", "x"),
+        ("BOOL", "maybe"),
+        ("BYTES", "%%%"),
+        ("DATE", "bad"),
+        ("TIME", "bad"),
+        ("DATETIME", "bad"),
+        ("TIMESTAMP", "bad"),
+    ] {
+        let config = json!({"queryParameters":[{"name":"x","parameterType":{"type":kind},"parameterValue":{"value":value}}]});
+        assert!(e.query("p", "SELECT @x", &config).is_err(), "{kind}");
+    }
+    for parameter in [
+        json!({"name":"x","parameterType":{"type":"ARRAY","arrayType":{"type":"INT64"}},"parameterValue":{}}),
+        json!({"name":"x","parameterType":{"type":"STRUCT","structTypes":[{"name":"a","type":{"type":"INT64"}}]},"parameterValue":{"structValues":{}}}),
+        json!({"name":"x","parameterType":{"type":"UNKNOWN"},"parameterValue":{"value":"x"}}),
+    ] {
+        assert!(
+            e.query("p", "SELECT @x", &json!({"queryParameters":[parameter]}))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn timestamp_parameters_respect_offsets_and_arrays() {
+    let e = Engine::open(None).unwrap();
+    let config = json!({"queryParameters":[
+        {"name":"utc","parameterType":{"type":"TIMESTAMP"},"parameterValue":{"value":"2024-02-29T12:34:56Z"}},
+        {"name":"offset","parameterType":{"type":"TIMESTAMP"},"parameterValue":{"value":"2024-02-29T14:34:56+02:00"}},
+        {"name":"arr","parameterType":{"type":"ARRAY","arrayType":{"type":"TIMESTAMP"}},"parameterValue":{"arrayValues":[{"value":"2024-02-29T07:34:56-05:00"}]}}
+    ]});
+    let result = e
+        .query(
+            "p",
+            "SELECT @utc = @offset AS same, @utc = @arr[OFFSET(0)] AS array_same",
+            &config,
+        )
+        .unwrap();
+    assert_eq!(result.rows[0], json!({"same":true,"array_same":true}));
+}
+
+#[test]
+fn routine_validation_and_failed_replacement() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    for extra in [
+        json!({"routineType":"PROCEDURE","definitionBody":"1"}),
+        json!({"language":"JAVASCRIPT","definitionBody":"1"}),
+        json!({}),
+        json!({"definitionBody":"1","arguments":[{}]}),
+        json!({"definitionBody":"@x"}),
+        json!({"definitionBody":"unknown_function(1)"}),
+    ] {
+        let mut resource = extra;
+        resource["routineReference"] = json!({"routineId":"r"});
+        assert!(e.create_routine("p", "d", resource).is_err());
+        assert!(e.list_routines("p", "d").unwrap().is_empty());
+    }
+    e.create_routine(
+        "p",
+        "d",
+        json!({"routineReference":{"routineId":"r"},"definitionBody":"1"}),
+    )
+    .unwrap();
+    assert!(
+        e.update_routine(
+            "p",
+            "d",
+            "r",
+            json!({"definitionBody":"unknown_function(1)"})
+        )
+        .is_err()
+    );
+    assert_eq!(e.get_routine("p", "d", "r").unwrap()["definitionBody"], "1");
+}
+
+#[test]
+fn schema_updates_validate_existing_fields_and_nested_layout() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    let fields = json!([{"name":"s","type":"RECORD","fields":[{"name":"a","type":"INTEGER"}]},{"name":"n","type":"INTEGER"}]);
+    e.create_table(
+        "p",
+        "d",
+        json!({"tableReference":{"tableId":"t"},"schema":{"fields":fields}}),
+    )
+    .unwrap();
+    for fields in [
+        json!([{"name":"s","type":"RECORD","fields":[{"name":"a","type":"INTEGER"}]},{"name":"n","type":"STRING"}]),
+        json!([{"name":"s","type":"RECORD","fields":[{"name":"a","type":"INTEGER"}]},{"name":"n","type":"INTEGER"},{"name":"x","type":"STRING","mode":"REQUIRED"}]),
+        json!([{"name":"s","type":"RECORD","fields":[{"name":"a","type":"INTEGER"},{"name":"x","type":"STRING","mode":"REPEATED"}]},{"name":"n","type":"INTEGER"}]),
+    ] {
+        assert!(
+            e.update_table("p", "d", "t", json!({"schema":{"fields":fields}}), false)
+                .is_err()
+        );
+    }
+    e.update_table("p", "d", "t", json!({"schema":{"fields":[{"name":"s","type":"STRUCT","fields":[{"name":"a","type":"INT64"},{"name":"b","type":"STRING"}]},{"name":"n","type":"INT64"}]}}), false).unwrap();
+    assert_eq!(
+        e.get_table("p", "d", "t").unwrap()["schema"]["fields"][0]["fields"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[cfg(feature = "geo")]
+#[test]
+fn geography_invalid_nested_values_are_atomic() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.create_table("p", "d", json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"g","type":"GEOGRAPHY"},{"name":"points","type":"GEOGRAPHY","mode":"REPEATED"},{"name":"place","type":"RECORD","fields":[{"name":"g","type":"GEOGRAPHY"}]}]}})).unwrap();
+    for bad in [
+        json!({"g":1}),
+        json!({"points":"POINT (1 2)"}),
+        json!({"place":5}),
+        json!({"place":{"g":false}}),
+        json!(7),
+    ] {
+        assert!(e.insert("p", "d", "t", &[bad]).is_err());
+        assert_eq!(e.table_row_count("p", "d", "t").unwrap(), 0);
+    }
+    e.insert(
+        "p",
+        "d",
+        "t",
+        &[json!({"g":null,"points":[],"place":{"g":null}})],
+    )
+    .unwrap();
+    assert_eq!(e.table_row_count("p", "d", "t").unwrap(), 1);
+}

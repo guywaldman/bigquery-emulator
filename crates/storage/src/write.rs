@@ -315,3 +315,292 @@ pub(crate) fn flush(
     }
     Ok(api::FlushRowsResponse { offset })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tonic::Code;
+
+    #[test]
+    fn stream_errors_leave_buffered_rows_recoverable() {
+        let engine = Engine::open(None).unwrap();
+        engine
+            .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+            .unwrap();
+        engine.create_table("p", "d", json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"name","type":"STRING"}]}})).unwrap();
+        let writes = Writes::default();
+        let parent = "projects/p/datasets/d/tables/t";
+        let stream = create(
+            &writes,
+            &engine,
+            parent.into(),
+            api::WriteStream {
+                r#type: api::write_stream::Type::Pending as i32,
+                ..Default::default()
+            },
+            1,
+        )
+        .unwrap()
+        .name;
+        append(
+            &writes,
+            &engine,
+            &stream,
+            Some(0),
+            vec![json!({"name":"a"})],
+        )
+        .unwrap();
+        assert_eq!(
+            append(&writes, &engine, &stream, Some(2), vec![])
+                .unwrap_err()
+                .code(),
+            Code::OutOfRange
+        );
+        assert_eq!(
+            commit(&writes, &engine, parent, std::slice::from_ref(&stream))
+                .unwrap_err()
+                .code(),
+            Code::FailedPrecondition
+        );
+        assert_eq!(
+            flush(&writes, &engine, &stream, 0).unwrap_err().code(),
+            Code::FailedPrecondition
+        );
+        finalize(&writes, &stream).unwrap();
+        assert_eq!(
+            append(&writes, &engine, &stream, None, vec![])
+                .unwrap_err()
+                .code(),
+            Code::FailedPrecondition
+        );
+        assert_eq!(
+            commit(&writes, &engine, parent, &[stream.clone(), stream.clone()])
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+        commit(&writes, &engine, parent, &[stream]).unwrap();
+        assert_eq!(
+            engine.read_table("p", "d", "t", 0, 10).unwrap().total_rows,
+            1
+        );
+    }
+    #[test]
+    fn buffered_flush_retries_and_recovers_from_insert_failure() {
+        let engine = Engine::open(None).unwrap();
+        engine
+            .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+            .unwrap();
+        engine.create_table("p", "d", json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"n","type":"INTEGER"}]}})).unwrap();
+        let writes = Writes::default();
+        let parent = "projects/p/datasets/d/tables/t";
+        let stream = create(
+            &writes,
+            &engine,
+            parent.into(),
+            api::WriteStream {
+                r#type: api::write_stream::Type::Buffered as i32,
+                ..Default::default()
+            },
+            1,
+        )
+        .unwrap()
+        .name;
+        append(
+            &writes,
+            &engine,
+            &stream,
+            Some(0),
+            vec![json!({"n":1}), json!({"n":2})],
+        )
+        .unwrap();
+        assert_eq!(
+            flush(&writes, &engine, &stream, 2).unwrap_err().code(),
+            Code::OutOfRange
+        );
+        flush(&writes, &engine, &stream, 0).unwrap();
+        flush(&writes, &engine, &stream, 0).unwrap();
+        assert_eq!(
+            engine.read_table("p", "d", "t", 0, 10).unwrap().total_rows,
+            1
+        );
+        engine.delete_table("p", "d", "t").unwrap();
+        assert_eq!(
+            flush(&writes, &engine, &stream, 1).unwrap_err().code(),
+            Code::NotFound
+        );
+        engine.create_table("p", "d", json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"n","type":"INTEGER"}]}})).unwrap();
+        flush(&writes, &engine, &stream, 1).unwrap();
+        assert_eq!(
+            engine.read_table("p", "d", "t", 0, 10).unwrap().total_rows,
+            1
+        );
+    }
+    #[test]
+    fn independently_committed_pending_streams_are_not_replayed() {
+        let engine = Engine::open(None).unwrap();
+        engine
+            .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+            .unwrap();
+        engine.create_table("p", "d", json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"n","type":"INTEGER"}]}})).unwrap();
+        let writes = Writes::default();
+        let parent = "projects/p/datasets/d/tables/t";
+        let mut streams = Vec::new();
+        for id in 1..=2 {
+            let stream = create(
+                &writes,
+                &engine,
+                parent.into(),
+                api::WriteStream {
+                    r#type: api::write_stream::Type::Pending as i32,
+                    ..Default::default()
+                },
+                id,
+            )
+            .unwrap()
+            .name;
+            append(&writes, &engine, &stream, Some(0), vec![json!({"n":id})]).unwrap();
+            finalize(&writes, &stream).unwrap();
+            let result = commit(&writes, &engine, parent, std::slice::from_ref(&stream)).unwrap();
+            let retry = commit(&writes, &engine, parent, std::slice::from_ref(&stream)).unwrap();
+            assert_eq!(result.commit_time, retry.commit_time);
+            streams.push(stream);
+        }
+        assert_eq!(
+            engine.read_table("p", "d", "t", 0, 10).unwrap().total_rows,
+            2
+        );
+        assert_eq!(
+            commit(&writes, &engine, parent, &streams)
+                .unwrap_err()
+                .code(),
+            Code::FailedPrecondition
+        );
+        assert_eq!(
+            engine.read_table("p", "d", "t", 0, 10).unwrap().total_rows,
+            2
+        );
+    }
+    #[test]
+    fn schema_maps_types_modes_and_nested_fields() {
+        use api::table_field_schema::{Mode, Type};
+        for (name, typ) in [
+            ("FLOAT", Type::Double),
+            ("STRUCT", Type::Struct),
+            ("BYTES", Type::Bytes),
+            ("BOOL", Type::Bool),
+            ("TIMESTAMP", Type::Timestamp),
+            ("DATE", Type::Date),
+            ("TIME", Type::Time),
+            ("DATETIME", Type::Datetime),
+            ("NUMERIC", Type::Numeric),
+            ("JSON", Type::Json),
+            ("unknown", Type::Unspecified),
+        ] {
+            assert_eq!(
+                field_schema(&json!({"name":"f","type":name})).r#type,
+                typ as i32
+            );
+        }
+        let nested = field_schema(
+            &json!({"name":"r","type":"RECORD","mode":"REPEATED","fields":[{"name":"x","type":"INT64","mode":"REQUIRED"}]}),
+        );
+        assert_eq!(nested.mode, Mode::Repeated as i32);
+        assert_eq!(nested.fields[0].mode, Mode::Required as i32);
+        assert_eq!(nested.fields[0].r#type, Type::Int64 as i32);
+    }
+    #[test]
+    fn stream_creation_validates_type_and_capacity() {
+        let engine = Engine::open(None).unwrap();
+        engine
+            .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+            .unwrap();
+        engine
+            .create_table(
+                "p",
+                "d",
+                json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"n","type":"INTEGER"}]}}),
+            )
+            .unwrap();
+        let writes = Writes::default();
+        let parent = "projects/p/datasets/d/tables/t";
+        for typ in [0, 999] {
+            assert_eq!(
+                create(
+                    &writes,
+                    &engine,
+                    parent.into(),
+                    api::WriteStream {
+                        r#type: typ,
+                        ..Default::default()
+                    },
+                    1
+                )
+                .unwrap_err()
+                .code(),
+                Code::InvalidArgument
+            );
+        }
+        {
+            let mut state = writes.lock().unwrap();
+            for id in 0..MAX_STREAMS {
+                state.streams.insert(
+                    id.to_string(),
+                    Stream {
+                        info: api::WriteStream::default(),
+                        rows: vec![],
+                        bytes: 0,
+                        offset: 0,
+                        flushed: 0,
+                        finalized: false,
+                        committed: false,
+                    },
+                );
+            }
+        }
+        assert_eq!(
+            create(
+                &writes,
+                &engine,
+                parent.into(),
+                api::WriteStream {
+                    r#type: api::write_stream::Type::Pending as i32,
+                    ..Default::default()
+                },
+                MAX_STREAMS as u64
+            )
+            .unwrap_err()
+            .code(),
+            Code::ResourceExhausted
+        );
+        assert_eq!(
+            append(
+                &writes,
+                &engine,
+                &format!("{parent}/streams/_default"),
+                Some(0),
+                vec![]
+            )
+            .unwrap_err()
+            .code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            append(&writes, &engine, "missing", None, vec![])
+                .unwrap_err()
+                .code(),
+            Code::NotFound
+        );
+        assert_eq!(
+            commit(&writes, &engine, parent, &["missing".into()])
+                .unwrap_err()
+                .code(),
+            Code::NotFound
+        );
+        assert_eq!(
+            flush(&writes, &engine, "missing", 0).unwrap_err().code(),
+            Code::NotFound
+        );
+    }
+}

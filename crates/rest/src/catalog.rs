@@ -239,24 +239,16 @@ async fn iam(
         run(move || a.engine.iam_policy(&p, &d, &name, routine, policy)).await?,
     ))
 }
-pub(super) async fn table_iam(
-    State(a): State<App>,
-    Path((p, d, name)): Path<(String, String, String)>,
-    body: axum::body::Bytes,
-) -> Result<Json<Value>, ApiError> {
-    let body = iam_body(&body)?;
-    iam(a, p, d, name, body, false).await
-}
 pub(super) async fn routine_iam(
     State(a): State<App>,
     Path((p, d, name)): Path<(String, String, String)>,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let body = iam_body(&body)?;
+    let body = parse_body(&body)?;
     iam(a, p, d, name, body, true).await
 }
 
-fn iam_body(body: &[u8]) -> Result<Value, ApiError> {
+fn parse_body(body: &[u8]) -> Result<Value, ApiError> {
     if body.is_empty() {
         return Ok(json!({}));
     }
@@ -267,4 +259,36 @@ fn iam_body(body: &[u8]) -> Result<Value, ApiError> {
             format!("invalid JSON: {e}"),
         )
     })
+}
+
+fn is_patch_override(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get("x-http-method-override")
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"PATCH"))
+}
+pub(super) async fn dataset_post(
+    State(a): State<App>,
+    Path((p, d)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    if !is_patch_override(&headers) {
+        return Err(ApiError::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "invalid",
+            "method not allowed",
+        ));
+    }
+    patch_dataset(State(a), Path((p, d)), Json(parse_body(&body)?)).await
+}
+pub(super) async fn table_post(
+    State(a): State<App>,
+    Path((p, d, name)): Path<(String, String, String)>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    if is_patch_override(&headers) && !name.contains(':') {
+        return patch_table(State(a), Path((p, d, name)), Json(parse_body(&body)?)).await;
+    }
+    iam(a, p, d, name, parse_body(&body)?, false).await
 }

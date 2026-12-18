@@ -696,3 +696,197 @@ async fn completed_resumable_upload_can_be_retried_without_duplicate_rows() {
     .await;
     assert_eq!(rows["totalRows"], "1");
 }
+
+#[tokio::test]
+async fn resumable_upload_rejects_bad_ranges_without_losing_progress() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        engine,
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/upload/bigquery/v2/projects/p/jobs?uploadType=resumable")
+                .header("host", "localhost")
+                .body(Body::from(json!({"configuration":{"load":{}}}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let location = response.headers()["location"]
+        .to_str()
+        .unwrap()
+        .replace("http://localhost", "");
+    for (uri, expected) in [
+        (
+            "/upload/bigquery/v2/projects/p/jobs/missing".to_owned(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            location.replace("/projects/p/", "/projects/other/"),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    for (range, body, expected) in [
+        ("bytes 0-1/4", "ab", StatusCode::PERMANENT_REDIRECT),
+        ("bytes */4", "", StatusCode::PERMANENT_REDIRECT),
+        ("bytes 0-1/4", "ab", StatusCode::PERMANENT_REDIRECT),
+        ("bytes 0-1/4", "zz", StatusCode::BAD_REQUEST),
+        ("bytes 3-3/4", "d", StatusCode::BAD_REQUEST),
+        ("bytes 2-2/5", "c", StatusCode::BAD_REQUEST),
+        ("bytes 2-3/4", "c", StatusCode::BAD_REQUEST),
+        ("bytes */4", "x", StatusCode::BAD_REQUEST),
+        ("invalid", "", StatusCode::BAD_REQUEST),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(&location)
+                    .header("content-range", range)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{range} {body}");
+        if expected == StatusCode::PERMANENT_REDIRECT {
+            assert_eq!(response.headers()["range"], "bytes=0-1");
+        }
+    }
+}
+
+#[tokio::test]
+async fn query_job_destination_and_default_dataset() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    engine.create_table("p", "d", json!({"tableReference":{"tableId":"source"},"schema":{"fields":[{"name":"n","type":"INTEGER"}]}})).unwrap();
+    engine
+        .insert("p", "d", "source", &[json!({"n":42})])
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        engine.clone(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let job = json!({"configuration":{"query":{"query":"SELECT n FROM source","defaultDataset":{"projectId":"p","datasetId":"d"},"destinationTable":{"projectId":"p","datasetId":"d","tableId":"dest"}}}});
+    let (status, result) = call(&app, "POST", "/bigquery/v2/projects/p/jobs", job.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(result["status"].get("errorResult").is_none(), "{result}");
+    assert_eq!(
+        result["configuration"]["query"]["destinationTable"],
+        job["configuration"]["query"]["destinationTable"]
+    );
+    assert_eq!(
+        engine
+            .read_table("p", "d", "dest", 0, 10)
+            .unwrap()
+            .total_rows,
+        1
+    );
+    let (_, missing) = call(&app, "POST", "/bigquery/v2/projects/p/jobs", json!({"configuration":{"query":{"query":"SELECT * FROM missing","defaultDataset":{"datasetId":"d"}}}})).await;
+    assert_eq!(missing["status"]["state"], "DONE");
+    assert!(missing["status"]["errorResult"].is_object());
+}
+
+#[tokio::test]
+async fn upload_start_validates_metadata_and_multipart_framing() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        engine,
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    for (upload_type, content_type, body) in [
+        ("unknown", "application/json", "{}"),
+        ("resumable", "application/json", "not json"),
+        ("resumable", "application/json", "{}"),
+        ("multipart", "multipart/related", ""),
+        ("multipart", "multipart/related; boundary=", ""),
+        ("multipart", "multipart/related; boundary=x", "bad"),
+        (
+            "multipart",
+            "multipart/related; boundary=x",
+            "--x\r\nheader\r\n\r\n{}\r\n--x--",
+        ),
+        (
+            "multipart",
+            "multipart/related; boundary=x",
+            "--x\r\nheader\r\n\r\n{}\r\n--x\r\nheader\r\n\r\ndata",
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/upload/bigquery/v2/projects/p/jobs?uploadType={upload_type}"
+                    ))
+                    .header("content-type", content_type)
+                    .header("host", "localhost")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "{upload_type}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_job_configurations_report_errors() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        engine,
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    for config in [
+        json!({"copy":{}}),
+        json!({"copy":{"sourceTables":[],"destinationTable":{}}}),
+        json!({"copy":{"sourceTables":[],"destinationTable":{"datasetId":"d"}}}),
+        json!({"copy":{"sourceTables":[{}],"destinationTable":{"datasetId":"d","tableId":"t"}}}),
+        json!({"copy":{"sourceTables":[{"datasetId":"d"}],"destinationTable":{"datasetId":"d","tableId":"t"}}}),
+        json!({"query":{}}),
+        json!({"query":{"query":"SELECT 1","destinationTable":{}}}),
+        json!({"query":{"query":"SELECT 1","destinationTable":{"datasetId":"d"}}}),
+    ] {
+        let (status, job) = call(
+            &app,
+            "POST",
+            "/bigquery/v2/projects/p/jobs",
+            json!({"configuration":config}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{config}");
+        assert!(job["status"]["errorResult"].is_object(), "{config}: {job}");
+    }
+    let (status, _) = call(&app, "POST", "/bigquery/v2/projects/p/jobs", json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

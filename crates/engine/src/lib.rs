@@ -58,7 +58,15 @@ impl Engine {
             Some(p) => Connection::open(p)?,
             None => Connection::open_in_memory()?,
         };
-        db.execute_batch("SET enable_external_access=false; SET lock_configuration=true; CREATE TABLE IF NOT EXISTS bq_datasets (project VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,name)); CREATE TABLE IF NOT EXISTS bq_routines (project VARCHAR, dataset VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,dataset,name))")?;
+        // Builds with ICU inherit the host time zone. Minimal builds already use UTC.
+        if db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM duckdb_settings() WHERE name = 'TimeZone')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            db.execute_batch("SET GLOBAL TimeZone='UTC'")?;
+        }
+        db.execute_batch("SET enable_external_access=false; SET GLOBAL default_null_order='NULLS_FIRST_ON_ASC_LAST_ON_DESC'; SET lock_configuration=true; CREATE TABLE IF NOT EXISTS bq_datasets (project VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,name)); CREATE TABLE IF NOT EXISTS bq_routines (project VARCHAR, dataset VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,dataset,name))")?;
         db.execute_batch(include_str!("operators.sql"))?;
         db.execute_batch(include_str!("json.sql"))?;
         #[cfg(feature = "geo")]

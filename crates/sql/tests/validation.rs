@@ -1,0 +1,116 @@
+use bq_sql::{Parameter, translate, translate_typed};
+
+#[test]
+fn rejects_invalid_sql_constructs() {
+    for sql in [
+        "SELECT /*",
+        "SELECT 'unterminated",
+        "SELECT @",
+        "SELECT SAFE_DIVIDE(1)",
+        "SELECT TIMESTAMP_DIFF(TIMESTAMP '2020-01-01', TIMESTAMP '2020-01-01', MONTH)",
+        r#"SELECT TIMESTAMP "2024-01-01 00:00:00.1234567+00""#,
+        "SELECT STRUCT(1)",
+        "SELECT x IN UNNEST(1, 2)",
+        "CREATE INDEX idx ON d.t",
+        "CREATE INDEX idx ON d.t (a.b)",
+        "CREATE INDEX idx ON t (a)",
+    ] {
+        assert!(translate("p", None, sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn parameters_preserve_order_and_types() {
+    let (sql, parameters) = translate_typed("p", None, "SELECT @x, ?, @x", &|p| {
+        Ok(matches!(p, Parameter::Named(_)).then(|| "INT64".into()))
+    })
+    .unwrap();
+    assert_eq!(
+        parameters,
+        [
+            Parameter::Named("x".into()),
+            Parameter::Positional(0),
+            Parameter::Named("x".into())
+        ]
+    );
+    assert_eq!(sql.matches('?').count(), 3);
+}
+
+#[test]
+fn index_names_are_table_scoped() {
+    let (sql, _) = translate("p", None, "CREATE SEARCH INDEX idx ON d.t (a, b)").unwrap();
+    assert!(sql.contains("idx:t"));
+    assert!(sql.contains("\"a\", \"b\""));
+}
+
+#[test]
+fn timestamp_literals_reject_submicroseconds() {
+    assert!(
+        translate(
+            "p",
+            None,
+            "SELECT TIMESTAMP '2024-01-01 00:00:00.1234567+00'"
+        )
+        .is_err()
+    );
+    assert!(
+        translate(
+            "p",
+            None,
+            "SELECT TIMESTAMP '2024-01-01 00:00:00.123456+00'"
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn interval_comment_is_preserved() {
+    let sql = "SELECT DATE_ADD(DATE '2020-01-01', INTERVAL -- comment\n 1 DAY)";
+    let (rewritten, _) = translate("p", None, sql).unwrap();
+    assert!(rewritten.contains("-- comment"));
+}
+
+#[test]
+fn merge_into_is_optional_and_comments_are_preserved() {
+    for sql in [
+        "MERGE `p.d.t` t USING `p.d.s` s ON TRUE WHEN MATCHED THEN DELETE",
+        "MERGE /* c */ INTO `p.d.t` t USING `p.d.s` s ON TRUE WHEN MATCHED THEN DELETE",
+    ] {
+        let (rewritten, _) = translate("p", None, sql).unwrap();
+        assert!(rewritten.contains("INTO"));
+        assert!(rewritten.contains("\"bq_70_64\".\"t\""));
+        assert_eq!(rewritten.matches("INTO").count(), 1);
+    }
+}
+
+#[test]
+fn translates_nested_ctes_quoted_aliases_and_functions() {
+    for sql in [
+        "WITH `x`(a) AS (SELECT 1), y AS (SELECT a FROM `x`) SELECT * FROM y JOIN `p.d.t` AS `t` ON TRUE",
+        "WITH x AS (SELECT 1) SELECT * FROM (WITH x AS (SELECT 2) SELECT * FROM x) JOIN x ON TRUE",
+        "SELECT 1 IN UNNEST([1,2]), 1 NOT IN UNNEST([3,4])",
+        "SELECT 'abc' LIKE ANY UNNEST(['a%', 'b%']), 'abc' NOT LIKE ALL ('x%', 'z%')",
+        "SELECT SAFE_MULTIPLY(1, 2), SAFE_SUBTRACT(4, 3), REGEXP_REPLACE('a', 'a', 'b')",
+        "SELECT DATE_DIFF(DATE '2020-01-01', DATE '2019-01-01', WEEK(TUESDAY)), DATE_TRUNC(DATE '2020-01-01', ISOWEEK)",
+        "SELECT ARRAY_AGG(DISTINCT x ORDER BY x), STRING_AGG(DISTINCT CAST(x AS STRING), ',') FROM UNNEST([1,2]) x",
+        "SELECT ST_ASGEOJSON(ST_GEOGPOINT(1,2)), LAX_INT64(JSON '1')",
+        "SELECT arr[OFFSET(0)], arr[SAFE_OFFSET(1)], arr[ORDINAL(1)], arr[SAFE_ORDINAL(3)] FROM `p.d.t`",
+        "SELECT * FROM `p.d.t` AS `alias` WHERE `alias`.x = @x",
+    ] {
+        assert!(translate("p", Some("d"), sql).is_ok(), "{sql}");
+    }
+}
+
+#[test]
+fn rejects_invalid_struct_and_quantifiers() {
+    for sql in [
+        "SELECT STRUCT(1 AS a)[SAFE_OFFSET(0)]",
+        "SELECT STRUCT(1 AS a)[OFFSET(x)]",
+        "SELECT STRUCT(1 AS `bad-name`)",
+        "SELECT 'x' LIKE ANY UNNEST(1, 2)",
+        "SELECT ARRAY_AGG(x ORDER BY x) OVER ()",
+        "SELECT STRING_AGG(DISTINCT x) OVER ()",
+    ] {
+        assert!(translate("p", None, sql).is_err(), "{sql}");
+    }
+}

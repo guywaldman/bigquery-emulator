@@ -151,6 +151,40 @@ async fn write_and_read_over_grpc() {
         api::read_session::Schema::ArrowSchema(s) => s.serialized_schema,
         _ => panic!(),
     };
+    let split = read
+        .split_read_stream(api::SplitReadStreamRequest {
+            name: session.streams[0].name.clone(),
+            fraction: 0.5,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    for split_stream in [
+        split.primary_stream.unwrap(),
+        split.remainder_stream.unwrap(),
+    ] {
+        let mut rows = read
+            .read_rows(api::ReadRowsRequest {
+                read_stream: split_stream.name,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(rows.message().await.unwrap().unwrap().row_count, 1);
+        assert!(rows.message().await.unwrap().is_none());
+    }
+    let mut resumed = read
+        .read_rows(api::ReadRowsRequest {
+            read_stream: session.streams[0].name.clone(),
+            offset: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resumed.message().await.unwrap().unwrap().row_count, 1);
+    assert!(resumed.message().await.unwrap().is_none());
     let mut stream = read
         .read_rows(api::ReadRowsRequest {
             read_stream: session.streams[0].name.clone(),
@@ -334,5 +368,221 @@ async fn explicit_stream_visibility_and_offsets() {
         engine.read_table("p", "d", "t", 0, 10).unwrap().total_rows,
         3
     );
+    task.abort();
+}
+
+#[tokio::test]
+async fn read_and_write_validation() {
+    use tonic::Code;
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    engine.create_table("p", "d", json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"name","type":"STRING"}]}})).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(bq_storage::serve(listener, engine, None));
+    let mut read = api::big_query_read_client::BigQueryReadClient::connect(endpoint.clone())
+        .await
+        .unwrap();
+    let mut write = api::big_query_write_client::BigQueryWriteClient::connect(endpoint)
+        .await
+        .unwrap();
+    assert_eq!(
+        read.create_read_session(api::CreateReadSessionRequest::default())
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    for (table, format, max) in [
+        ("bad", api::DataFormat::Arrow as i32, 0),
+        ("projects/p/datasets/d/tables/t", 0, 0),
+        (
+            "projects/p/datasets/d/tables/t",
+            api::DataFormat::Arrow as i32,
+            -1,
+        ),
+    ] {
+        let err = read
+            .create_read_session(api::CreateReadSessionRequest {
+                read_session: Some(api::ReadSession {
+                    table: table.into(),
+                    data_format: format,
+                    ..Default::default()
+                }),
+                max_stream_count: max,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+    }
+    for options in [
+        api::read_session::TableReadOptions {
+            selected_fields: vec!["missing".into()],
+            ..Default::default()
+        },
+        api::read_session::TableReadOptions {
+            selected_fields: vec!["name".into(), "name".into()],
+            ..Default::default()
+        },
+        api::read_session::TableReadOptions {
+            row_restriction: "TRUE; SELECT 1".into(),
+            ..Default::default()
+        },
+        api::read_session::TableReadOptions {
+            sample_percentage: Some(10.0),
+            ..Default::default()
+        },
+    ] {
+        let expected = if options.sample_percentage.is_some() {
+            Code::Unimplemented
+        } else {
+            Code::InvalidArgument
+        };
+        let error = read
+            .create_read_session(api::CreateReadSessionRequest {
+                read_session: Some(api::ReadSession {
+                    table: "projects/p/datasets/d/tables/t".into(),
+                    data_format: api::DataFormat::Arrow as i32,
+                    read_options: Some(options),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), expected);
+    }
+    for offset in [-1, 0] {
+        let err = read
+            .read_rows(api::ReadRowsRequest {
+                read_stream: "missing".into(),
+                offset,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            if offset < 0 {
+                Code::InvalidArgument
+            } else {
+                Code::NotFound
+            }
+        );
+    }
+    for fraction in [0.0, 1.0, -0.1, f64::NAN] {
+        assert_eq!(
+            read.split_read_stream(api::SplitReadStreamRequest {
+                name: "missing".into(),
+                fraction
+            })
+            .await
+            .unwrap_err()
+            .code(),
+            Code::InvalidArgument
+        );
+    }
+    assert_eq!(
+        write
+            .create_write_stream(api::CreateWriteStreamRequest::default())
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        write
+            .get_write_stream(api::GetWriteStreamRequest {
+                name: "missing".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    assert_eq!(
+        write
+            .finalize_write_stream(api::FinalizeWriteStreamRequest {
+                name: "missing".into()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    assert_eq!(
+        write
+            .flush_rows(api::FlushRowsRequest {
+                write_stream: "missing".into(),
+                offset: None
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        write
+            .batch_commit_write_streams(api::BatchCommitWriteStreamsRequest {
+                parent: "projects/p/datasets/d/tables/t".into(),
+                write_streams: vec![]
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    let requests = vec![
+        api::AppendRowsRequest::default(),
+        api::AppendRowsRequest {
+            write_stream: "projects/p/datasets/d/tables/t/streams/_default".into(),
+            ..Default::default()
+        },
+        api::AppendRowsRequest {
+            rows: Some(api::append_rows_request::Rows::ProtoRows(
+                api::append_rows_request::ProtoData::default(),
+            )),
+            ..Default::default()
+        },
+        api::AppendRowsRequest {
+            rows: Some(api::append_rows_request::Rows::ProtoRows(
+                api::append_rows_request::ProtoData {
+                    writer_schema: Some(api::ProtoSchema::default()),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        },
+    ];
+    let mut responses = write
+        .append_rows(tokio_stream::iter(requests))
+        .await
+        .unwrap()
+        .into_inner();
+    for message in [
+        "write_stream required",
+        "missing rows",
+        "missing writer schema",
+        "missing proto descriptor",
+    ] {
+        match responses
+            .message()
+            .await
+            .unwrap()
+            .unwrap()
+            .response
+            .unwrap()
+        {
+            api::append_rows_response::Response::Error(error) => {
+                assert_eq!(error.code, Code::InvalidArgument as i32);
+                assert_eq!(error.message, message);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
     task.abort();
 }

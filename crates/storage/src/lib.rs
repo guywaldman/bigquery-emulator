@@ -735,3 +735,171 @@ pub async fn serve(
         .serve_with_incoming(TcpListenerStream::new(listener))
         .await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_writer_schemas_and_rows_are_rejected() {
+        use api::append_rows_request::{ArrowData, ProtoData};
+        assert_eq!(
+            descriptor(api::ProtoSchema {
+                proto_descriptor: Some(Default::default())
+            })
+            .unwrap_err()
+            .code(),
+            tonic::Code::InvalidArgument
+        );
+        let schema = api::ProtoSchema {
+            proto_descriptor: Some(prost_types::DescriptorProto {
+                name: Some("Row".into()),
+                field: vec![prost_types::FieldDescriptorProto {
+                    name: Some("n".into()),
+                    number: Some(1),
+                    label: Some(1),
+                    r#type: Some(3),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        };
+        let mut saved = None;
+        assert_eq!(
+            decode_proto(
+                ProtoData {
+                    writer_schema: Some(schema),
+                    rows: None
+                },
+                &mut saved
+            )
+            .unwrap_err()
+            .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            decode_proto(
+                ProtoData {
+                    writer_schema: None,
+                    rows: Some(api::ProtoRows {
+                        serialized_rows: vec![vec![0xff]]
+                    })
+                },
+                &mut saved
+            )
+            .unwrap_err()
+            .code(),
+            tonic::Code::InvalidArgument
+        );
+        let mut arrow = None;
+        assert_eq!(
+            decode_arrow(ArrowData::default(), &mut arrow)
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            decode_arrow(
+                ArrowData {
+                    writer_schema: Some(api::ArrowSchema {
+                        serialized_schema: vec![1]
+                    }),
+                    rows: None
+                },
+                &mut arrow
+            )
+            .unwrap_err()
+            .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            decode_arrow(
+                ArrowData {
+                    writer_schema: None,
+                    rows: Some(api::ArrowRecordBatch::default())
+                },
+                &mut arrow
+            )
+            .unwrap_err()
+            .code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+    #[tokio::test]
+    async fn fallback_stream_reads_offsets_and_reports_errors() {
+        use api::big_query_read_server::BigQueryRead;
+        use tokio_stream::StreamExt;
+        let engine = Engine::open(None).unwrap();
+        engine
+            .create_dataset(
+                "p",
+                serde_json::json!({"datasetReference":{"datasetId":"d"}}),
+            )
+            .unwrap();
+        engine.create_table("p", "d", serde_json::json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"n","type":"INTEGER"}]}})).unwrap();
+        engine
+            .insert(
+                "p",
+                "d",
+                "t",
+                &[serde_json::json!({"n":1}), serde_json::json!({"n":2})],
+            )
+            .unwrap();
+        let storage = Storage {
+            engine: engine.clone(),
+            sessions: Default::default(),
+            writes: Default::default(),
+            next: Default::default(),
+            snapshot_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        };
+        let name = "projects/p/locations/us/sessions/s/streams/0";
+        storage.sessions.lock().unwrap().insert(
+            name.into(),
+            ReadStream {
+                project: "p".into(),
+                sql: bq_engine::table_sql("p", "d", "t").unwrap(),
+                created: Instant::now(),
+                avro_schema: None,
+                snapshot: None,
+                start: 0,
+                end: 0,
+            },
+        );
+        let split = storage
+            .split_read_stream(Request::new(api::SplitReadStreamRequest {
+                name: name.into(),
+                fraction: 0.5,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(split.primary_stream.is_none());
+        assert!(split.remainder_stream.is_none());
+        for (offset, expected) in [(0, 2), (1, 1), (2, 0)] {
+            let mut rows = storage
+                .read_rows(Request::new(api::ReadRowsRequest {
+                    read_stream: name.into(),
+                    offset,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            let mut count = 0;
+            while let Some(row) = rows.next().await {
+                count += row.unwrap().row_count;
+            }
+            assert_eq!(count, expected);
+        }
+        engine.delete_table("p", "d", "t").unwrap();
+        let mut rows = storage
+            .read_rows(Request::new(api::ReadRowsRequest {
+                read_stream: name.into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(rows.next().await.unwrap().is_err());
+    }
+}

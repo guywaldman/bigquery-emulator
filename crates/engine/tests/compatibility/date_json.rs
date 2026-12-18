@@ -28,6 +28,13 @@ fn date_week_boundaries_and_timestamp_elapsed_units() {
     assert_eq!(
         scalar(
             &e,
+            "DATETIME_DIFF(DATETIME '2025-01-05 00:00:00', DATETIME '2025-01-04 23:59:59', WEEK)"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar(
+            &e,
             "TIMESTAMP_DIFF(TIMESTAMP '2025-01-01 01:00:00+00', TIMESTAMP '2025-01-01 00:59:01+00', HOUR)"
         ),
         0
@@ -145,4 +152,25 @@ fn temporal_subtraction_returns_intervals() {
         .unwrap();
     assert_eq!(result.schema["fields"][0]["type"], "INTERVAL");
     assert!(result.rows[0]["v"].is_null());
+}
+
+#[test]
+fn timestamp_and_null_ordering_do_not_depend_on_host_defaults() {
+    let engine = Engine::open(None).unwrap();
+    assert_eq!(
+        scalar(
+            &engine,
+            "CAST(TIMESTAMP '2025-01-01 00:00:00+00' AS STRING)"
+        ),
+        "2025-01-01 00:00:00+00"
+    );
+    let rows = engine.query("p", "SELECT x, ROW_NUMBER() OVER (ORDER BY x DESC) AS n FROM UNNEST([2, NULL, 1]) AS x ORDER BY x", &json!({})).unwrap().rows;
+    assert_eq!(
+        rows,
+        [
+            json!({"x":null,"n":3}),
+            json!({"x":1,"n":2}),
+            json!({"x":2,"n":1})
+        ]
+    );
 }

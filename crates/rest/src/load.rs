@@ -452,3 +452,162 @@ fn reject_quoted_newlines(data: &[u8], delimiter: u8, quote: u8) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_load_options() {
+        let engine = Engine::open(None).unwrap();
+        engine
+            .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sources = bq_export::Destinations::new(dir.path().to_owned(), None);
+        let base = json!({"destinationTable":{"datasetId":"d","tableId":"t"},"schema":{"fields":[{"name":"n","type":"STRING"}]}});
+        for (patch, input) in [
+            (json!({"sourceFormat":"unsupported"}), b"x".as_slice()),
+            (
+                json!({"sourceFormat":"NEWLINE_DELIMITED_JSON"}),
+                b"[1]".as_slice(),
+            ),
+            (
+                json!({"sourceFormat":"CSV","fieldDelimiter":"||"}),
+                b"x".as_slice(),
+            ),
+            (json!({"sourceFormat":"CSV","quote":"xx"}), b"x".as_slice()),
+            (
+                json!({"sourceFormat":"CSV","skipLeadingRows":"bad"}),
+                b"x".as_slice(),
+            ),
+            (
+                json!({"sourceFormat":"CSV","nullMarker":"x","nullMarkers":["y"]}),
+                b"x".as_slice(),
+            ),
+            (
+                json!({"sourceFormat":"CSV","nullMarkers":[1]}),
+                b"x".as_slice(),
+            ),
+            (json!({"sourceFormat":"CSV"}), b"x,y".as_slice()),
+        ] {
+            let mut config = base.clone();
+            config
+                .as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            assert!(
+                load(&engine, &sources, "p", &config, Some(input.to_vec())).is_err(),
+                "{config}"
+            );
+        }
+        for config in [
+            json!({}),
+            json!({"sourceUris":[]}),
+            json!({"sourceUris":[1]}),
+            json!({"sourceUris":["gs://x/y"]}),
+            json!({"sourceUris":["gs://x/y"],"destinationTable":{"datasetId":"d"}}),
+        ] {
+            assert!(
+                load(&engine, &sources, "p", &config, None).is_err(),
+                "{config}"
+            );
+        }
+    }
+    #[cfg(feature = "csv")]
+    #[test]
+    fn autodetects_csv_and_nested_json_schema() {
+        let engine = Engine::open(None).unwrap();
+        engine
+            .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sources = bq_export::Destinations::new(dir.path().to_owned(), None);
+        let config = json!({"destinationTable":{"datasetId":"d","tableId":"csv"},"autodetect":true,"skipLeadingRows":"1","nullMarkers":["NA"]});
+        let stats = load(
+            &engine,
+            &sources,
+            "p",
+            &config,
+            Some(b"z,a,b,c\n12,1.5,true,NA\n".to_vec()),
+        )
+        .unwrap();
+        assert_eq!(stats["outputRows"], "1");
+        let table = engine.get_table("p", "d", "csv").unwrap();
+        let fields = table["schema"]["fields"].as_array().unwrap();
+        assert_eq!(
+            fields
+                .iter()
+                .map(|f| f["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["z", "a", "b", "c"]
+        );
+        assert_eq!(
+            fields
+                .iter()
+                .map(|f| f["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["INTEGER", "FLOAT", "BOOLEAN", "STRING"]
+        );
+        let schema = infer_schema(
+            &[json!({"nested":{"flag":true},"nums":[1,2],"float":1.5})],
+            false,
+        )
+        .unwrap();
+        assert_eq!(schema["fields"][0]["type"], "FLOAT");
+        assert_eq!(schema["fields"][1]["type"], "RECORD");
+        assert_eq!(schema["fields"][2]["mode"], "REPEATED");
+        assert!(infer_schema(&[], false).is_err());
+    }
+    #[cfg(feature = "avro")]
+    #[test]
+    fn avro_fields_map_nested_arrays_and_reject_invalid_types() {
+        for (typ, expected) in [
+            ("boolean", "BOOLEAN"),
+            ("float", "FLOAT"),
+            ("double", "FLOAT"),
+            ("bytes", "BYTES"),
+            ("fixed", "BYTES"),
+        ] {
+            assert_eq!(
+                avro_field(&json!({"name":"f","type":typ})).unwrap()["type"],
+                expected
+            );
+        }
+        let field = avro_field(&json!({"name":"items","type":["null",{"type":"array","items":["null",{"type":"record","name":"Nested","fields":[{"name":"flag","type":"boolean"}]}]}]})).unwrap();
+        assert_eq!(field["mode"], "REPEATED");
+        assert_eq!(field["type"], "RECORD");
+        assert_eq!(field["fields"][0]["type"], "BOOLEAN");
+        for value in [
+            json!({"type":"string"}),
+            json!({"name":"f","type":["null"]}),
+            json!({"name":"f","type":{"type":"array","items":["null"]}}),
+            json!({"name":"f","type":"unsupported"}),
+            json!({"name":"f","type":{"type":"record"}}),
+        ] {
+            assert!(avro_field(&value).is_err(), "{value}");
+        }
+    }
+    #[cfg(feature = "csv")]
+    #[test]
+    fn csv_without_quotes_or_matching_header_autodetects_columns() {
+        let engine = Engine::open(None).unwrap();
+        engine
+            .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sources = bq_export::Destinations::new(dir.path().to_owned(), None);
+        let config = json!({"destinationTable":{"datasetId":"d","tableId":"t"},"autodetect":true,"skipLeadingRows":1,"quote":"","allowJaggedRows":true});
+        load(
+            &engine,
+            &sources,
+            "p",
+            &config,
+            Some(b"header\n1,2\n".to_vec()),
+        )
+        .unwrap();
+        let table = engine.get_table("p", "d", "t").unwrap();
+        assert_eq!(table["schema"]["fields"][0]["name"], "field_1");
+        assert_eq!(table["schema"]["fields"][1]["name"], "field_2");
+    }
+}

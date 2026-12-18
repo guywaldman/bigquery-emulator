@@ -8,7 +8,7 @@ use axum::{
 };
 use serde_json::json;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct ApiError {
     status: StatusCode,
     reason: &'static str,
@@ -151,7 +151,8 @@ pub fn router(engine: bq_engine::Engine, exports: bq_export::Destinations) -> Ro
             get(catalog::dataset)
                 .delete(catalog::delete_dataset)
                 .patch(catalog::patch_dataset)
-                .put(catalog::update_dataset),
+                .put(catalog::update_dataset)
+                .post(catalog::dataset_post),
         )
         .route(
             &route_path("bigquery.tables.list"),
@@ -163,7 +164,7 @@ pub fn router(engine: bq_engine::Engine, exports: bq_export::Destinations) -> Ro
                 .delete(catalog::delete_table)
                 .patch(catalog::patch_table)
                 .put(catalog::update_table)
-                .post(catalog::table_iam),
+                .post(catalog::table_post),
         )
         .route(
             &route_path("bigquery.projects.list"),
@@ -560,5 +561,46 @@ mod tests {
             Some("1704164645123456")
         );
         assert_eq!(timestamp_micros("-0.500000000").as_deref(), Some("-500000"));
+    }
+    #[test]
+    fn job_cache_evicts_completed_jobs_and_preserves_running_jobs() {
+        let mut jobs = HashMap::new();
+        for i in 0..1024 {
+            put_job(
+                &mut jobs,
+                i.to_string(),
+                json!({"status":{"state":"RUNNING"}}),
+                Value::Null,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            put_job(&mut jobs, "new".into(), json!({}), Value::Null)
+                .unwrap_err()
+                .status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(jobs.len(), 1024);
+        put_job(
+            &mut jobs,
+            "0".into(),
+            json!({"status":{"state":"DONE"}}),
+            Value::Null,
+        )
+        .unwrap();
+        put_job(&mut jobs, "new".into(), json!({}), Value::Null).unwrap();
+        assert!(!jobs.contains_key("0"));
+        assert!(jobs.contains_key("new"));
+        assert_eq!(
+            put_job(
+                &mut jobs,
+                "large".into(),
+                json!("x".repeat(64 * 1024 * 1024)),
+                Value::Null
+            )
+            .unwrap_err()
+            .status,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
     }
 }

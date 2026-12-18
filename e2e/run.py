@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -15,9 +16,11 @@ binary = target / "debug" / ("bigquery-emulator.exe" if os.name == "nt" else "bi
 
 
 @contextmanager
-def server(*, database=None, export_dir=None, token=None):
+def server(*, database=None, export_dir=None, token=None, storage_endpoint=None):
     env = dict(os.environ, CARGO_TARGET_DIR=str(target))
     env.pop("STORAGE_EMULATOR_HOST", None)
+    if storage_endpoint:
+        env["STORAGE_EMULATOR_HOST"] = storage_endpoint
     env.pop("BQ_EMULATOR_TOKEN", None)
     if token:
         env["BQ_EMULATOR_TOKEN"] = token
@@ -46,7 +49,12 @@ def server(*, database=None, export_dir=None, token=None):
             )
             yield env, process
         finally:
-            process.terminate()
+            if process.poll() is None:
+                process.send_signal(signal.SIGINT if os.name == "posix" else signal.SIGTERM)
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
 
 
 @contextmanager
@@ -59,8 +67,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--terraform", action="store_true", help="also run the Google provider lifecycle")
     parser.add_argument("--heavy", action="store_true", help="run the larger stress workload")
+    parser.add_argument("--skip-build", action="store_true", help="use an existing debug server binary")
     args = parser.parse_args()
-    subprocess.run(["cargo", "build", "--locked"], check=True)
+    if not args.skip_build:
+        subprocess.run(["cargo", "build", "--locked"], check=True)
     with emulator() as env:
         for script in ["python.py", "analytics.py", "geography.py", "jobs.py", "exports.py", "storage.py"]:
             subprocess.run(["uv", "run", f"e2e/{script}"], env=env, check=True)
@@ -73,6 +83,7 @@ if __name__ == "__main__":
             stress.append("--heavy")
         subprocess.run(stress, env=env, check=True)
     subprocess.run(["uv", "run", "e2e/chaos.py"], check=True)
+    subprocess.run([sys.executable, "e2e/gcs.py"], check=True)
     with emulator("local-emulator-token") as env:
         subprocess.run(["uv", "run", "e2e/auth.py"], env=env, check=True)
         if args.terraform:

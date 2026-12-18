@@ -192,20 +192,17 @@ fn parameter_inner(typ: &Value, value: &Value, depth: usize) -> Result<duckdb::t
                     + i64::from(time.nanosecond() / 1000),
             ))
         }
-        "DATETIME" | "TIMESTAMP" => {
-            let micros = if name == "TIMESTAMP" {
-                chrono::DateTime::parse_from_rfc3339(value)
-                    .map_err(|e| Error::Invalid(e.to_string()))?
-                    .timestamp_micros()
-            } else {
-                chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f")
-                    .or_else(|_| {
-                        chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f")
-                    })
-                    .map_err(|e| Error::Invalid(e.to_string()))?
-                    .and_utc()
-                    .timestamp_micros()
-            };
+        "TIMESTAMP" => {
+            let timestamp = chrono::DateTime::parse_from_rfc3339(value)
+                .map_err(|e| Error::Invalid(e.to_string()))?;
+            Ok(timestamp.to_utc().to_rfc3339().into())
+        }
+        "DATETIME" => {
+            let micros = chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f")
+                .or_else(|_| chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f"))
+                .map_err(|e| Error::Invalid(e.to_string()))?
+                .and_utc()
+                .timestamp_micros();
             Ok(V::Timestamp(duckdb::types::TimeUnit::Microsecond, micros))
         }
         "NUMERIC" | "DECIMAL" => Ok(value.to_owned().into()),

@@ -1,4 +1,8 @@
 CREATE SCHEMA IF NOT EXISTS bq_internal;
+CREATE OR REPLACE MACRO bq_internal.to_bytes(a VARCHAR) AS encode(a),
+    (a BLOB) AS a;
+CREATE OR REPLACE MACRO bq_internal.byte_length(a VARCHAR) AS octet_length(encode(a)),
+    (a BLOB) AS octet_length(a);
 CREATE OR REPLACE MACRO bq_internal."^"(a BIGINT, b BIGINT) AS xor(a, b),
     (a BLOB, b BLOB) AS CAST(xor(CAST(a AS BIT), CAST(b AS BIT)) AS BLOB);
 CREATE OR REPLACE MACRO bq_internal."&"(a BIGINT, b BIGINT) AS main."&"(a, b),

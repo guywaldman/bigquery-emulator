@@ -7,6 +7,7 @@ import decimal
 import uuid
 
 from google.api_core.client_options import ClientOptions
+from google.api_core.exceptions import BadRequest
 from google.auth.credentials import AnonymousCredentials
 from google.cloud import bigquery
 
@@ -51,6 +52,18 @@ try:
     assert row.n == decimal.Decimal("12345678901234567890.123456789")
     assert row.b == b"\x00\x01\x02" and row.ts == datetime.datetime(2024, 2, 29, 12, 34, 56, tzinfo=datetime.timezone.utc)
     assert row.nil is None and row.nulls == 1 and row.text == "hello"
+    cycle = f"{project}.{dataset_id}.cycle"
+    for _ in range(2):
+        client.query(f"CREATE TABLE `{cycle}` (id INT64)").result()
+        client.query(f"DROP TABLE `{cycle}`").result()
+    try:
+        client.query(
+            f"CREATE TABLE `{cycle}` (id INT64); INSERT INTO `{cycle}` VALUES (42); SELECT * FROM missing"
+        ).result()
+    except BadRequest:
+        assert [row.id for row in client.list_rows(cycle)] == [42]
+    else:
+        raise AssertionError("missing table should fail the last statement")
     target = f"{project}.{dataset_id}.target"
     source = f"{project}.{dataset_id}.source"
     for name in (target, source):
