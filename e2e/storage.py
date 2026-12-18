@@ -1,0 +1,95 @@
+# /// script
+# dependencies = ["google-cloud-bigquery", "google-cloud-bigquery-storage", "google-auth", "protobuf", "grpcio", "pyarrow", "fastavro"]
+# ///
+import os
+import uuid
+
+import grpc
+from google.api_core.client_options import ClientOptions
+from google.api_core.exceptions import FailedPrecondition, NotFound
+from google.auth.credentials import AnonymousCredentials
+from google.cloud import bigquery, bigquery_storage_v1
+from google.cloud.bigquery_storage_v1.types import protobuf, storage, stream
+from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+
+project = "e2e"
+dataset_id = "storage_" + uuid.uuid4().hex
+credentials = AnonymousCredentials()
+bq = bigquery.Client(project=project, credentials=credentials, client_options=ClientOptions(api_endpoint=os.environ.get("BIGQUERY_ENDPOINT", "http://127.0.0.1:9050")))
+channel = grpc.insecure_channel(os.environ.get("BIGQUERY_STORAGE_ENDPOINT", "127.0.0.1:9060"))
+write = bigquery_storage_v1.BigQueryWriteClient(transport=bigquery_storage_v1.services.big_query_write.transports.BigQueryWriteGrpcTransport(channel=channel))
+read = bigquery_storage_v1.BigQueryReadClient(transport=bigquery_storage_v1.services.big_query_read.transports.BigQueryReadGrpcTransport(channel=channel))
+dataset = bq.create_dataset(bigquery.Dataset(f"{project}.{dataset_id}"))
+table_id = f"{project}.{dataset_id}.items"
+try:
+    bq.create_table(bigquery.Table(table_id, schema=[bigquery.SchemaField("name", "STRING"), bigquery.SchemaField("count", "INTEGER")]))
+    parent = f"projects/{project}/datasets/{dataset_id}/tables/items"
+    default = write.get_write_stream(name=parent + "/streams/_default")
+    assert default.name == parent + "/streams/_default"
+    assert default.type_ == stream.WriteStream.Type.COMMITTED
+    assert [f.name for f in default.table_schema.fields] == ["name", "count"]
+    try:
+        write.get_write_stream(name=parent + "_missing/streams/_default")
+        raise AssertionError("missing table unexpectedly resolved")
+    except NotFound:
+        pass
+    desc = descriptor_pb2.DescriptorProto(name="Row")
+    desc.field.add(name="name", number=1, label=1, type=9)
+    desc.field.add(name="count", number=2, label=1, type=3)
+    pool = descriptor_pool.DescriptorPool()
+    pool.Add(descriptor_pb2.FileDescriptorProto(name="row.proto", syntax="proto2", message_type=[desc]))
+    row = message_factory.GetMessageClass(pool.FindMessageTypeByName("Row"))
+    streams = [write.create_write_stream(parent=parent, write_stream=stream.WriteStream(type=kind)) for kind in (stream.WriteStream.Type.COMMITTED, stream.WriteStream.Type.PENDING, stream.WriteStream.Type.BUFFERED, stream.WriteStream.Type.PENDING)]
+    for i, target in enumerate(streams):
+        assert len(target.table_schema.fields) == 2
+        data = storage.AppendRowsRequest.ProtoData(writer_schema=protobuf.ProtoSchema(proto_descriptor=desc), rows=protobuf.ProtoRows(serialized_rows=[row(name=f"row{i}", count=i).SerializeToString()]))
+        request = storage.AppendRowsRequest(write_stream=target.name, offset=0, proto_rows=data)
+        responses = iter(write.append_rows(iter([request, request])))
+        assert responses.__next__().append_result.offset == 0
+        assert responses.__next__().error.code == 6
+        assert write.get_write_stream(name=target.name).name == target.name
+    def visible():
+        return sorted(r.name for r in bq.query(f"SELECT name FROM `{table_id}`").result())
+    assert visible() == ["row0"]
+    write.flush_rows(request=storage.FlushRowsRequest(write_stream=streams[2].name, offset=0))
+    assert visible() == ["row0", "row2"]
+    assert write.finalize_write_stream(name=streams[1].name).row_count == 1
+    commit_request = storage.BatchCommitWriteStreamsRequest(parent=parent, write_streams=[streams[1].name, streams[3].name])
+    try:
+        write.batch_commit_write_streams(request=commit_request)
+        raise AssertionError("commit unexpectedly succeeded")
+    except FailedPrecondition:
+        pass
+    assert visible() == ["row0", "row2"]
+    assert write.finalize_write_stream(name=streams[3].name).row_count == 1
+    assert write.batch_commit_write_streams(request=commit_request).commit_time
+    assert visible() == ["row0", "row1", "row2", "row3"]
+    session = read.create_read_session(parent=f"projects/{project}", read_session=stream.ReadSession(table=parent, data_format=stream.DataFormat.ARROW, read_options=stream.ReadSession.TableReadOptions(selected_fields=["name"], row_restriction="count > 0")), max_stream_count=1)
+    rows = read.read_rows(session.streams[0].name, offset=1).rows(session).to_arrow().to_pylist()
+    assert len(rows) == 2 and {r["name"] for r in rows}.issubset({"row1", "row2", "row3"})
+    import fastavro
+    import io
+    import json
+    avro_session = read.create_read_session(parent=f"projects/{project}", read_session=stream.ReadSession(table=parent, data_format=stream.DataFormat.AVRO), max_stream_count=1)
+    avro_schema = json.loads(avro_session.avro_schema.schema)
+    avro_rows = []
+    for response in read.read_rows(avro_session.streams[0].name):
+        buf = io.BytesIO(response.avro_rows.serialized_binary_rows)
+        avro_rows.extend(fastavro.schemaless_reader(buf, avro_schema) for _ in range(response.row_count))
+    assert sorted(row["name"] for row in avro_rows) == ["row0", "row1", "row2", "row3"]
+    nested_table = f"{project}.{dataset_id}.nested"
+    nested_schema = [bigquery.SchemaField("profile", "RECORD", fields=[bigquery.SchemaField("city", "STRING"), bigquery.SchemaField("scores", "INTEGER", mode="REPEATED")])]
+    bq.create_table(bigquery.Table(nested_table, schema=nested_schema))
+    assert not bq.insert_rows_json(nested_table, [{"profile": {"city": "Haifa", "scores": [1, 2]}}])
+    nested_parent = f"projects/{project}/datasets/{dataset_id}/tables/nested"
+    nested_session = read.create_read_session(parent=f"projects/{project}", read_session=stream.ReadSession(table=nested_parent, data_format=stream.DataFormat.AVRO), max_stream_count=1)
+    nested_avro_schema = json.loads(nested_session.avro_schema.schema)
+    nested_rows = []
+    for response in read.read_rows(nested_session.streams[0].name):
+        buf = io.BytesIO(response.avro_rows.serialized_binary_rows)
+        nested_rows.extend(fastavro.schemaless_reader(buf, nested_avro_schema) for _ in range(response.row_count))
+    assert nested_rows == [{"profile": {"city": "Haifa", "scores": [1, 2]}}]
+    print("Python Storage streams E2E passed")
+finally:
+    bq.delete_dataset(dataset.reference, delete_contents=True, not_found_ok=True)
+    channel.close()

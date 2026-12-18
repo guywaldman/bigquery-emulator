@@ -1,5 +1,15 @@
 #![cfg_attr(not(feature = "grpc"), no_std)]
 
+pub fn accepts_bearer(expected: &str, authorization: Option<&str>) -> bool {
+    use subtle::ConstantTimeEq;
+    authorization
+        .and_then(|value| value.split_once(' '))
+        .is_some_and(|(scheme, token)| {
+            scheme.eq_ignore_ascii_case("Bearer")
+                && bool::from(expected.as_bytes().ct_eq(token.as_bytes()))
+        })
+}
+
 #[cfg(feature = "rest")]
 pub mod rest {
     pub struct Route {

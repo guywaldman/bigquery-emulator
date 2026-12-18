@@ -1,0 +1,184 @@
+use bq_engine::Engine;
+use serde_json::json;
+
+#[test]
+fn information_schema_is_scoped_and_includes_views() {
+    let engine = Engine::open(None).unwrap();
+    for dataset in ["d", "other"] {
+        engine
+            .create_dataset("p", json!({"datasetReference":{"datasetId":dataset}}))
+            .unwrap();
+    }
+    engine.create_table("p", "d", json!({"tableReference":{"tableId":"items"}, "schema":{"fields":[{"name":"id","type":"INTEGER","mode":"REQUIRED"},{"name":"name","type":"STRING"}]}})).unwrap();
+    engine.create_table("p", "d", json!({"tableReference":{"tableId":"v"}, "view":{"query":"SELECT id FROM `p.d.items`"}})).unwrap();
+    engine.create_table("p", "other", json!({"tableReference":{"tableId":"secret"}, "schema":{"fields":[{"name":"id","type":"INTEGER"}]}})).unwrap();
+    let result = engine.query("p", "SELECT table_name, table_type FROM `p.d.INFORMATION_SCHEMA.TABLES` ORDER BY table_name", &json!({})).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![
+            json!({"table_name":"items","table_type":"BASE TABLE"}),
+            json!({"table_name":"v","table_type":"VIEW"})
+        ]
+    );
+    let result = engine.query("p", "SELECT column_name, data_type, is_nullable FROM d.INFORMATION_SCHEMA.COLUMNS WHERE table_name = 'items' ORDER BY ordinal_position", &json!({})).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![
+            json!({"column_name":"id","data_type":"INT64","is_nullable":"NO"}),
+            json!({"column_name":"name","data_type":"STRING","is_nullable":"YES"})
+        ]
+    );
+    let result = engine
+        .query(
+            "p",
+            "SELECT catalog_name, schema_name FROM `d.INFORMATION_SCHEMA.SCHEMATA`",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        vec![json!({"catalog_name":"p","schema_name":"d"})]
+    );
+}
+
+#[test]
+fn sql_created_table_schema_retains_nested_types() {
+    let engine = Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    engine.query("p", "CREATE TABLE `p.d.original` AS SELECT [1, 2] AS numbers, {'label': 'x', 'value': 7} AS record", &json!({})).unwrap();
+    engine
+        .query(
+            "p",
+            "CREATE TABLE `p.d.copy` AS SELECT * FROM `p.d.original`",
+            &json!({}),
+        )
+        .unwrap();
+    let table = engine.get_table("p", "d", "copy").unwrap();
+    let fields = table["schema"]["fields"].as_array().unwrap();
+    assert_eq!(fields[0]["mode"], "REPEATED");
+    assert_eq!(fields[0]["type"], "INTEGER");
+    assert_eq!(fields[1]["type"], "RECORD");
+    assert_eq!(fields[1]["fields"][0]["name"], "label");
+}
+
+#[test]
+fn region_schemata_and_quoted_dataset_prefix() {
+    let engine = Engine::open(None).unwrap();
+    engine
+        .create_dataset(
+            "p",
+            json!({"datasetReference":{"datasetId":"us_data"},"location":"US"}),
+        )
+        .unwrap();
+    engine
+        .create_dataset(
+            "p",
+            json!({"datasetReference":{"datasetId":"eu_data"},"location":"EU"}),
+        )
+        .unwrap();
+    engine
+        .create_dataset(
+            "other",
+            json!({"datasetReference":{"datasetId":"foreign"},"location":"US"}),
+        )
+        .unwrap();
+    engine.create_table("p", "us_data", json!({"tableReference":{"tableId":"items"},"schema":{"fields":[{"name":"n","type":"INTEGER"}]}})).unwrap();
+    let schema = engine.query("p", "SELECT schema_name FROM `p.region-us.INFORMATION_SCHEMA.SCHEMATA` ORDER BY schema_name", &json!({})).unwrap();
+    assert_eq!(schema.rows, vec![json!({"schema_name":"us_data"})]);
+    let schema = engine
+        .query(
+            "p",
+            "SELECT schema_name FROM `region-eu.INFORMATION_SCHEMA.SCHEMATA`",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(schema.rows, vec![json!({"schema_name":"eu_data"})]);
+    let tables = engine
+        .query(
+            "p",
+            "SELECT table_name FROM `p.us_data`.INFORMATION_SCHEMA.TABLES",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(tables.rows, vec![json!({"table_name":"items"})]);
+}
+
+#[test]
+fn ddl_replacement_does_not_inherit_stale_metadata() {
+    let engine = Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    let resource = json!({"tableReference":{"tableId":"t"},"description":"old description","schema":{"fields":[{"name":"id","type":"INTEGER","description":"old field"}]}});
+    engine.create_table("p", "d", resource.clone()).unwrap();
+    engine
+        .query(
+            "p",
+            "CREATE OR REPLACE TABLE `p.d.t` (id VARCHAR)",
+            &json!({}),
+        )
+        .unwrap();
+    let replaced = engine.get_table("p", "d", "t").unwrap();
+    assert!(replaced["description"].is_null());
+    assert_eq!(replaced["schema"]["fields"][0]["type"], "STRING");
+    assert!(replaced["schema"]["fields"][0]["description"].is_null());
+    engine.delete_table("p", "d", "t").unwrap();
+    let created = engine.create_table("p", "d", resource).unwrap();
+    assert_eq!(created["description"], "old description");
+    engine.query("p", "DROP TABLE `p.d.t`", &json!({})).unwrap();
+    let new = json!({"tableReference":{"tableId":"t"},"description":"new description","schema":{"fields":[{"name":"new_id","type":"INTEGER"}]}});
+    engine.create_table("p", "d", new).unwrap();
+    assert_eq!(
+        engine.get_table("p", "d", "t").unwrap()["description"],
+        "new description"
+    );
+    engine
+        .query(
+            "p",
+            "ALTER TABLE `p.d.t` ALTER COLUMN new_id TYPE VARCHAR",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(
+        engine.get_table("p", "d", "t").unwrap()["schema"]["fields"][0]["type"],
+        "STRING"
+    );
+}
+
+#[test]
+fn table_metadata_survives_reopen_and_view_update() {
+    let path = std::env::temp_dir().join(format!(
+        "bq-catalog-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    {
+        let engine = Engine::open(Some(&path)).unwrap();
+        engine
+            .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+            .unwrap();
+        engine.create_table("p", "d", json!({"tableReference":{"tableId":"v"},"description":"owner's view metadata","view":{"query":"SELECT 1 AS n"}})).unwrap();
+        engine
+            .update_table(
+                "p",
+                "d",
+                "v",
+                json!({"view":{"query":"SELECT 2 AS n"}}),
+                false,
+            )
+            .unwrap();
+    }
+    {
+        let engine = Engine::open(Some(&path)).unwrap();
+        let view = engine.get_table("p", "d", "v").unwrap();
+        assert_eq!(view["description"], "owner's view metadata");
+        assert_eq!(view["view"]["query"], "SELECT 2 AS n");
+        assert!(view.get("__bq_marker").is_none());
+    }
+    std::fs::remove_file(path).unwrap();
+}

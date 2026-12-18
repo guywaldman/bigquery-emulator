@@ -1,3 +1,6 @@
+mod catalog;
+mod jobs;
+mod load;
 use axum::{
     Json,
     http::StatusCode,
@@ -42,6 +45,8 @@ use std::sync::{Arc, Mutex};
 struct Job {
     resource: Value,
     result: Value,
+    size: usize,
+    sequence: u64,
 }
 
 #[derive(Clone)]
@@ -49,17 +54,80 @@ struct App {
     engine: bq_engine::Engine,
     exports: bq_export::Destinations,
     jobs: Arc<Mutex<HashMap<String, Job>>>,
+    uploads: Arc<Mutex<HashMap<String, jobs::Upload>>>,
 }
 
-fn retain_job(jobs: &mut HashMap<String, Job>) {
-    if jobs.len() >= 1024
-        && let Some(key) = jobs
+fn value_size(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(_) => 5,
+        Value::Number(_) => 32,
+        Value::String(s) => s.len().saturating_add(16),
+        Value::Array(a) => a
             .iter()
-            .find(|(_, job)| job.resource["status"]["state"] == "DONE")
-            .map(|(key, _)| key.clone())
-    {
-        jobs.remove(&key);
+            .fold(24usize, |n, v| n.saturating_add(value_size(v))),
+        Value::Object(o) => o.iter().fold(24usize, |n, (k, v)| {
+            n.saturating_add(k.len()).saturating_add(value_size(v))
+        }),
     }
+}
+fn put_job(
+    jobs: &mut HashMap<String, Job>,
+    key: String,
+    resource: Value,
+    result: Value,
+) -> Result<(), ApiError> {
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let size = value_size(&resource).saturating_add(value_size(&result));
+    if size > MAX_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "responseTooLarge",
+            "job result exceeds cache limit",
+        ));
+    }
+    let previous = jobs.remove(&key);
+    let sequence = previous
+        .as_ref()
+        .map(|j| j.sequence)
+        .unwrap_or_else(|| NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    while jobs.len() >= 1024
+        || jobs
+            .values()
+            .map(|j| j.size)
+            .sum::<usize>()
+            .saturating_add(size)
+            > MAX_BYTES
+    {
+        let oldest = jobs
+            .iter()
+            .filter(|(_, j)| j.resource["status"]["state"] == "DONE")
+            .min_by_key(|(_, j)| j.sequence)
+            .map(|(k, _)| k.clone());
+        if let Some(oldest) = oldest {
+            jobs.remove(&oldest);
+        } else {
+            if let Some(previous) = previous {
+                jobs.insert(key, previous);
+            }
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "rateLimitExceeded",
+                "job cache is full",
+            ));
+        }
+    }
+    jobs.insert(
+        key,
+        Job {
+            resource,
+            result,
+            size,
+            sequence,
+        },
+    );
+    Ok(())
 }
 
 pub fn router(engine: bq_engine::Engine, exports: bq_export::Destinations) -> Router {
@@ -67,33 +135,70 @@ pub fn router(engine: bq_engine::Engine, exports: bq_export::Destinations) -> Ro
         engine,
         exports,
         jobs: Default::default(),
+        uploads: Default::default(),
     };
     Router::new()
         .route(
             &route_path("bigquery.datasets.list"),
-            get(datasets).post(create_dataset),
+            get(catalog::datasets).post(catalog::create_dataset),
         )
         .route(
             &route_path("bigquery.datasets.get"),
-            get(dataset).delete(delete_dataset),
+            get(catalog::dataset)
+                .delete(catalog::delete_dataset)
+                .patch(catalog::patch_dataset)
+                .put(catalog::update_dataset),
         )
         .route(
             &route_path("bigquery.tables.list"),
-            get(tables).post(create_table),
+            get(catalog::tables).post(catalog::create_table),
         )
         .route(
             &route_path("bigquery.tables.get"),
-            get(table).delete(delete_table),
+            get(catalog::table)
+                .delete(catalog::delete_table)
+                .patch(catalog::patch_table)
+                .put(catalog::update_table),
+        )
+        .route(
+            &route_path("bigquery.projects.list"),
+            get(catalog::projects),
+        )
+        .route(
+            &route_path("bigquery.routines.list"),
+            get(catalog::routines).post(catalog::create_routine),
+        )
+        .route(
+            &route_path("bigquery.routines.get"),
+            get(catalog::routine)
+                .put(catalog::update_routine)
+                .delete(catalog::delete_routine),
         )
         .route(&route_path("bigquery.tabledata.insertAll"), post(insert))
         .route(&route_path("bigquery.tabledata.list"), get(table_data))
-        .route(&route_path("bigquery.jobs.query"), post(query))
+        .route(&route_path("bigquery.jobs.query"), post(jobs::query))
         .route(
             &route_path("bigquery.jobs.getQueryResults"),
-            get(query_results),
+            get(jobs::query_results),
         )
-        .route(&route_path("bigquery.jobs.insert"), post(create_job))
-        .route(&route_path("bigquery.jobs.get"), get(get_job))
+        .route(
+            &route_path("bigquery.jobs.insert"),
+            get(jobs::list_jobs).post(jobs::create_job),
+        )
+        .route(&route_path("bigquery.jobs.get"), get(jobs::get_job))
+        .route(
+            &route_path("bigquery.jobs.delete"),
+            axum::routing::delete(jobs::delete_job),
+        )
+        .route(
+            "/upload/bigquery/v2/projects/{projectId}/jobs",
+            post(jobs::upload_start),
+        )
+        .route(
+            "/upload/bigquery/v2/projects/{projectId}/jobs/{uploadId}",
+            axum::routing::put(jobs::upload_chunk),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(65 * 1024 * 1024))
         .with_state(app)
 }
 
@@ -137,6 +242,7 @@ struct Params {
     max_results: Option<usize>,
     page_token: Option<String>,
     start_index: Option<u64>,
+    selected_fields: Option<String>,
     delete_contents: Option<bool>,
     #[serde(
         default,
@@ -167,86 +273,58 @@ fn page<T: Clone>(values: &[T], q: &Params) -> (Vec<T>, Option<String>) {
         (end < values.len()).then(|| end.to_string()),
     )
 }
-async fn datasets(
-    State(a): State<App>,
-    Path(p): Path<String>,
-    Query(q): Query<Params>,
-) -> Result<Json<Value>, ApiError> {
-    let v = run(move || a.engine.list_datasets(&p)).await?;
-    let (v, next) = page(&v, &q);
-    Ok(Json(
-        json!({"kind":"bigquery#datasetList", "datasets":v, "nextPageToken":next}),
-    ))
-}
-async fn create_dataset(
-    State(a): State<App>,
-    Path(p): Path<String>,
-    Json(v): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(run(move || a.engine.create_dataset(&p, v)).await?))
-}
-async fn dataset(
-    State(a): State<App>,
-    Path((p, d)): Path<(String, String)>,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(run(move || a.engine.get_dataset(&p, &d)).await?))
-}
-async fn delete_dataset(
-    State(a): State<App>,
-    Path((p, d)): Path<(String, String)>,
-    Query(q): Query<Params>,
-) -> Result<StatusCode, ApiError> {
-    run(move || {
-        a.engine
-            .delete_dataset(&p, &d, q.delete_contents.unwrap_or(false))
-    })
-    .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-async fn tables(
-    State(a): State<App>,
-    Path((p, d)): Path<(String, String)>,
-    Query(q): Query<Params>,
-) -> Result<Json<Value>, ApiError> {
-    let v = run(move || a.engine.list_tables(&p, &d)).await?;
-    let (v, next) = page(&v, &q);
-    Ok(Json(
-        json!({"kind":"bigquery#tableList","tables":v,"nextPageToken":next}),
-    ))
-}
-async fn create_table(
-    State(a): State<App>,
-    Path((p, d)): Path<(String, String)>,
-    Json(v): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(run(move || a.engine.create_table(&p, &d, v)).await?))
-}
-async fn table(
-    State(a): State<App>,
-    Path((p, d, t)): Path<(String, String, String)>,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(run(move || a.engine.get_table(&p, &d, &t)).await?))
-}
-async fn delete_table(
-    State(a): State<App>,
-    Path((p, d, t)): Path<(String, String, String)>,
-) -> Result<StatusCode, ApiError> {
-    run(move || a.engine.delete_table(&p, &d, &t)).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
 async fn insert(
     State(a): State<App>,
     Path((p, d, t)): Path<(String, String, String)>,
-    Json(v): Json<Value>,
+    Json(mut v): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let rows = v["rows"]
-        .as_array()
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid", "rows required"))?
-        .iter()
-        .map(|r| r["json"].clone())
-        .collect::<Vec<_>>();
-    run(move || a.engine.insert(&p, &d, &t, &rows)).await?;
-    Ok(Json(json!({"kind":"bigquery#tableDataInsertAllResponse"})))
+    let skip = v["skipInvalidRows"].as_bool().unwrap_or(false);
+    let ignore = v["ignoreUnknownValues"].as_bool().unwrap_or(false);
+    let Some(Value::Array(mut rows)) = v.get_mut("rows").map(Value::take) else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "rows required",
+        ));
+    };
+    let errors = run(move || {
+        for row in &mut rows {
+            *row = row.get_mut("json").map(Value::take).unwrap_or_default();
+        }
+        if ignore {
+            let table = a.engine.get_table(&p, &d, &t)?;
+            let fields = table["schema"]["fields"].as_array().unwrap();
+            for row in &mut rows {
+                if let Some(object) = row.as_object_mut() {
+                    object.retain(|name, _| fields.iter().any(|f| f["name"] == *name));
+                }
+            }
+        }
+        let invalid = |index: usize, message: &str| {
+            json!({"index": index, "errors": [{"reason":"invalid","message":message}]})
+        };
+        let mut errors = Vec::new();
+        match a.engine.insert(&p, &d, &t, &rows) {
+            Ok(()) => {}
+            Err(bq_engine::Error::Invalid(message)) if !skip => {
+                errors.extend((0..rows.len()).map(|i| invalid(i, &message)));
+            }
+            Err(bq_engine::Error::Invalid(_)) => {
+                for (index, row) in rows.iter().enumerate() {
+                    if let Err(e) = a.engine.insert(&p, &d, &t, std::slice::from_ref(row)) {
+                        errors.push(invalid(index, &e.to_string()));
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(errors)
+    }).await?;
+    let mut response = json!({"kind":"bigquery#tableDataInsertAllResponse"});
+    if !errors.is_empty() {
+        response["insertErrors"] = json!(errors);
+    }
+    Ok(Json(response))
 }
 fn cell(v: &Value, field: &Value) -> Value {
     if v.is_null() {
@@ -279,7 +357,11 @@ fn cell_scalar(v: &Value, field: &Value) -> Value {
 fn result_json(r: bq_engine::QueryResult) -> Value {
     let fields = r.schema["fields"].as_array().cloned().unwrap_or_default();
     let rows = r.rows.iter().map(|row| json!({"f":fields.iter().map(|f|json!({"v":cell(&row[f["name"].as_str().unwrap_or("")],f)})).collect::<Vec<_>>()})).collect::<Vec<_>>();
-    json!({"schema":r.schema,"rows":rows,"totalRows":r.total_rows.to_string(),"jobComplete":true})
+    let mut value = json!({"schema":r.schema,"rows":rows,"totalRows":r.total_rows.to_string(),"jobComplete":true});
+    if let Some(count) = r.dml_affected_rows {
+        value["numDmlAffectedRows"] = json!(count.to_string());
+    }
+    value
 }
 fn timestamp_micros(value: &str) -> Option<String> {
     let negative = value.starts_with('-');
@@ -331,7 +413,28 @@ async fn table_data(
         .or(q.start_index)
         .unwrap_or(0);
     let limit = q.max_results.unwrap_or(1000).min(10000);
-    let r = run(move || a.engine.read_table(&p, &d, &t, offset, limit)).await?;
+    let mut r = run(move || a.engine.read_table(&p, &d, &t, offset, limit)).await?;
+    if let Some(selected) = &q.selected_fields {
+        let names = selected.split(',').map(str::trim).collect::<Vec<_>>();
+        let fields = r.schema["fields"].as_array_mut().ok_or_else(|| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internalError",
+                "missing table schema",
+            )
+        })?;
+        if names
+            .iter()
+            .any(|name| !fields.iter().any(|field| field["name"] == *name))
+        {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "unknown selected field",
+            ));
+        }
+        fields.retain(|field| names.iter().any(|name| field["name"] == *name));
+    }
     let next = offset + r.rows.len() as u64;
     let more = next < r.total_rows;
     let mut v = result_json(r);
@@ -344,227 +447,9 @@ async fn table_data(
     }
     Ok(Json(v))
 }
-async fn query(
-    State(a): State<App>,
-    Path(p): Path<String>,
-    Json(v): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    let sql = v["query"]
-        .as_str()
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid", "query required"))?
-        .to_owned();
-    let project = p.clone();
-    let limit = v["maxResults"].as_u64().map(|n| n as usize);
-    let use_int64 = v["formatOptions"]["useInt64Timestamp"]
-        .as_bool()
-        .unwrap_or(false);
-    let execution = a.clone();
-    let mut out = run(move || {
-        let a = execution;
-        if sql
-            .trim_start()
-            .to_ascii_uppercase()
-            .starts_with("EXPORT DATA")
-        {
-            a.exports.export_query(&a.engine, &p, &sql, &v)?;
-            Ok(json!({"jobComplete":true}))
-        } else {
-            Ok(result_json(a.engine.query(&p, &sql, &v)?))
-        }
-    })
-    .await?;
-    let id = new_job_id();
-    let reference = json!({"projectId":project,"jobId":id});
-    let resource =
-        json!({"kind":"bigquery#job", "jobReference":reference, "status":{"state":"DONE"}});
-    let mut jobs = a.jobs.lock().unwrap();
-    retain_job(&mut jobs);
-    jobs.insert(
-        format!("{project}:{id}"),
-        Job {
-            resource,
-            result: out.clone(),
-        },
-    );
-    if let Some(rows) = out["rows"].as_array() {
-        let (rows, next) = page(
-            rows,
-            &Params {
-                max_results: limit,
-                ..Default::default()
-            },
-        );
-        out["rows"] = json!(rows);
-        if let Some(next) = next {
-            out["pageToken"] = json!(next);
-        }
-    }
-    if use_int64 {
-        use_int64_timestamps(&mut out);
-    }
-    out["jobReference"] = reference;
-    out["kind"] = json!("bigquery#queryResponse");
-    Ok(Json(out))
-}
-fn new_job_id() -> String {
-    format!(
-        "job_{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    )
-}
-fn missing_job() -> ApiError {
-    ApiError::new(StatusCode::NOT_FOUND, "notFound", "Job not found")
-}
-async fn get_job(
-    State(a): State<App>,
-    Path((p, id)): Path<(String, String)>,
-) -> Result<Json<Value>, ApiError> {
-    let jobs = a.jobs.lock().unwrap();
-    Ok(Json(
-        jobs.get(&format!("{p}:{id}"))
-            .ok_or_else(missing_job)?
-            .resource
-            .clone(),
-    ))
-}
-async fn query_results(
-    State(a): State<App>,
-    Path((p, id)): Path<(String, String)>,
-    Query(q): Query<Params>,
-) -> Result<Json<Value>, ApiError> {
-    let jobs = a.jobs.lock().unwrap();
-    let v = jobs.get(&format!("{p}:{id}")).ok_or_else(missing_job)?;
-    if v.result.is_null() {
-        return Ok(Json(
-            json!({"jobComplete": false, "jobReference": v.resource["jobReference"]}),
-        ));
-    }
-    let mut result = Value::Object(
-        v.result
-            .as_object()
-            .unwrap()
-            .iter()
-            .filter(|(k, _)| k.as_str() != "rows")
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
-    );
-    if let Some(rows) = v.result["rows"].as_array() {
-        let (rows, next) = page(rows, &q);
-        result["rows"] = json!(rows);
-        if let Some(next) = next {
-            result["pageToken"] = json!(next);
-        }
-    }
-    if q.use_int64_timestamp {
-        use_int64_timestamps(&mut result);
-    }
-    result["jobReference"] = v.resource["jobReference"].clone();
-    result["kind"] = json!("bigquery#getQueryResultsResponse");
-    Ok(Json(result))
-}
-async fn create_job(
-    State(a): State<App>,
-    Path(p): Path<String>,
-    Json(v): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    let id = v["jobReference"]["jobId"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(new_job_id);
-    let key = format!("{p}:{id}");
-    {
-        let mut jobs = a.jobs.lock().unwrap();
-        if jobs.contains_key(&key) {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "duplicate",
-                "Job already exists",
-            ));
-        }
-        retain_job(&mut jobs);
-        jobs.insert(key.clone(), Job { resource: json!({"jobReference":{"projectId":p,"jobId":id},"status":{"state":"RUNNING"}}), result: Value::Null });
-    }
-    let config = v["configuration"].clone();
-    let engine = a.engine.clone();
-    let exports = a.exports.clone();
-    let project = p.clone();
-    let result = run(move || {
-        if config.get("extract").is_some() {
-            exports.extract(&engine, &project, &config["extract"])?;
-            Ok(json!({"jobComplete":true}))
-        } else {
-            let q = &config["query"];
-            let sql = q["query"]
-                .as_str()
-                .ok_or_else(|| bq_engine::Error::Invalid("query required".into()))?;
-            if sql
-                .trim_start()
-                .to_ascii_uppercase()
-                .starts_with("EXPORT DATA")
-            {
-                exports.export_query(&engine, &project, sql, q)?;
-                Ok(json!({"jobComplete":true}))
-            } else {
-                Ok(result_json(engine.query(&project, sql, q)?))
-            }
-        }
-    })
-    .await;
-    let result = match result {
-        Ok(value) => value,
-        Err(error) => {
-            a.jobs.lock().unwrap().remove(&key);
-            return Err(error);
-        }
-    };
-    let mut job = v;
-    job["kind"] = json!("bigquery#job");
-    job["jobReference"] = json!({"projectId":p,"jobId":id});
-    job["status"] = json!({"state":"DONE"});
-
-    let mut jobs = a.jobs.lock().unwrap();
-    jobs.insert(
-        key,
-        Job {
-            resource: job.clone(),
-            result,
-        },
-    );
-    Ok(Json(job))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{
-        body::{Body, to_bytes},
-        http::Request,
-    };
-    use tower::ServiceExt;
-
-    async fn call(app: &Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(method)
-                    .uri(path)
-                    .header("content-type", "application/json")
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status();
-        let bytes = to_bytes(response.into_body(), 1_000_000).await.unwrap();
-        (
-            status,
-            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-        )
-    }
     #[test]
     fn timestamp_conversion_is_exact() {
         assert_eq!(
@@ -572,76 +457,5 @@ mod tests {
             Some("1704164645123456")
         );
         assert_eq!(timestamp_micros("-0.500000000").as_deref(), Some("-500000"));
-    }
-    #[tokio::test]
-    async fn dataset_table_insert_and_query() {
-        let root = tempfile::tempdir().unwrap();
-        let app = router(
-            bq_engine::Engine::open(None).unwrap(),
-            bq_export::Destinations::new(root.path().to_owned(), None),
-        );
-        let base = "/bigquery/v2/projects/p/datasets";
-        assert_eq!(
-            call(
-                &app,
-                "POST",
-                base,
-                json!({"datasetReference":{"datasetId":"d"}})
-            )
-            .await
-            .0,
-            StatusCode::OK
-        );
-        assert_eq!(call(&app, "POST", &format!("{base}/d/tables"), json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"n","type":"INTEGER"}]}})).await.0, StatusCode::OK);
-        assert_eq!(
-            call(
-                &app,
-                "POST",
-                &format!("{base}/d/tables/t/insertAll"),
-                json!({"rows":[{"json":{"n":42}}]})
-            )
-            .await
-            .0,
-            StatusCode::OK
-        );
-        let (status, result) =
-            call(&app, "GET", &format!("{base}/d/tables/t/data"), Value::Null).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(result["rows"][0]["f"][0]["v"], "42");
-        let (status, first) = call(
-            &app,
-            "POST",
-            "/bigquery/v2/projects/p/queries",
-            json!({"query":"SELECT 1 AS n UNION ALL SELECT 2 AS n", "maxResults":1}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(first["rows"].as_array().unwrap().len(), 1);
-        let id = first["jobReference"]["jobId"].as_str().unwrap();
-        let token = first["pageToken"].as_str().unwrap();
-        let (_, second) = call(
-            &app,
-            "GET",
-            &format!("/bigquery/v2/projects/p/queries/{id}?maxResults=1&pageToken={token}"),
-            Value::Null,
-        )
-        .await;
-        assert_eq!(second["rows"][0]["f"][0]["v"], "2");
-        let job = json!({"jobReference":{"jobId":"one"}, "configuration":{"query":{"query":"SELECT 42 AS n"}}});
-        assert_eq!(
-            call(&app, "POST", "/bigquery/v2/projects/p/jobs", job.clone())
-                .await
-                .0,
-            StatusCode::OK
-        );
-        assert_eq!(
-            call(&app, "POST", "/bigquery/v2/projects/p/jobs", job)
-                .await
-                .0,
-            StatusCode::CONFLICT
-        );
-        let (status, result) = call(&app, "GET", &format!("{base}/missing"), Value::Null).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(result["error"]["errors"][0]["reason"], "notFound");
     }
 }

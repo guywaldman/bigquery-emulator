@@ -1,4 +1,5 @@
 #![allow(clippy::result_large_err)]
+mod write;
 
 use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions, write_message};
 use bq_api::google::cloud::bigquery::storage::v1 as api;
@@ -17,12 +18,13 @@ use std::{
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{Request, Response, Status};
 
-type Sessions = Arc<Mutex<HashMap<String, (String, String, Instant)>>>;
+type Sessions = Arc<Mutex<HashMap<String, (String, String, Instant, Option<String>)>>>;
 
 #[derive(Clone)]
 struct Storage {
     engine: Engine,
     sessions: Sessions,
+    writes: write::Writes,
     next: Arc<AtomicU64>,
 }
 type Result<T> = std::result::Result<Response<T>, Status>;
@@ -83,8 +85,12 @@ impl api::big_query_read_server::BigQueryRead for Storage {
         let mut session = req
             .read_session
             .ok_or_else(|| Status::invalid_argument("missing read_session"))?;
-        if session.data_format != api::DataFormat::Arrow as i32 {
-            return Err(Status::unimplemented("only Arrow reads are supported"));
+        let avro_format = session.data_format == api::DataFormat::Avro as i32;
+        if session.data_format != api::DataFormat::Arrow as i32 && !avro_format {
+            return Err(Status::invalid_argument("unsupported read format"));
+        }
+        if avro_format && !cfg!(feature = "avro") {
+            return Err(Status::unimplemented("Avro reads are disabled"));
         }
         let (p, d, t) = table(&session.table)?;
         let mut sql = bq_engine::table_sql(p, d, t).map_err(status)?;
@@ -134,11 +140,20 @@ impl api::big_query_read_server::BigQueryRead for Storage {
         let engine = self.engine.clone();
         let project = p.to_owned();
         let query = format!("SELECT * FROM ({sql}) AS read_session LIMIT 0");
-        let schema = tokio::task::spawn_blocking(move || {
+        let (schema, avro_schema) = tokio::task::spawn_blocking(move || {
             let mut schema = None;
+            #[allow(unused_mut)]
+            let mut avro_schema = None;
             engine
                 .stream(&project, &query, &serde_json::json!({}), |batch| {
                     if schema.is_none() {
+                        #[cfg(feature = "avro")]
+                        if avro_format {
+                            avro_schema = Some(
+                                serde_json::to_string(&bq_export::avro::schema(&batch.schema())?)
+                                    .map_err(|e| bq_engine::Error::Internal(e.to_string()))?,
+                            );
+                        }
                         schema = Some(
                             ipc_schema(&batch)
                                 .map_err(|e| bq_engine::Error::Internal(e.to_string()))?,
@@ -147,7 +162,7 @@ impl api::big_query_read_server::BigQueryRead for Storage {
                     Ok(())
                 })
                 .map_err(status)?;
-            Ok::<_, Status>(schema)
+            Ok::<_, Status>((schema, avro_schema))
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
@@ -164,12 +179,19 @@ impl api::big_query_read_server::BigQueryRead for Storage {
         if sessions.len() >= 10000 {
             return Err(Status::resource_exhausted("too many sessions"));
         }
-        sessions.insert(stream.clone(), (p.to_owned(), sql, Instant::now()));
+        sessions.insert(
+            stream.clone(),
+            (p.to_owned(), sql, Instant::now(), avro_schema.clone()),
+        );
         session.name = stream.rsplit_once("/streams/").unwrap().0.to_owned();
         session.streams = vec![api::ReadStream { name: stream }];
-        session.schema = Some(api::read_session::Schema::ArrowSchema(api::ArrowSchema {
-            serialized_schema: schema.unwrap_or_default(),
-        }));
+        session.schema = Some(if let Some(schema) = avro_schema {
+            api::read_session::Schema::AvroSchema(api::AvroSchema { schema })
+        } else {
+            api::read_session::Schema::ArrowSchema(api::ArrowSchema {
+                serialized_schema: schema.unwrap_or_default(),
+            })
+        });
         Ok(Response::new(session))
     }
     type ReadRowsStream = StreamOf<api::ReadRowsResponse>;
@@ -181,7 +203,7 @@ impl api::big_query_read_server::BigQueryRead for Storage {
         if req.offset < 0 {
             return Err(Status::invalid_argument("negative offset"));
         }
-        let (project, sql, created) = self
+        let (project, sql, created, avro_schema) = self
             .sessions
             .lock()
             .map_err(|_| Status::internal("session lock"))?
@@ -202,16 +224,30 @@ impl api::big_query_read_server::BigQueryRead for Storage {
                 if batch.num_rows() == 0 {
                     return Ok(());
                 }
-                let bytes =
-                    ipc_batch(&batch).map_err(|e| bq_engine::Error::Internal(e.to_string()))?;
-                #[allow(deprecated)]
+                let rows = if let Some(ref schema) = avro_schema {
+                    #[cfg(feature = "avro")]
+                    {
+                        api::read_rows_response::Rows::AvroRows(api::AvroRows {
+                            serialized_binary_rows: bq_export::avro::encode(&batch, schema)?,
+                            ..Default::default()
+                        })
+                    }
+                    #[cfg(not(feature = "avro"))]
+                    {
+                        let _ = schema;
+                        return Err(bq_engine::Error::Internal("Avro disabled".into()));
+                    }
+                } else {
+                    let bytes =
+                        ipc_batch(&batch).map_err(|e| bq_engine::Error::Internal(e.to_string()))?;
+                    #[allow(deprecated)]
+                    api::read_rows_response::Rows::ArrowRecordBatch(api::ArrowRecordBatch {
+                        serialized_record_batch: bytes,
+                        row_count: batch.num_rows() as i64,
+                    })
+                };
                 let response = api::ReadRowsResponse {
-                    rows: Some(api::read_rows_response::Rows::ArrowRecordBatch(
-                        api::ArrowRecordBatch {
-                            serialized_record_batch: bytes,
-                            row_count: batch.num_rows() as i64,
-                        },
-                    )),
+                    rows: Some(rows),
                     row_count: batch.num_rows() as i64,
                     ..Default::default()
                 };
@@ -302,21 +338,13 @@ fn decode_arrow(
         .collect()
 }
 fn append(
-    engine: &Engine,
+    storage: &Storage,
     stream: &str,
     request: api::AppendRowsRequest,
     schema: &mut Option<MessageDescriptor>,
     arrow_schema: &mut Option<Vec<u8>>,
-) -> std::result::Result<(), Status> {
-    let target = stream
-        .strip_suffix("/streams/_default")
-        .ok_or_else(|| Status::unimplemented("only default streams are supported"))?;
-    let (p, d, t) = table(target)?;
-    if request.offset.is_some() {
-        return Err(Status::invalid_argument(
-            "offset is not allowed for default stream",
-        ));
-    }
+) -> std::result::Result<Option<i64>, Status> {
+    let offset = request.offset;
     let rows = match request.rows {
         Some(api::append_rows_request::Rows::ProtoRows(data)) => decode_proto(data, schema)?,
         Some(api::append_rows_request::Rows::ArrowRows(data)) => {
@@ -335,17 +363,26 @@ fn append(
         }
         None => return Err(Status::invalid_argument("missing rows")),
     };
-    engine.insert(p, d, t, &rows).map_err(status)
+    write::append(&storage.writes, &storage.engine, stream, offset, rows)
 }
 #[tonic::async_trait]
 impl api::big_query_write_server::BigQueryWrite for Storage {
     async fn create_write_stream(
         &self,
-        _: Request<api::CreateWriteStreamRequest>,
+        request: Request<api::CreateWriteStreamRequest>,
     ) -> Result<api::WriteStream> {
-        Err(Status::unimplemented(
-            "only default write streams are supported",
-        ))
+        let req = request.into_inner();
+        let info = req
+            .write_stream
+            .ok_or_else(|| Status::invalid_argument("missing write_stream"))?;
+        let storage = self.clone();
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let result = tokio::task::spawn_blocking(move || {
+            write::create(&storage.writes, &storage.engine, req.parent, info, id)
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
+        Ok(Response::new(result))
     }
     type AppendRowsStream = StreamOf<api::AppendRowsResponse>;
     async fn append_rows(
@@ -353,7 +390,7 @@ impl api::big_query_write_server::BigQueryWrite for Storage {
         request: Request<tonic::Streaming<api::AppendRowsRequest>>,
     ) -> Result<Self::AppendRowsStream> {
         let mut input = request.into_inner();
-        let engine = self.engine.clone();
+        let storage = self.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(2);
         tokio::spawn(async move {
             let mut stream = String::new();
@@ -372,10 +409,10 @@ impl api::big_query_write_server::BigQueryWrite for Storage {
                     stream = request.write_stream.clone();
                 }
                 let target_stream = stream.clone();
-                let engine = engine.clone();
+                let storage = storage.clone();
                 let worker = tokio::task::spawn_blocking(move || {
                     let result = append(
-                        &engine,
+                        &storage,
                         &target_stream,
                         request,
                         &mut schema,
@@ -396,9 +433,9 @@ impl api::big_query_write_server::BigQueryWrite for Storage {
                     }
                 };
                 let response = match result {
-                    Ok(()) => api::AppendRowsResponse {
+                    Ok(offset) => api::AppendRowsResponse {
                         response: Some(api::append_rows_response::Response::AppendResult(
-                            api::append_rows_response::AppendResult { offset: None },
+                            api::append_rows_response::AppendResult { offset },
                         )),
                         write_stream: stream.clone(),
                         ..Default::default()
@@ -424,45 +461,95 @@ impl api::big_query_write_server::BigQueryWrite for Storage {
     }
     async fn get_write_stream(
         &self,
-        _: Request<api::GetWriteStreamRequest>,
+        request: Request<api::GetWriteStreamRequest>,
     ) -> Result<api::WriteStream> {
-        Err(Status::unimplemented("get write stream"))
+        let storage = self.clone();
+        let name = request.into_inner().name;
+        let stream = tokio::task::spawn_blocking(move || {
+            write::get(&storage.writes, &storage.engine, &name)
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
+        Ok(Response::new(stream))
     }
     async fn finalize_write_stream(
         &self,
-        _: Request<api::FinalizeWriteStreamRequest>,
+        request: Request<api::FinalizeWriteStreamRequest>,
     ) -> Result<api::FinalizeWriteStreamResponse> {
-        Err(Status::unimplemented("finalize write stream"))
+        Ok(Response::new(write::finalize(
+            &self.writes,
+            &request.into_inner().name,
+        )?))
     }
     async fn batch_commit_write_streams(
         &self,
-        _: Request<api::BatchCommitWriteStreamsRequest>,
+        request: Request<api::BatchCommitWriteStreamsRequest>,
     ) -> Result<api::BatchCommitWriteStreamsResponse> {
-        Err(Status::unimplemented("commit write streams"))
+        let req = request.into_inner();
+        let storage = self.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            write::commit(
+                &storage.writes,
+                &storage.engine,
+                &req.parent,
+                &req.write_streams,
+            )
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
+        Ok(Response::new(result))
     }
     async fn flush_rows(
         &self,
-        _: Request<api::FlushRowsRequest>,
+        request: Request<api::FlushRowsRequest>,
     ) -> Result<api::FlushRowsResponse> {
-        Err(Status::unimplemented("flush rows"))
+        let req = request.into_inner();
+        let offset = req
+            .offset
+            .ok_or_else(|| Status::invalid_argument("missing offset"))?;
+        let storage = self.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            write::flush(&storage.writes, &storage.engine, &req.write_stream, offset)
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
+        Ok(Response::new(result))
     }
 }
 pub async fn serve(
     listener: tokio::net::TcpListener,
     engine: Engine,
+    token: Option<Arc<str>>,
 ) -> std::result::Result<(), tonic::transport::Error> {
+    let authorize = move |request: Request<()>| {
+        let header = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok());
+        if token
+            .as_ref()
+            .is_some_and(|token| !bq_api::accepts_bearer(token, header))
+        {
+            return Err(Status::unauthenticated("Missing or invalid bearer token"));
+        }
+        Ok(request)
+    };
     let service = Storage {
         engine,
         sessions: Default::default(),
+        writes: Default::default(),
         next: Default::default(),
     };
     tonic::transport::Server::builder()
-        .add_service(api::big_query_read_server::BigQueryReadServer::new(
-            service.clone(),
-        ))
-        .add_service(api::big_query_write_server::BigQueryWriteServer::new(
-            service,
-        ))
+        .add_service(
+            api::big_query_read_server::BigQueryReadServer::with_interceptor(
+                service.clone(),
+                authorize.clone(),
+            ),
+        )
+        .add_service(
+            api::big_query_write_server::BigQueryWriteServer::with_interceptor(service, authorize),
+        )
         .serve_with_incoming(TcpListenerStream::new(listener))
         .await
 }

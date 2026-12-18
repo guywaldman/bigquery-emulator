@@ -10,6 +10,7 @@ rest = []
 grpc = ["dep:prost", "dep:prost-types", "dep:tonic", "dep:tonic-build", "dep:protoc-bin-vendored"]
 
 [dependencies]
+subtle = { version = "2.6", default-features = false }
 prost = { version = "0.13", optional = true }
 prost-types = { version = "0.13", optional = true }
 tonic = { version = "0.12", optional = true }

@@ -1,0 +1,58 @@
+# /// script
+# dependencies = ["google-cloud-bigquery", "google-auth"]
+# ///
+import os
+import uuid
+
+from google.api_core.client_options import ClientOptions
+from google.auth.credentials import AnonymousCredentials
+from google.cloud import bigquery
+
+project = "e2e"
+dataset_id = "analytics_" + uuid.uuid4().hex
+client = bigquery.Client(
+    project=project,
+    credentials=AnonymousCredentials(),
+    client_options=ClientOptions(api_endpoint=os.environ.get("BIGQUERY_ENDPOINT", "http://127.0.0.1:9050")),
+)
+dataset = client.create_dataset(bigquery.Dataset(f"{project}.{dataset_id}"))
+table_id = f"{project}.{dataset_id}.events"
+try:
+    schema = [
+        bigquery.SchemaField("id", "INTEGER"),
+        bigquery.SchemaField("tags", "STRING", mode="REPEATED"),
+        bigquery.SchemaField("profile", "RECORD", fields=[bigquery.SchemaField("city", "STRING"), bigquery.SchemaField("age", "INTEGER")]),
+        bigquery.SchemaField("items", "RECORD", mode="REPEATED", fields=[bigquery.SchemaField("sku", "STRING"), bigquery.SchemaField("qty", "INTEGER")]),
+    ]
+    table = client.create_table(bigquery.Table(table_id, schema=schema))
+    assert not client.insert_rows_json(table, [{"id": 1, "tags": ["a", "b"], "profile": {"city": "Haifa", "age": 5}, "items": [{"sku": "x", "qty": 2}]}])
+    row = next(iter(client.list_rows(table)))
+    assert row.tags == ["a", "b"] and row.profile["city"] == "Haifa" and row["items"][0]["qty"] == 2
+    config = bigquery.QueryJobConfig(query_parameters=[bigquery.ArrayQueryParameter("ids", "INT64", [1, 2])])
+    rows = list(client.query("SELECT x FROM UNNEST(@ids) AS x ORDER BY x", job_config=config).result())
+    assert [row.x for row in rows] == [1, 2]
+    rows = list(client.query(f"SELECT tag FROM `{table_id}` CROSS JOIN UNNEST(tags) AS tag ORDER BY tag").result())
+    assert [row.tag for row in rows] == ["a", "b"]
+    struct = bigquery.StructQueryParameter("p", bigquery.ScalarQueryParameter("id", "INT64", 7), bigquery.ScalarQueryParameter("name", "STRING", "Ada"))
+    other_project = bigquery.Client(project="another", credentials=AnonymousCredentials(), client_options=ClientOptions(api_endpoint=os.environ.get("BIGQUERY_ENDPOINT", "http://127.0.0.1:9050")))
+    config = bigquery.QueryJobConfig(default_dataset=f"{project}.{dataset_id}", query_parameters=[struct])
+    result = list(other_project.query("SELECT @p.id AS id, @p.name AS name, REGEXP_CONTAINS('a1', r'\\d+') AS ok FROM events -- @ignored\n", job_config=config).result())
+    assert [(row.id, row.name, row.ok) for row in result] == [(7, "Ada", True)]
+    target = f"{project}.{dataset_id}.target"
+    source = f"{project}.{dataset_id}.source"
+    for name in (target, source):
+        client.query(f"CREATE TABLE IF NOT EXISTS `{name}` (id INT64, value STRING)").result()
+    job = client.query(f"INSERT INTO `{target}` VALUES (1, 'old')")
+    job.result()
+    assert job.num_dml_affected_rows == 1
+    client.query(f"INSERT INTO `{source}` VALUES (1, 'new'), (2, 'added')").result()
+    job = client.query(f"MERGE INTO `{target}` AS t USING `{source}` AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET value = s.value WHEN NOT MATCHED THEN INSERT (id, value) VALUES (s.id, s.value)")
+    job.result()
+    assert job.num_dml_affected_rows == 2
+    assert [(row.id, row.value) for row in client.query(f"SELECT * FROM `{target}` ORDER BY id").result()] == [(1, "new"), (2, "added")]
+    job = client.query(f"DELETE FROM `{target}` WHERE id = 2")
+    job.result()
+    assert job.num_dml_affected_rows == 1
+    print("Python analytics E2E passed")
+finally:
+    client.delete_dataset(dataset.reference, delete_contents=True, not_found_ok=True)

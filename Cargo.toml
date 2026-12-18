@@ -10,10 +10,10 @@ license = "MIT"
 
 [features]
 default = ["bundled", "rest", "grpc", "csv", "json", "avro", "parquet", "gzip", "gcs"]
-rest = ["dep:bq-rest", "dep:bq-export", "dep:axum"]
+rest = ["dep:bq-api", "dep:bq-rest", "dep:bq-export", "dep:axum"]
 csv = ["rest", "bq-rest/csv"]
 json = ["rest", "bq-rest/json"]
-avro = ["rest", "bq-rest/avro"]
+avro = ["rest", "bq-rest/avro", "bq-storage?/avro"]
 parquet = ["rest", "bq-rest/parquet"]
 gzip = ["rest", "bq-rest/gzip"]
 gcs = ["rest", "bq-rest/gcs"]
@@ -21,6 +21,7 @@ grpc = ["dep:bq-storage"]
 bundled = ["bq-engine/bundled"]
 
 [dependencies]
+bq-api = { path = "crates/api", optional = true, default-features = false }
 axum = { version = "0.8", optional = true }
 bq-engine = { path = "crates/engine" }
 bq-storage = { path = "crates/storage", optional = true }

@@ -19,7 +19,7 @@ async fn write_and_read_over_grpc() {
     engine.create_table("p", "d", json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"name","type":"STRING"},{"name":"count","type":"INTEGER"}]}})).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(bq_storage::serve(listener, engine));
+    let task = tokio::spawn(bq_storage::serve(listener, engine, None));
     let mut write = api::big_query_write_client::BigQueryWriteClient::connect(endpoint.clone())
         .await
         .unwrap();
@@ -189,6 +189,146 @@ async fn write_and_read_over_grpc() {
             .unwrap()
             .value(0),
         7
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn explicit_stream_visibility_and_offsets() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    engine.create_table("p", "d", json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"name","type":"STRING"},{"name":"count","type":"INTEGER"}]}})).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(bq_storage::serve(listener, engine.clone(), None));
+    let mut client = api::big_query_write_client::BigQueryWriteClient::connect(endpoint)
+        .await
+        .unwrap();
+    let parent = "projects/p/datasets/d/tables/t";
+    let mut streams = Vec::new();
+    for kind in [
+        api::write_stream::Type::Committed,
+        api::write_stream::Type::Pending,
+        api::write_stream::Type::Buffered,
+    ] {
+        let stream = client
+            .create_write_stream(api::CreateWriteStreamRequest {
+                parent: parent.into(),
+                write_stream: Some(api::WriteStream {
+                    r#type: kind as i32,
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(stream.table_schema.unwrap().fields.len(), 2);
+        streams.push(stream.name);
+    }
+    let field = |name: &str, number: i32, typ: i32| prost_types::FieldDescriptorProto {
+        name: Some(name.into()),
+        number: Some(number),
+        label: Some(1),
+        r#type: Some(typ),
+        ..Default::default()
+    };
+    let schema = api::ProtoSchema {
+        proto_descriptor: Some(prost_types::DescriptorProto {
+            name: Some("Row".into()),
+            field: vec![field("name", 1, 9), field("count", 2, 3)],
+            ..Default::default()
+        }),
+    };
+    for (i, stream) in streams.iter().enumerate() {
+        let req = api::AppendRowsRequest {
+            write_stream: stream.clone(),
+            offset: Some(0),
+            rows: Some(api::append_rows_request::Rows::ProtoRows(
+                api::append_rows_request::ProtoData {
+                    writer_schema: Some(schema.clone()),
+                    rows: Some(api::ProtoRows {
+                        serialized_rows: vec![
+                            Row {
+                                name: Some(format!("row{i}")),
+                                count: Some(i as i64),
+                            }
+                            .encode_to_vec(),
+                        ],
+                    }),
+                },
+            )),
+            ..Default::default()
+        };
+        let mut response = client
+            .append_rows(tokio_stream::iter(vec![req.clone(), req]))
+            .await
+            .unwrap()
+            .into_inner();
+        let first = response.message().await.unwrap().unwrap();
+        assert!(matches!(
+            first.response,
+            Some(api::append_rows_response::Response::AppendResult(
+                api::append_rows_response::AppendResult { offset: Some(0) }
+            ))
+        ));
+        assert_eq!(
+            response.message().await.unwrap().unwrap().response.unwrap(),
+            api::append_rows_response::Response::Error(bq_api::google::rpc::Status {
+                code: 6,
+                message: "offset already written".into(),
+                details: vec![]
+            })
+        );
+    }
+    assert_eq!(
+        engine.read_table("p", "d", "t", 0, 10).unwrap().total_rows,
+        1
+    );
+    client
+        .flush_rows(api::FlushRowsRequest {
+            write_stream: streams[2].clone(),
+            offset: Some(0),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.read_table("p", "d", "t", 0, 10).unwrap().total_rows,
+        2
+    );
+    assert_eq!(
+        client
+            .finalize_write_stream(api::FinalizeWriteStreamRequest {
+                name: streams[1].clone()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .row_count,
+        1
+    );
+    let commit = client
+        .batch_commit_write_streams(api::BatchCommitWriteStreamsRequest {
+            parent: parent.into(),
+            write_streams: vec![streams[1].clone()],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(commit.commit_time.is_some());
+    assert_eq!(
+        engine.read_table("p", "d", "t", 0, 10).unwrap().total_rows,
+        3
+    );
+    assert!(
+        client
+            .batch_commit_write_streams(api::BatchCommitWriteStreamsRequest {
+                parent: parent.into(),
+                write_streams: vec![streams[1].clone()]
+            })
+            .await
+            .is_err()
     );
     task.abort();
 }

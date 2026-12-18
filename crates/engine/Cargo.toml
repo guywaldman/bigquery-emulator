@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-bundled = ["duckdb/bundled"]
+bundled = ["duckdb/bundled", "duckdb/json"]
 
 [dependencies]
 bq-sql = { path = "../sql" }

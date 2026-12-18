@@ -1,0 +1,62 @@
+# /// script
+# dependencies = ["google-cloud-bigquery", "google-auth", "pandas", "pyarrow"]
+# ///
+import io
+import os
+import uuid
+from google.api_core.client_options import ClientOptions
+from google.auth.credentials import AnonymousCredentials
+from google.cloud import bigquery
+
+project = "jobs-e2e"
+client = bigquery.Client(project=project, credentials=AnonymousCredentials(), client_options=ClientOptions(api_endpoint=os.environ.get("BIGQUERY_ENDPOINT", "http://127.0.0.1:9050")))
+dataset = client.create_dataset(bigquery.Dataset(f"{project}.jobs_{uuid.uuid4().hex[:8]}"))
+try:
+    table = f"{dataset.full_dataset_id.replace(':', '.')}.loaded"
+    schema = [bigquery.SchemaField("name", "STRING"), bigquery.SchemaField("value", "INTEGER")]
+    config = bigquery.LoadJobConfig(schema=schema, source_format=bigquery.SourceFormat.CSV)
+    job = client.load_table_from_file(io.BytesIO(b"alpha,1\nbeta,2\n"), table, job_config=config)
+    job.result()
+    assert [tuple(row.values()) for row in client.list_rows(table)] == [("alpha", 1), ("beta", 2)]
+    append = bigquery.LoadJobConfig(schema=schema, write_disposition=bigquery.WriteDisposition.WRITE_APPEND)
+    client.load_table_from_json([{"name":"gamma", "value":3}], table, job_config=append).result()
+    copied = table + "_copy"
+    client.copy_table(table, copied).result()
+    assert len(list(client.list_rows(copied))) == 3
+    dest = table + "_query"
+    query_config = bigquery.QueryJobConfig(destination=dest)
+    client.query("SELECT 7 AS value", job_config=query_config).result()
+    assert [row.value for row in client.list_rows(dest)] == [7]
+    assert job.job_id in {j.job_id for j in client.list_jobs()}
+    client.delete_job_metadata(job)
+    assert job.job_id not in {j.job_id for j in client.list_jobs()}
+    for fmt in (bigquery.DestinationFormat.AVRO, bigquery.DestinationFormat.PARQUET):
+        uri = f"gs://jobs-test/{fmt.lower()}-*.data"
+        client.extract_table(table, uri, job_config=bigquery.ExtractJobConfig(destination_format=fmt)).result()
+        target = f"{table}_{fmt.lower()}"
+        client.load_table_from_uri(uri.replace("*", "000000000000"), target, job_config=bigquery.LoadJobConfig(source_format=fmt)).result()
+        assert len(list(client.list_rows(target))) == 3
+    auto_json = table + "_auto_json"
+    client.load_table_from_json([{"label": "z", "count": 12}], auto_json, job_config=bigquery.LoadJobConfig(autodetect=True)).result()
+    assert [row.count for row in client.list_rows(auto_json)] == [12]
+    auto_csv = table + "_auto_csv"
+    auto_config = bigquery.LoadJobConfig(autodetect=True, skip_leading_rows=1, source_format=bigquery.SourceFormat.CSV)
+    client.load_table_from_file(io.BytesIO(b"label,count\nz,12\n"), auto_csv, job_config=auto_config).result()
+    assert [row.count for row in client.list_rows(auto_csv)] == [12]
+    client.load_table_from_file(io.BytesIO(b"again,13\n"), auto_csv).result()
+    assert len(list(client.list_rows(auto_csv))) == 2
+    import pandas as pd
+    dataframe_table = table + "_dataframe"
+    client.load_table_from_dataframe(pd.DataFrame({"name": ["delta"], "value": [9]}), dataframe_table).result()
+    assert [row.value for row in client.list_rows(dataframe_table)] == [9]
+    trunc = bigquery.LoadJobConfig(schema=schema, write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE)
+    client.load_table_from_json([{"name":"new", "value":4}], table, job_config=trunc).result()
+    assert [row.name for row in client.list_rows(table)] == ["new"]
+    try:
+        client.load_table_from_json([{"name":"bad", "value":"not-an-integer"}], table, job_config=trunc).result()
+        raise AssertionError("bad load succeeded")
+    except Exception as error:
+        assert "bad load succeeded" not in str(error)
+    assert [row.name for row in client.list_rows(table)] == ["new"]
+finally:
+    client.delete_dataset(dataset, delete_contents=True, not_found_ok=True)

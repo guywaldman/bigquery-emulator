@@ -559,6 +559,7 @@ name = "bigquery-emulator"
 version = "0.1.0"
 dependencies = [
  "axum 0.8.9",
+ "bq-api",
  "bq-engine",
  "bq-export",
  "bq-rest",
@@ -622,6 +623,7 @@ dependencies = [
  "prost-types",
  "protoc-bin-vendored",
  "serde_json",
+ "subtle",
  "tonic",
  "tonic-build",
 ]
@@ -660,10 +662,15 @@ dependencies = [
 name = "bq-rest"
 version = "0.1.0"
 dependencies = [
+ "apache-avro",
+ "arrow-json",
  "axum 0.8.9",
  "bq-api",
  "bq-engine",
  "bq-export",
+ "csv",
+ "flate2",
+ "parquet",
  "serde",
  "serde_json",
  "tempfile",
@@ -684,6 +691,7 @@ dependencies = [
  "arrow-json",
  "bq-api",
  "bq-engine",
+ "bq-export",
  "futures-core",
  "prost",
  "prost-reflect",

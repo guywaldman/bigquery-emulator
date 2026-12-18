@@ -1,3 +1,5 @@
+#[cfg(feature = "avro")]
+pub mod avro;
 use bq_engine::{Engine, Error, Result};
 use serde_json::Value;
 #[cfg(any(feature = "csv", feature = "json"))]
@@ -346,13 +348,8 @@ fn write_data(
                             .map_err(|e| Error::Internal(e.to_string()))?;
                         for row in &mut rows {
                             for field in batch.schema().fields() {
-                                if matches!(
-                                    field.data_type(),
-                                    arrow_schema::DataType::Int64 | arrow_schema::DataType::UInt64
-                                ) && let Some(value) = row.get_mut(field.name())
-                                    && value.is_number()
-                                {
-                                    *value = Value::String(value.to_string());
+                                if let Some(value) = row.get_mut(field.name()) {
+                                    stringify_int64(value, field.data_type());
                                 }
                             }
                             serde_json::to_writer(&mut buffered, row)
@@ -372,6 +369,31 @@ fn write_data(
     }
     Ok(())
 }
+#[cfg(feature = "json")]
+fn stringify_int64(value: &mut Value, data_type: &arrow_schema::DataType) {
+    use arrow_schema::DataType;
+    match data_type {
+        DataType::Int64 | DataType::UInt64 if value.is_number() => {
+            *value = Value::String(value.to_string())
+        }
+        DataType::Struct(fields) => {
+            for field in fields {
+                if let Some(child) = value.get_mut(field.name()) {
+                    stringify_int64(child, field.data_type());
+                }
+            }
+        }
+        DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
+            if let Some(values) = value.as_array_mut() {
+                for child in values {
+                    stringify_int64(child, field.data_type());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(feature = "avro")]
 fn write_avro(
     engine: &Engine,
@@ -381,7 +403,6 @@ fn write_avro(
     config: &Value,
     temp: &mut tempfile::NamedTempFile,
 ) -> Result<()> {
-    use arrow_schema::DataType;
     let schema_cell = std::cell::OnceCell::new();
     let mut writer = None;
     let codec = match compression.to_ascii_uppercase().as_str() {
@@ -393,31 +414,7 @@ fn write_avro(
     engine.stream(project, sql, config, |batch| {
         let fields = batch.schema();
         if writer.is_none() {
-            let avro_fields = fields
-                .fields()
-                .iter()
-                .map(|f| {
-                    let typ = match f.data_type() {
-                        DataType::Boolean => "boolean",
-                        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
-                            "long"
-                        }
-                        DataType::Float32 | DataType::Float64 => "double",
-                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "string",
-                        _ => {
-                            return Err(Error::Invalid(format!(
-                                "unsupported Avro type: {}",
-                                f.data_type()
-                            )));
-                        }
-                    };
-                    Ok(serde_json::json!({"name":f.name(), "type":["null", typ], "default":null}))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let schema = apache_avro::Schema::parse_str(
-                &serde_json::json!({"type":"record","name":"row","fields":avro_fields}).to_string(),
-            )
-            .map_err(|e| Error::Invalid(e.to_string()))?;
+            let schema = avro::schema(&fields)?;
             let _ = schema_cell.set(schema);
             writer = Some(apache_avro::Writer::with_codec(
                 schema_cell.get().unwrap(),
@@ -425,44 +422,14 @@ fn write_avro(
                 codec,
             ));
         }
-        let mut json = arrow_json::ArrayWriter::new(Vec::new());
-        json.write(&batch)
-            .map_err(|e| Error::Internal(e.to_string()))?;
-        json.finish().map_err(|e| Error::Internal(e.to_string()))?;
-        let rows: Vec<Value> = serde_json::from_slice(&json.into_inner())
-            .map_err(|e| Error::Internal(e.to_string()))?;
-        for row in rows {
-            let values = fields
-                .fields()
-                .iter()
-                .map(|f| {
-                    use apache_avro::types::Value as Avro;
-                    let value = &row[f.name()];
-                    let value = if value.is_null() {
-                        Avro::Union(0, Box::new(Avro::Null))
-                    } else {
-                        let inner = match f.data_type() {
-                            DataType::Boolean => Avro::Boolean(value.as_bool().unwrap()),
-                            DataType::Int8
-                            | DataType::Int16
-                            | DataType::Int32
-                            | DataType::Int64 => Avro::Long(value.as_i64().unwrap()),
-                            DataType::Float32 | DataType::Float64 => {
-                                Avro::Double(value.as_f64().unwrap())
-                            }
-                            _ => Avro::String(value.as_str().unwrap().to_owned()),
-                        };
-                        Avro::Union(1, Box::new(inner))
-                    };
-                    (f.name().clone(), value)
-                })
-                .collect();
+        avro::for_each_row(&batch, |row| {
             writer
                 .as_mut()
                 .unwrap()
-                .append(apache_avro::types::Value::Record(values))
+                .append(row)
                 .map_err(|e| Error::Internal(e.to_string()))?;
-        }
+            Ok(())
+        })?;
         Ok(())
     })?;
     if let Some(writer) = writer {
@@ -544,6 +511,83 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(all(feature = "json", feature = "avro"))]
+    #[test]
+    fn nested_values_encode_as_avro_and_json() {
+        use arrow_schema::{DataType, Field};
+        use std::sync::Arc;
+        let nested = DataType::Struct(
+            vec![
+                Arc::new(Field::new("n", DataType::Int64, true)),
+                Arc::new(Field::new(
+                    "items",
+                    DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
+                    true,
+                )),
+            ]
+            .into(),
+        );
+        let mut value = json!({"n":9007199254740993_i64,"items":[1,2]});
+        let mut counter = 0;
+        let schema_json = json!({"type":"record","name":"row","fields":[{"name":"nested","type":["null",avro::avro_type(&nested,&mut counter).unwrap()]}]});
+        let schema = apache_avro::Schema::parse_str(&schema_json.to_string()).unwrap();
+        let record = apache_avro::types::Value::Record(vec![(
+            "nested".into(),
+            avro::avro_value(&value, &nested).unwrap(),
+        )]);
+        let mut writer = apache_avro::Writer::new(&schema, Vec::new());
+        writer.append(record.clone()).unwrap();
+        let bytes = writer.into_inner().unwrap();
+        assert_eq!(
+            apache_avro::Reader::new(bytes.as_slice())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap(),
+            record
+        );
+        stringify_int64(&mut value, &nested);
+        assert_eq!(value, json!({"n":"9007199254740993","items":["1","2"]}));
+    }
+    #[cfg(all(feature = "json", feature = "avro"))]
+    #[test]
+    fn nested_table_exports() {
+        let engine = Engine::open(None).unwrap();
+        engine
+            .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+            .unwrap();
+        engine.create_table("p","d",json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"nested","type":"RECORD","fields":[{"name":"value","type":"INTEGER"},{"name":"items","type":"INTEGER","mode":"REPEATED"}]}]}})).unwrap();
+        engine
+            .insert(
+                "p",
+                "d",
+                "t",
+                &[json!({"nested":{"value":9007199254740993_i64,"items":[1,2]}})],
+            )
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let dest = Destinations::new(root.path().to_owned(), None);
+        let mut config = json!({"sourceTable":{"datasetId":"d","tableId":"t"},"destinationUris":["gs://b/out"],"destinationFormat":"NEWLINE_DELIMITED_JSON"});
+        dest.extract(&engine, "p", &config).unwrap();
+        let line = std::fs::read_to_string(root.path().join("b/out")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap(),
+            json!({"nested":{"value":"9007199254740993","items":["1","2"]}})
+        );
+        config["destinationFormat"] = json!("AVRO");
+        dest.extract(&engine, "p", &config).unwrap();
+        let file = std::fs::File::open(root.path().join("b/out")).unwrap();
+        let row = apache_avro::Reader::new(file)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let row: Value = apache_avro::from_value(&row).unwrap();
+        assert_eq!(
+            row,
+            json!({"nested":{"value":9007199254740993_i64,"items":[1,2]}})
+        );
+    }
     #[test]
     fn extracts_csv_and_rejects_invalid_paths() {
         let engine = Engine::open(None).unwrap();
@@ -656,3 +700,5 @@ mod tests {
         assert!(destination.extract(&engine, "p", &config).is_err());
     }
 }
+
+mod source;

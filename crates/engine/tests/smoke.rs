@@ -122,15 +122,6 @@ fn persistence_and_atomic_insert() {
 }
 
 #[test]
-fn repeated_fields_are_rejected() {
-    let engine = Engine::open(None).unwrap();
-    engine
-        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
-        .unwrap();
-    assert!(matches!(engine.create_table("p","d",json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"a","type":"STRING","mode":"REPEATED"}]}})), Err(bq_engine::Error::Invalid(_))));
-}
-
-#[test]
 fn appender_converts_text_to_numeric_and_date() {
     let engine = Engine::open(None).unwrap();
     engine

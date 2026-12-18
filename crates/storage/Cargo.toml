@@ -3,12 +3,17 @@ name = "bq-storage"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = []
+avro = ["dep:bq-export"]
+
 [dependencies]
 bq-api = { path = "../api", default-features = false, features = ["grpc"] }
 bq-engine = { path = "../engine" }
 arrow-array = "60"
 arrow-ipc = "60"
 arrow-json = "60"
+bq-export = { path = "../export", default-features = false, features = ["avro"], optional = true }
 futures-core = "0.3"
 prost-reflect = { version = "0.14", features = ["serde"] }
 prost-types = "0.13"
