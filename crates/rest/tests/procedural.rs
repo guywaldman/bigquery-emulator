@@ -131,3 +131,22 @@ async fn supplied_procedural_scripts_execute_through_rest() {
         );
     }
 }
+
+#[tokio::test]
+async fn persistent_script_statements_survive_later_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    let app = bq_rest::router(
+        engine.clone(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let response = app.oneshot(Request::post("/bigquery/v2/projects/p/queries").header("content-type", "application/json").body(Body::from(json!({"query":"CREATE TABLE `p.d.cycle` (id INT64); INSERT INTO `p.d.cycle` VALUES (42); SELECT * FROM missing"}).to_string())).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let rows = engine
+        .query("p", "SELECT id FROM `p.d.cycle`", &json!({}))
+        .unwrap();
+    assert_eq!(rows.rows, vec![json!({"id":42})]);
+}

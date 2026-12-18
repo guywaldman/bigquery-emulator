@@ -654,7 +654,9 @@ impl Engine {
         config: &Value,
         consume: impl FnMut(arrow_array::RecordBatch) -> Result<()> + Send,
     ) -> Result<()> {
-        self.stream_mode(p, sql, config, QueryMode::GoogleSql, consume)
+        self.with_translation_cancellation(|| {
+            self.stream_mode(p, sql, config, QueryMode::GoogleSql, consume)
+        })
     }
     pub fn stream_native(
         &self,
@@ -1422,13 +1424,15 @@ impl Engine {
         engine
     }
     pub fn query(&self, p: &str, sql: &str, config: &Value) -> Result<QueryResult> {
-        let execute = || {
+        self.with_translation_cancellation(|| {
             if script::is_script(sql) {
                 script::execute(self, p, sql, config)
             } else {
                 self.query_mode(p, sql, config, QueryMode::GoogleSql)
             }
-        };
+        })
+    }
+    fn with_translation_cancellation<T>(&self, execute: impl FnOnce() -> T) -> T {
         if let Some(control) = &self.cancellation {
             let control = control.clone();
             googlesql::with_cancellation(Arc::new(move || control.is_cancelled()), execute)

@@ -1870,6 +1870,21 @@ async fn query_deadlines_and_cancellation_leave_other_jobs_responsive() {
         .await;
         assert_eq!(status.as_u16(), 499);
     }
+    let large_query = format!(
+        "SELECT {}",
+        (0..10_000)
+            .map(|i| format!("{i} AS c{i}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/bigquery/v2/projects/p/queries",
+        json!({"query":large_query,"jobTimeoutMs":"1","timeoutMs":3000}),
+    )
+    .await;
+    assert_eq!(status.as_u16(), 499);
     for timeout in [
         json!("-1"),
         json!("18446744073709551615"),

@@ -49,3 +49,17 @@ fn script_scopes_errors_and_binding_are_safe() {
         "x'; DROP TABLE t; --"
     );
 }
+
+#[test]
+fn script_persistent_ddl_and_dml_survive_later_failure() {
+    let engine = Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    let result = engine.query("p", "CREATE TABLE `p.d.cycle` (id INT64); INSERT INTO `p.d.cycle` VALUES (42); SELECT * FROM missing", &json!({}));
+    assert!(result.is_err());
+    let rows = engine
+        .query("p", "SELECT id FROM `p.d.cycle`", &json!({}))
+        .unwrap();
+    assert_eq!(rows.rows, vec![json!({"id":42})]);
+}

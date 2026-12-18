@@ -392,6 +392,7 @@ enum Flow {
     Continue,
 }
 struct Runner<'a> {
+    engine: &'a Engine,
     db: &'a Connection,
     project: &'a str,
     default: Option<&'a str>,
@@ -400,6 +401,7 @@ struct Runner<'a> {
     scopes: Vec<Vec<String>>,
     steps: usize,
     cancellation: Option<&'a super::QueryCancellation>,
+    transaction: bool,
     next_id: u64,
     script_id: u64,
     cleanup_ids: Vec<String>,
@@ -998,6 +1000,49 @@ impl Runner<'_> {
                             && (tokens.len() == 1 || is(1, "TRANSACTION"));
                         let dml =
                             is(0, "INSERT") || is(0, "UPDATE") || is(0, "DELETE") || is(0, "MERGE");
+                        let persistent_ddl = !temporary_table && (is(0, "CREATE") || is(0, "DROP"));
+                        if persistent_ddl {
+                            if self.transaction || !self.variables.is_empty() {
+                                return Err(Error::InvalidQuery("Persistent DDL with script variables or transactions is unsupported".into()));
+                            }
+                            let project = self.config["defaultDataset"]["projectId"]
+                                .as_str()
+                                .unwrap_or(self.project);
+                            let target = lex::ddl_table_target(&tokens, project, self.default)
+                                .ok_or_else(|| {
+                                    Error::InvalidQuery("Expected a qualified table name".into())
+                                })?;
+                            let (p, d, t) = target.table;
+                            let _creation = if is(0, "CREATE") {
+                                Some(self.engine.table_creation_lock(p, d, t)?)
+                            } else {
+                                None
+                            };
+                            let _history = self.engine.history_scope(history::Scope::Table((
+                                p.into(),
+                                d.into(),
+                                t.into(),
+                            )))?;
+                            if !ddl::execute(
+                                self.engine,
+                                project,
+                                self.default,
+                                sql,
+                                self.config,
+                                &tokens,
+                            )? {
+                                let (native, values) = self.bind(sql, self.config)?;
+                                if values.is_empty() {
+                                    self.db.execute_batch(&native)?;
+                                } else {
+                                    self.db.execute(
+                                        &native,
+                                        duckdb::params_from_iter(values.iter()),
+                                    )?;
+                                }
+                            }
+                            continue;
+                        }
                         if !temporary_table && !transaction && !dml {
                             return Err(Error::InvalidQuery("Unsupported script statement".into()));
                         }
@@ -1007,6 +1052,9 @@ impl Runner<'_> {
                         } else {
                             self.db
                                 .execute(&native, duckdb::params_from_iter(values.iter()))?;
+                        }
+                        if transaction {
+                            self.transaction = is(0, "BEGIN");
                         }
                     }
                 }
@@ -1086,6 +1134,7 @@ pub(super) fn execute(
     let default = config["defaultDataset"]["datasetId"].as_str();
     static NEXT_SCRIPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let mut runner = Runner {
+        engine,
         db,
         project,
         default,
@@ -1094,6 +1143,7 @@ pub(super) fn execute(
         scopes: Vec::new(),
         steps: 0,
         cancellation: engine.cancellation.as_deref(),
+        transaction: false,
         next_id: 0,
         script_id: NEXT_SCRIPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         cleanup_ids: Vec::new(),

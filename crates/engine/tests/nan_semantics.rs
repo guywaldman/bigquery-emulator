@@ -58,3 +58,38 @@ fn min_propagates_nan_in_aggregates_and_window_frames() {
     assert_eq!(r.schema["fields"][0]["type"], "INTEGER");
     assert_eq!(r.rows[0]["v"], 1);
 }
+
+#[test]
+fn membership_expressions_and_correlated_having() {
+    let e = Engine::open(None).unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT x FROM UNNEST([1,2,3]) x WHERE x + 1 IN (2,3) ORDER BY x",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows, vec![json!({"x":1}), json!({"x":2})]);
+    let r = e.query("p", "SELECT x, COUNT(*) AS n FROM UNNEST([1,1,2]) x GROUP BY x HAVING (SELECT COUNT(DISTINCT a) FROM (SELECT x AS a UNION ALL SELECT x)) IN (SELECT 1 UNION ALL SELECT 3) ORDER BY x", &json!({})).unwrap();
+    assert_eq!(r.rows, vec![json!({"x":1,"n":2}), json!({"x":2,"n":1})]);
+    assert!(
+        e.query(
+            "p",
+            "SELECT 1 IN (SELECT * FROM (SELECT 1 AS x, 2 AS y))",
+            &json!({})
+        )
+        .is_err()
+    );
+    let literals = (0..10_000)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let result = e
+        .query(
+            "p",
+            &format!("SELECT 9999 IN ({literals}) AS found"),
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(result.rows[0]["found"], true);
+}

@@ -112,7 +112,9 @@ fn rewrite_simple_cases(sql: String, depth: usize) -> Result<String, &'static st
                     let operand: String = chars[i..parts[0].1].iter().collect();
                     if !operand.trim().is_empty() {
                         let operand = rewrite_simple_cases(operand, depth + 1)?;
-                        let mut result = String::from("(SELECT CASE");
+                        let mut result = format!(
+                            "list_extract(list_transform([{operand}], lambda __bq_case_value: CASE"
+                        );
                         let mut p = 0;
                         while p + 1 < parts.len()
                             && parts[p].0 == "WHEN"
@@ -137,9 +139,7 @@ fn rewrite_simple_cases(sql: String, depth: usize) -> Result<String, &'static st
                             p += 1;
                         }
                         if parts.get(p).is_some_and(|part| part.0 == "END") {
-                            result.push_str(&format!(
-                                " END FROM (SELECT {operand} AS __bq_case_value))"
-                            ));
+                            result.push_str(" END), 1)");
                             out.push_str(&result);
                             i = end;
                             continue;
@@ -1175,6 +1175,28 @@ fn rewrite_membership(sql: String) -> Result<String, &'static str> {
                         || s.to_ascii_lowercase().contains("big_cast")
                         || crate::functions::unwrap_collation(s).is_some()
                 };
+                let integer_literal = |s: &str| {
+                    let s = s.trim();
+                    let s = s
+                        .strip_prefix('-')
+                        .or_else(|| s.strip_prefix('+'))
+                        .unwrap_or(s);
+                    let s = s
+                        .strip_prefix("CAST(")
+                        .and_then(|s| s.strip_suffix(" AS BIGINT)"))
+                        .unwrap_or(s);
+                    !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())
+                };
+                if word.eq_ignore_ascii_case("IN")
+                    && !operands.is_empty()
+                    && operands.iter().all(|item| {
+                        integer_literal(item) || item.trim().eq_ignore_ascii_case("NULL")
+                    })
+                {
+                    out.extend(chars[i..end].iter());
+                    i = end;
+                    continue;
+                }
                 if !left.eq_ignore_ascii_case("NOT")
                     && word.eq_ignore_ascii_case("IN")
                     && operands.first().is_some_and(|value| {
@@ -1192,7 +1214,7 @@ fn rewrite_membership(sql: String) -> Result<String, &'static str> {
                     }
                     let query = &operands[0];
                     out.truncate(start);
-                    out.push_str(&format!("list_extract(list_transform([{left}], lambda v: CASE WHEN v IS NULL THEN NULL ELSE struct_pack(nan := (typeof(v) IN ('DOUBLE', 'FLOAT') AND coalesce(isnan(TRY_CAST(v AS DOUBLE)), FALSE)), value := v) END), 1) {}IN (SELECT CASE WHEN item IS NULL THEN NULL ELSE struct_pack(nan := FALSE, value := item) END FROM ({query}) AS __bq_in(item))", if negated { "NOT " } else { "" }));
+                    out.push_str(&format!("list_extract(list_transform([{left}], lambda v: CASE WHEN v IS NULL THEN NULL ELSE struct_pack(nan := (typeof(v) IN ('DOUBLE', 'FLOAT') AND coalesce(isnan(TRY_CAST(v AS DOUBLE)), FALSE)), value := v) END), 1) {}IN (SELECT CASE WHEN COLUMNS(*) IS NULL THEN NULL ELSE struct_pack(nan := FALSE, value := COLUMNS(*)) END FROM ({query}) AS __bq_in)", if negated { "NOT " } else { "" }));
                     i = finish;
                     continue;
                 }

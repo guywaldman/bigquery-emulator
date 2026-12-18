@@ -43,7 +43,7 @@ CREATE OR REPLACE MACRO bq_internal.timestamp_bucket(v TIMESTAMPTZ, width INTERV
     CASE WHEN v IS NULL OR width IS NULL OR origin IS NULL THEN NULL
          WHEN width <= INTERVAL '0' SECOND THEN error('bucket width must be positive')
          WHEN date_part('year', width) <> 0 OR date_part('month', width) <> 0 THEN error('invalid TIMESTAMP bucket width')
-         ELSE time_bucket(width, v, origin) END;
+         ELSE CAST(time_bucket(width, CAST(v AS TIMESTAMP), CAST(origin AS TIMESTAMP)) AS TIMESTAMPTZ) END;
 CREATE OR REPLACE MACRO bq_internal.generate_range_array(r, width INTERVAL, partial := true) AS
     list_extract(list_transform([struct_pack(r := r, width := width, partial := partial,
         months := date_part('year', width) * 12 + date_part('month', width),
@@ -56,11 +56,11 @@ CREATE OR REPLACE MACRO bq_internal.generate_range_array(r, width INTERVAL, part
              THEN error('invalid range step')
         WHEN typeof(q.r.__bq_range_start) = 'DATE' AND q.micros <> 0 THEN error('invalid DATE range step')
         WHEN typeof(q.r.__bq_range_start) = 'TIMESTAMP WITH TIME ZONE' AND q.months <> 0 THEN error('invalid TIMESTAMP range step')
-        WHEN date_diff('microsecond', q.r.__bq_range_start, q.r.__bq_range_end) // (q.months * 2419200000000 + q.days * 86400000000 + q.micros) > 1000000
+        WHEN date_diff('microsecond', CAST(q.r.__bq_range_start AS TIMESTAMP), CAST(q.r.__bq_range_end AS TIMESTAMP)) // (q.months * 2419200000000 + q.days * 86400000000 + q.micros) > 1000000
              THEN error('range array exceeds limit')
         ELSE list_transform(
-            list_filter(generate_series(q.r.__bq_range_start, q.r.__bq_range_end, q.width), lambda x:
-                x < q.r.__bq_range_end AND (q.partial OR main."+"(x, q.width) <= q.r.__bq_range_end)),
+            list_filter(generate_series(CAST(q.r.__bq_range_start AS TIMESTAMP), CAST(q.r.__bq_range_end AS TIMESTAMP), q.width), lambda x:
+                x < CAST(q.r.__bq_range_end AS TIMESTAMP) AND (q.partial OR main."+"(x, q.width) <= CAST(q.r.__bq_range_end AS TIMESTAMP))),
             lambda x: struct_pack(
                 __bq_range_start := cast_to_type(x, q.r.__bq_range_start),
                 __bq_range_end := least(cast_to_type(main."+"(x, q.width), q.r.__bq_range_end), q.r.__bq_range_end))) END), 1);
