@@ -1,8 +1,21 @@
 use crate::{Engine, Error, Result, lex};
 use serde_json::Value;
 
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+enum Part {
+    Field(String),
+    Index(u64),
+}
+impl Part {
+    fn field(&self) -> &str {
+        match self {
+            Self::Field(v) => v,
+            Self::Index(_) => "",
+        }
+    }
+}
 struct Assignment {
-    path: Vec<String>,
+    path: Vec<Part>,
     value: String,
     json_root: bool,
 }
@@ -10,7 +23,7 @@ struct Assignment {
 fn expression(base: &str, assignments: &[&Assignment], depth: usize) -> String {
     let mut updates = Vec::new();
     for group in assignments.chunk_by(|a, b| a.path[depth] == b.path[depth]) {
-        let name = &group[0].path[depth];
+        let name = group[0].path[depth].field();
         let field = format!("{base}.{}", googlesql::ident(name));
         let value = if group[0].path.len() == depth + 1 {
             format!(
@@ -39,6 +52,101 @@ pub(super) fn rewrite(
     let Some(((p, d, t), _)) = lex::table_reference(&original_tokens, 1, project, default) else {
         return Ok(None);
     };
+    let source_set = original_tokens
+        .iter()
+        .position(|t| !t.quoted && t.text.eq_ignore_ascii_case("SET"));
+    let Some(source_set) = source_set else {
+        return Ok(None);
+    };
+    let mut source_paths = Vec::new();
+    let mut cursor = source_set + 1;
+    while cursor < original_tokens.len() {
+        let mut path = Vec::new();
+        let first = &original_tokens[cursor];
+        if first.quoted && original.as_bytes()[first.start] != b'`' {
+            return Ok(None);
+        }
+        path.push(Part::Field(first.text.clone()));
+        cursor += 1;
+        loop {
+            if original_tokens
+                .get(cursor)
+                .is_some_and(|t| !t.quoted && t.text == ".")
+            {
+                let Some(field) = original_tokens.get(cursor + 1) else {
+                    return Ok(None);
+                };
+                if field.quoted && original.as_bytes()[field.start] != b'`' {
+                    return Ok(None);
+                }
+                path.push(Part::Field(field.text.clone()));
+                cursor += 2;
+            } else if original_tokens
+                .get(cursor)
+                .is_some_and(|t| !t.quoted && t.text == "[")
+            {
+                let Some(value) = original_tokens.get(cursor + 1) else {
+                    return Ok(None);
+                };
+                if !original_tokens
+                    .get(cursor + 2)
+                    .is_some_and(|t| !t.quoted && t.text == "]")
+                {
+                    return Ok(None);
+                }
+                if value.quoted && matches!(original.as_bytes()[value.start], b'\'' | b'"') {
+                    if original[value.start..value.end].contains('\\') {
+                        return Ok(None);
+                    }
+                    path.push(Part::Field(value.text.clone()));
+                } else if !value.quoted {
+                    let Ok(index) = value.text.parse::<u64>() else {
+                        return Ok(None);
+                    };
+                    path.push(Part::Index(index));
+                } else {
+                    return Ok(None);
+                }
+                cursor += 3;
+            } else {
+                break;
+            }
+            if path.len() > 50 {
+                return Err(Error::InvalidQuery("Update path too deep".into()));
+            }
+        }
+        if !original_tokens.get(cursor).is_some_and(|t| t.text == "=") {
+            return Ok(None);
+        }
+        source_paths.push(path);
+        cursor += 1;
+        let mut level = 0usize;
+        while let Some(token) = original_tokens.get(cursor) {
+            if !token.quoted {
+                match token.text.as_str() {
+                    "(" | "[" => level += 1,
+                    ")" | "]" => level = level.saturating_sub(1),
+                    "," if level == 0 => {
+                        cursor += 1;
+                        break;
+                    }
+                    ";" if level == 0 => {
+                        cursor = original_tokens.len();
+                        break;
+                    }
+                    _ if level == 0
+                        && (token.text.eq_ignore_ascii_case("WHERE")
+                            || token.text.eq_ignore_ascii_case("FROM")) =>
+                    {
+                        cursor = original_tokens.len();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            cursor += 1;
+        }
+    }
     let tokens = lex::tokens(sql, false);
     if !tokens
         .first()
@@ -88,40 +196,27 @@ pub(super) fn rewrite(
         let Some(eq) = (start..boundary).find(|&i| tokens[i].text == "=") else {
             return Ok(None);
         };
-        let lhs = &tokens[start..eq];
-        if lhs.is_empty()
-            || lhs.len() > 99
-            || lhs.len().is_multiple_of(2)
-            || lhs.iter().enumerate().any(|(i, t)| {
-                if i % 2 == 1 {
-                    t.text != "."
-                } else {
-                    !t.quoted
-                        && !t
-                            .text
-                            .chars()
-                            .next()
-                            .is_some_and(|c| c.is_alphabetic() || c == '_')
-                }
-            })
-        {
-            return Ok(None);
-        }
+        let Some(path) = source_paths.get(assignments.len()).cloned() else {
+            return Err(Error::InvalidQuery("Invalid update assignments".into()));
+        };
         let value_end = tokens.get(boundary).map_or(sql.len(), |t| t.start);
         let value = sql[tokens[eq].end..value_end].trim();
         if value.is_empty() {
             return Ok(None);
         }
         assignments.push(Assignment {
-            path: lhs.iter().step_by(2).map(|t| t.text.clone()).collect(),
+            path: path.clone(),
             json_root: false,
-            value: if lhs.len() > 1 && value.eq_ignore_ascii_case("DEFAULT") {
+            value: if path.len() > 1 && value.eq_ignore_ascii_case("DEFAULT") {
                 "NULL".into()
             } else {
                 value.into()
             },
         });
         start = boundary + 1;
+    }
+    if assignments.len() != source_paths.len() {
+        return Err(Error::InvalidQuery("Invalid update assignments".into()));
     }
     if assignments.iter().all(|a| a.path.len() == 1) {
         return Ok(None);
@@ -137,6 +232,11 @@ pub(super) fn rewrite(
         let mut current: &[Value] = fields;
         let path_len = assignment.path.len();
         for (depth, part) in assignment.path.iter_mut().enumerate() {
+            let Part::Field(part) = part else {
+                return Err(Error::InvalidQuery(
+                    "Array update paths are unsupported".into(),
+                ));
+            };
             let field = current
                 .iter()
                 .find(|f| {
@@ -178,13 +278,14 @@ pub(super) fn rewrite(
     let rewritten: Vec<String> = refs
         .chunk_by(|a, b| a.path[0] == b.path[0])
         .map(|group| {
-            let name = googlesql::ident(&group[0].path[0]);
+            let name = googlesql::ident(group[0].path[0].field());
             if group[0].path.len() == 1 {
                 format!("{name} = {}", group[0].value)
             } else if group[0].json_root {
                 let mut result = name.clone();
-                for assignment in group {
-                    let path = serde_json::to_string(&assignment.path[1..]).unwrap().replace('\'', "''");
+                for assignment in group.iter().rev() {
+                    let path: Vec<Value> = assignment.path[1..].iter().map(|part| match part { Part::Field(v) => Value::String(v.clone()), Part::Index(v) => Value::from(*v) }).collect();
+                    let path = serde_json::to_string(&path).unwrap().replace('\'', "''");
                     result = format!("CAST(NULLIF(bq_json_dml_set(COALESCE(CAST(({result}) AS VARCHAR), '__bq_sql_null__'), '{path}', COALESCE(CAST(to_json(({})) AS VARCHAR), '__bq_sql_null__')), '__bq_sql_null__') AS JSON)", assignment.value);
                 }
                 format!("{name} = {result}")

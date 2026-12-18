@@ -282,3 +282,108 @@ fn mixed_scalar_default_and_struct_assignment() {
         .unwrap();
     assert_eq!(r.rows[0], json!({"id":7,"a":2}));
 }
+
+#[test]
+fn updates_json_subscripts_atomically() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.query("p", "CREATE TABLE `p.d.j` (id INT64, j JSON)", &json!({}))
+        .unwrap();
+    e.query(
+        "p",
+        "INSERT INTO `p.d.j` VALUES (1, JSON '{}'), (2, JSON '[1,2,3]'), (3, JSON '1')",
+        &json!({}),
+    )
+    .unwrap();
+    e.query(
+        "p",
+        "UPDATE `p.d.j` SET j['a'][2].v = 7 WHERE id = 1",
+        &json!({}),
+    )
+    .unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT TO_JSON_STRING(j) AS v FROM `p.d.j` WHERE id=1",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows[0]["v"], "{\"a\":[null,null,{\"v\":7}]}");
+    e.query(
+        "p",
+        "UPDATE `p.d.j` SET j[0] = NULL, j[1] = NULL WHERE id = 2",
+        &json!({}),
+    )
+    .unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT TO_JSON_STRING(j) AS v FROM `p.d.j` WHERE id=2",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows[0]["v"], "[3]");
+    assert!(
+        e.query(
+            "p",
+            "UPDATE `p.d.j` SET j[0] = 9 WHERE id IN (2,3)",
+            &json!({})
+        )
+        .is_err()
+    );
+    assert_eq!(
+        e.query(
+            "p",
+            "SELECT TO_JSON_STRING(j) AS v FROM `p.d.j` WHERE id=2",
+            &json!({})
+        )
+        .unwrap()
+        .rows[0]["v"],
+        "[3]"
+    );
+}
+
+#[test]
+fn json_subscript_updates_keep_positional_parameter_order() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.query("p", "CREATE TABLE `p.d.j` (id INT64, j JSON)", &json!({}))
+        .unwrap();
+    e.query("p", "INSERT INTO `p.d.j` VALUES (1, JSON '{}')", &json!({}))
+        .unwrap();
+    let params = json!({"queryParameters":[{"parameterType":{"type":"INT64"},"parameterValue":{"value":"11"}},{"parameterType":{"type":"INT64"},"parameterValue":{"value":"22"}},{"parameterType":{"type":"INT64"},"parameterValue":{"value":"1"}}]});
+    e.query(
+        "p",
+        "UPDATE `p.d.j` SET j['a'] = ?, j['b'] = ? WHERE id = ?",
+        &params,
+    )
+    .unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT TO_JSON_STRING(j) AS v FROM `p.d.j`",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows[0]["v"], "{\"a\":11,\"b\":22}");
+    assert!(
+        e.query(
+            "p",
+            "UPDATE `p.d.j` SET j[1000001] = 1 WHERE id=1",
+            &json!({})
+        )
+        .is_err()
+    );
+    assert_eq!(
+        e.query(
+            "p",
+            "SELECT TO_JSON_STRING(j) AS v FROM `p.d.j`",
+            &json!({})
+        )
+        .unwrap()
+        .rows[0]["v"],
+        "{\"a\":11,\"b\":22}"
+    );
+}

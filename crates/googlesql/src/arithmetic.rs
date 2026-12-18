@@ -345,6 +345,13 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
             value.contains("GROUPING(") || value.ends_with(" AS BIGINT)")
         });
     let integer = (approximate || integer_grouping) && !float;
+    if integer_grouping && operators.len() == 1 && operators[0] != '/' {
+        let mut result = format!("main.\"{}\"({}, {})", operators[0], values[0], values[1]);
+        if let Some(alias) = alias {
+            result.push_str(&format!(" AS {alias}"));
+        }
+        return Some(result);
+    }
     let operand = |i| {
         if float {
             format!("CAST(bq_values.v{i} AS DOUBLE)")

@@ -1005,13 +1005,30 @@ impl VArrowScalar for JsonDmlSet {
         };
         let (roots, paths, values) = (column(0), column(1), column(2));
         let mut output = Vec::with_capacity(input.num_rows());
+        let mut input_bytes = 0usize;
         for i in 0..input.num_rows() {
             let root = if roots.is_null(i) {
                 "__bq_sql_null__"
             } else {
                 roots.value(i)
             };
-            let path: Vec<String> = serde_json::from_str(paths.value(i))?;
+            let value_size = if values.is_null(i) {
+                0
+            } else {
+                values.value(i).len()
+            };
+            input_bytes = input_bytes
+                .checked_add(root.len())
+                .and_then(|n| n.checked_add(paths.value(i).len()))
+                .and_then(|n| n.checked_add(value_size))
+                .ok_or("JSON update exceeds work limit")?;
+            if input_bytes > 256 * 1024 * 1024 {
+                return Err("JSON update exceeds work limit".into());
+            }
+            let path: Vec<Value> = serde_json::from_str(paths.value(i))?;
+            if path.len() > 50 {
+                return Err("JSON update path too deep".into());
+            }
             let value = if values.is_null(i) || values.value(i) == "__bq_sql_null__" {
                 None
             } else {
@@ -1025,7 +1042,7 @@ impl VArrowScalar for JsonDmlSet {
                 } else {
                     root
                 };
-                output.push(Some(update_json_object(root, &path, value)?));
+                output.push(Some(update_json_object(root, &path, value, &mut 0)?));
             }
         }
         Ok(Arc::new(StringArray::from(output)))
@@ -1034,31 +1051,72 @@ impl VArrowScalar for JsonDmlSet {
 
 fn update_json_object(
     root: &str,
-    path: &[String],
+    path: &[Value],
     value: Option<&str>,
+    padding: &mut usize,
 ) -> Result<String, Box<dyn Error>> {
     use serde_json::value::RawValue;
-    let Some((key, tail)) = path.split_first() else {
+    let Some((part, tail)) = path.split_first() else {
         return Ok(value.unwrap_or("null").to_owned());
     };
-    let mut object: std::collections::BTreeMap<String, Box<RawValue>> = if root.trim() == "null" {
-        if value.is_none() {
-            return Ok(root.to_owned());
+    if let Some(key) = part.as_str() {
+        let mut object: std::collections::BTreeMap<String, Box<RawValue>> = if root.trim() == "null"
+        {
+            if value.is_none() {
+                return Ok(root.to_owned());
+            }
+            Default::default()
+        } else {
+            serde_json::from_str(root).map_err(|_| "Cannot SET field of non-object JSON value")?
+        };
+        if tail.is_empty() && value.is_none() {
+            object.remove(key);
+        } else if let Some(existing) = object.get(key) {
+            let updated = update_json_object(existing.get(), tail, value, padding)?;
+            object.insert(key.to_owned(), RawValue::from_string(updated)?);
+        } else if value.is_some() {
+            let updated = update_json_object("null", tail, value, padding)?;
+            object.insert(key.to_owned(), RawValue::from_string(updated)?);
         }
-        Default::default()
+        Ok(serde_json::to_string(&object)?)
+    } else if let Some(index) = part.as_u64() {
+        let index = usize::try_from(index).map_err(|_| "JSON index out of range")?;
+        if index > 1_000_000 {
+            return Err("JSON index out of range".into());
+        }
+        let mut array: Vec<Box<RawValue>> = if root.trim() == "null" {
+            if value.is_none() {
+                return Ok(root.to_owned());
+            }
+            Vec::new()
+        } else {
+            serde_json::from_str(root).map_err(|_| "Cannot SET index of non-array JSON value")?
+        };
+        if index >= array.len() {
+            if value.is_none() {
+                return Ok(root.to_owned());
+            }
+            let extra = index + 1 - array.len();
+            *padding = padding
+                .checked_add(extra)
+                .ok_or("JSON update exceeds work limit")?;
+            if *padding > 1_000_001 {
+                return Err("JSON update exceeds work limit".into());
+            }
+            while array.len() <= index {
+                array.push(RawValue::from_string("null".into())?);
+            }
+        }
+        if tail.is_empty() && value.is_none() {
+            array.remove(index);
+        } else {
+            let updated = update_json_object(array[index].get(), tail, value, padding)?;
+            array[index] = RawValue::from_string(updated)?;
+        }
+        Ok(serde_json::to_string(&array)?)
     } else {
-        serde_json::from_str(root).map_err(|_| "Cannot SET field of non-object JSON value")?
-    };
-    if tail.is_empty() && value.is_none() {
-        object.remove(key);
-    } else if let Some(existing) = object.get(key) {
-        let updated = update_json_object(existing.get(), tail, value)?;
-        object.insert(key.clone(), RawValue::from_string(updated)?);
-    } else if value.is_some() {
-        let updated = update_json_object("null", tail, value)?;
-        object.insert(key.clone(), RawValue::from_string(updated)?);
+        Err("Invalid JSON update path".into())
     }
-    Ok(serde_json::to_string(&object)?)
 }
 
 impl VArrowScalar for JsonSet {

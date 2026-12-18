@@ -1108,6 +1108,17 @@ fn top_level_keyword_end(sql: &str, keyword: &str) -> Result<Option<usize>, &'st
 }
 
 fn known_integer_function(value: &str) -> bool {
+    if value
+        .as_bytes()
+        .get(..14)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"CAST(GROUPING("))
+        && value
+            .as_bytes()
+            .get(value.len().saturating_sub(11)..)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b" AS BIGINT)"))
+    {
+        return true;
+    }
     value.split_once('(').is_some_and(|(name, _)| {
         [
             "COUNT",

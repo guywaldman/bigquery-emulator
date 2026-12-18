@@ -14,6 +14,7 @@ mod comparisons;
 mod functions;
 mod gap_fill;
 mod group_all;
+mod grouping_ordinals;
 mod grouping_projection;
 mod lexer;
 mod literals;
@@ -89,7 +90,8 @@ pub fn translate_typed(
                 .get(..prefix.len())
                 .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
         });
-    let sql = grouping_projection::rewrite(sql)?;
+    let sql = grouping_ordinals::rewrite(sql)?;
+    let sql = grouping_projection::rewrite(&sql)?;
     let sql = group_all::rewrite(&sql)?;
     let sql = gap_fill::rewrite(&sql)?;
     let sql = range_sessionize::rewrite(&sql)?;

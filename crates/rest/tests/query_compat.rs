@@ -772,6 +772,20 @@ async fn update_json_object_fields_preserves_atomicity() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["schema"]["fields"][0]["type"], "JSON");
     assert_eq!(body["rows"], json!([{"f":[{"v":"{\"a\":{\"b\":7}}"}]}]));
+    let (status, body) = query(
+        &app,
+        "UPDATE `p.d.j` SET j['a']['items'][2] = 42 WHERE id = 1",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["numDmlAffectedRows"], "1");
+    let (status, body) = query(&app, "SELECT j FROM `p.d.j` WHERE id = 1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["schema"]["fields"][0]["type"], "JSON");
+    assert_eq!(
+        body["rows"][0]["f"][0]["v"],
+        "{\"a\":{\"b\":7,\"items\":[null,null,42]}}"
+    );
 }
 
 #[tokio::test]
