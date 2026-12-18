@@ -27,6 +27,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("checkout", type=pathlib.Path)
 parser.add_argument("--output-dir", type=pathlib.Path, required=True)
 parser.add_argument("--server-binary", type=pathlib.Path)
+parser.add_argument("--file", action="append", default=[])
 options = parser.parse_args()
 root = options.checkout
 revision = subprocess.check_output(
@@ -37,13 +38,24 @@ if revision != "0a80a3b976a6e2e3f892ed615e63ee9c72ea8a3e":
 base = options.output_dir
 base.mkdir(parents=True, exist_ok=True)
 files = sorted((root / "googlesql/compliance/testdata").glob("*.test"))
+if options.file:
+    requested = set(options.file)
+    files = [f for f in files if f.name in requested]
+    if {f.name for f in files} != requested:
+        raise SystemExit("Unknown compliance file")
 if not files:
     raise SystemExit("No GoogleSQL compliance files found")
 name_re = re.compile(r"^\[name=([^\]]+)\]", re.M)
+active_session = None
 
 
 def req(url, body):
     try:
+        if active_session and not body.get("createSession"):
+            body = {
+                **body,
+                "connectionProperties": [{"key": "session_id", "value": active_session}],
+            }
         q = urllib.request.Request(
             url, json.dumps(body).encode(), {"Content-Type": "application/json"}
         )
@@ -56,6 +68,26 @@ def req(url, body):
             return e.code, {}
     except Exception as e:
         return 0, {"transport": str(e)}
+
+
+def start_session(url):
+    status, response = req(url, {"query": "SELECT 1", "createSession": True})
+    if status != 200:
+        return None
+    job = response.get("jobReference", {}).get("jobId")
+    if not job:
+        return None
+    try:
+        job_url = url.replace("/queries", "/jobs/") + urllib.parse.quote(job, safe="")
+        with urllib.request.urlopen(job_url, timeout=4) as result:
+            return (
+                json.load(result)
+                .get("statistics", {})
+                .get("sessionInfo", {})
+                .get("sessionId")
+            )
+    except Exception:
+        return None
 
 
 def fetch_pages(url, response):
@@ -242,6 +274,7 @@ try:
     examples = collections.defaultdict(list)
     with open(base / "final-cases.jsonl", "w") as out:
         for idx, f in enumerate(files):
+            active_session = None
             ds = "f" + str(idx)
             c = collections.Counter()
             fixture = []
@@ -253,7 +286,14 @@ try:
                 url, {"query": "CREATE SCHEMA " + ds, "useLegacySql": False}
             )
             setup_ok = setup_status < 400 and setup_status != 0
-            blocks = re.split(r"^==\s*$", f.read_text(errors="replace"), flags=re.M)
+            contents = f.read_text(errors="replace")
+            needs_session = bool(
+                re.search(r"\bCREATE\s+TEMP(?:ORARY)?\s+FUNCTION\b", contents, re.I)
+            )
+            if needs_session:
+                active_session = start_session(url)
+                setup_ok = setup_ok and active_session is not None
+            blocks = re.split(r"^==\s*$", contents, flags=re.M)
             for block in blocks:
                 dirs, sql, ex = parse(block)
                 prep = any(d.startswith("[prepare_database]") for d in dirs)
@@ -262,10 +302,14 @@ try:
                     fixture_history.append({"dataset": ds, "fixtures": fixture})
                     reset_count += 1
                     ds = f"f{idx}_{reset_count}"
+                    active_session = None
                     setup_status, _ = req(
                         url, {"query": "CREATE SCHEMA " + ds, "useLegacySql": False}
                     )
                     setup_ok = setup_status < 400 and setup_status != 0
+                    if needs_session:
+                        active_session = start_session(url)
+                        setup_ok = setup_ok and active_session is not None
                     fixture = [
                         prepare_fixture(url, ds, setup_ok, statement)
                         for statement in fixture_sql

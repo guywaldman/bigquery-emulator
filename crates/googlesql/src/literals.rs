@@ -1,5 +1,66 @@
 use alloc::{format, string::String, vec::Vec};
 
+fn decimal_cast_literal(chars: &[char], mut pos: usize) -> Option<(String, String, usize)> {
+    while chars.get(pos).is_some_and(|c| c.is_whitespace()) {
+        pos += 1;
+    }
+    if chars.get(pos) != Some(&'(') {
+        return None;
+    }
+    pos += 1;
+    while chars.get(pos).is_some_and(|c| c.is_whitespace()) {
+        pos += 1;
+    }
+    let start = pos;
+    while chars
+        .get(pos)
+        .is_some_and(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'))
+    {
+        pos += 1;
+    }
+    let value: String = chars[start..pos].iter().collect();
+    if !value.contains(['.', 'e', 'E']) || !value.parse::<f64>().ok().is_some_and(f64::is_finite) {
+        return None;
+    }
+    if !chars.get(pos).is_some_and(|c| c.is_whitespace()) {
+        return None;
+    }
+    while chars.get(pos).is_some_and(|c| c.is_whitespace()) {
+        pos += 1;
+    }
+    if !chars
+        .get(pos..pos + 2)
+        .is_some_and(|s| s[0].eq_ignore_ascii_case(&'A') && s[1].eq_ignore_ascii_case(&'S'))
+    {
+        return None;
+    }
+    pos += 2;
+    if !chars.get(pos).is_some_and(|c| c.is_whitespace()) {
+        return None;
+    }
+    while chars.get(pos).is_some_and(|c| c.is_whitespace()) {
+        pos += 1;
+    }
+    let type_start = pos;
+    while chars.get(pos).is_some_and(|c| c.is_ascii_alphabetic()) {
+        pos += 1;
+    }
+    let typ: String = chars[type_start..pos].iter().collect();
+    if !["NUMERIC", "DECIMAL", "BIGNUMERIC", "BIGDECIMAL"]
+        .iter()
+        .any(|t| typ.eq_ignore_ascii_case(t))
+    {
+        return None;
+    }
+    while chars.get(pos).is_some_and(|c| c.is_whitespace()) {
+        pos += 1;
+    }
+    if chars.get(pos) != Some(&')') {
+        return None;
+    }
+    Some((value, typ, pos + 1))
+}
+
 pub(super) fn type_numbers(sql: &str) -> Result<(String, bool), &'static str> {
     crate::cancellation::check()?;
     let chars: Vec<char> = sql.chars().collect();
@@ -51,6 +112,14 @@ pub(super) fn type_numbers(sql: &str) -> Result<(String, bool), &'static str> {
             }
             let word: String = chars[start..i].iter().collect();
             let upper = word.to_ascii_uppercase();
+            if matches!(upper.as_str(), "CAST" | "SAFE_CAST")
+                && let Some((value, typ, end)) = decimal_cast_literal(&chars, i)
+            {
+                out.push_str(&format!("{word}('{value}' AS {typ})"));
+                i = end;
+                last_word.clear();
+                continue;
+            }
             if upper == "BY" && matches!(last_word.as_str(), "ORDER" | "GROUP") {
                 order_by = true;
             }

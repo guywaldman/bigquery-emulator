@@ -6,6 +6,40 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 #[tokio::test]
+async fn standalone_temporary_function_is_scoped_to_session() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let base = "/bigquery/v2/projects/p";
+    let (status, response) = call(
+        &app,
+        "POST",
+        &format!("{base}/queries"),
+        json!({"query":"CREATE TEMP FUNCTION f(x INT64) AS (x+1)","createSession":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let job_id = response["jobReference"]["jobId"].as_str().unwrap();
+    let (_, job) = call(&app, "GET", &format!("{base}/jobs/{job_id}"), Value::Null).await;
+    let id = job["statistics"]["sessionInfo"]["sessionId"]
+        .as_str()
+        .unwrap();
+    let (status, response) = call(&app, "POST", &format!("{base}/queries"), json!({"query":"SELECT f(41) AS n","connectionProperties":[{"key":"session_id","value":id}]})).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["rows"][0]["f"][0]["v"], "42");
+    let (status, _) = call(
+        &app,
+        "POST",
+        &format!("{base}/queries"),
+        json!({"query":"SELECT f(41)"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn query_jobs_reject_final_null_array_elements() {
     let root = tempfile::tempdir().unwrap();
     let app = bq_rest::router(

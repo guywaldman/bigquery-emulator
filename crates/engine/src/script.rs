@@ -1310,6 +1310,20 @@ pub(super) fn is_script(sql: &str) -> bool {
     ) {
         return true;
     }
+    if first == "CREATE" {
+        let tokens = lex::tokens(sql, true);
+        if tokens.len() >= 3
+            && !tokens[1].quoted
+            && matches!(
+                tokens[1].text.to_ascii_uppercase().as_str(),
+                "TEMP" | "TEMPORARY"
+            )
+            && !tokens[2].quoted
+            && tokens[2].text.eq_ignore_ascii_case("FUNCTION")
+        {
+            return true;
+        }
+    }
     if !sql.contains(';') {
         return false;
     }

@@ -794,3 +794,20 @@ async fn dml_returning_exposes_rows_and_affected_count() {
     assert_eq!(body["numDmlAffectedRows"], "1");
     assert_eq!(body["rows"], json!([{"f":[{"v":"1"},{"v":"c"}]}]));
 }
+
+#[tokio::test]
+async fn decimal_cast_literals_preserve_exact_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(&app, "SELECT CAST(-123456789.123456789 AS NUMERIC) AS n, CAST(999.9999999999999999999 AS BIGNUMERIC) AS b, 0.1 + 0.2 = 0.3 AS same").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["rows"],
+        json!([{"f":[{"v":"-123456789.123456789"},{"v":"999.9999999999999999999"},{"v":"false"}]}])
+    );
+    assert_eq!(body["schema"]["fields"][0]["type"], "NUMERIC");
+    assert_eq!(body["schema"]["fields"][1]["type"], "BIGNUMERIC");
+}
