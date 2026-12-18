@@ -16,6 +16,30 @@ fn dense_and_sparse_distances() {
     assert!(result.rows[0]["proportional"].as_f64().unwrap().abs() < 1e-12);
     assert!(result.rows[0]["nil"].is_null());
     assert_eq!(result.rows[0]["empty"], 0.0);
+    let positional = engine
+        .query(
+            "p",
+            "SELECT EUCLIDEAN_DISTANCE([STRUCT(1 AS d,3.0 AS m)],[STRUCT(2 AS d,4.0 AS m)]) AS v",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(positional.rows[0]["v"], 5.0);
+    let tuple = engine
+        .query(
+            "p",
+            "SELECT EUCLIDEAN_DISTANCE([(1,3.0)],[(2,4.0)]) AS v",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(tuple.rows[0]["v"], 5.0);
+    let null = engine
+        .query(
+            "p",
+            "SELECT EUCLIDEAN_DISTANCE(NULL,[1.0]) AS v",
+            &json!({}),
+        )
+        .unwrap();
+    assert!(null.rows[0]["v"].is_null());
     for sql in [
         "SELECT COSINE_DISTANCE([0.0],[1.0])",
         "SELECT EUCLIDEAN_DISTANCE([1.0],[1.0,2.0])",

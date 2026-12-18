@@ -1189,6 +1189,7 @@ fn rewrite_membership(sql: String) -> Result<String, &'static str> {
                 };
                 if word.eq_ignore_ascii_case("IN")
                     && !operands.is_empty()
+                    && !structured(&left)
                     && operands.iter().all(|item| {
                         integer_literal(item) || item.trim().eq_ignore_ascii_case("NULL")
                     })

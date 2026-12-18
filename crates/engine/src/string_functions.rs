@@ -870,51 +870,93 @@ struct EditDistance;
 impl VArrowScalar for EditDistance {
     type State = ();
     fn signatures() -> Vec<ArrowFunctionSignature> {
-        vec![ArrowFunctionSignature::exact(
-            vec![DataType::Utf8, DataType::Utf8],
-            DataType::Int64,
-        )]
+        [DataType::Utf8, DataType::Binary]
+            .into_iter()
+            .flat_map(|t| {
+                [
+                    ArrowFunctionSignature::exact(vec![t.clone(), t.clone()], DataType::Int64),
+                    ArrowFunctionSignature::exact(
+                        vec![t.clone(), t, DataType::Int64],
+                        DataType::Int64,
+                    ),
+                ]
+            })
+            .collect()
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let a = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let b = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let a = input.column(0);
+        let b = input.column(1);
+        let limit = input
+            .columns()
+            .get(2)
+            .map(|column| column.as_any().downcast_ref::<Int64Array>().unwrap());
         let mut out = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
-            if a.is_null(i) || b.is_null(i) {
+            if a.is_null(i) || b.is_null(i) || limit.is_some_and(|limit| limit.is_null(i)) {
                 out.push(None);
                 continue;
             }
-            let (left, right) = (a.value(i), b.value(i));
-            let (left, right) = if left.chars().count() < right.chars().count() {
-                (left, right)
-            } else {
-                (right, left)
-            };
-            let chars: Vec<char> = left.chars().collect();
-            let mut row: Vec<usize> = (0..=chars.len()).collect();
-            for (j, c) in right.chars().enumerate() {
-                let mut diagonal = row[0];
-                row[0] = j + 1;
-                for (k, &d) in chars.iter().enumerate() {
-                    let prev = row[k + 1];
-                    row[k + 1] = (prev + 1)
-                        .min(row[k] + 1)
-                        .min(diagonal + usize::from(c != d));
-                    diagonal = prev;
+            let bound = match limit {
+                Some(limit) if limit.value(i) < 0 => {
+                    return Err("Invalid EDIT_DISTANCE maximum".into());
                 }
-            }
-            out.push(Some(row[chars.len()] as i64));
+                Some(limit) => usize::try_from(limit.value(i)).unwrap_or(usize::MAX),
+                None => usize::MAX,
+            };
+            let values = |column: &Arc<dyn Array>| -> Vec<u32> {
+                if let Some(text) = column.as_any().downcast_ref::<StringArray>() {
+                    text.value(i).chars().map(u32::from).collect()
+                } else {
+                    column
+                        .as_any()
+                        .downcast_ref::<BinaryArray>()
+                        .unwrap()
+                        .value(i)
+                        .iter()
+                        .copied()
+                        .map(u32::from)
+                        .collect()
+                }
+            };
+            let left = values(a);
+            let right = values(b);
+            out.push(Some(edit_distance(&left, &right, bound) as i64));
         }
         Ok(Arc::new(Int64Array::from(out)))
     }
+}
+fn edit_distance(a: &[u32], b: &[u32], limit: usize) -> usize {
+    let (a, b) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if b.len() - a.len() >= limit {
+        return limit;
+    }
+    let cap = limit.min(b.len());
+    let infinity = cap.saturating_add(1);
+    let mut previous: Vec<usize> = (0..=a.len()).map(|i| i.min(infinity)).collect();
+    let mut current = vec![infinity; a.len() + 1];
+    for (j, c) in b.iter().enumerate() {
+        let j = j + 1;
+        current[0] = j.min(infinity);
+        let from = j.saturating_sub(cap).max(1);
+        let to = j.saturating_add(cap).min(a.len());
+        if from <= to {
+            if from > 1 {
+                current[from - 1] = infinity;
+            }
+            for i in from..=to {
+                current[i] = previous[i]
+                    .saturating_add(1)
+                    .min(current[i - 1].saturating_add(1))
+                    .min(previous[i - 1].saturating_add(usize::from(*c != a[i - 1])))
+                    .min(infinity);
+            }
+            if to < a.len() {
+                current[to + 1] = infinity;
+            }
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[a.len()].min(cap)
 }
 
 struct Soundex;

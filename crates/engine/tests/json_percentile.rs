@@ -226,3 +226,47 @@ fn to_json_string_encodes_wide_ints_nonfinite_and_bytes_recursively() {
         assert_eq!(out.rows[0]["t"], "STRING");
     }
 }
+
+#[test]
+fn json_keys_modes_depth_and_escaping() {
+    let e = Engine::open(None).unwrap();
+    let result = e.query("p", "SELECT JSON_KEYS(JSON '{\"a\":[[{\"b\":1}]],\"x.y\":{\"z\":0}}') AS strict, JSON_KEYS(JSON '{\"a\":[[{\"b\":1}]],\"x.y\":{\"z\":0}}', mode => 'lax') AS lax, JSON_KEYS(JSON '{\"a\":[[{\"b\":1}]],\"x.y\":{\"z\":0}}', mode => 'lax recursive') AS recursive, JSON_KEYS(JSON '{\"a\":{\"b\":1}}', 1) AS shallow", &json!({})).unwrap();
+    assert_eq!(
+        result.rows[0],
+        json!({"strict":["\"x.y\"","\"x.y\".z","a"],"lax":["\"x.y\"","\"x.y\".z","a"],"recursive":["\"x.y\"","\"x.y\".z","a","a.b"],"shallow":["a"]})
+    );
+    assert!(
+        e.query("p", "SELECT JSON_KEYS(JSON '{}', 0)", &json!({}))
+            .is_err()
+    );
+    let result = e.query("p", "SELECT JSON_KEYS(JSON '{\"a\":{\"b\":1}}', NULL) AS depth_null, JSON_KEYS(JSON '{}', mode => NULL) AS mode_null, JSON_KEYS(CAST(NULL AS JSON)) AS input_null, JSON_KEYS(JSON '{\"a\":[{\"b\":2},{\"b\":3}]}', mode => 'lax') AS dedup", &json!({})).unwrap();
+    assert_eq!(
+        result.rows[0],
+        json!({"depth_null":["a","a.b"],"mode_null":null,"input_null":null,"dedup":["a","a.b"]})
+    );
+    assert_eq!(result.schema["fields"][0]["type"], "STRING");
+    assert_eq!(result.schema["fields"][0]["mode"], "REPEATED");
+    assert!(
+        e.query(
+            "p",
+            "SELECT JSON_KEYS(JSON '{}', mode => 'bad')",
+            &json!({})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn contains_substr_scans_values_with_unicode_and_nulls() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT CONTAINS_SUBSTR('Ⅸ day', 'ix') AS unicode, CONTAINS_SUBSTR(('abc', ['def', NULL], 'xyz'), 'xyz') AS found, CONTAINS_SUBSTR(('abc', NULL), 'xyz') AS unknown, CONTAINS_SUBSTR(('abc', 'def'), 'xyz') AS absent, CONTAINS_SUBSTR(JSON '{\"lunch\":\"soup\"}', 'lunch') AS values_only, CONTAINS_SUBSTR(JSON '{\"lunch\":\"soup\"}', 'lunch', json_scope => 'JSON_KEYS') AS keys";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(
+        r.rows[0],
+        json!({"unicode":true,"found":true,"unknown":null,"absent":false,"values_only":false,"keys":true})
+    );
+    assert!(
+        e.query("p", "SELECT CONTAINS_SUBSTR('x', NULL)", &json!({}))
+            .is_err()
+    );
+}

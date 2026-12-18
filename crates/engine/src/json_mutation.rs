@@ -8,11 +8,223 @@ use duckdb::{
 };
 use serde_json::Value;
 use std::{error::Error, sync::Arc};
+use unicode_normalization::UnicodeNormalization;
 
 struct JsonArrayMutation;
 struct JsonSet;
 struct JsonParse;
 struct JsonStringify;
+struct JsonKeys;
+struct ContainsSubstr;
+impl VArrowScalar for ContainsSubstr {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![
+                DataType::Utf8,
+                DataType::Utf8,
+                DataType::Utf8,
+                DataType::Utf8,
+                DataType::Boolean,
+            ],
+            DataType::Boolean,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let column = |i| {
+            input
+                .column(i)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+        };
+        let (values, types, needles, scopes) = (column(0), column(1), column(2), column(3));
+        let nulls = input
+            .column(4)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        let mut output = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            let needle: Option<String> = serde_json::from_str(needles.value(i))?;
+            let needle = needle.ok_or("Search value cannot be NULL")?;
+            let scope: Option<String> = serde_json::from_str(scopes.value(i))?;
+            let scope = scope.ok_or("Invalid JSON scope")?;
+            if !["JSON_KEYS", "JSON_VALUES", "JSON_KEYS_AND_VALUES"].contains(&scope.as_str()) {
+                return Err("Invalid JSON scope".into());
+            }
+            if nulls.value(i) {
+                output.push(None);
+                continue;
+            }
+            let value: Value = serde_json::from_str(values.value(i))?;
+            let needle = fold_search(&needle);
+            output.push(search_value(&value, types.value(i), &needle, &scope));
+        }
+        Ok(Arc::new(BooleanArray::from(output)))
+    }
+}
+fn fold_search(value: &str) -> String {
+    unicase::UniCase::new(value.nfkc().collect::<String>()).to_folded_case()
+}
+fn search_value(value: &Value, typ: &str, needle: &str, scope: &str) -> Option<bool> {
+    if typ.eq_ignore_ascii_case("JSON") {
+        fn walk(v: &Value, needle: &str, scope: &str) -> bool {
+            match v {
+                Value::Object(map) => map.iter().any(|(key, value)| {
+                    (scope != "JSON_VALUES" && fold_search(key).contains(needle))
+                        || walk(value, needle, scope)
+                }),
+                Value::Array(items) => items.iter().any(|item| walk(item, needle, scope)),
+                _ if scope != "JSON_KEYS" => fold_search(
+                    v.as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| v.to_string())
+                        .as_str(),
+                )
+                .contains(needle),
+                _ => false,
+            }
+        }
+        return Some(walk(value, needle, scope));
+    }
+    if value.is_null() {
+        return None;
+    }
+    let mut unknown = false;
+    let mut search = |item: &Value, kind: &str| match search_value(item, kind, needle, scope) {
+        Some(true) => true,
+        None => {
+            unknown = true;
+            false
+        }
+        Some(false) => false,
+    };
+    if let (Value::Array(items), Some(element)) = (value, typ.strip_suffix("[]")) {
+        return if items.iter().any(|item| search(item, element)) {
+            Some(true)
+        } else if unknown {
+            None
+        } else {
+            Some(false)
+        };
+    }
+    if let (Value::Object(map), Some(fields)) = (value, struct_fields(typ)) {
+        return if fields
+            .iter()
+            .any(|(name, kind)| map.get(name).is_some_and(|item| search(item, kind)))
+        {
+            Some(true)
+        } else if unknown {
+            None
+        } else {
+            Some(false)
+        };
+    }
+    Some(
+        fold_search(
+            value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| value.to_string())
+                .as_str(),
+        )
+        .contains(needle),
+    )
+}
+impl VArrowScalar for JsonKeys {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8, DataType::Utf8, DataType::Utf8],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let column = |i| {
+            input
+                .column(i)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+        };
+        let (roots, depths, modes) = (column(0), column(1), column(2));
+        let mut output = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if roots.is_null(i) {
+                output.push(None);
+                continue;
+            }
+            let mode: Option<String> = serde_json::from_str(modes.value(i))?;
+            let Some(mode) = mode else {
+                output.push(None);
+                continue;
+            };
+            if !["strict", "lax", "lax recursive"].contains(&mode.as_str()) {
+                return Err("Invalid JSON_KEYS mode".into());
+            }
+            let depth: Option<i64> = serde_json::from_str(depths.value(i))?;
+            if depth.is_some_and(|n| n <= 0) {
+                return Err("Invalid JSON_KEYS max_depth".into());
+            }
+            let value: Value = serde_json::from_str(roots.value(i))?;
+            let mut keys = std::collections::BTreeSet::new();
+            let mut budget = 10 * 1024 * 1024usize;
+            collect_keys(
+                &value,
+                "",
+                depth.unwrap_or(i64::MAX),
+                &mode,
+                false,
+                &mut keys,
+                &mut budget,
+            )?;
+            output.push(Some(serde_json::to_string(&keys)?));
+        }
+        Ok(Arc::new(StringArray::from(output)))
+    }
+}
+fn collect_keys(
+    value: &Value,
+    prefix: &str,
+    depth: i64,
+    mode: &str,
+    in_array: bool,
+    keys: &mut std::collections::BTreeSet<String>,
+    budget: &mut usize,
+) -> Result<(), Box<dyn Error>> {
+    match value {
+        Value::Object(map) if depth > 0 => {
+            for (key, value) in map {
+                let segment =
+                    if !key.is_empty() && key.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                        key.clone()
+                    } else {
+                        serde_json::to_string(key).unwrap()
+                    };
+                let path = if prefix.is_empty() {
+                    segment
+                } else {
+                    format!("{prefix}.{segment}")
+                };
+                if !keys.contains(&path) {
+                    *budget = budget
+                        .checked_sub(path.len())
+                        .ok_or("JSON_KEYS result is too large")?;
+                    keys.insert(path.clone());
+                }
+                collect_keys(value, &path, depth - 1, mode, false, keys, budget)?;
+            }
+        }
+        Value::Array(values) if mode == "lax recursive" || mode == "lax" && !in_array => {
+            for value in values {
+                collect_keys(value, prefix, depth, mode, true, keys, budget)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
 impl VArrowScalar for JsonStringify {
     type State = ();
     fn signatures() -> Vec<ArrowFunctionSignature> {
@@ -767,6 +979,8 @@ pub(crate) fn install(db: &Connection) -> Result<(), duckdb::Error> {
     db.register_scalar_function::<JsonRemove>("bq_json_remove")?;
     db.register_scalar_function::<JsonStrip>("bq_json_strip")?;
     db.register_scalar_function::<JsonParse>("bq_parse_json")?;
+    db.register_scalar_function::<JsonKeys>("bq_json_keys")?;
+    db.register_scalar_function::<ContainsSubstr>("bq_contains_substr")?;
     db.register_scalar_function::<JsonStringify>("bq_json_stringify")
 }
 

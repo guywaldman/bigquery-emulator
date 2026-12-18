@@ -35,3 +35,11 @@ fn nested_cancellation_scope_restores_outer_callback() {
     });
     assert!(googlesql::translate("p", None, "SELECT 1").is_ok());
 }
+
+#[test]
+fn scope_is_restored_after_panic() {
+    let _ = std::panic::catch_unwind(|| {
+        googlesql::with_cancellation(Arc::new(|| true), || panic!("test"));
+    });
+    assert!(googlesql::translate("p", None, "SELECT 1").is_ok());
+}

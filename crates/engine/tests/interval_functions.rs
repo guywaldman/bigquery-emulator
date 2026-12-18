@@ -85,3 +85,131 @@ fn generate_datetime_and_timestamp_ranges() {
     assert_eq!(result.rows[0]["d"][1]["end"], "2024-01-01T00:04:00");
     assert_eq!(result.rows[0]["t"][2]["end"], "2024-01-01T00:05:00Z");
 }
+
+#[test]
+fn justify_interval_parts_and_signs() {
+    let e = Engine::open(None).unwrap();
+    let q = "SELECT EXTRACT(MONTH FROM JUSTIFY_INTERVAL(INTERVAL 720 HOUR)) AS a, EXTRACT(MONTH FROM JUSTIFY_INTERVAL(INTERVAL -720 HOUR)) AS b, EXTRACT(DAY FROM JUSTIFY_HOURS(INTERVAL 47 HOUR)) AS c, EXTRACT(HOUR FROM JUSTIFY_HOURS(INTERVAL 47 HOUR)) AS d, EXTRACT(MONTH FROM JUSTIFY_DAYS(INTERVAL 370 DAY)) AS e, EXTRACT(DAY FROM JUSTIFY_DAYS(INTERVAL 370 DAY)) AS f, EXTRACT(MONTH FROM JUSTIFY_INTERVAL(INTERVAL '1-2 -12 -40:5:6.789' YEAR TO SECOND)) AS g, EXTRACT(DAY FROM JUSTIFY_INTERVAL(INTERVAL '1-2 -12 -40:5:6.789' YEAR TO SECOND)) AS h, EXTRACT(HOUR FROM JUSTIFY_INTERVAL(INTERVAL '1-2 -12 -40:5:6.789' YEAR TO SECOND)) AS i";
+    let result = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![json!({"a":1,"b":-1,"c":1,"d":23,"e":0,"f":10,"g":1,"h":16,"i":7})]
+    );
+}
+
+#[test]
+fn range_sessionize_meets_and_overlaps() {
+    let e = Engine::open(None).unwrap();
+    let q = "WITH t AS (SELECT 1 AS id, RANGE<DATE> '[2024-01-01, 2024-01-03)' AS r UNION ALL SELECT 2, RANGE<DATE> '[2024-01-03, 2024-01-05)') SELECT id, RANGE_START(session_range) AS s, RANGE_END(session_range) AS e FROM RANGE_SESSIONIZE(TABLE t, 'r', []) ORDER BY id";
+    let result = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![
+            json!({"id":1,"s":"2024-01-01","e":"2024-01-05"}),
+            json!({"id":2,"s":"2024-01-01","e":"2024-01-05"})
+        ]
+    );
+}
+
+#[test]
+fn sessionize_partitions_nested_ranges_and_modes() {
+    let e = Engine::open(None).unwrap();
+    let base = "WITH t AS (SELECT 1 AS id, 'a' AS p, RANGE<DATE> '[2024-01-01, 2024-01-10)' AS r UNION ALL SELECT 2, 'a', RANGE<DATE> '[2024-01-02, 2024-01-03)' UNION ALL SELECT 3, 'a', RANGE<DATE> '[2024-01-10, 2024-01-12)' UNION ALL SELECT 4, 'b', RANGE<DATE> '[2024-01-02, UNBOUNDED)' UNION ALL SELECT 5, 'b', RANGE<DATE> '[2024-02-01, 2024-02-03)')";
+    for (mode, third_start) in [("MEETS", "2024-01-01"), ("OVERLAPS", "2024-01-10")] {
+        let sql = format!(
+            "{base} SELECT id, RANGE_START(session_range) AS s, RANGE_END(session_range) AS e FROM RANGE_SESSIONIZE(TABLE t, 'r', ['p'], '{mode}') ORDER BY id"
+        );
+        let result = e.query("p", &sql, &json!({})).unwrap();
+        assert_eq!(result.rows[0]["s"], "2024-01-01");
+        assert_eq!(result.rows[1]["s"], "2024-01-01");
+        assert_eq!(result.rows[2]["s"], third_start);
+        assert_eq!(result.rows[3]["s"], "2024-01-02");
+        assert_eq!(result.rows[4]["s"], "2024-01-02");
+        assert!(result.rows[3]["e"].is_null());
+        assert!(result.rows[4]["e"].is_null());
+    }
+}
+
+#[test]
+fn sessionize_preserves_null_range_and_other_columns() {
+    let e = Engine::open(None).unwrap();
+    let q = "WITH t AS (SELECT 1 AS id, IF(FALSE, RANGE<DATE> '[2024-01-01, 2024-01-02)', NULL) AS r, 9 AS bq_new UNION ALL SELECT 2, RANGE<DATE> '[UNBOUNDED, 2024-01-02)', 8 UNION ALL SELECT 3, RANGE<DATE> '[2024-01-02, 2024-01-03)', 7) SELECT id, bq_new, session_range FROM RANGE_SESSIONIZE(TABLE t, 'r', []) ORDER BY id";
+    let result = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(
+        result.rows[0],
+        json!({"id":1,"bq_new":9,"session_range":null})
+    );
+    assert_eq!(
+        result.rows[1]["session_range"],
+        json!({"start":null,"end":"2024-01-03"})
+    );
+    assert_eq!(
+        result.rows[2]["session_range"],
+        result.rows[1]["session_range"]
+    );
+    assert_eq!(result.schema["fields"][2]["type"], "RANGE");
+}
+
+#[test]
+fn sessionize_physical_table_and_subquery_inputs() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.query(
+        "p",
+        "CREATE TABLE `p.d.ranges` AS SELECT 7 AS id, RANGE<DATE> '[2024-01-01, 2024-01-03)' AS r",
+        &json!({}),
+    )
+    .unwrap();
+    for source in ["TABLE `p.d.ranges`", "(SELECT * FROM `p.d.ranges`)"] {
+        let sql = format!(
+            "SELECT id, RANGE_START(session_range) AS s FROM RANGE_SESSIONIZE({source}, 'r', [])"
+        );
+        assert_eq!(
+            e.query("p", &sql, &json!({})).unwrap().rows,
+            vec![json!({"id":7,"s":"2024-01-01"})]
+        );
+    }
+    for sql in [
+        "SELECT * FROM RANGE_SESSIONIZE(TABLE t, '\'', [])",
+        "SELECT * FROM RANGE_SESSIONIZE(TABLE t, 'r', [], 'BAD')",
+    ] {
+        assert!(e.query("p", sql, &json!({})).is_err());
+    }
+}
+
+#[test]
+fn sessionize_timestamp_and_datetime_ranges() {
+    let e = Engine::open(None).unwrap();
+    for (kind, start, middle, end) in [
+        (
+            "DATETIME",
+            "2024-01-01 00:00:00",
+            "2024-01-01 00:01:00",
+            "2024-01-01 00:02:00",
+        ),
+        (
+            "TIMESTAMP",
+            "2024-01-01 00:00:00+00",
+            "2024-01-01 00:01:00+00",
+            "2024-01-01 00:02:00+00",
+        ),
+    ] {
+        let q = format!(
+            "WITH t AS (SELECT 1 AS id, RANGE<{kind}> '[{start}, {middle})' AS r UNION ALL SELECT 2, RANGE<{kind}> '[{middle}, {end})') SELECT id, session_range FROM RANGE_SESSIONIZE(TABLE t, 'r', []) ORDER BY id"
+        );
+        let result = e.query("p", &q, &json!({})).unwrap();
+        assert_eq!(result.rows.len(), 2);
+        let suffix = if kind == "TIMESTAMP" { "Z" } else { "" };
+        assert_eq!(
+            result.rows[0]["session_range"],
+            json!({"start":format!("2024-01-01T00:00:00{suffix}"),"end":format!("2024-01-01T00:02:00{suffix}")})
+        );
+        assert_eq!(
+            result.rows[0]["session_range"],
+            result.rows[1]["session_range"]
+        );
+        assert_eq!(result.schema["fields"][1]["type"], "RANGE");
+        assert_eq!(result.schema["fields"][1]["rangeElementType"]["type"], kind);
+    }
+}

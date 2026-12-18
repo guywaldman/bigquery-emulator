@@ -15,6 +15,7 @@ mod lexer;
 mod literals;
 mod pipe;
 mod quantified;
+mod range_sessionize;
 mod recursive_sets;
 mod value_table;
 use alloc::{
@@ -79,7 +80,8 @@ pub fn translate_typed(
                 .get(..prefix.len())
                 .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
         });
-    let sql = pipe::rewrite(sql)?;
+    let sql = range_sessionize::rewrite(sql)?;
+    let sql = pipe::rewrite(&sql)?;
     cancellation::check()?;
     let sql = quantified::rewrite(&sql)?;
     cancellation::check()?;
@@ -1805,6 +1807,8 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         | "CODE_POINTS_TO_STRING"
                         | "CODE_POINTS_TO_BYTES"
                         | "CHR"
+                        | "TO_BASE32"
+                        | "FROM_BASE32"
                         | "SAFE_CONVERT_BYTES_TO_STRING"
                         | "REGEXP_CONTAINS"
                         | "REGEXP_EXTRACT"
@@ -1821,6 +1825,9 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         | "ELEMENTWISE_SUM"
                         | "ELEMENTWISE_AVG"
                         | "ARRAY_ZIP"
+                        | "JUSTIFY_HOURS"
+                        | "JUSTIFY_DAYS"
+                        | "JUSTIFY_INTERVAL"
                         | "MAKE_INTERVAL"
                         | "RANGE_INTERSECT"
                         | "IFERROR"
@@ -1858,6 +1865,8 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         | "JSON_ARRAY_INSERT"
                         | "JSON_SET"
                         | "JSON_REMOVE"
+                        | "JSON_KEYS"
+                        | "CONTAINS_SUBSTR"
                         | "JSON_STRIP_NULLS"
                         | "JSON_VALUE_ARRAY"
                         | "JSON_EXTRACT_ARRAY"
@@ -2377,7 +2386,11 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         format!("coalesce(to_json({value}), CAST('null' AS JSON))")
                     }
                     ("LAX_FLOAT64", [value]) => format!("bq_internal.`lax_float64`({value})"),
-                    ("CHR", [value]) => format!("chr(CAST({value} AS INTEGER))"),
+                    ("CHR", [value]) => format!(
+                        "list_extract(list_transform([{value}], lambda v: CASE WHEN v = 0 THEN '' ELSE chr(CAST(v AS INTEGER)) END), 1)"
+                    ),
+                    ("TO_BASE32", [value]) => format!("bq_bytes_to_string({value}, 'base32')"),
+                    ("FROM_BASE32", [value]) => format!("bq_string_to_bytes({value}, 'base32')"),
                     ("NORMALIZE", [value]) => format!("bq_normalize({value}, 'NFC')"),
                     ("NORMALIZE_AND_CASEFOLD", [value]) => {
                         format!("bq_normalize_casefold({value}, 'NFC')")
@@ -2396,7 +2409,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     }
                     ("CORR", [a, b]) => format!("corr({a}, {b})"),
                     ("EUCLIDEAN_DISTANCE" | "COSINE_DISTANCE", [a, b]) => {
-                        format!("bq_{}({a}, {b})", upper.to_ascii_lowercase())
+                        format!("bq_internal.`{}`({a}, {b})", upper.to_ascii_lowercase())
                     }
                     ("VAR_POP", [value])
                         if !value
@@ -2477,9 +2490,17 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         format!("bq_initcap({value}, {delimiters})")
                     }
                     ("EDIT_DISTANCE", [a, b]) => format!("bq_edit_distance({a}, {b})"),
-                    ("EDIT_DISTANCE", [a, b, limit]) => format!(
-                        "CASE WHEN {limit} IS NULL THEN NULL WHEN {limit} < 0 THEN error('Invalid EDIT_DISTANCE maximum') ELSE least(bq_edit_distance({a}, {b}), {limit}) END"
-                    ),
+                    ("EDIT_DISTANCE", [a, b, option]) => {
+                        let limit = if let Some((name, limit)) = option.split_once("=>") {
+                            if !name.trim().eq_ignore_ascii_case("max_distance") {
+                                return Err("Invalid EDIT_DISTANCE option");
+                            }
+                            limit.trim()
+                        } else {
+                            option.as_str()
+                        };
+                        format!("bq_edit_distance({a}, {b}, CAST({limit} AS BIGINT))")
+                    }
                     ("INSTR", _) => functions::Instr::parse(&args)
                         .ok_or("Invalid INSTR arguments")?
                         .render(),
@@ -2580,6 +2601,12 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     ("ARRAY_ZIP", _) => array_zip::render(&args, safe)?,
                     ("RANGE_INTERSECT", [a, b]) => {
                         format!("bq_internal.`range_intersect`({a}, {b}, {safe})")
+                    }
+                    ("JUSTIFY_HOURS" | "JUSTIFY_DAYS" | "JUSTIFY_INTERVAL", [arg]) => {
+                        format!(
+                            "list_extract(list_transform([{arg}], lambda bq_i: CAST(bq_{}(date_part('year', bq_i) * 12 + date_part('month', bq_i), date_part('day', bq_i), date_part('hour', bq_i) * 3600000000 + date_part('minute', bq_i) * 60000000 + date_part('microsecond', bq_i)) AS INTERVAL)), 1)",
+                            upper.to_ascii_lowercase()
+                        )
                     }
                     ("MAKE_INTERVAL", _) => {
                         let names = ["year", "month", "day", "hour", "minute", "second"];
@@ -2949,6 +2976,47 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         }
                         result
                     }
+                    ("JSON_KEYS", [value, rest @ ..]) => {
+                        let mut depth = "NULL";
+                        let mut mode = "'strict'";
+                        let mut seen_depth = false;
+                        let mut seen_mode = false;
+                        for argument in rest {
+                            if let Some((name, value)) = argument.split_once("=>") {
+                                if !name.trim().eq_ignore_ascii_case("mode") || seen_mode {
+                                    return Err("invalid JSON_KEYS option");
+                                }
+                                mode = value.trim();
+                                seen_mode = true;
+                            } else if !seen_depth && !seen_mode {
+                                depth = argument;
+                                seen_depth = true;
+                            } else {
+                                return Err("invalid JSON_KEYS argument");
+                            }
+                        }
+                        format!(
+                            "from_json(bq_json_keys(CAST({value} AS VARCHAR), coalesce(CAST(to_json({depth}) AS VARCHAR), 'null'), coalesce(CAST(to_json({mode}) AS VARCHAR), 'null')), '[\"VARCHAR\"]')"
+                        )
+                    }
+                    ("CONTAINS_SUBSTR", [value, needle, rest @ ..]) => {
+                        let scope = match rest {
+                            [] => "'JSON_VALUES'",
+                            [option] => {
+                                let (name, value) = option
+                                    .split_once("=>")
+                                    .ok_or("invalid CONTAINS_SUBSTR option")?;
+                                if !name.trim().eq_ignore_ascii_case("json_scope") {
+                                    return Err("invalid CONTAINS_SUBSTR option");
+                                }
+                                value.trim()
+                            }
+                            _ => return Err("invalid CONTAINS_SUBSTR arguments"),
+                        };
+                        format!(
+                            "list_extract(list_transform([{value}], lambda v: bq_contains_substr(coalesce(CAST(to_json(v) AS VARCHAR), 'null'), typeof(v), coalesce(CAST(to_json({needle}) AS VARCHAR), 'null'), coalesce(CAST(to_json({scope}) AS VARCHAR), 'null'), v IS NULL)), 1)"
+                        )
+                    }
                     ("JSON_STRIP_NULLS", [value, rest @ ..]) => {
                         let mut path = "'$'";
                         let mut arrays = "true";
@@ -3112,9 +3180,11 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         let limit = clause(arg, "LIMIT");
                         let arg = limit.map_or(arg.as_str(), |(expr, _)| expr);
                         let ignore = clause(arg, "IGNORE NULLS");
+                        let respect = clause(arg, "RESPECT NULLS");
                         if window
                             && (limit.is_some()
                                 || ignore.is_some()
+                                || respect.is_some()
                                 || starts_distinct(arg)
                                 || clause(arg, "ORDER BY").is_some())
                         {
@@ -3130,6 +3200,8 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                                 return Err("invalid ARRAY_AGG expression");
                             }
                             format!("list({expression} {order}) FILTER (WHERE {value} IS NOT NULL)")
+                        } else if let Some((expression, order)) = respect {
+                            format!("list({expression} {order})")
                         } else {
                             format!("list({arg})")
                         };

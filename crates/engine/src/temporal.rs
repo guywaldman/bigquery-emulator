@@ -522,10 +522,104 @@ impl VArrowScalar for ParseInterval {
     }
 }
 
+fn justify(input: RecordBatch, hours: bool, days: bool) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+    let months = input
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("invalid interval")?;
+    let day_values = input
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("invalid interval")?;
+    let micros = input
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("invalid interval")?;
+    let mut output = Vec::with_capacity(months.len());
+    const DAY: i64 = 86_400_000_000;
+    for index in 0..months.len() {
+        if months.is_null(index) || day_values.is_null(index) || micros.is_null(index) {
+            output.push(None);
+            continue;
+        }
+        let mut month = months.value(index);
+        let mut day = day_values.value(index);
+        let mut time = micros.value(index);
+        if hours {
+            day = day.checked_add(time / DAY).ok_or("interval overflow")?;
+            time %= DAY;
+            if day > 0 && time < 0 {
+                day -= 1;
+                time += DAY;
+            }
+            if day < 0 && time > 0 {
+                day += 1;
+                time -= DAY;
+            }
+        }
+        if days {
+            month = month.checked_add(day / 30).ok_or("interval overflow")?;
+            day %= 30;
+            if month > 0 && day < 0 {
+                month -= 1;
+                day += 30;
+            }
+            if month < 0 && day > 0 {
+                month += 1;
+                day -= 30;
+            }
+            if hours && day > 0 && time < 0 {
+                day -= 1;
+                time += DAY;
+            }
+            if hours && day < 0 && time > 0 {
+                day += 1;
+                time -= DAY;
+            }
+            if hours && day == 0 && month != 0 && time != 0 && month.signum() != time.signum() {
+                let sign = month.signum();
+                month -= sign;
+                day = 29 * sign;
+                time += sign * DAY;
+            }
+        }
+        output.push(Some(format!(
+            "{month} months {day} days {time} microseconds"
+        )));
+    }
+    Ok(Arc::new(StringArray::from(output)))
+}
+macro_rules! justify_scalar {
+    ($name:ident, $hours:expr, $days:expr) => {
+        struct $name;
+        impl VArrowScalar for $name {
+            type State = ();
+            fn signatures() -> Vec<ArrowFunctionSignature> {
+                vec![ArrowFunctionSignature::exact(
+                    vec![DataType::Int64, DataType::Int64, DataType::Int64],
+                    DataType::Utf8,
+                )]
+            }
+            fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+                justify(input, $hours, $days)
+            }
+        }
+    };
+}
+justify_scalar!(JustifyHours, true, false);
+justify_scalar!(JustifyDays, false, true);
+justify_scalar!(JustifyInterval, true, true);
+
 pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<ParseFormattedDate>("bq_parse_formatted_date")?;
     db.register_scalar_function::<FormatCastDate>("bq_format_cast_date")?;
     db.register_scalar_function::<ParseInterval>("bq_parse_interval")?;
+    db.register_scalar_function::<JustifyHours>("bq_justify_hours")?;
+    db.register_scalar_function::<JustifyDays>("bq_justify_days")?;
+    db.register_scalar_function::<JustifyInterval>("bq_justify_interval")?;
     db.register_scalar_function::<Parse>("bq_parse_timestamp")?;
     db.register_scalar_function::<ParsePicos>("bq_parse_pico_timestamp")?;
     db.register_scalar_function::<Format>("bq_temporal_format")?;

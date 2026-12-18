@@ -218,3 +218,31 @@ fn regex_positions_and_json_pretty_printing() {
         assert_eq!(result.rows[0]["v"], expected, "{sql}");
     }
 }
+
+#[test]
+fn base32_chr_and_edit_distance_options() {
+    let engine = Engine::open(None).unwrap();
+    let r = engine.query("p", "SELECT TO_BASE32(b'foo') AS encoded, FROM_BASE32('MZXW6===') AS decoded, CHR(0) AS zero, EDIT_DISTANCE('kitten', 'sitting', max_distance => 2) AS distance", &json!({})).unwrap();
+    assert_eq!(
+        r.rows[0],
+        json!({"encoded":"MZXW6===","decoded":"Zm9v","zero":"","distance":2})
+    );
+    assert!(
+        engine
+            .query("p", "SELECT FROM_BASE32('!')", &json!({}))
+            .is_err()
+    );
+    assert!(
+        engine
+            .query(
+                "p",
+                "SELECT EDIT_DISTANCE('a','b',max_distance => -1)",
+                &json!({})
+            )
+            .is_err()
+    );
+    let r = engine.query("p", "SELECT EDIT_DISTANCE(b'\\xffabc', b'\\xffaxc', max_distance => 1) AS d, EDIT_DISTANCE('abc', 'xyz', max_distance => 0) AS zero", &json!({})).unwrap();
+    assert_eq!(r.rows[0], json!({"d":1,"zero":0}));
+    let r = engine.query("p", "SELECT EDIT_DISTANCE(REPEAT('a', 50000), CONCAT(REPEAT('a', 49999), 'b'), max_distance => 2) AS d", &json!({})).unwrap();
+    assert_eq!(r.rows[0]["d"], 1);
+}

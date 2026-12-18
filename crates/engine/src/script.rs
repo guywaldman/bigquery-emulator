@@ -1000,7 +1000,7 @@ impl Runner<'_> {
                             && (tokens.len() == 1 || is(1, "TRANSACTION"));
                         let dml =
                             is(0, "INSERT") || is(0, "UPDATE") || is(0, "DELETE") || is(0, "MERGE");
-                        let persistent_ddl = !temporary_table && (is(0, "CREATE") || is(0, "DROP"));
+                        let persistent_ddl = !temporary_table && is(0, "CREATE");
                         if persistent_ddl {
                             if self.transaction || !self.variables.is_empty() {
                                 return Err(Error::InvalidQuery("Persistent DDL with script variables or transactions is unsupported".into()));

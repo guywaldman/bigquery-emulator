@@ -479,3 +479,76 @@ async fn json_conversion_and_mutation_preserve_values_and_nulls() {
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(result["schema"]["fields"][0]["type"], "JSON");
 }
+
+#[tokio::test]
+async fn json_keys_reports_paths_and_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, result) = query(
+        &app,
+        "SELECT JSON_KEYS(JSON '{\"a\":[[{\"b\":1}]]}', mode => 'lax recursive') AS keys",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["schema"]["fields"][0]["type"], "STRING");
+    assert_eq!(result["schema"]["fields"][0]["mode"], "REPEATED");
+    assert_eq!(
+        result["rows"][0]["f"][0]["v"],
+        json!([{"v":"a"},{"v":"a.b"}])
+    );
+    let (status, _) = query(&app, "SELECT JSON_KEYS(JSON '{}', 0)").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn contains_substr_handles_nested_nulls_and_json_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, result) = query(&app, "SELECT CONTAINS_SUBSTR(('Ⅸ', NULL), 'ix') AS found, CONTAINS_SUBSTR(('x', NULL), 'ix') AS unknown, CONTAINS_SUBSTR(JSON '{\"a\":\"b\"}', 'a', json_scope => 'JSON_KEYS') AS key").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        result["rows"][0]["f"],
+        json!([{"v":"true"},{"v":null},{"v":"true"}])
+    );
+    assert!(
+        result["schema"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|field| field["type"] == "BOOLEAN")
+    );
+    assert_eq!(
+        query(&app, "SELECT CONTAINS_SUBSTR('x', NULL)").await.0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn base32_chr_and_edit_distance_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, result) = query(&app, "SELECT TO_BASE32(b'foo') AS enc, FROM_BASE32('MZXW6===') AS dec, CHR(0) AS c, EDIT_DISTANCE('kitten', 'sitting', max_distance => 2) AS d").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        result["rows"][0]["f"],
+        json!([{"v":"MZXW6==="},{"v":"Zm9v"},{"v":""},{"v":"2"}])
+    );
+    assert_eq!(
+        result["schema"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["STRING", "BYTES", "STRING", "INTEGER"]
+    );
+}

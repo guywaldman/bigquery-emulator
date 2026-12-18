@@ -40,3 +40,69 @@ async fn buckets_and_range_intersections_preserve_values_and_types() {
         .collect();
     assert_eq!(types, ["DATE", "DATE", "STRING", "INTEGER", "DATE"]);
 }
+
+#[tokio::test]
+async fn justify_intervals_preserves_type_and_null() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let sql = "SELECT JUSTIFY_HOURS(INTERVAL 47 HOUR) AS h, JUSTIFY_DAYS(INTERVAL 370 DAY) AS d, JUSTIFY_INTERVAL(INTERVAL 720 HOUR) AS i, JUSTIFY_INTERVAL(CAST(NULL AS INTERVAL)) AS n";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["rows"][0]["f"],
+        json!([{"v":"0-0 1 23:0:0"},{"v":"1-0 10 0:0:0"},{"v":"0-1 0 0:0:0"},{"v":null}])
+    );
+    assert!(
+        body["schema"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|field| field["type"] == "INTERVAL")
+    );
+}
+
+#[tokio::test]
+async fn sessionize_returns_original_rows_and_range_type() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let sql = "WITH t AS (SELECT 1 AS id, RANGE<DATE> '[2024-01-01, 2024-01-03)' AS r UNION ALL SELECT 2, RANGE<DATE> '[2024-01-03, 2024-01-05)') SELECT id, session_range FROM RANGE_SESSIONIZE(TABLE t, 'r', []) ORDER BY id";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["schema"]["fields"][1]["type"], "RANGE");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(body["rows"][0]["f"][0]["v"], "1");
+    assert_eq!(body["rows"][1]["f"][0]["v"], "2");
+    assert_eq!(body["rows"][0]["f"][1]["v"], body["rows"][1]["f"][1]["v"]);
+}

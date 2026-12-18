@@ -317,6 +317,7 @@ impl Engine {
         db.execute_batch(include_str!("bignumeric.sql"))?;
         db.execute_batch(include_str!("operators.sql"))?;
         db.execute_batch(include_str!("numeric_functions.sql"))?;
+        db.execute_batch(include_str!("distance.sql"))?;
         db.execute_batch(include_str!("math.sql"))?;
         db.execute_batch(include_str!("json.sql"))?;
         db.execute_batch(include_str!("ranges.sql"))
