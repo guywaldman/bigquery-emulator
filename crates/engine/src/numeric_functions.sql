@@ -138,3 +138,16 @@ CREATE OR REPLACE MACRO bq_internal.approx_quantiles(values, n) AS
 CREATE OR REPLACE MACRO bq_internal.top_weight
     (n STRUCT(__bq_bignumeric VARCHAR)) AS CASE WHEN bq_internal.big_scaled(n) < 0 THEN error('invalid weight') ELSE n END,
     (n) AS CASE WHEN n < 0 OR isnan(TRY_CAST(n AS DOUBLE)) THEN error('invalid weight') ELSE n END;
+
+CREATE OR REPLACE MACRO bq_internal.percentile_respect_disc(values, q) AS
+    CASE WHEN q IS NULL THEN NULL WHEN q < 0 OR q > 1 OR isnan(q) THEN error('invalid percentile')
+    ELSE list_extract(values, greatest(1, CAST(ceil(main."*"(q, len(values))) AS BIGINT))) END;
+CREATE OR REPLACE MACRO bq_internal.percentile_respect_cont(values, q) AS
+    list_extract(list_transform([values], lambda a:
+        CASE WHEN q IS NULL THEN NULL WHEN q < 0 OR q > 1 OR isnan(q) THEN error('invalid percentile')
+        ELSE list_extract(list_transform([main."*"(q, main."-"(len(a), 1))], lambda pos:
+            CASE WHEN floor(pos) = ceil(pos) THEN list_extract(a, main."+"(CAST(floor(pos) AS BIGINT), 1))
+                 WHEN list_extract(a, main."+"(CAST(floor(pos) AS BIGINT), 1)) IS NULL THEN list_extract(a, main."+"(CAST(ceil(pos) AS BIGINT), 1))
+                 WHEN list_extract(a, main."+"(CAST(ceil(pos) AS BIGINT), 1)) IS NULL THEN list_extract(a, main."+"(CAST(floor(pos) AS BIGINT), 1))
+                 ELSE main."+"(main."*"(list_extract(a, main."+"(CAST(floor(pos) AS BIGINT), 1)), main."-"(ceil(pos), pos)), main."*"(list_extract(a, main."+"(CAST(ceil(pos) AS BIGINT), 1)), main."-"(pos, floor(pos)))) END), 1)
+        END), 1);

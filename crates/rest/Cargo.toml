@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
+collation = ["bq-engine/collation"]
 default = ["csv", "json", "avro", "parquet", "gzip", "gcs"]
 csv = ["bq-export/csv", "dep:csv"]
 json = ["bq-export/json"]

@@ -238,11 +238,22 @@ fn operators(chars: &[char]) -> Result<Vec<Op>, &'static str> {
             i += 1;
             continue;
         };
-        let mode_word = i.checked_sub(1).and_then(|j| words.get(j)).filter(|p| {
-            p.depth == 0
-                && gap(chars, p, t)
-                && matches!(p.word.as_str(), "FULL" | "LEFT" | "INNER" | "STRICT")
-        });
+        let before = i.checked_sub(1).and_then(|j| words.get(j));
+        let mode_word = before
+            .filter(|p| {
+                p.depth == 0
+                    && gap(chars, p, t)
+                    && matches!(p.word.as_str(), "FULL" | "LEFT" | "INNER" | "STRICT")
+            })
+            .or_else(|| {
+                let outer =
+                    before.filter(|p| p.depth == 0 && p.word == "OUTER" && gap(chars, p, t))?;
+                i.checked_sub(2).and_then(|j| words.get(j)).filter(|p| {
+                    p.depth == 0
+                        && matches!(p.word.as_str(), "FULL" | "LEFT")
+                        && gap(chars, p, outer)
+                })
+            });
         let start = mode_word.map_or(t.start, |p| p.start);
         let mut end = q.end;
         let mut mode = mode_word.map_or("".to_string(), |p| p.word.clone());

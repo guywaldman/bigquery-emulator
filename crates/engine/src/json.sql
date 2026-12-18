@@ -65,3 +65,6 @@ CREATE OR REPLACE MACRO bq_internal.json_string(v, safe := false) AS
     CASE WHEN v IS NULL THEN NULL
          WHEN typeof(v) = 'JSON' AND json_type(v) = 'VARCHAR' THEN json_extract_string(v, '$')
          WHEN NOT safe THEN error('invalid JSON conversion to STRING') END;
+CREATE OR REPLACE MACRO bq_internal.string_function(v, safe) AS
+    CASE WHEN typeof(v) IN ('TIMESTAMP', 'TIMESTAMP WITH TIME ZONE', 'TIME') THEN CAST(v AS VARCHAR)
+         ELSE bq_internal.json_string(v, safe) END;

@@ -598,6 +598,11 @@ impl Engine {
                     .ok_or_else(|| Error::Invalid("missing schema".into()))?;
                 validate_fields(old, new, false)?;
                 for (before, after) in old.iter().zip(new) {
+                    if before["maxLength"] != after["maxLength"] {
+                        return Err(Error::Invalid(
+                            "changing maximum length is unsupported".into(),
+                        ));
+                    }
                     let old_children = before["fields"]
                         .as_array()
                         .map(Vec::as_slice)
@@ -716,11 +721,41 @@ fn merge(target: &mut Value, patch: Value) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn length_constraint(field: &Value) -> Result<Option<String>> {
+    let name = field["name"]
+        .as_str()
+        .ok_or_else(|| Error::Invalid("missing field name".into()))?;
+    let typ = crate::types::sql_type(field)?;
+    Ok(
+        if let Some(length) = field["maxLength"]
+            .as_str()
+            .and_then(|v| v.parse::<u64>().ok())
+            .or_else(|| field["maxLength"].as_u64())
+        {
+            let function = if field["type"]
+                .as_str()
+                .is_some_and(|value| value.eq_ignore_ascii_case("BYTES"))
+            {
+                "octet_length"
+            } else {
+                "length"
+            };
+            Some(format!(
+                "CHECK ({function}(CAST({} AS {typ})) <= {length})",
+                ident(name)
+            ))
+        } else {
+            None
+        },
+    )
+}
 pub(super) fn column_definition(field: &Value) -> Result<String> {
     let name = field["name"]
         .as_str()
         .ok_or_else(|| Error::Invalid("missing field name".into()))?;
     let typ = crate::types::sql_type(field)?;
+    let length_check =
+        length_constraint(field)?.map_or_else(String::new, |check| format!(" {check}"));
     let default = if let Some(expr) = field["defaultValueExpression"].as_str() {
         let text = expr.trim();
         let valid_string = text.starts_with('\'') && text.ends_with('\'') && text.len() >= 2 && {
@@ -755,10 +790,11 @@ pub(super) fn column_definition(field: &Value) -> Result<String> {
         String::new()
     };
     Ok(format!(
-        "{} {}{}{}",
+        "{} {}{}{}{}",
         ident(name),
         typ,
         default,
+        length_check,
         if field["mode"] == "REQUIRED" {
             " NOT NULL"
         } else {
@@ -791,12 +827,22 @@ fn routine_sql(p: &str, d: &str, name: &str, value: &Value, replace: bool) -> Re
                 .ok_or_else(|| Error::Invalid("missing argument name".into()))
         })
         .collect::<Result<Vec<_>>>()?;
-    let (body, params) =
+    let (mut body, params) =
         googlesql::translate(p, Some(d), body).map_err(|e| Error::Invalid(e.into()))?;
     if !params.is_empty() {
         return Err(Error::Invalid(
             "routine body cannot contain query parameters".into(),
         ));
+    }
+    if !table {
+        for arg in value["arguments"].as_array().into_iter().flatten().rev() {
+            if arg["dataType"].is_null()
+                && let Some(name) = arg["name"].as_str()
+            {
+                let name = ident(name);
+                body = format!("list_extract(list_transform([{name}], lambda {name}: {body}), 1)");
+            }
+        }
     }
     Ok(format!(
         "CREATE {}MACRO {}({}) AS {}({})",

@@ -12,6 +12,80 @@ use num_bigint::{BigInt, Sign};
 
 struct Arithmetic;
 
+struct NumericArithmetic;
+impl VArrowScalar for NumericArithmetic {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8; 3],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let a = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let b = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let op = input
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let scale = BigInt::from(10u8).pow(9);
+        let parse_scale = BigInt::from(10u8).pow(29);
+        let limit = BigInt::from(10u8).pow(38);
+        let mut out = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if a.is_null(i) || b.is_null(i) || op.is_null(i) {
+                out.push(None);
+                continue;
+            }
+            let a = parse_scaled(a.value(i), true).ok_or("invalid NUMERIC")? / &parse_scale;
+            let b = parse_scaled(b.value(i), true).ok_or("invalid NUMERIC")? / &parse_scale;
+            let (safe, operation) = op
+                .value(i)
+                .strip_prefix("safe_")
+                .map_or((false, op.value(i)), |op| (true, op));
+            if operation == "divide" && b == BigInt::from(0) {
+                if safe {
+                    out.push(None);
+                    continue;
+                }
+                return Err("division by zero".into());
+            }
+            let value = match operation {
+                "multiply" => rounded(a * b, &scale),
+                "divide" => rounded(a * &scale, &b),
+                _ => return Err("invalid NUMERIC operation".into()),
+            };
+            if value <= -&limit || value >= limit {
+                if safe {
+                    out.push(None);
+                    continue;
+                }
+                return Err("NUMERIC overflow".into());
+            }
+            let sign = if value.sign() == Sign::Minus { "-" } else { "" };
+            let digits = value.to_string();
+            let digits = digits.trim_start_matches('-');
+            let padded = format!("{digits:0>10}");
+            let split = padded.len() - 9;
+            out.push(Some(format!(
+                "{sign}{}.{}",
+                &padded[..split],
+                &padded[split..]
+            )));
+        }
+        Ok(Arc::new(StringArray::from(out)))
+    }
+}
+
 impl VArrowScalar for Arithmetic {
     type State = ();
 
@@ -91,6 +165,7 @@ fn rounded(n: BigInt, d: &BigInt) -> BigInt {
 }
 
 pub fn install(db: &Connection) -> duckdb::Result<()> {
+    db.register_scalar_function::<NumericArithmetic>("bq_numeric_arithmetic")?;
     db.register_scalar_function::<Arithmetic>("bq_big_arithmetic")?;
     db.register_scalar_function::<Cast>("bq_big_cast")?;
     db.register_scalar_function::<Scaled>("bq_big_scaled")?;

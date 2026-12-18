@@ -297,30 +297,31 @@ pub(crate) fn text_format(args: &[String]) -> Option<String> {
     Some(result)
 }
 
+pub(crate) fn unwrap_collation(value: &str) -> Option<(String, String)> {
+    let value = value.trim();
+    if !value.get(..7)?.eq_ignore_ascii_case("COLLATE") {
+        return None;
+    }
+    let chars: alloc::vec::Vec<char> = value.chars().collect();
+    let open = chars.iter().position(|c| !c.is_whitespace() && *c == '(')?;
+    let (args, end) = crate::lexer::function_args(&chars, open).ok()?;
+    if end != chars.len() || args.len() != 2 {
+        return None;
+    }
+    Some((args[0].clone(), args[1].clone()))
+}
+
 pub(crate) fn collated_affix(
     function: &str,
     args: &[String],
 ) -> Option<Result<String, &'static str>> {
-    fn unwrap(value: &str) -> Option<(String, String)> {
-        let value = value.trim();
-        if !value.get(..7)?.eq_ignore_ascii_case("COLLATE") {
-            return None;
-        }
-        let chars: alloc::vec::Vec<char> = value.chars().collect();
-        let open = chars.iter().position(|c| !c.is_whitespace() && *c == '(')?;
-        let (args, end) = crate::lexer::function_args(&chars, open).ok()?;
-        if end != chars.len() || args.len() != 2 {
-            return None;
-        }
-        Some((args[0].clone(), args[1].clone()))
-    }
     let (left, right, replacement) = match args {
         [left, right] => (left, right, None),
         [left, right, replacement] => (left, right, Some(replacement)),
         _ => return None,
     };
-    let first = unwrap(left);
-    let second = unwrap(right);
+    let first = unwrap_collation(left);
+    let second = unwrap_collation(right);
     if first.is_none() && second.is_none() {
         return None;
     }

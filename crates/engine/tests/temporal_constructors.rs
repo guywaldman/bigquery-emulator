@@ -12,7 +12,14 @@ fn constructors_and_current_time() {
     assert_eq!(row["parsed_dt"], row["dt"]);
     assert_eq!(row["parsed"], row["d"]);
     assert!(!row["ts"].is_null());
+    let formatted = engine.query("p", "SELECT STRING(DATETIME '1234-01-02 21:22:23') AS d, STRING(TIME '01:02:03.456789') AS t, STRING(JSON '\"hello\"') AS j", &json!({})).unwrap();
+    assert_eq!(
+        formatted.rows[0],
+        json!({"d":"1234-01-02 21:22:23", "t":"01:02:03.456789", "j":"hello"})
+    );
     let current = engine.query("p", "SELECT CURRENT_DATE() AS d, CURRENT_TIME() AS t, CURRENT_DATETIME() AS dt, CURRENT_TIMESTAMP() AS ts", &json!({})).unwrap();
+    let keywords = engine.query("p", "SELECT CURRENT_TIME = CURRENT_TIME() AS t, CURRENT_DATETIME = CURRENT_DATETIME() AS dt", &json!({})).unwrap();
+    assert_eq!(keywords.rows[0], json!({"t": true, "dt": true}));
     assert_eq!(
         current.schema["fields"]
             .as_array()

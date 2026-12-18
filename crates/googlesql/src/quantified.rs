@@ -126,19 +126,16 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
             };
             let comparison = if op.contains("LIKE") {
                 format!("__bq_left {op} __bq_value ESCAPE chr(92)")
+            } else if matches!(op, "<" | ">" | "<=" | ">=") {
+                format!("bq_internal.`quantified_order`(__bq_left, __bq_value, '{op}')")
             } else {
                 let nan_result = if matches!(op, "!=" | "<>") {
                     "TRUE"
                 } else {
                     "FALSE"
                 };
-                let array_guard = if matches!(op, "<" | ">" | "<=" | ">=") {
-                    "WHEN starts_with(typeof(__bq_left), 'ARRAY<') OR starts_with(typeof(__bq_value), 'ARRAY<') THEN error('unsupported quantified array ordering') "
-                } else {
-                    ""
-                };
                 format!(
-                    "CASE {array_guard}WHEN __bq_left IS NULL OR __bq_value IS NULL THEN NULL WHEN (typeof(__bq_left) = 'FLOAT64' AND isnan(TRY_CAST(__bq_left AS DOUBLE))) OR (typeof(__bq_value) = 'FLOAT64' AND isnan(TRY_CAST(__bq_value AS DOUBLE))) THEN {nan_result} ELSE __bq_left {op} __bq_value END"
+                    "CASE WHEN __bq_left IS NULL OR __bq_value IS NULL THEN NULL WHEN (typeof(__bq_left) = 'FLOAT64' AND isnan(TRY_CAST(__bq_left AS DOUBLE))) OR (typeof(__bq_value) = 'FLOAT64' AND isnan(TRY_CAST(__bq_value AS DOUBLE))) THEN {nan_result} ELSE __bq_left {op} __bq_value END"
                 )
             };
             let replacement = format!(

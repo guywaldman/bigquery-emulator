@@ -26,6 +26,8 @@ For `--upstream-aliases`, the padding testlib's `TestStringFunction<std::string>
 
 Feature gates are not enforced. A passing result is evidence for the extracted case, not a claim of full upstream compliance.
 
+Expected division-by-zero errors count as passes only when the upstream out-of-range reason and the API's sanitized error message match; these passes are separately flagged as `verified_error_reason`. Other expected errors remain unverified.
+
 The internal-only `regexp_match` builtin is adapted to `REGEXP_CONTAINS` with absolute start/end anchors in `--upstream-aliases`. Its upstream testlib vectors specify full-match behavior and the builtin is marked unavailable for external SQL use. Arguments and expected booleans are unchanged.
 
 Binary `starts_with_collator`, `ends_with_collator`, and `strpos_with_collator` vectors map to their corresponding SQL functions with binary semantics. Their first testlib argument selects the binary collator.

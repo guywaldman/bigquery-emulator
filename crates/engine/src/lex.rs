@@ -217,7 +217,15 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
                 && ty.child(0).id() == LogicalTypeId::Varchar
         })
         .collect();
-    if !big.iter().any(|v| *v) {
+    let float: Vec<bool> = (0..stmt.column_count())
+        .map(|i| {
+            matches!(
+                stmt.column_logical_type(i).id(),
+                LogicalTypeId::Float | LogicalTypeId::Double
+            )
+        })
+        .collect();
+    if !big.iter().any(|v| *v) && !float.iter().any(|v| *v) {
         return None;
     }
     let tokens = tokens(sql, false);
@@ -304,8 +312,25 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
             .filter(|(_, name)| name.eq_ignore_ascii_case(&key.text))
             .map(|(i, _)| i)
             .collect::<Vec<_>>();
-        if matches.len() == 1 && big[matches[0]] {
-            replacements.push((key.start, key.end, sources[matches[0]]));
+        if matches.len() == 1 && (big[matches[0]] || float[matches[0]]) {
+            let source = sources[matches[0]];
+            let replacement = if big[matches[0]] {
+                format!("bq_internal.big_scaled({source})")
+            } else {
+                let direction = if tokens
+                    .get(i + 1)
+                    .is_some_and(|t| t.text.eq_ignore_ascii_case("DESC"))
+                {
+                    "DESC"
+                } else {
+                    "ASC"
+                };
+                let nulls = if direction == "DESC" { "LAST" } else { "FIRST" };
+                format!(
+                    "CASE WHEN {source} IS NULL THEN NULL WHEN isnan({source}) THEN 0 ELSE 1 END {direction} NULLS {nulls}, {source}"
+                )
+            };
+            replacements.push((key.start, key.end, replacement));
         }
         i += 1;
         if tokens.get(i).is_some_and(|t| {
@@ -331,7 +356,7 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
     }
     let mut result = sql.to_owned();
     for (start, end, source) in replacements.into_iter().rev() {
-        result.replace_range(start..end, &format!("bq_internal.big_scaled({source})"));
+        result.replace_range(start..end, &source);
     }
     Some(result)
 }

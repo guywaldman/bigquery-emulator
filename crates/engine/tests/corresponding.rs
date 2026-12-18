@@ -131,3 +131,29 @@ fn corresponding_with_cte_and_except() {
         vec![json!({"a":1,"b":null}), json!({"a":null,"b":2})]
     );
 }
+
+#[test]
+fn outer_by_name_modes() {
+    let engine = Engine::open(None).unwrap();
+    for (mode, expected) in [
+        (
+            "FULL OUTER",
+            vec![json!({"k":1,"a":2,"b":null}), json!({"k":3,"a":null,"b":4})],
+        ),
+        (
+            "LEFT OUTER",
+            vec![json!({"k":1,"a":2}), json!({"k":3,"a":null})],
+        ),
+    ] {
+        let sql = format!("SELECT 1 AS k, 2 AS a {mode} UNION ALL BY NAME SELECT 3 AS k, 4 AS b");
+        let result = engine.query("p", &sql, &json!({})).unwrap();
+        assert_eq!(result.rows, expected);
+        assert!(
+            result.schema["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|field| field["type"] == "INTEGER")
+        );
+    }
+}

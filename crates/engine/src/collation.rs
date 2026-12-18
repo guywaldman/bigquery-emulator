@@ -19,6 +19,11 @@ pub(crate) fn replace(_: &str, _: &str, _: &str, _: &str) -> Result<String, &'st
     Err("ICU collation support is unavailable")
 }
 
+#[cfg(not(feature = "collation"))]
+pub(crate) fn sort_key(_: &str, _: &str) -> Result<Vec<u8>, &'static str> {
+    Err("ICU collation support is unavailable")
+}
+
 #[cfg(feature = "collation")]
 mod icu {
     use super::Direction;
@@ -42,6 +47,8 @@ mod icu {
     ) -> *mut c_void;
     type SearchMove = unsafe extern "C" fn(*mut c_void, *mut i32) -> i32;
     type SearchLength = unsafe extern "C" fn(*const c_void) -> i32;
+    type SearchCollator = unsafe extern "C" fn(*const c_void) -> *const c_void;
+    type SortKey = unsafe extern "C" fn(*const c_void, *const u16, i32, *mut u8, i32) -> i32;
     struct Icu {
         _library: Library,
         open: Open,
@@ -53,6 +60,8 @@ mod icu {
         last: SearchMove,
         next: SearchMove,
         length: SearchLength,
+        search_collator: SearchCollator,
+        sort_key: SortKey,
     }
 
     fn api() -> Result<&'static Icu, &'static str> {
@@ -125,6 +134,8 @@ mod icu {
                             last: symbol(&library, "usearch_last", &suffix)?,
                             next: symbol(&library, "usearch_next", &suffix)?,
                             length: symbol(&library, "usearch_getMatchedLength", &suffix)?,
+                            search_collator: symbol(&library, "usearch_getCollator", &suffix)?,
+                            sort_key: symbol(&library, "ucol_getSortKey", &suffix)?,
                             _library: library,
                         })
                     })()
@@ -167,6 +178,9 @@ mod icu {
         unsafe {
             let collator = (api.open)(locale.as_ptr(), &mut status);
             if collator.is_null() || status > 0 {
+                if !collator.is_null() {
+                    (api.close)(collator);
+                }
                 return Err("Unable to initialize ICU collation");
             }
             if status == -127 && locale.as_bytes() != b"und" {
@@ -186,6 +200,9 @@ mod icu {
                 &mut status,
             );
             if search.is_null() || status > 0 {
+                if !search.is_null() {
+                    (api.search_close)(search);
+                }
                 (api.close)(collator);
                 return Err("Unable to initialize ICU search");
             }
@@ -205,7 +222,7 @@ mod icu {
         direction: Direction,
     ) -> Result<Option<(usize, usize)>, &'static str> {
         if text.is_empty() || pattern.is_empty() {
-            return Ok(None);
+            return search("a", "a", spec, |_, _, _, _| Ok(None));
         }
         search(text, pattern, spec, |api, search, _, status| unsafe {
             let position = match direction {
@@ -221,6 +238,24 @@ mod icu {
                 .then_some((position as usize, (position + length) as usize)))
         })
     }
+    pub(crate) fn sort_key(text: &str, spec: &str) -> Result<Vec<u8>, &'static str> {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let len = i32::try_from(text.len()).map_err(|_| "Collation input too large")?;
+        search("a", "a", spec, |api, search, _, _| unsafe {
+            let collator = (api.search_collator)(search);
+            let required = (api.sort_key)(collator, text.as_ptr(), len, std::ptr::null_mut(), 0);
+            if required <= 0 || required > 10 * 1024 * 1024 {
+                return Err("Collation key too large");
+            }
+            let mut result = vec![0; required as usize];
+            let written =
+                (api.sort_key)(collator, text.as_ptr(), len, result.as_mut_ptr(), required);
+            if written != required {
+                return Err("ICU collation key failed");
+            }
+            Ok(result)
+        })
+    }
     pub(crate) fn replace(
         text: &str,
         pattern: &str,
@@ -228,7 +263,7 @@ mod icu {
         spec: &str,
     ) -> Result<String, &'static str> {
         if text.is_empty() || pattern.is_empty() {
-            return Ok(text.to_owned());
+            return search("a", "a", spec, |_, _, _, _| Ok(text.to_owned()));
         }
         search(text, pattern, spec, |api, search, text, status| unsafe {
             let replacement: Vec<u16> = replacement.encode_utf16().collect();
@@ -267,7 +302,7 @@ mod icu {
     }
 }
 #[cfg(feature = "collation")]
-pub(crate) use icu::{find, replace};
+pub(crate) use icu::{find, replace, sort_key};
 
 #[cfg(test)]
 mod tests {

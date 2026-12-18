@@ -43,6 +43,8 @@ Jobs run synchronously and cannot be cancelled. Dry runs validate a single query
 
 Query-result caching reuses retained job snapshots for a conservative subset of deterministic, table-free SELECTs. Queries that reference tables, sessions, volatile functions or unrecognized functions execute normally.
 
+Sessions retain a project-scoped connection for one hour of inactivity, with a limit of 128 sessions. Temporary typed `CREATE TABLE AS SELECT` runs atomically within the session.
+
 ## Indexes and geography
 
 `CREATE SEARCH INDEX ix ON dataset.items (id)` creates a DuckDB adaptive radix tree index for selective lookups. Use `DROP SEARCH INDEX ix ON dataset.items` to remove it. Full-text search, analyzers and `ALL COLUMNS` are unsupported.

@@ -463,6 +463,44 @@ trim_impl!(Rtrim, false, true);
 
 struct CollatedStartsWith;
 struct CollatedEndsWith;
+struct CollationKey;
+impl VArrowScalar for CollationKey {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8, DataType::Utf8],
+            DataType::Binary,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let specs = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let mut output = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if values.is_null(i) || specs.is_null(i) {
+                output.push(None);
+                continue;
+            }
+            let spec = specs.value(i);
+            output.push(Some(if spec.is_empty() || spec == "binary" {
+                values.value(i).as_bytes().to_vec()
+            } else {
+                crate::collation::sort_key(values.value(i), spec)?
+            }));
+        }
+        Ok(Arc::new(BinaryArray::from_iter(
+            output.iter().map(|v| v.as_deref()),
+        )))
+    }
+}
 fn collated_affix(input: RecordBatch, prefix: bool) -> Result<Arc<dyn Array>, Box<dyn Error>> {
     let values = input
         .column(0)
@@ -554,15 +592,21 @@ impl VArrowScalar for CollatedStrpos {
                 columns[1].value(i),
                 columns[2].value(i),
             );
-            let position = if pattern.is_empty() {
-                1
-            } else if spec.is_empty() || spec == "binary" {
+            let position = if spec.is_empty() || spec == "binary" {
                 value
                     .find(pattern)
                     .map_or(0, |index| value[..index].chars().count() as i64 + 1)
             } else {
-                crate::collation::find(value, pattern, spec, crate::collation::Direction::First)?
-                    .map_or(0, |(index, _)| {
+                let found = crate::collation::find(
+                    value,
+                    pattern,
+                    spec,
+                    crate::collation::Direction::First,
+                )?;
+                if pattern.is_empty() {
+                    1
+                } else {
+                    found.map_or(0, |(index, _)| {
                         value
                             .chars()
                             .scan(0, |n, c| {
@@ -574,6 +618,7 @@ impl VArrowScalar for CollatedStrpos {
                             .count() as i64
                             + 1
                     })
+                }
             };
             output.push(Some(position));
         }
@@ -1825,22 +1870,22 @@ impl VArrowScalar for SplitSubstr {
                 output.push(Some(""));
                 continue;
             }
-            let total = value.match_indices(delimiter).count() + 1;
             let index = if start < 0 {
+                let total = value.match_indices(delimiter).count() + 1;
                 total.saturating_sub(usize::try_from(start.unsigned_abs()).unwrap_or(usize::MAX))
             } else {
                 usize::try_from(start)
                     .unwrap_or(usize::MAX)
                     .saturating_sub(1)
             };
-            if index >= total {
-                output.push(Some(""));
-                continue;
-            }
             let begin = if index == 0 {
                 0
             } else {
-                value.match_indices(delimiter).nth(index - 1).unwrap().0 + delimiter.len()
+                let Some((position, _)) = value.match_indices(delimiter).nth(index - 1) else {
+                    output.push(Some(""));
+                    continue;
+                };
+                position + delimiter.len()
             };
             let end = value[begin..]
                 .match_indices(delimiter)
@@ -2282,6 +2327,7 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<Ltrim>("bq_ltrim")?;
     db.register_scalar_function::<Rtrim>("bq_rtrim")?;
     db.register_scalar_function::<CollatedStartsWith>("bq_collated_starts_with")?;
+    db.register_scalar_function::<CollationKey>("bq_collation_key")?;
     db.register_scalar_function::<CollatedEndsWith>("bq_collated_ends_with")?;
     db.register_scalar_function::<CollatedStrpos>("bq_collated_strpos")?;
     db.register_scalar_function::<CollatedReplace>("bq_collated_replace")?;

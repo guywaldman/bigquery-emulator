@@ -223,6 +223,7 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
                 "CORR",
                 "APPROX_COUNT_DISTINCT",
                 "APPROX_QUANTILES",
+                "GROUPING(",
             ]
             .iter()
             .any(|name| value.contains(name))
@@ -288,6 +289,9 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
     let approximate = values
         .iter()
         .any(|v| v.to_ascii_uppercase().starts_with("APPROX_COUNT_DISTINCT("));
+    let grouping = values
+        .iter()
+        .any(|v| v.to_ascii_uppercase().contains("GROUPING("));
     if approximate
         && values.iter().any(|v| {
             let v = v.to_ascii_uppercase();
@@ -304,7 +308,12 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
             || v.starts_with("CORR(")
             || (approximate && v.ends_with(" AS DOUBLE)"))
     }) || (approximate && operators.contains(&'/'));
-    let integer = approximate && !float;
+    let integer_grouping = grouping
+        && values.iter().all(|value| {
+            let value = value.to_ascii_uppercase();
+            value.contains("GROUPING(") || value.ends_with(" AS BIGINT)")
+        });
+    let integer = (approximate || integer_grouping) && !float;
     let operand = |i| {
         if float {
             format!("CAST(bq_values.v{i} AS DOUBLE)")
@@ -338,6 +347,7 @@ fn rewrite_aggregate_arithmetic(sql: &str) -> Option<String> {
             "CORR",
             "APPROX_COUNT_DISTINCT",
             "approx_quantiles",
+            "GROUPING(",
         ]
         .iter()
         .any(|name| sql.contains(name))

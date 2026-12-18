@@ -80,7 +80,12 @@ pub struct Engine {
     anonymous_results: Arc<Mutex<AnonymousResults>>,
     history: Arc<Mutex<history::History>>,
     table_creations: Arc<[Mutex<()>; 64]>,
+    sessions: Arc<Mutex<std::collections::HashMap<(String, String), Session>>>,
     partitions_present: Arc<std::sync::atomic::AtomicBool>,
+}
+struct Session {
+    connection: Arc<Mutex<Connection>>,
+    last_used: std::time::Instant,
 }
 /// Immutable result batches shared by REST pages and Storage Read sessions.
 pub struct AnonymousResult {
@@ -265,6 +270,7 @@ impl Engine {
             history: Arc::default(),
             partitions_present: Arc::new(std::sync::atomic::AtomicBool::new(partitions_present)),
             table_creations: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
+            sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
         })
     }
     /// The job owns its snapshot. Eviction releases it without a second cache policy.
@@ -775,6 +781,65 @@ impl Engine {
             .map_err(|_| Error::Internal("table creation lock unavailable".into()))
     }
 
+    pub fn create_session(&self, project: &str, id: &str) -> Result<()> {
+        let connection = self.lock()?.try_clone()?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| Error::Internal("session registry unavailable".into()))?;
+        sessions.retain(|_, session| {
+            session.last_used.elapsed() < std::time::Duration::from_secs(3600)
+                || Arc::strong_count(&session.connection) > 1
+        });
+        if sessions.len() >= 128 {
+            return Err(Error::Invalid("session limit reached".into()));
+        }
+        let key = (project.to_owned(), id.to_owned());
+        if sessions.contains_key(&key) {
+            return Err(Error::Conflict("session already exists".into()));
+        }
+        sessions.insert(
+            key,
+            Session {
+                connection: Arc::new(Mutex::new(connection)),
+                last_used: std::time::Instant::now(),
+            },
+        );
+        Ok(())
+    }
+
+    pub fn delete_session(&self, project: &str, id: &str) -> Result<()> {
+        self.sessions
+            .lock()
+            .map_err(|_| Error::Internal("session registry unavailable".into()))?
+            .remove(&(project.to_owned(), id.to_owned()));
+        Ok(())
+    }
+
+    fn session(&self, project: &str, id: &str) -> Result<Arc<Mutex<Connection>>> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| Error::Internal("session registry unavailable".into()))?;
+        let key = (project.to_owned(), id.to_owned());
+        let expired = sessions.get(&key).is_some_and(|s| {
+            s.last_used.elapsed() >= std::time::Duration::from_secs(3600)
+                && Arc::strong_count(&s.connection) == 1
+        });
+        if expired {
+            sessions.remove(&key);
+        }
+        let session = sessions
+            .get_mut(&key)
+            .ok_or_else(|| Error::NotFound("Session not found".into()))?;
+        session.last_used = std::time::Instant::now();
+        Ok(session.connection.clone())
+    }
+
+    pub fn validate_session(&self, project: &str, id: &str) -> Result<()> {
+        self.session(project, id).map(|_| ())
+    }
+
     pub fn ingestion_partition_source(&self, p: &str, d: &str, t: &str) -> Result<String> {
         let db = self.lock()?;
         let (generation, epoch) = partition::spans(&db, p, d, t)?;
@@ -934,17 +999,83 @@ impl Engine {
             Vec::new()
         };
         tracing::trace!(stage = "translation", "query stage");
+        let session_id = config["__sessionId"].as_str();
+        let temp_ctas = if session_id.is_some() {
+            let tokens = lex::tokens(sql, true);
+            let is = |i: usize, word: &str| {
+                tokens
+                    .get(i)
+                    .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
+            };
+            if is(0, "CREATE")
+                && (is(1, "TEMP") || is(1, "TEMPORARY"))
+                && is(2, "TABLE")
+                && tokens.get(4).is_some_and(|t| t.text == "(")
+            {
+                let mut depth = 0usize;
+                let mut close = None;
+                for (i, token) in tokens.iter().enumerate().skip(4) {
+                    if !token.quoted && token.text == "(" {
+                        depth += 1;
+                    }
+                    if !token.quoted && token.text == ")" {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            close = Some(i);
+                            break;
+                        }
+                    }
+                }
+                if let Some(close) = close.filter(|i| is(i + 1, "AS")) {
+                    if tokens
+                        .iter()
+                        .enumerate()
+                        .any(|(i, t)| !t.quoted && t.text == ";" && i + 1 != tokens.len())
+                    {
+                        return Err(Error::InvalidQuery("Expected a single statement".into()));
+                    }
+                    let name = &tokens[3].text;
+                    let (create, create_values) = bind_sql(
+                        default_project,
+                        None,
+                        &sql[..tokens[close + 1].start],
+                        config,
+                    )?;
+                    let (query, query_values) = bind_sql(
+                        default_project,
+                        default,
+                        &sql[tokens[close + 1].end..],
+                        config,
+                    )?;
+                    Some((
+                        create,
+                        create_values,
+                        format!("INSERT INTO {} {query}", googlesql::ident(name)),
+                        query_values,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let (sql, values) = if internal {
             (sql.to_owned(), Vec::new())
         } else {
             bind_sql(default_project, default, sql, config)?
         };
-        let db = self.lock()?.try_clone()?;
-        #[cfg(feature = "geo")]
-        geo::configure(&db)?;
-        #[cfg(not(feature = "geo"))]
-        db.execute_batch("SET search_path='bq_internal,main'")?;
-        let sql = wildcard::expand(&db, sql)?;
+        let session = config["__sessionId"]
+            .as_str()
+            .map(|id| self.session(p, id))
+            .transpose()?;
+        let owned = if session.is_none() {
+            Some(self.lock()?.try_clone()?)
+        } else {
+            None
+        };
         if mode == QueryMode::DryRun
             && sql.contains(';')
             && lex::tokens(&sql, false)
@@ -969,10 +1100,40 @@ impl Engine {
         });
         let execute = move || -> Result<()> {
             tracing::trace!(stage = "execution", "query stage");
-            let mut prepared_sql = sql;
+            let guard = session
+                .as_ref()
+                .map(|connection| {
+                    connection
+                        .lock()
+                        .map_err(|_| Error::Internal("session unavailable".into()))
+                })
+                .transpose()?;
+            let db = guard
+                .as_deref()
+                .or(owned.as_ref())
+                .ok_or_else(|| Error::Internal("connection unavailable".into()))?;
+            #[cfg(feature = "geo")]
+            geo::configure(db)?;
+            #[cfg(not(feature = "geo"))]
+            db.execute_batch("SET search_path='bq_internal,main'")?;
+            if let Some((create, create_values, insert, insert_values)) = temp_ctas {
+                db.execute_batch("BEGIN TRANSACTION")?;
+                let result = (|| -> Result<()> {
+                    db.execute(&create, duckdb::params_from_iter(create_values.iter()))?;
+                    db.execute(&insert, duckdb::params_from_iter(insert_values.iter()))?;
+                    db.execute_batch("COMMIT")?;
+                    Ok(())
+                })();
+                if result.is_err() {
+                    let _ = db.execute_batch("ROLLBACK");
+                }
+                result?;
+                return Ok(());
+            }
+            let mut prepared_sql = wildcard::expand(db, sql)?;
             let mut stmt = match db.prepare(&prepared_sql) {
                 Err(error) if !internal && error.to_string().contains("(STRUCT(") => {
-                    prepared_sql = lex::struct_subscripts(&db, &prepared_sql).ok_or(error)?;
+                    prepared_sql = lex::struct_subscripts(db, &prepared_sql).ok_or(error)?;
                     db.prepare(&prepared_sql).map_err(|e| {
                         diagnostics::query(
                             e,
@@ -1070,7 +1231,7 @@ impl Engine {
             }
             Ok(())
         };
-        if large_with || deep {
+        let result = if large_with || deep {
             let span = tracing::Span::current();
             std::thread::scope(|scope| {
                 std::thread::Builder::new()
@@ -1085,7 +1246,14 @@ impl Engine {
             })
         } else {
             execute()
+        };
+        if let Some(id) = session_id
+            && let Ok(mut sessions) = self.sessions.lock()
+            && let Some(session) = sessions.get_mut(&(p.to_owned(), id.to_owned()))
+        {
+            session.last_used = std::time::Instant::now();
         }
+        result
     }
     pub fn query(&self, p: &str, sql: &str, config: &Value) -> Result<QueryResult> {
         self.query_mode(p, sql, config, QueryMode::GoogleSql)

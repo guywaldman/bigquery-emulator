@@ -319,6 +319,16 @@ pub(super) fn execute(
             words.push((sql.len(), sql.len(), "END"));
             words.len() - 1
         }
+        None if tokens.windows(2).any(|tokens| {
+            !tokens[0].quoted
+                && (tokens[0].text.eq_ignore_ascii_case("STRING")
+                    || tokens[0].text.eq_ignore_ascii_case("BYTES"))
+                && tokens[1].text == "("
+        }) && !words.iter().any(|(_, _, kind)| *kind == "AS") =>
+        {
+            words.push((sql.len(), sql.len(), "END"));
+            words.len() - 1
+        }
         None => return Ok(false),
     };
     if words.iter().take(first).any(|(_, _, kind)| *kind == "AS") {
@@ -416,6 +426,7 @@ pub(super) fn execute(
     let mut ddl_sql = sql[..words[first].0].to_owned();
     let mut geo_fields = Vec::new();
     let mut replacements = Vec::new();
+    let mut constraints = Vec::new();
     let mut depth = 0usize;
     for (index, token) in tokens
         .iter()
@@ -430,6 +441,19 @@ pub(super) fn execute(
             depth = depth.saturating_sub(1);
             continue;
         }
+        if !token.quoted
+            && (token.text.eq_ignore_ascii_case("STRING")
+                || token.text.eq_ignore_ascii_case("BYTES"))
+            && tokens.get(index + 1).is_some_and(|t| t.text == "(")
+            && (depth > 1
+                || tokens
+                    .get(index.wrapping_sub(1))
+                    .is_some_and(|t| t.text == "<"))
+        {
+            return Err(invalid(
+                "maximum length on nested or repeated fields is unsupported",
+            ));
+        }
         if depth == 1
             && !token.quoted
             && token.text.eq_ignore_ascii_case("GEOGRAPHY")
@@ -439,16 +463,55 @@ pub(super) fn execute(
             geo_fields.push(
                 json!({"name": tokens[index - 1].text, "type": "GEOGRAPHY", "mode": "NULLABLE"}),
             );
-            replacements.push((token.start, token.end));
+            replacements.push((token.start, token.end, "STRING".to_owned()));
+        }
+        if depth == 1
+            && !token.quoted
+            && (token.text.eq_ignore_ascii_case("STRING")
+                || token.text.eq_ignore_ascii_case("BYTES"))
+            && index >= 2
+            && matches!(tokens[index - 2].text.as_str(), "(" | ",")
+            && tokens.get(index + 1).is_some_and(|t| t.text == "(")
+        {
+            let length = tokens
+                .get(index + 2)
+                .and_then(|t| t.text.parse::<u64>().ok())
+                .ok_or_else(|| invalid("invalid maximum length"))?;
+            if !tokens.get(index + 3).is_some_and(|t| t.text == ")") {
+                return Err(invalid("invalid maximum length"));
+            }
+            let required = tokens
+                .get(index + 4)
+                .is_some_and(|t| t.text.eq_ignore_ascii_case("NOT"))
+                && tokens
+                    .get(index + 5)
+                    .is_some_and(|t| t.text.eq_ignore_ascii_case("NULL"));
+            let field = json!({"name":tokens[index - 1].text,"type":token.text.to_ascii_uppercase(),"mode":if required {"REQUIRED"} else {"NULLABLE"},"maxLength":length.to_string()});
+            constraints.push(
+                catalog::length_constraint(&field)?
+                    .ok_or_else(|| invalid("invalid maximum length"))?,
+            );
+            replacements.push((
+                token.start,
+                tokens[index + 3].end,
+                crate::types::sql_type(&field)?,
+            ));
+            geo_fields.push(field);
         }
     }
-    for (start, end) in replacements.into_iter().rev() {
-        ddl_sql.replace_range(start..end, "STRING");
+    for (start, end, replacement) in replacements.into_iter().rev() {
+        ddl_sql.replace_range(start..end, &replacement);
     }
     if !geo_fields.is_empty() {
         resource["schema"]["fields"] = json!(geo_fields);
     }
     let (mut native, mut values) = bind_sql(project, default, &ddl_sql, config)?;
+    if !constraints.is_empty() {
+        let close = native
+            .rfind(')')
+            .ok_or_else(|| invalid("invalid table definition"))?;
+        native.insert_str(close, &format!(", {}", constraints.join(", ")));
+    }
     let mut insert = None;
     if let Some(start) = query_start {
         let end = tokens

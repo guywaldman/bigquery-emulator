@@ -18,6 +18,7 @@ from expected_values import (
     parse_null_array_expected,
     schema_matches,
     type_mapped,
+    verified_error,
 )
 
 parser = argparse.ArgumentParser()
@@ -428,6 +429,10 @@ try:
                     record("unverified_failed_fixture", str((status, j))[:300])
                     continue
                 if negative:
+                    if error and verified_error(ex, status, j):
+                        flags["verified_error_reason"] = True
+                        record("pass", "matching division by zero error")
+                        continue
                     record(
                         "unverified_expected_error"
                         if error

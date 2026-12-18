@@ -25,6 +25,65 @@ async fn query(app: &axum::Router, sql: &str) -> (StatusCode, Value) {
 }
 
 #[tokio::test]
+async fn struct_grouping_union_star_and_window_regressions() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let cases = [
+        (
+            "SELECT CAST(STRUCT(42 AS a) AS STRUCT<b FLOAT64>) AS v",
+            vec![json!({"f":[{"v":{"f":[{"v":"42.0"}]}}]})],
+            vec!["RECORD"],
+        ),
+        (
+            "SELECT GROUPING(a)*2+GROUPING(b) AS v FROM (SELECT 1 AS a,2 AS b) GROUP BY CUBE(a,b) ORDER BY v",
+            (0..4).map(|n| json!({"f":[{"v":n.to_string()}]})).collect(),
+            vec!["INTEGER"],
+        ),
+        (
+            "SELECT 1 AS k,2 AS a FULL OUTER UNION ALL BY NAME SELECT 3 AS k,4 AS b",
+            vec![
+                json!({"f":[{"v":"1"},{"v":"2"},{"v":null}]}),
+                json!({"f":[{"v":"3"},{"v":null},{"v":"4"}]}),
+            ],
+            vec!["INTEGER", "INTEGER", "INTEGER"],
+        ),
+        (
+            "SELECT * EXCEPT(b) REPLACE(a*10 AS a) FROM (SELECT 1 AS a,2 AS b,3 AS c)",
+            vec![json!({"f":[{"v":"10"},{"v":"3"}]})],
+            vec!["INTEGER", "INTEGER"],
+        ),
+        (
+            "SELECT x,SUM(x) OVER (PARTITION BY MOD(x,2) ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS v FROM UNNEST([1,2,3,4]) x ORDER BY x",
+            vec![
+                json!({"f":[{"v":"1"},{"v":"1"}]}),
+                json!({"f":[{"v":"2"},{"v":"2"}]}),
+                json!({"f":[{"v":"3"},{"v":"4"}]}),
+                json!({"f":[{"v":"4"},{"v":"6"}]}),
+            ],
+            vec!["INTEGER", "INTEGER"],
+        ),
+    ];
+    for (sql, expected, types) in cases {
+        let (status, body) = query(&app, sql).await;
+        assert_eq!(status, StatusCode::OK, "{sql}: {body}");
+        assert_eq!(body["rows"], json!(expected), "{sql}");
+        assert_eq!(
+            body["schema"]["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|field| field["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            types,
+            "{sql}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn query_function_results_are_serialized_as_bigquery_json() {
     let dir = tempfile::tempdir().unwrap();
     let app = bq_rest::router(
@@ -291,4 +350,29 @@ async fn trailing_null_predicates_remain_usable() {
         assert_eq!(status, StatusCode::OK, "{sql}: {body}");
         assert_eq!(body["rows"][0]["f"][0]["v"], expected, "{sql}");
     }
+}
+
+#[tokio::test]
+async fn json_set_and_percentile_respect_nulls_return_expected_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, result) = query(&app, "SELECT JSON_SET(JSON '{}', '$.x', JSON '[]', '$.x[2].y', 42) AS v, TYPEOF(JSON_SET(JSON '[1]', '$[3]', 42)) AS t").await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["schema"]["fields"][0]["type"], "JSON");
+    assert_eq!(
+        result["rows"][0]["f"][0]["v"],
+        "{\"x\":[null,null,{\"y\":42}]}"
+    );
+    assert_eq!(result["rows"][0]["f"][1]["v"], "JSON");
+    let (status, result) = query(&app, "SELECT DISTINCT PERCENTILE_CONT(x,0.5 RESPECT NULLS) OVER() AS c, PERCENTILE_DISC(x,0.5 RESPECT NULLS) OVER() AS d, PERCENTILE_CONT(x,0.5 IGNORE NULLS) OVER() AS ci, PERCENTILE_DISC(x,0.5 IGNORE NULLS) OVER() AS di FROM UNNEST([NULL,2,4,6]) x").await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["rows"][0]["f"],
+        json!([{"v":"3.0"},{"v":"2"},{"v":"4.0"},{"v":"4"}])
+    );
+    assert_eq!(result["schema"]["fields"][0]["type"], "FLOAT");
+    assert_eq!(result["schema"]["fields"][1]["type"], "INTEGER");
 }

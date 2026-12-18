@@ -33,6 +33,23 @@ class Unsupported(ValueError):
     pass
 
 
+def verified_error(expected, status, response):
+    error = response.get("error", {})
+    return (
+        status == 400
+        and "\nERROR:" not in expected
+        and "\n[" not in expected
+        and re.match(
+            r"^ERROR:\s*generic::out_of_range:\s*division by zero\b", expected, re.I
+        )
+        is not None
+        and error.get("message", "").casefold() == "division by zero"
+        and any(
+            item.get("reason") == "invalidQuery" for item in error.get("errors", [])
+        )
+    )
+
+
 def parse_json(text):
     def invalid_constant(value):
         raise ValueError(value)
@@ -322,6 +339,10 @@ def schema_matches(typ, field):
     if typ.name is not None and field.get("name", "").casefold() != typ.name.casefold():
         return False
     if typ.kind == "ARRAY":
+        if typ.children and typ.children[0].kind == "ARRAY":
+            raise Unsupported(
+                "nested arrays have no BigQuery REST schema representation"
+            )
         if field.get("mode") != "REPEATED":
             return False
         return not typ.children or schema_matches(
@@ -361,6 +382,10 @@ def value_matches(actual, expected, typ, field):
         child = typ.children[0] if typ.children else expected.element_type
         if child is None:
             raise Unsupported("array element type")
+        if child.kind == "ARRAY":
+            raise Unsupported(
+                "nested arrays have no BigQuery REST schema representation"
+            )
         if not schema_matches(
             child, {**field, "mode": "NULLABLE", "name": child.name or ""}
         ):
@@ -435,6 +460,7 @@ def value_matches(actual, expected, typ, field):
         except (ValueError, OverflowError, OSError):
             raise Unsupported("timestamp representation")
     if typ.kind in {"TIME", "DATETIME"}:
+
         def normalize_civil(value):
             value = str(value).replace("T", " ")
             head, dot, fraction = value.partition(".")

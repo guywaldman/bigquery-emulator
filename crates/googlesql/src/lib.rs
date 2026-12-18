@@ -404,6 +404,15 @@ pub fn translate_typed(
                     }
                     "INT64" => out.push_str("BIGINT"),
                     "FLOAT64" => out.push_str("DOUBLE"),
+                    "NUMERIC" | "DECIMAL"
+                        if create_table
+                            && !matches!(
+                                chars[i..].iter().find(|c| !c.is_whitespace()),
+                                Some('(' | '\'' | '"')
+                            ) =>
+                    {
+                        out.push_str("DECIMAL(38,9)")
+                    }
                     "TIMESTAMP"
                         if create_table
                             && prior != "AS"
@@ -433,6 +442,16 @@ pub fn translate_typed(
                         out.push_str("TIMESTAMPTZ")
                     }
                     "SAFE_CAST" => out.push_str("TRY_CAST"),
+                    "CURRENT_DATETIME"
+                        if chars[i..].iter().find(|c| !c.is_whitespace()) != Some(&'(') =>
+                    {
+                        out.push_str("make_timestamp(epoch_us(now()))")
+                    }
+                    "CURRENT_TIME"
+                        if chars[i..].iter().find(|c| !c.is_whitespace()) != Some(&'(') =>
+                    {
+                        out.push_str("CAST(make_timestamp(epoch_us(now())) AS TIME)")
+                    }
                     "COUNTIF" => out.push_str("COUNT_IF"),
                     "GENERATE_ARRAY" => out.push_str("GENERATE_SERIES"),
                     "EXCEPT" if out.trim_end().ends_with('*') => out.push_str("EXCLUDE"),
@@ -579,6 +598,23 @@ fn table_name(
         [t] => ident(t),
         _ => name.to_string(),
     }
+}
+
+fn star_except_before(sql: &str) -> bool {
+    let Some(star) = sql.rfind('*') else {
+        return false;
+    };
+    let suffix = sql[star + 1..].trim();
+    let Some(keyword) = suffix.get(..6) else {
+        return false;
+    };
+    if !keyword.eq_ignore_ascii_case("EXCEPT") {
+        return false;
+    }
+    let chars: Vec<char> = suffix[6..].trim_start().chars().collect();
+    chars.first() == Some(&'(')
+        && function_args(&chars, 0)
+            .is_ok_and(|(_, end)| chars[end..].iter().all(|c| c.is_whitespace()))
 }
 
 fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
@@ -1236,6 +1272,37 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     continue;
                 }
             }
+            if upper == "GROUPING" && chars.get(open) == Some(&'(') {
+                let (args, end) = function_args(&chars, open)?;
+                if args.is_empty() {
+                    return Err("GROUPING requires arguments");
+                }
+                let args = args
+                    .iter()
+                    .map(|arg| rewrite_functions(arg, depth + 1))
+                    .collect::<Result<Vec<_>, _>>()?;
+                out.push_str(&format!("CAST(GROUPING({}) AS BIGINT)", args.join(", ")));
+                i = end;
+                continue;
+            }
+            if upper == "COUNT" && chars.get(open) == Some(&'(') {
+                let (args, end) = function_args(&chars, open)?;
+                if let [arg] = args.as_slice()
+                    && let Some(rest) = arg.trim().get(8..)
+                    && arg
+                        .trim()
+                        .get(..8)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("DISTINCT"))
+                    && let Some((value, spec)) = functions::unwrap_collation(rest.trim())
+                {
+                    let value = rewrite_functions(&value, depth + 1)?;
+                    out.push_str(&format!(
+                        "COUNT(DISTINCT bq_collation_key({value}, {spec}))"
+                    ));
+                    i = end;
+                    continue;
+                }
+            }
             if chars.get(open) == Some(&'(')
                 && matches!(
                     upper.as_str(),
@@ -1311,6 +1378,23 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
             }
             if matches!(upper.as_str(), "CAST" | "SAFE_CAST") && chars.get(open) == Some(&'(') {
                 let (args, end) = function_args(&chars, open)?;
+                let raw_arg: String = chars[open + 1..end - 1].iter().collect();
+                if upper == "CAST"
+                    && let Some((value, typ)) = clause(&raw_arg, "AS")
+                    && typ
+                        .trim()
+                        .get(..7)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("STRUCT<"))
+                    && typ.trim().ends_with('>')
+                    && !value.trim().eq_ignore_ascii_case("NULL")
+                {
+                    let target = typ.trim();
+                    let fields = struct_type_fields(&target[7..target.len() - 1], 0)?;
+                    let value = rewrite_functions(value.trim(), depth + 1)?;
+                    out.push_str(&struct_cast(&value, &fields, 0)?);
+                    i = end;
+                    continue;
+                }
                 if let [arg] = args.as_slice()
                     && let Some((cast, format)) = clause(arg, "FORMAT")
                     && let Some((value, typ)) = clause(cast, "AS")
@@ -1537,7 +1621,8 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                 continue;
             }
             if chars.get(open) == Some(&'(')
-                && !(upper == "REPLACE" && out.trim_end().ends_with('*'))
+                && !(upper == "REPLACE"
+                    && (out.trim_end().ends_with('*') || star_except_before(&out)))
                 && !(upper == "RANGE" && range_table_position(&chars, start))
                 && matches!(
                     upper.as_str(),
@@ -1627,6 +1712,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         | "APPROX_QUANTILES"
                         | "JSON_ARRAY_APPEND"
                         | "JSON_ARRAY_INSERT"
+                        | "JSON_SET"
                         | "JSON_VALUE_ARRAY"
                         | "JSON_EXTRACT_ARRAY"
                         | "JSON_EXTRACT_STRING_ARRAY"
@@ -2030,7 +2116,25 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     }
                     ("SAFE_NEGATE", [a]) => format!("bq_internal.`safe_subtract`(0, {a})"),
                     ("DIV", [a, b]) => format!("bq_internal.`big_div`({a}, {b})"),
-                    ("MOD", [a, b]) => format!("bq_internal.`big_mod`({a}, {b})"),
+                    ("MOD", [a, b]) => {
+                        let literal = b
+                            .trim()
+                            .strip_prefix("CAST(")
+                            .and_then(|s| s.strip_suffix(" AS BIGINT)"));
+                        let context = out.to_ascii_uppercase();
+                        let partition = context
+                            .rfind("PARTITION BY")
+                            .is_some_and(|p| context.rfind("ORDER BY").is_none_or(|o| p > o));
+                        if partition
+                            && literal
+                                .and_then(|s| s.trim().parse::<i64>().ok())
+                                .is_some_and(|n| n != 0)
+                        {
+                            format!("main.`%`({a}, {b})")
+                        } else {
+                            format!("bq_internal.`big_mod`({a}, {b})")
+                        }
+                    }
                     ("OFFSET" | "SAFE_OFFSET", [n]) => {
                         format!("greatest({n} + 1, 0)")
                     }
@@ -2256,8 +2360,16 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         }
                     }
                     ("ARRAY_ZIP", _) => array_zip::render(&args, safe)?,
-                    ("ARRAY_FILTER", [_, _]) => array_search::render("ARRAY_FIND_ALL", &args)?,
+                    ("ARRAY_FILTER", [array, _]) => {
+                        if array.contains("struct_pack(") && array.contains("__bq_anon_") {
+                            return Err("unsupported anonymous struct array lambda");
+                        }
+                        array_search::render("ARRAY_FIND_ALL", &args)?
+                    }
                     ("ARRAY_TRANSFORM", [array, lambda]) => {
+                        if array.contains("struct_pack(") && array.contains("__bq_anon_") {
+                            return Err("unsupported anonymous struct array lambda");
+                        }
                         let (variable, expression) = lambda
                             .split_once("->")
                             .ok_or("expected array transform lambda")?;
@@ -2358,7 +2470,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         )
                     }
                     ("GREATEST" | "LEAST", [_, ..]) => format!(
-                        "list_reduce([{}], lambda a,b: if(a IS NULL OR b IS NULL, NULL, {upper}(a,b)))",
+                        "list_reduce([{}], lambda a,b: CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN typeof(a) IN ('DOUBLE','FLOAT') AND (isnan(TRY_CAST(a AS DOUBLE)) OR isnan(TRY_CAST(b AS DOUBLE))) THEN cast_to_type(CAST('NaN' AS DOUBLE), a) ELSE {upper}(a,b) END)",
                         args.join(", ")
                     ),
                     ("FORMAT_DATE" | "FORMAT_DATETIME", [fmt, value]) => {
@@ -2543,6 +2655,30 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         }
                         result
                     }
+                    ("JSON_SET", [value, rest @ ..]) if rest.len() >= 2 => {
+                        let mut pairs = rest;
+                        let mut create = "true".to_string();
+                        if rest.len() % 2 == 1 {
+                            let (name, option) = rest
+                                .last()
+                                .unwrap()
+                                .split_once("=>")
+                                .ok_or("invalid JSON_SET option")?;
+                            if !name.trim().eq_ignore_ascii_case("create_if_missing") {
+                                return Err("invalid JSON_SET option");
+                            }
+                            create = option.trim().to_string();
+                            pairs = &rest[..rest.len() - 1];
+                        }
+                        let mut result = value.clone();
+                        for pair in pairs.as_chunks::<2>().0 {
+                            result = format!(
+                                "CAST(bq_json_set(CAST({result} AS VARCHAR), coalesce(CAST(to_json({}) AS VARCHAR), 'null'), coalesce(CAST(to_json({}) AS VARCHAR), 'null'), coalesce({create}, false), ({create}) IS NULL) AS JSON)",
+                                pair[0], pair[1]
+                            );
+                        }
+                        result
+                    }
                     ("JSON_VALUE_ARRAY" | "JSON_EXTRACT_STRING_ARRAY", [value]) => {
                         format!("bq_internal.`json_value_array`({value}, '$')")
                     }
@@ -2567,7 +2703,10 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                             "(SELECT CASE WHEN json_type(__bq_json_array) = 'ARRAY' THEN list_transform(CAST(__bq_json_array AS JSON[]), lambda __bq_json_item: bq_internal.`{scalar}`(__bq_json_item)) END FROM (SELECT {value} AS __bq_json_array))"
                         )
                     }
-                    ("INT64" | "BOOL" | "STRING", [value]) => {
+                    ("STRING", [value]) => {
+                        format!("bq_internal.`string_function`({value}, {safe})")
+                    }
+                    ("INT64" | "BOOL", [value]) => {
                         format!(
                             "bq_internal.`json_{}`({value}, {safe})",
                             upper.to_ascii_lowercase()
@@ -2620,14 +2759,39 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         }
                     }
                     ("PERCENTILE_CONT" | "PERCENTILE_DISC", [value, quantile]) => {
-                        let q =
-                            clause(quantile, "IGNORE NULLS").map_or(quantile.as_str(), |(q, _)| q);
-                        let function = if upper == "PERCENTILE_CONT" {
-                            "quantile_cont"
+                        if let Some((q, suffix)) = clause(quantile, "RESPECT NULLS") {
+                            if !suffix.trim().is_empty() || !window {
+                                return Err("invalid percentile window");
+                            }
+                            let mut open = next + 4;
+                            while chars.get(open).is_some_and(|c| c.is_whitespace()) {
+                                open += 1;
+                            }
+                            if chars.get(open) != Some(&'(') {
+                                return Err("unsupported named window");
+                            }
+                            let (_, close) = function_args(&chars, open)?;
+                            let spec: String = chars[open + 1..close - 1].iter().collect();
+                            let spec = rewrite_functions(&spec, depth + 1)?;
+                            i = close;
+                            let function = if upper == "PERCENTILE_CONT" {
+                                "percentile_respect_cont"
+                            } else {
+                                "percentile_respect_disc"
+                            };
+                            format!(
+                                "bq_internal.`{function}`(list({value} ORDER BY {value} NULLS FIRST) OVER ({spec}), {q})"
+                            )
                         } else {
-                            "quantile_disc"
-                        };
-                        format!("{function}({value}, {q})")
+                            let q = clause(quantile, "IGNORE NULLS")
+                                .map_or(quantile.as_str(), |(q, _)| q);
+                            let function = if upper == "PERCENTILE_CONT" {
+                                "quantile_cont"
+                            } else {
+                                "quantile_disc"
+                            };
+                            format!("{function}({value}, {q})")
+                        }
                     }
                     ("ARRAY_AGG", [arg]) => {
                         let limit = clause(arg, "LIMIT");
@@ -3331,6 +3495,46 @@ fn structured_type(ty: &str, depth: usize) -> Result<String, &'static str> {
             .map(str::to_string)
             .ok_or("unsupported struct field type")
     }
+}
+
+fn struct_cast(
+    value: &str,
+    fields: &[(String, String)],
+    depth: usize,
+) -> Result<String, &'static str> {
+    let alias = format!("__bq_cast_value_{depth}");
+    let mut output = Vec::new();
+    for (index, (name, ty)) in fields.iter().enumerate() {
+        let field = format!("struct_extract_at({alias}, {})", index + 1);
+        let converted = if ty.starts_with("STRUCT(") && ty.ends_with(')') {
+            let chars: Vec<char> = ty[6..].chars().collect();
+            let (parts, _) = function_args(&chars, 0)?;
+            let nested = parts
+                .iter()
+                .map(|part| {
+                    let (name, ty) = part.split_once(' ').ok_or("invalid struct field type")?;
+                    Ok((name.to_string(), ty.to_string()))
+                })
+                .collect::<Result<Vec<_>, &'static str>>()?;
+            struct_cast(&field, &nested, depth + 1)?
+        } else {
+            format!("CAST({field} AS {ty})")
+        };
+        output.push(format!("`{name}` := {converted}"));
+    }
+    let target = format!(
+        "STRUCT({})",
+        fields
+            .iter()
+            .map(|(name, ty)| format!("`{name}` {ty}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(format!(
+        "(SELECT CASE WHEN len(struct_keys({alias})) <> {} THEN error('struct cast field count mismatch') WHEN {alias} IS NULL THEN CAST(NULL AS {target}) ELSE struct_pack({}) END FROM (SELECT {value} AS {alias}))",
+        fields.len(),
+        output.join(", ")
+    ))
 }
 
 fn struct_scalar_type(ty: &str) -> Option<&'static str> {

@@ -16,10 +16,11 @@ CREATE OR REPLACE MACRO bq_internal.eq
     (a BIGINT, b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_scaled(a) = bq_internal.big_scaled(b),
     (a DECIMAL(38,9), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_scaled(a) = bq_internal.big_scaled(b),
     (a STRUCT(__bq_bignumeric VARCHAR), b DECIMAL(38,9)) AS bq_internal.big_scaled(a) = bq_internal.big_scaled(b),
-    (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CAST(a.__bq_bignumeric AS DOUBLE) = b,
-    (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS a = CAST(b.__bq_bignumeric AS DOUBLE),
+    (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(b) THEN false ELSE CAST(a.__bq_bignumeric AS DOUBLE) = b END,
+    (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(a) THEN false ELSE a = CAST(b.__bq_bignumeric AS DOUBLE) END,
     (a, b) AS
-    CASE WHEN regexp_matches(typeof(a), '(^| )JSON($|,|\))') OR regexp_matches(typeof(b), '(^| )JSON($|,|\))')
+    CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN ((typeof(a) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(a AS DOUBLE))) OR (typeof(b) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(b AS DOUBLE)))) THEN false
+         WHEN regexp_matches(typeof(a), '(^| )JSON($|,|\))') OR regexp_matches(typeof(b), '(^| )JSON($|,|\))')
          THEN error('JSON is not comparable')
          WHEN starts_with(typeof(a), 'STRUCT(') AND starts_with(typeof(b), 'STRUCT(')
          THEN CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE bq_struct_eq(a, b) END
@@ -48,32 +49,32 @@ CREATE OR REPLACE MACRO bq_internal.orderable
     (a, b) AS CASE WHEN typeof(a) = 'JSON' OR starts_with(typeof(a), 'STRUCT(') THEN error('type is not orderable') ELSE a END;
 CREATE OR REPLACE MACRO bq_internal.lt
     (a BIGINT, b BIGINT) AS a < b,
-    (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CAST(a.__bq_bignumeric AS DOUBLE) < b,
-    (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS a < CAST(b.__bq_bignumeric AS DOUBLE),
+    (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(b) THEN false ELSE CAST(a.__bq_bignumeric AS DOUBLE) < b END,
+    (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(a) THEN false ELSE a < CAST(b.__bq_bignumeric AS DOUBLE) END,
     (a STRUCT(__bq_bignumeric VARCHAR), b DECIMAL(38,9)) AS bq_internal.big_scaled(a) < bq_internal.big_scaled(b),
     (a DECIMAL(38,9), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_scaled(a) < bq_internal.big_scaled(b),
-    (a,b) AS bq_internal.orderable(a,b) < bq_internal.orderable(b,a);
+    (a,b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN ((typeof(a) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(a AS DOUBLE))) OR (typeof(b) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(b AS DOUBLE)))) THEN false ELSE bq_internal.orderable(a,b) < bq_internal.orderable(b,a) END;
 CREATE OR REPLACE MACRO bq_internal.le
     (a BIGINT, b BIGINT) AS a <= b,
-    (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CAST(a.__bq_bignumeric AS DOUBLE) <= b,
-    (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS a <= CAST(b.__bq_bignumeric AS DOUBLE),
+    (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(b) THEN false ELSE CAST(a.__bq_bignumeric AS DOUBLE) <= b END,
+    (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(a) THEN false ELSE a <= CAST(b.__bq_bignumeric AS DOUBLE) END,
     (a STRUCT(__bq_bignumeric VARCHAR), b DECIMAL(38,9)) AS bq_internal.big_scaled(a) <= bq_internal.big_scaled(b),
     (a DECIMAL(38,9), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_scaled(a) <= bq_internal.big_scaled(b),
-    (a,b) AS bq_internal.orderable(a,b) <= bq_internal.orderable(b,a);
+    (a,b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN ((typeof(a) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(a AS DOUBLE))) OR (typeof(b) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(b AS DOUBLE)))) THEN false ELSE bq_internal.orderable(a,b) <= bq_internal.orderable(b,a) END;
 CREATE OR REPLACE MACRO bq_internal.gt
     (a BIGINT, b BIGINT) AS a > b,
-    (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CAST(a.__bq_bignumeric AS DOUBLE) > b,
-    (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS a > CAST(b.__bq_bignumeric AS DOUBLE),
+    (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(b) THEN false ELSE CAST(a.__bq_bignumeric AS DOUBLE) > b END,
+    (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(a) THEN false ELSE a > CAST(b.__bq_bignumeric AS DOUBLE) END,
     (a STRUCT(__bq_bignumeric VARCHAR), b DECIMAL(38,9)) AS bq_internal.big_scaled(a) > bq_internal.big_scaled(b),
     (a DECIMAL(38,9), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_scaled(a) > bq_internal.big_scaled(b),
-    (a,b) AS bq_internal.orderable(a,b) > bq_internal.orderable(b,a);
+    (a,b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN ((typeof(a) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(a AS DOUBLE))) OR (typeof(b) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(b AS DOUBLE)))) THEN false ELSE bq_internal.orderable(a,b) > bq_internal.orderable(b,a) END;
 CREATE OR REPLACE MACRO bq_internal.ge
     (a BIGINT, b BIGINT) AS a >= b,
-    (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CAST(a.__bq_bignumeric AS DOUBLE) >= b,
-    (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS a >= CAST(b.__bq_bignumeric AS DOUBLE),
+    (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(b) THEN false ELSE CAST(a.__bq_bignumeric AS DOUBLE) >= b END,
+    (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(a) THEN false ELSE a >= CAST(b.__bq_bignumeric AS DOUBLE) END,
     (a STRUCT(__bq_bignumeric VARCHAR), b DECIMAL(38,9)) AS bq_internal.big_scaled(a) >= bq_internal.big_scaled(b),
     (a DECIMAL(38,9), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_scaled(a) >= bq_internal.big_scaled(b),
-    (a,b) AS bq_internal.orderable(a,b) >= bq_internal.orderable(b,a);
+    (a,b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN ((typeof(a) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(a AS DOUBLE))) OR (typeof(b) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(b AS DOUBLE)))) THEN false ELSE bq_internal.orderable(a,b) >= bq_internal.orderable(b,a) END;
 CREATE OR REPLACE MACRO bq_internal.to_bytes(a VARCHAR) AS encode(a),
     (a BLOB) AS a;
 CREATE OR REPLACE MACRO bq_internal.byte_length(a VARCHAR) AS octet_length(encode(a)),
@@ -92,6 +93,10 @@ CREATE OR REPLACE MACRO bq_internal.checked_float(lhs, rhs, result, safe) AS
          THEN CASE WHEN safe THEN NULL ELSE cast_to_type(bq_arithmetic_error('floating point overflow'), result) END
          ELSE result END;
 CREATE OR REPLACE MACRO bq_internal."/"
+    (a DECIMAL(38,9), b BIGINT) AS CAST(bq_numeric_arithmetic(CAST(a AS VARCHAR), CAST(b AS VARCHAR), 'divide') AS DECIMAL(38,9)),
+    (a BIGINT, b DECIMAL(38,9)) AS CAST(bq_numeric_arithmetic(CAST(a AS VARCHAR), CAST(b AS VARCHAR), 'divide') AS DECIMAL(38,9)),
+    (a BIGINT, b BIGINT) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN b = 0 THEN bq_arithmetic_error('division by zero') ELSE main."/"(a,b) END,
+    (a DECIMAL(38,9), b DECIMAL(38,9)) AS CAST(bq_numeric_arithmetic(CAST(a AS VARCHAR), CAST(b AS VARCHAR), 'divide') AS DECIMAL(38,9)),
     (a STRUCT(__bq_bignumeric VARCHAR), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(a.__bq_bignumeric,b.__bq_bignumeric,'divide'),
     (a STRUCT(__bq_bignumeric VARCHAR), b BIGINT) AS bq_big_arithmetic(a.__bq_bignumeric,CAST(b AS VARCHAR),'divide'),
     (a BIGINT, b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(CAST(a AS VARCHAR),b.__bq_bignumeric,'divide'),
@@ -130,6 +135,35 @@ CREATE OR REPLACE MACRO bq_internal.array_safe_offset(a, i) AS
     CASE WHEN a IS NULL OR i IS NULL OR i < 0 THEN NULL ELSE main.list_extract(a, i + 1) END;
 CREATE OR REPLACE MACRO bq_internal.array_safe_ordinal(a, i) AS
     CASE WHEN a IS NULL OR i IS NULL OR i < 1 THEN NULL ELSE main.list_extract(a, i) END;
+CREATE OR REPLACE MACRO bq_internal.quantified_native_order(a, b, op) AS
+    CASE op WHEN '<' THEN main."<"(a, b) WHEN '<=' THEN main."<="(a, b)
+            WHEN '>' THEN main.">"(a, b) ELSE main.">="(a, b) END;
+CREATE OR REPLACE MACRO bq_internal.quantified_order(a, b, op) AS
+    CASE WHEN a IS NULL OR b IS NULL THEN NULL
+    WHEN (typeof(a) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(a AS DOUBLE))) OR
+         (typeof(b) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(b AS DOUBLE))) THEN false
+    WHEN starts_with(typeof(a), 'STRUCT(') OR starts_with(typeof(b), 'STRUCT(') THEN error('type is not orderable')
+    WHEN ends_with(typeof(a), '[]') OR ends_with(typeof(b), '[]') THEN
+        list_extract(list_transform([struct_pack(
+            text_a := TRY_CAST(a AS VARCHAR[]), text_b := TRY_CAST(b AS VARCHAR[]),
+            int_a := TRY_CAST(a AS BIGINT[]), int_b := TRY_CAST(b AS BIGINT[])
+        )], lambda q:
+            CASE WHEN q.text_a IS NULL OR q.text_b IS NULL THEN error('unsupported quantified array ordering')
+            WHEN list_count(q.text_a) = len(q.text_a) AND list_count(q.text_b) = len(q.text_b)
+                THEN bq_internal.quantified_native_order(a, b, op)
+            WHEN typeof(a) IN ('BIGINT[]', 'INTEGER[]', 'UINTEGER[]', 'UBIGINT[]', '"NULL"[]', 'NULL[]')
+                 AND typeof(b) IN ('BIGINT[]', 'INTEGER[]', 'UINTEGER[]', 'UBIGINT[]', '"NULL"[]', 'NULL[]') THEN
+                CASE WHEN list_count(q.int_a) <> list_count(q.text_a) OR list_count(q.int_b) <> list_count(q.text_b)
+                    THEN error('unsupported quantified array element')
+                ELSE list_extract(list_transform([struct_pack(first_diff := list_extract(
+                    list_filter(list_zip(q.int_a, q.int_b, true), lambda pair:
+                        struct_extract_at(pair, 1) IS NULL OR struct_extract_at(pair, 2) IS NULL OR
+                        struct_extract_at(pair, 1) <> struct_extract_at(pair, 2)), 1))], lambda first:
+                    CASE WHEN first.first_diff IS NULL THEN bq_internal.quantified_native_order(a, b, op)
+                         WHEN struct_extract_at(first.first_diff, 1) IS NULL OR struct_extract_at(first.first_diff, 2) IS NULL THEN NULL
+                         ELSE bq_internal.quantified_native_order(a, b, op) END), 1) END
+            ELSE error('unsupported quantified array ordering with NULL') END), 1)
+    ELSE bq_internal.quantified_native_order(a, b, op) END;
 CREATE OR REPLACE MACRO bq_internal.json_subscript(a JSON, i BIGINT) AS
     CASE WHEN i < 0 THEN NULL ELSE main.json_extract(a, i) END,
     (a JSON, i VARCHAR) AS main.json_extract(a, i);
@@ -175,6 +209,10 @@ CREATE OR REPLACE MACRO bq_internal."-"(a STRUCT(__bq_bignumeric VARCHAR), b STR
     (a) AS main."-"(a);
 
 CREATE OR REPLACE MACRO bq_internal."*"
+    (a BIGINT, b BIGINT) AS main."*"(a,b),
+    (a DECIMAL(38,9), b BIGINT) AS CAST(bq_numeric_arithmetic(CAST(a AS VARCHAR), CAST(b AS VARCHAR), 'multiply') AS DECIMAL(38,9)),
+    (a BIGINT, b DECIMAL(38,9)) AS CAST(bq_numeric_arithmetic(CAST(a AS VARCHAR), CAST(b AS VARCHAR), 'multiply') AS DECIMAL(38,9)),
+    (a DECIMAL(38,9), b DECIMAL(38,9)) AS CAST(bq_numeric_arithmetic(CAST(a AS VARCHAR), CAST(b AS VARCHAR), 'multiply') AS DECIMAL(38,9)),
     (a STRUCT(__bq_bignumeric VARCHAR), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(a.__bq_bignumeric,b.__bq_bignumeric,'multiply'),
     (a STRUCT(__bq_bignumeric VARCHAR), b BIGINT) AS bq_big_arithmetic(a.__bq_bignumeric,CAST(b AS VARCHAR),'multiply'),
     (a BIGINT, b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(CAST(a AS VARCHAR),b.__bq_bignumeric,'multiply'),
@@ -225,6 +263,10 @@ CREATE OR REPLACE MACRO bq_internal.safe_subtract
         bq_internal.checked_float(v.x, v.y, TRY(main."-"(v.x, v.y)), true)), 1);
 
 CREATE OR REPLACE MACRO bq_internal.safe_multiply
+    (a DECIMAL(38,9), b BIGINT) AS CAST(bq_numeric_arithmetic(CAST(a AS VARCHAR), CAST(b AS VARCHAR), 'safe_multiply') AS DECIMAL(38,9)),
+    (a BIGINT, b DECIMAL(38,9)) AS CAST(bq_numeric_arithmetic(CAST(a AS VARCHAR), CAST(b AS VARCHAR), 'safe_multiply') AS DECIMAL(38,9)),
+    (a BIGINT, b BIGINT) AS TRY(main."*"(a,b)),
+    (a DECIMAL(38,9), b DECIMAL(38,9)) AS CAST(bq_numeric_arithmetic(CAST(a AS VARCHAR), CAST(b AS VARCHAR), 'safe_multiply') AS DECIMAL(38,9)),
     (a STRUCT(__bq_bignumeric VARCHAR), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(a.__bq_bignumeric,b.__bq_bignumeric,'safe_multiply'),
     (a STRUCT(__bq_bignumeric VARCHAR), b BIGINT) AS bq_big_arithmetic(a.__bq_bignumeric,CAST(b AS VARCHAR),'safe_multiply'),
     (a BIGINT, b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(CAST(a AS VARCHAR),b.__bq_bignumeric,'safe_multiply'),
@@ -236,6 +278,10 @@ CREATE OR REPLACE MACRO bq_internal.safe_multiply
         bq_internal.checked_float(v.x, v.y, TRY(main."*"(v.x, v.y)), true)), 1);
 
 CREATE OR REPLACE MACRO bq_internal.safe_divide
+    (a DECIMAL(38,9), b BIGINT) AS CAST(bq_numeric_arithmetic(CAST(a AS VARCHAR), CAST(b AS VARCHAR), 'safe_divide') AS DECIMAL(38,9)),
+    (a BIGINT, b DECIMAL(38,9)) AS CAST(bq_numeric_arithmetic(CAST(a AS VARCHAR), CAST(b AS VARCHAR), 'safe_divide') AS DECIMAL(38,9)),
+    (a BIGINT, b BIGINT) AS CASE WHEN a IS NULL OR b IS NULL OR b = 0 THEN NULL ELSE main."/"(a,b) END,
+    (a DECIMAL(38,9), b DECIMAL(38,9)) AS CAST(bq_numeric_arithmetic(CAST(a AS VARCHAR), CAST(b AS VARCHAR), 'safe_divide') AS DECIMAL(38,9)),
     (a STRUCT(__bq_bignumeric VARCHAR), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(a.__bq_bignumeric,b.__bq_bignumeric,'safe_divide'),
     (a STRUCT(__bq_bignumeric VARCHAR), b BIGINT) AS bq_big_arithmetic(a.__bq_bignumeric,CAST(b AS VARCHAR),'safe_divide'),
     (a BIGINT, b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(CAST(a AS VARCHAR),b.__bq_bignumeric,'safe_divide'),

@@ -6,7 +6,189 @@ use alloc::{
 };
 
 pub(crate) fn rewrite(sql: String) -> Result<String, &'static str> {
-    rewrite_inner(rewrite_membership(sql)?, 0)
+    rewrite_float_order(rewrite_inner(
+        rewrite_membership(rewrite_collated_group(sql)?)?,
+        0,
+    )?)
+}
+
+fn rewrite_float_order(sql: String) -> Result<String, &'static str> {
+    if !crate::first_keyword(&sql).eq_ignore_ascii_case("SELECT") {
+        return Ok(sql);
+    }
+    let upper = sql.to_ascii_uppercase();
+    if upper.contains("GROUP BY ALL")
+        || (upper.matches("SELECT").count() > 1 && !upper.contains("SELECT DISTINCT"))
+        || upper.contains("BIG_CAST")
+        || upper.contains("__BQ_BIGNUMERIC")
+    {
+        return Ok(sql);
+    }
+    if let Some(from) = top_level_keyword_end(&sql, "FROM")? {
+        let Some(select) = top_level_keyword_end(&sql, "SELECT")? else {
+            return Ok(sql);
+        };
+        if select > from - 4 {
+            return Ok(sql);
+        }
+        let projection = &sql[select..from - 4];
+        let simple = projection.split(',').all(|item| {
+            let words: Vec<_> = item.split_whitespace().collect();
+            matches!(words.as_slice(), [name] | [name, _, _] if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        });
+        if simple {
+            return Ok(sql);
+        }
+    }
+    let Some(order) = top_level_keyword_end(&sql, "ORDER")? else {
+        return Ok(sql);
+    };
+    let tail = &sql[order..];
+    let trimmed = tail.trim_start();
+    if !trimmed
+        .get(..2)
+        .is_some_and(|s| s.eq_ignore_ascii_case("BY"))
+    {
+        return Ok(sql);
+    }
+    let start = order + tail.len() - trimmed.len() + 2;
+    let order_tail = &sql[start..];
+    let end = ["LIMIT", "OFFSET", "QUALIFY"]
+        .into_iter()
+        .filter_map(|word| {
+            top_level_keyword_end(order_tail, word)
+                .ok()
+                .flatten()
+                .map(|p| p - word.len())
+        })
+        .min()
+        .unwrap_or(order_tail.len());
+    let wrapped = format!("({})", &order_tail[..end]);
+    let chars: Vec<char> = wrapped.chars().collect();
+    let (items, _) = crate::function_args(&chars, 0)?;
+    let mut rewritten = Vec::new();
+    for item in items {
+        let words: Vec<_> = item.split_whitespace().collect();
+        let Some(name) = words.first() else {
+            return Ok(sql);
+        };
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+            || name
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphabetic() && c != '_')
+        {
+            return Ok(sql);
+        }
+        let mut direction = "ASC";
+        let mut nulls = None;
+        let mut i = 1;
+        if words
+            .get(i)
+            .is_some_and(|s| s.eq_ignore_ascii_case("ASC") || s.eq_ignore_ascii_case("DESC"))
+        {
+            direction = if words[i].eq_ignore_ascii_case("DESC") {
+                "DESC"
+            } else {
+                "ASC"
+            };
+            i += 1;
+        }
+        if words
+            .get(i)
+            .is_some_and(|s| s.eq_ignore_ascii_case("NULLS"))
+            && words
+                .get(i + 1)
+                .is_some_and(|s| s.eq_ignore_ascii_case("FIRST") || s.eq_ignore_ascii_case("LAST"))
+        {
+            nulls = Some(if words[i + 1].eq_ignore_ascii_case("FIRST") {
+                "FIRST"
+            } else {
+                "LAST"
+            });
+            i += 2;
+        }
+        if i != words.len() {
+            return Ok(sql);
+        }
+        let nulls = nulls.unwrap_or(if direction == "ASC" { "FIRST" } else { "LAST" });
+        rewritten.push(format!("CASE WHEN {name} IS NULL THEN NULL WHEN typeof({name}) IN ('FLOAT','DOUBLE') AND isnan(TRY_CAST({name} AS DOUBLE)) THEN 0 ELSE 1 END {direction} NULLS {nulls}, {item}"));
+    }
+    Ok(format!(
+        "{} {}{}",
+        &sql[..start],
+        rewritten.join(", "),
+        &order_tail[end..]
+    ))
+}
+
+fn rewrite_collated_group(sql: String) -> Result<String, &'static str> {
+    let Some(group) = top_level_keyword_end(&sql, "GROUP")? else {
+        return Ok(sql);
+    };
+    let tail = &sql[group..];
+    let trimmed = tail.trim_start();
+    if !trimmed
+        .get(..2)
+        .is_some_and(|v| v.eq_ignore_ascii_case("BY"))
+    {
+        return Ok(sql);
+    }
+    let prefix_len = group + tail.len() - trimmed.len() + 2;
+    let group_tail = &sql[prefix_len..];
+    let group_expr = group_tail.trim_start();
+    if !group_expr
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("COLLATE"))
+    {
+        return Ok(sql);
+    }
+    let chars: Vec<char> = group_expr.chars().collect();
+    let Some(open) = chars.iter().position(|c| *c == '(') else {
+        return Ok(sql);
+    };
+    let (_, end) = crate::function_args(&chars, open)?;
+    let original: String = chars[..end].iter().collect();
+    let Some((value, spec)) = crate::functions::unwrap_collation(&original) else {
+        return Ok(sql);
+    };
+    let Some(from) = top_level_keyword_end(&sql, "FROM")? else {
+        return Ok(sql);
+    };
+    if !sql.trim_start().to_ascii_uppercase().starts_with("SELECT ") || from >= group {
+        return Ok(sql);
+    }
+    let select_start = sql.to_ascii_uppercase().find("SELECT").unwrap() + 6;
+    let from_start = from - 4;
+    let projection = format!("({})", &sql[select_start..from_start]);
+    let projection_chars: Vec<char> = projection.chars().collect();
+    let (items, _) = crate::function_args(&projection_chars, 0)?;
+    let mut rewritten = Vec::with_capacity(items.len());
+    for item in items {
+        let (expr, alias) = crate::clause(&item, "AS")
+            .map_or((item.trim(), None), |(a, b)| (a.trim(), Some(b.trim())));
+        if crate::functions::unwrap_collation(expr).is_some_and(|(v, s)| v == value && s == spec) {
+            rewritten.push(format!(
+                "ANY_VALUE({value}){}",
+                alias.map_or_else(String::new, |a| format!(" AS {a}"))
+            ));
+        } else {
+            rewritten.push(item);
+        }
+    }
+    let whitespace = group_tail.len() - group_expr.len();
+    let consumed: usize = chars[..end].iter().map(|c| c.len_utf8()).sum();
+    Ok(format!(
+        "{} {} {}{}{}bq_collation_key({value}, {spec}){}",
+        &sql[..select_start],
+        rewritten.join(", "),
+        &sql[from_start..prefix_len],
+        &group_tail[..whitespace],
+        "",
+        &group_expr[consumed..]
+    ))
 }
 
 fn rewrite_inner(sql: String, depth: usize) -> Result<String, &'static str> {
@@ -274,6 +456,29 @@ fn rewrite_inner(sql: String, depth: usize) -> Result<String, &'static str> {
             out.push_str(&format!(
                 "bq_internal.`aggregate_{op}`({aggregate}, {literal})"
             ));
+            i = end;
+            continue;
+        }
+        let left_collation = crate::functions::unwrap_collation(&lhs);
+        let right_collation = crate::functions::unwrap_collation(&rhs);
+        if left_collation.is_some() || right_collation.is_some() {
+            if let (Some((_, a)), Some((_, b))) = (&left_collation, &right_collation)
+                && !a.eq_ignore_ascii_case(b)
+            {
+                return Err("Conflicting collations");
+            }
+            let spec = &left_collation
+                .as_ref()
+                .or(right_collation.as_ref())
+                .unwrap()
+                .1;
+            let left = left_collation.as_ref().map_or(lhs.as_str(), |(v, _)| v);
+            let right = right_collation.as_ref().map_or(rhs.as_str(), |(v, _)| v);
+            out.truncate(start);
+            if negate {
+                out.push_str("NOT ");
+            }
+            out.push_str(&format!("bq_internal.`{op}`(bq_collation_key({left}, {spec}), bq_collation_key({right}, {spec}))"));
             i = end;
             continue;
         }
@@ -584,7 +789,10 @@ fn aggregate_operand(value: &str) -> bool {
 }
 
 fn rewrite_membership(sql: String) -> Result<String, &'static str> {
-    if !sql.contains("struct_pack(") && !sql.contains("big_cast") {
+    if !sql.contains("struct_pack(")
+        && !sql.contains("big_cast")
+        && !sql.to_ascii_uppercase().contains("COLLATE(")
+    {
         return Ok(sql);
     }
     let chars: Vec<char> = sql.chars().collect();
@@ -676,17 +884,28 @@ fn rewrite_membership(sql: String) -> Result<String, &'static str> {
                 let structured = |s: &str| {
                     s.to_ascii_lowercase().contains("struct_pack(")
                         || s.to_ascii_lowercase().contains("big_cast")
+                        || crate::functions::unwrap_collation(s).is_some()
                 };
                 if !left.eq_ignore_ascii_case("NOT")
                     && !operands.is_empty()
                     && (structured(&left) || operands.iter().any(|s| structured(s)))
                 {
-                    let mut values = alloc::vec![format!("{left} AS bq_v")];
+                    let collated = crate::functions::unwrap_collation(&left);
+                    let key = |value: &str| {
+                        if let Some((_, spec)) = &collated {
+                            let raw = crate::functions::unwrap_collation(value)
+                                .map_or_else(|| value.to_string(), |(v, _)| v);
+                            format!("bq_collation_key({raw}, {spec})")
+                        } else {
+                            value.to_string()
+                        }
+                    };
+                    let mut values = alloc::vec![format!("{} AS bq_v", key(&left))];
                     values.extend(
                         operands
                             .iter()
                             .enumerate()
-                            .map(|(i, v)| format!("{v} AS bq_{i}")),
+                            .map(|(i, v)| format!("{} AS bq_{i}", key(v))),
                     );
                     let predicate = if word.eq_ignore_ascii_case("IN") {
                         let mut terms = (0..operands.len())

@@ -12,6 +12,26 @@ fn sql_type_inner(field: &Value, depth: usize) -> Result<String> {
         .as_str()
         .unwrap_or("STRING")
         .to_ascii_uppercase();
+    if !field["maxLength"].is_null() {
+        if depth > 0
+            || field["mode"]
+                .as_str()
+                .is_some_and(|mode| mode.eq_ignore_ascii_case("REPEATED"))
+        {
+            return Err(Error::Invalid(
+                "maximum length on nested or repeated fields is unsupported".into(),
+            ));
+        }
+        let length = field["maxLength"]
+            .as_str()
+            .and_then(|value| value.parse::<u64>().ok())
+            .or_else(|| field["maxLength"].as_u64());
+        if !matches!(name.as_str(), "STRING" | "BYTES")
+            || !length.is_some_and(|value| (1..=10_485_760).contains(&value))
+        {
+            return Err(Error::Invalid("invalid maximum length".into()));
+        }
+    }
     if !field["timestampPrecision"].is_null() {
         let precision = field["timestampPrecision"]
             .as_str()

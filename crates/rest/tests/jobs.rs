@@ -649,6 +649,65 @@ async fn job_references_preserve_location_and_reject_invalid_ids_before_executio
 }
 
 #[tokio::test]
+async fn sessions_are_isolated_and_internal_configuration_cannot_be_injected() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let base = "/bigquery/v2/projects/p";
+    let mut sessions = Vec::new();
+    for n in [1, 2] {
+        let (_, response) = call(&app, "POST", &format!("{base}/queries"), json!({"query":format!("CREATE TEMPORARY TABLE x(n INT64) AS SELECT {n}"),"createSession":true})).await;
+        let id = response["jobReference"]["jobId"].as_str().unwrap();
+        let (_, job) = call(&app, "GET", &format!("{base}/jobs/{id}"), Value::Null).await;
+        assert!(job["configuration"]["query"].get("__sessionId").is_none());
+        sessions.push(
+            job["statistics"]["sessionInfo"]["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    for (index, id) in sessions.iter().enumerate() {
+        let (_, response) = call(&app, "POST", &format!("{base}/queries"), json!({"query":"SELECT n FROM x", "connectionProperties":[{"key":"session_id","value":id}]})).await;
+        assert_eq!(response["rows"][0]["f"][0]["v"], (index + 1).to_string());
+        let (status, _) = call(&app, "POST", "/bigquery/v2/projects/other/queries", json!({"query":"SELECT n FROM x", "connectionProperties":[{"key":"session_id","value":id}]})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(
+            &app,
+            "POST",
+            &format!("{base}/queries"),
+            json!({"query":"SELECT n FROM x", "__sessionId":id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn failed_session_creation_does_not_consume_session_capacity() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let path = "/bigquery/v2/projects/p/queries";
+    for _ in 0..129 {
+        let (status, _) = call(&app, "POST", path, json!({"query":"CREATE TEMPORARY TABLE x(n INT64) AS SELECT 'bad'", "createSession":true})).await;
+        assert!(!status.is_success());
+    }
+    let (status, _) = call(
+        &app,
+        "POST",
+        path,
+        json!({"query":"SELECT 1", "createSession":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn jobs_infer_and_enforce_dataset_locations() {
     let root = tempfile::tempdir().unwrap();
     let engine = bq_engine::Engine::open(None).unwrap();

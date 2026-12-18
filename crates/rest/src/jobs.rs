@@ -82,7 +82,7 @@ pub(super) async fn query(
         {
             cached
         } else {
-            execute_query(&a.engine, &a.exports, &p, &v, dry_run, false)?
+            execute_session_query(&a.engine, &a.exports, &p, &v, dry_run, false)?
         };
         if cache_id.is_some() && stats["query"]["cacheHit"].is_null() {
             stats["query"]["cacheHit"] = json!(false);
@@ -120,11 +120,28 @@ pub(super) async fn query(
         resource["configuration"]["query"]["destinationTable"] =
             anonymous_destination(&project, &id);
     }
+    let created_session = (resource["configuration"]["query"]["createSession"] == true)
+        .then(|| {
+            resource["statistics"]["sessionInfo"]["sessionId"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .flatten();
     let key = format!("{project}:{id}");
     let job = {
         let mut jobs = jobs.lock().unwrap();
-        put_job(&mut jobs, key.clone(), resource, out, batches)?;
-        register_anonymous(&engine, &jobs[&key])?;
+        if let Err(error) = put_job(&mut jobs, key.clone(), resource, out, batches) {
+            if let Some(id) = &created_session {
+                engine.delete_session(&project, id)?;
+            }
+            return Err(error);
+        }
+        if let Err(error) = register_anonymous(&engine, &jobs[&key]) {
+            if let Some(id) = &created_session {
+                engine.delete_session(&project, id)?;
+            }
+            return Err(error);
+        }
         jobs[&key].clone()
     };
     if let Some(cache_id) = cache_id {
@@ -448,6 +465,75 @@ fn validate_dataset_location(
     Ok(())
 }
 
+fn execute_session_query(
+    engine: &bq_engine::Engine,
+    exports: &bq_export::Destinations,
+    project: &str,
+    q: &Value,
+    dry_run: bool,
+    write_destination: bool,
+) -> bq_engine::Result<(Value, Value, Vec<arrow_array::RecordBatch>)> {
+    if q.get("__sessionId").is_some() {
+        return Err(bq_engine::Error::Invalid(
+            "invalid query configuration".into(),
+        ));
+    }
+    let supplied: Vec<_> = q["connectionProperties"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|property| property["key"] == "session_id")
+        .map(|property| {
+            property["value"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| bq_engine::Error::Invalid("invalid session ID".into()))
+        })
+        .collect::<bq_engine::Result<_>>()?;
+    if supplied.len() > 1 {
+        return Err(bq_engine::Error::Invalid("duplicate session ID".into()));
+    }
+    let create = q["createSession"] == true;
+    if create && (dry_run || !supplied.is_empty()) {
+        return Err(bq_engine::Error::Invalid(
+            "invalid session configuration".into(),
+        ));
+    }
+    let id = if create {
+        Some(new_job_id())
+    } else {
+        supplied.first().map(|id| (*id).to_owned())
+    };
+    if create {
+        engine.create_session(project, id.as_deref().unwrap())?;
+    } else if let Some(id) = &id {
+        engine.validate_session(project, id)?;
+    } else {
+        return execute_query(engine, exports, project, q, dry_run, write_destination);
+    }
+    let mut config = q.clone();
+    if let Some(id) = &id {
+        config["__sessionId"] = json!(id);
+    }
+    let result = execute_query(
+        engine,
+        exports,
+        project,
+        &config,
+        dry_run,
+        write_destination,
+    );
+    if result.is_err() && create {
+        engine.delete_session(project, id.as_deref().unwrap())?;
+    }
+    result.map(|(out, mut stats, batches)| {
+        if let Some(id) = id {
+            stats["sessionInfo"] = json!({"sessionId":id});
+        }
+        (out, stats, batches)
+    })
+}
+
 fn execute_query(
     engine: &bq_engine::Engine,
     exports: &bq_export::Destinations,
@@ -714,8 +800,14 @@ pub(super) async fn execute_job(
             {
                 Ok(cached)
             } else {
-                let (result, mut stats, batches) =
-                    execute_query(&engine, &exports, &project, &config["query"], dry_run, true)?;
+                let (result, mut stats, batches) = execute_session_query(
+                    &engine,
+                    &exports,
+                    &project,
+                    &config["query"],
+                    dry_run,
+                    true,
+                )?;
                 if cache_id.is_some() {
                     stats["query"]["cacheHit"] = json!(false);
                 }
@@ -759,12 +851,27 @@ pub(super) async fn execute_job(
         return Ok(Json(job));
     }
     let mut jobs = a.jobs.lock().unwrap();
+    let created_session = (job["configuration"]["query"]["createSession"] == true)
+        .then(|| {
+            job["statistics"]["sessionInfo"]["sessionId"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .flatten();
     if let Err(error) = put_job(&mut jobs, key.clone(), job.clone(), result, batches) {
+        if let Some(id) = &created_session {
+            registry_engine.delete_session(&p, id)?;
+        }
         job["status"]["errorResult"] = json!({"reason":error.reason,"message":error.message});
         job["status"]["errors"] = json!([job["status"]["errorResult"].clone()]);
         put_job(&mut jobs, key, job.clone(), Value::Null, vec![])?;
     } else {
-        register_anonymous(&registry_engine, &jobs[&key])?;
+        if let Err(error) = register_anonymous(&registry_engine, &jobs[&key]) {
+            if let Some(id) = &created_session {
+                registry_engine.delete_session(&p, id)?;
+            }
+            return Err(error);
+        }
         if let Some(cache_id) = cache_id {
             remember_query(&query_cache, cache_id, &jobs[&key]);
         }

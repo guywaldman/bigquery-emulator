@@ -7,6 +7,7 @@ from expected_values import (
     parse_expected,
     parse_null_array_expected,
     schema_matches,
+    verified_error,
 )
 
 
@@ -20,6 +21,44 @@ def response(fields, rows):
 
 
 class ExpectedValuesTest(unittest.TestCase):
+    def test_error_verification_requires_matching_category_and_reason(self):
+        response = {
+            "error": {
+                "message": "Division by zero",
+                "errors": [{"reason": "invalidQuery"}],
+            }
+        }
+        self.assertTrue(
+            verified_error(
+                "ERROR: generic::out_of_range: division by zero: 1 / 0", 400, response
+            )
+        )
+        self.assertFalse(
+            verified_error("ERROR: generic::out_of_range: overflow", 400, response)
+        )
+        self.assertFalse(
+            verified_error(
+                "ERROR: generic::out_of_range: division by zero", 500, response
+            )
+        )
+        response["error"]["message"] = "Invalid query"
+        self.assertFalse(
+            verified_error(
+                "ERROR: generic::out_of_range: division by zero", 400, response
+            )
+        )
+
+    def test_civil_time_preserves_precision(self):
+        parsed = parse_expected(
+            "ARRAY<STRUCT<DATETIME>>[{2006-01-02 03:04:05.123456789}]"
+        )
+        actual = response(
+            [{"type": "DATETIME"}], [{"f": [{"v": "2006-01-02T03:04:05.1234567890"}]}]
+        )
+        self.assertTrue(compare_response(actual, parsed))
+        actual["rows"][0]["f"][0]["v"] = "2006-01-02T03:04:05.123456"
+        self.assertFalse(compare_response(actual, parsed))
+
     def test_null_array_expected_type(self):
         expected = parse_null_array_expected(
             "ARRAY<STRUCT<ARRAY<>>>[{ARRAY<INT64>(NULL)}]"
