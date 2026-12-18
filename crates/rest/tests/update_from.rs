@@ -48,7 +48,21 @@ async fn duplicate_update_from_fails_without_partial_writes() {
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["error"]["message"], "Invalid query");
+    assert_eq!(
+        body["error"]["message"],
+        "UPDATE/MERGE must match at most one source row for each target row"
+    );
+    for sql in [
+        "UPDATE `p.d.t` t SET v=s.v FROM (SELECT id, v FROM `p.d.s`) s WHERE t.id=s.id",
+        "UPDATE `p.d.t` t SET v=s.v FROM `p.d.s` s WHERE t.id=s.id THEN RETURN *",
+    ] {
+        let (status, body) = query(&app, sql).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"]["message"],
+            "UPDATE/MERGE must match at most one source row for each target row"
+        );
+    }
     let (status, body) = query(&app, "SELECT v FROM `p.d.t` ORDER BY id").await;
     assert!(status.is_success(), "{body}");
     assert_eq!(body["rows"], json!([{"f":[{"v":"0"}]},{"f":[{"v":"0"}]}]));

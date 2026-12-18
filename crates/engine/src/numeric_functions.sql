@@ -1,30 +1,36 @@
 CREATE OR REPLACE MACRO bq_internal.big_abs
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(CASE WHEN bq_internal.big_scaled(n) < 0 THEN -bq_internal.big_scaled(n) ELSE bq_internal.big_scaled(n) END),
     (n) AS main.abs(n);
-CREATE OR REPLACE MACRO bq_internal.cast_int64
-    (n VARCHAR) AS list_extract(list_transform([trim(n)], lambda v:
+CREATE OR REPLACE MACRO bq_internal.cast_int64(n) AS list_extract(list_transform([n], lambda v:
+    CASE WHEN typeof(v) = 'VARCHAR' THEN
         CASE WHEN v IS NULL THEN NULL
-        WHEN regexp_matches(v, '^[+-]?0[xX]') THEN
-            CAST(CASE WHEN starts_with(v, '-') THEN -CAST(substr(v, 2) AS HUGEINT)
-                      WHEN starts_with(v, '+') THEN CAST(substr(v, 2) AS HUGEINT)
-                      ELSE CAST(v AS HUGEINT) END AS BIGINT)
-        ELSE CAST(v AS BIGINT) END), 1),
-    (n) AS CASE
-        WHEN typeof(n) IN ('FLOAT', 'DOUBLE') THEN CAST(round(TRY_CAST(n AS DOUBLE)) AS BIGINT)
-        WHEN typeof(n) = 'STRUCT(__bq_bignumeric VARCHAR)' THEN CAST((TRY_CAST(n AS STRUCT(__bq_bignumeric VARCHAR))).__bq_bignumeric AS BIGINT)
-        ELSE CAST(n AS BIGINT) END;
-CREATE OR REPLACE MACRO bq_internal.safe_cast_int64
-    (n VARCHAR) AS list_extract(list_transform([trim(n)], lambda v:
+        WHEN regexp_matches(trim(CAST(v AS VARCHAR)), '^[+-]?0[xX]') THEN
+            CAST(CASE WHEN starts_with(trim(CAST(v AS VARCHAR)), '-') THEN -CAST(substr(trim(CAST(v AS VARCHAR)), 2) AS HUGEINT)
+                      WHEN starts_with(trim(CAST(v AS VARCHAR)), '+') THEN CAST(substr(trim(CAST(v AS VARCHAR)), 2) AS HUGEINT)
+                      ELSE CAST(trim(CAST(v AS VARCHAR)) AS HUGEINT) END AS BIGINT)
+        WHEN regexp_full_match(trim(CAST(v AS VARCHAR)), '[+-]?[0-9]+') THEN CAST(v AS BIGINT)
+        ELSE CAST('invalid INT64 value' AS BIGINT) END
+    WHEN typeof(v) IN ('FLOAT', 'DOUBLE') THEN CAST(round(TRY_CAST(v AS DOUBLE)) AS BIGINT)
+    WHEN typeof(v) = 'STRUCT(__bq_bignumeric VARCHAR)' THEN CAST((TRY_CAST(v AS STRUCT(__bq_bignumeric VARCHAR))).__bq_bignumeric AS BIGINT)
+    ELSE CAST(v AS BIGINT) END), 1);
+CREATE OR REPLACE MACRO bq_internal.safe_cast_int64(n) AS list_extract(list_transform([n], lambda v:
+    CASE WHEN typeof(v) = 'VARCHAR' THEN
         CASE WHEN v IS NULL THEN NULL
-        WHEN regexp_matches(v, '^[+-]?0[xX]') THEN
-            TRY_CAST(CASE WHEN starts_with(v, '-') THEN -TRY_CAST(substr(v, 2) AS HUGEINT)
-                          WHEN starts_with(v, '+') THEN TRY_CAST(substr(v, 2) AS HUGEINT)
-                          ELSE TRY_CAST(v AS HUGEINT) END AS BIGINT)
-        ELSE TRY_CAST(v AS BIGINT) END), 1),
-    (n) AS CASE
-        WHEN typeof(n) IN ('FLOAT', 'DOUBLE') THEN TRY_CAST(round(TRY_CAST(n AS DOUBLE)) AS BIGINT)
-        WHEN typeof(n) = 'STRUCT(__bq_bignumeric VARCHAR)' THEN TRY_CAST((TRY_CAST(n AS STRUCT(__bq_bignumeric VARCHAR))).__bq_bignumeric AS BIGINT)
-        ELSE TRY_CAST(n AS BIGINT) END;
+        WHEN regexp_matches(trim(CAST(v AS VARCHAR)), '^[+-]?0[xX]') THEN
+            TRY_CAST(CASE WHEN starts_with(trim(CAST(v AS VARCHAR)), '-') THEN -TRY_CAST(substr(trim(CAST(v AS VARCHAR)), 2) AS HUGEINT)
+                          WHEN starts_with(trim(CAST(v AS VARCHAR)), '+') THEN TRY_CAST(substr(trim(CAST(v AS VARCHAR)), 2) AS HUGEINT)
+                          ELSE TRY_CAST(trim(CAST(v AS VARCHAR)) AS HUGEINT) END AS BIGINT)
+        WHEN regexp_full_match(trim(CAST(v AS VARCHAR)), '[+-]?[0-9]+') THEN TRY_CAST(v AS BIGINT)
+        ELSE NULL END
+    WHEN typeof(v) IN ('FLOAT', 'DOUBLE') THEN TRY_CAST(round(TRY_CAST(v AS DOUBLE)) AS BIGINT)
+    WHEN typeof(v) = 'STRUCT(__bq_bignumeric VARCHAR)' THEN TRY_CAST((TRY_CAST(v AS STRUCT(__bq_bignumeric VARCHAR))).__bq_bignumeric AS BIGINT)
+    ELSE TRY_CAST(v AS BIGINT) END), 1);
+CREATE OR REPLACE MACRO bq_internal.cast_bool(n) AS list_extract(list_transform([n], lambda v:
+    CASE WHEN typeof(v) = 'VARCHAR' THEN CASE WHEN v IS NULL THEN NULL WHEN lower(CAST(v AS VARCHAR)) = 'true' THEN true WHEN lower(CAST(v AS VARCHAR)) = 'false' THEN false ELSE CAST('invalid BOOL value' AS BOOLEAN) END
+    ELSE CAST(v AS BOOLEAN) END), 1);
+CREATE OR REPLACE MACRO bq_internal.safe_cast_bool(n) AS list_extract(list_transform([n], lambda v:
+    CASE WHEN typeof(v) = 'VARCHAR' THEN CASE WHEN lower(CAST(v AS VARCHAR)) = 'true' THEN true WHEN lower(CAST(v AS VARCHAR)) = 'false' THEN false ELSE NULL END
+    ELSE TRY_CAST(v AS BOOLEAN) END), 1);
 CREATE OR REPLACE MACRO bq_internal.big_sign
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(CASE WHEN bq_internal.big_scaled(n) IS NULL THEN NULL WHEN bq_internal.big_scaled(n) < 0 THEN bq_internal.big_scaled(-1) WHEN bq_internal.big_scaled(n) > 0 THEN bq_internal.big_scaled(1) ELSE bq_internal.big_scaled(0) END),
     (n BIGINT) AS CAST(main.sign(n) AS BIGINT),

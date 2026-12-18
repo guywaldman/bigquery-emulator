@@ -240,7 +240,7 @@ pub(super) fn wrap(spec: &str) -> Result<(String, String), &'static str> {
     };
     let filter = if !overlap && symbols.len() == 2 {
         format!(
-            "QUALIFY CAST((row_number() OVER (PARTITION BY {p_run}__bq_mr_run ORDER BY __bq_mr_i) % 2) AS BOOLEAN)"
+            "QUALIFY (row_number() OVER (PARTITION BY {p_run}__bq_mr_run ORDER BY __bq_mr_i) % 2) IS NOT DISTINCT FROM 1"
         )
     } else {
         String::new()

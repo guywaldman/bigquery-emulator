@@ -102,6 +102,16 @@ fn pinned_fixed_pattern() {
 }
 
 #[test]
+fn filtered_pipe_source_fixed_pattern() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let sql = "FROM (SELECT x FROM UNNEST([1,2,3,4]) x WHERE x > 2) |> MATCH_RECOGNIZE(ORDER BY x MEASURES MAX(x+x) AS m PATTERN (a b) DEFINE a AS TRUE, b AS TRUE)";
+    assert_eq!(
+        engine.query("p", sql, &json!({})).unwrap().rows,
+        vec![json!({"m":8})]
+    );
+}
+
+#[test]
 fn match_number_and_ordered_arrays() {
     let engine = bq_engine::Engine::open(None).unwrap();
     let sql = "WITH t AS (SELECT x FROM UNNEST([4,1,3,2]) x) SELECT * FROM t MATCH_RECOGNIZE(ORDER BY x MEASURES MATCH_NUMBER() AS n, ARRAY_AGG(x) AS xs PATTERN (a b) DEFINE a AS TRUE, b AS TRUE) ORDER BY n";

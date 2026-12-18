@@ -82,6 +82,16 @@ def verified_error(expected, status, response):
     ):
         return False
     message = error.get("message", "")
+    if re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*UPDATE with join requires that each row of the table being updated correspond with at most one joined row that matches the WHERE clause\s*",
+        expected,
+    ):
+        return message == "UPDATE/MERGE must match at most one source row for each target row"
+    if re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*Multiple updates to overlapping paths are not allowed\.\s*",
+        expected,
+    ):
+        return message == "Overlapping update targets"
     nested_null = re.fullmatch(
         r"ERROR:\s*generic::out_of_range:\s*Cannot execute a nested (DELETE|UPDATE|INSERT) statement on a NULL array value\s*",
         expected,

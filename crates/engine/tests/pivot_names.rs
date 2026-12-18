@@ -45,3 +45,40 @@ fn pivot_aliases_and_duplicate_values_keep_schema_order() {
     let qualified = e.query("p", "SELECT p.n_100 AS v FROM (SELECT x,y,z FROM t) PIVOT(COUNT(z) AS n, ANY_VALUE(x) AS a FOR y IN (100)) AS p", &json!({})).unwrap();
     assert_eq!(qualified.rows, vec![json!({"v":1})]);
 }
+
+#[test]
+fn string_aggregates_preserve_names_values_and_order() {
+    let e = Engine::open(None).unwrap();
+    e.query("p", "CREATE TABLE p AS SELECT 1 g, 'a' k, 2 n, 'b' v UNION ALL SELECT 1, 'a', 1, 'a' UNION ALL SELECT 1, 'b', 1, 'x'", &json!({})).unwrap();
+    let r = e.query("p", "SELECT * FROM (SELECT g,k,n,v FROM p) PIVOT(STRING_AGG(v, '-' ORDER BY n) AS joined FOR k IN ('a', 'b', 'c')) ORDER BY g", &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![json!({"g":1,"joined_a":"a-b","joined_b":"x","joined_c":null})]
+    );
+    let fields = r.schema["fields"].as_array().unwrap();
+    assert_eq!(
+        fields
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["g", "joined_a", "joined_b", "joined_c"]
+    );
+    assert_eq!(fields[1]["type"], "STRING");
+}
+
+#[test]
+fn bytes_string_aggregate_in_pivot() {
+    let e = Engine::open(None).unwrap();
+    e.query(
+        "p",
+        "CREATE TABLE pb AS SELECT 1 g, 'a' k, 2 n, b'bb' v UNION ALL SELECT 1, 'a', 1, b'aa'",
+        &json!({}),
+    )
+    .unwrap();
+    let r = e.query("p", "SELECT * FROM (SELECT g,k,n,v FROM pb) PIVOT(STRING_AGG(v, b'-' ORDER BY n) AS joined FOR k IN ('a', 'b'))", &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![json!({"g":1,"joined_a":"YWEtYmI=","joined_b":null})]
+    );
+    assert_eq!(r.schema["fields"][1]["type"], "BYTES");
+}

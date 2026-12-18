@@ -238,10 +238,35 @@ fn mixed_binary(chars: &[char], start: usize, end: usize) -> bool {
     false
 }
 
+fn normalize_struct_values(
+    values: &[String],
+    depth: usize,
+) -> Result<Option<Vec<String>>, &'static str> {
+    if !values.iter().any(|value| {
+        value
+            .trim()
+            .get(..6)
+            .is_some_and(|word| word.eq_ignore_ascii_case("STRUCT"))
+    }) || values.iter().any(|value| {
+        let value = value.trim();
+        !value.eq_ignore_ascii_case("NULL")
+            && !value
+                .get(..6)
+                .is_some_and(|word| word.eq_ignore_ascii_case("STRUCT"))
+    }) {
+        return Ok(None);
+    }
+    crate::array_struct::normalize(values, depth)
+}
+
 pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     crate::cancellation::check()?;
     if !sql.contains('\'')
         && !sql.contains('"')
+        && !sql
+            .as_bytes()
+            .windows(6)
+            .any(|w| w.eq_ignore_ascii_case(b"STRUCT"))
         && !sql
             .as_bytes()
             .windows(6)
@@ -333,8 +358,14 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                         .collect::<Result<Vec<_>, _>>()?;
                     if conditional && args.len() == 3 {
                         promote(&mut args[1..], false)?;
+                        if let Some(values) = normalize_struct_values(&args[1..], depth + 1)? {
+                            args[1..].clone_from_slice(&values);
+                        }
                     } else if !conditional {
                         promote(&mut args, false)?;
+                        if let Some(values) = normalize_struct_values(&args, depth + 1)? {
+                            args = values;
+                        }
                     }
                     out.push_str(&format!("{word}({})", args.join(", ")));
                     i = end;

@@ -99,9 +99,16 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
         let Some(open) = expr.find('(') else {
             return Ok(Cow::Borrowed(sql));
         };
-        if !["ANY_VALUE", "COUNT", "COUNTIF", "LOGICAL_AND", "LOGICAL_OR"]
-            .iter()
-            .any(|s| expr[..open].trim().eq_ignore_ascii_case(s))
+        if ![
+            "ANY_VALUE",
+            "COUNT",
+            "COUNTIF",
+            "LOGICAL_AND",
+            "LOGICAL_OR",
+            "STRING_AGG",
+        ]
+        .iter()
+        .any(|s| expr[..open].trim().eq_ignore_ascii_case(s))
         {
             return Ok(Cow::Borrowed(sql));
         }

@@ -36,9 +36,9 @@ CREATE OR REPLACE MACRO bq_internal.json_kind(v) AS
         WHEN 'DOUBLE' THEN 'number'
     END;
 CREATE OR REPLACE MACRO bq_internal.json_query_array(v JSON, p VARCHAR) AS
-    CASE WHEN json_type(v, p) = 'ARRAY' THEN CAST(json_extract(v, p) AS JSON[]) END,
+    CASE WHEN json_type(v, p) = 'ARRAY' THEN CAST(json_extract(CAST(json_extract(v, p) AS JSON), '$[*]') AS JSON[]) END,
     (v VARCHAR, p VARCHAR) AS CASE WHEN json_valid(v) THEN
-        CASE WHEN json_type(v, p) = 'ARRAY' THEN list_transform(CAST(json_extract(v, p) AS JSON[]), lambda item: CAST(item AS VARCHAR)) END
+        CASE WHEN json_type(v, p) = 'ARRAY' THEN list_transform(CAST(json_extract(CAST(json_extract(v, p) AS JSON), '$[*]') AS JSON[]), lambda item: CAST(item AS VARCHAR)) END
     END;
 CREATE OR REPLACE MACRO bq_internal.json_value_array(v, p) AS
     CASE WHEN NOT json_valid(v) OR json_type(v,p) <> 'ARRAY' THEN NULL
@@ -109,8 +109,11 @@ CREATE OR REPLACE MACRO bq_internal.string_function(v, safe) AS
     CASE WHEN typeof(v) IN ('TIMESTAMP', 'TIMESTAMP WITH TIME ZONE', 'TIME') THEN CAST(v AS VARCHAR)
          ELSE bq_internal.json_string(v, safe) END;
 CREATE OR REPLACE MACRO bq_internal.format_to_string
-    (v BLOB, fmt VARCHAR) AS bq_bytes_to_string(v, fmt),
-    (v DATE, fmt VARCHAR) AS bq_format_cast_date(v, fmt);
+    (v BLOB, fmt VARCHAR, zone VARCHAR) AS bq_bytes_to_string(v, fmt),
+    (v DATE, fmt VARCHAR, zone VARCHAR) AS bq_format_civil_cast(CAST(v AS VARCHAR), fmt, 'DATE', zone),
+    (v TIME, fmt VARCHAR, zone VARCHAR) AS bq_format_civil_cast(CAST(v AS VARCHAR), fmt, 'TIME', zone),
+    (v TIMESTAMP, fmt VARCHAR, zone VARCHAR) AS bq_format_civil_cast(CAST(v AS VARCHAR), fmt, 'DATETIME', zone),
+    (v TIMESTAMPTZ, fmt VARCHAR, zone VARCHAR) AS bq_format_civil_cast(CAST(v AS VARCHAR), fmt, 'TIMESTAMP', zone);
 
 CREATE OR REPLACE MACRO bq_internal.to_json_value(v) AS
     list_extract(list_transform([v], lambda x:

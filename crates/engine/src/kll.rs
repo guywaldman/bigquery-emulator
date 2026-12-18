@@ -2,7 +2,7 @@ use duckdb::{
     Connection,
     arrow::{
         array::{
-            Array, BinaryArray, Float64Array, Int64Array, RecordBatch,
+            Array, BinaryArray, Float64Array, Int64Array, RecordBatch, StringArray,
             builder::{Float64Builder, Int64Builder, ListBuilder},
         },
         datatypes::{DataType, Field},
@@ -123,7 +123,7 @@ fn decode(bytes: &[u8], floating: bool) -> Result<Sketch, Box<dyn Error>> {
     if bytes.len() > 2 * 1024 * 1024 {
         return Err("KLL sketch exceeds size limit".into());
     }
-    if bytes.starts_with(crate::kll_local::TAG) {
+    if crate::kll_local::is_local(bytes) {
         let sketch = crate::kll_local::LocalSketch::decode(bytes)?;
         if sketch.floating() != floating {
             return Err("KLL sketch type does not match function".into());
@@ -137,6 +137,182 @@ fn decode(bytes: &[u8], floating: bool) -> Result<Sketch, Box<dyn Error>> {
     }
     Ok(Sketch::Native(sketch))
 }
+
+fn native_values(
+    bytes: &[u8],
+    floating: bool,
+    mut visit: impl FnMut(i64, u64) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let mut outer = 0;
+    let mut level = 0;
+    while outer < bytes.len() {
+        let (tag, payload) = protobuf_field(bytes, &mut outer).ok_or("invalid KLL sketch")?;
+        if tag != (113 << 3 | 2) {
+            continue;
+        }
+        let state = payload.ok_or("invalid KLL sketch")?;
+        let mut pos = 0;
+        while pos < state.len() {
+            let (tag, payload) = protobuf_field(state, &mut pos).ok_or("invalid KLL sketch")?;
+            if tag != (5 << 3 | 2) {
+                continue;
+            }
+            let weight = 1_u64 << level;
+            level += 1;
+            let mut fields = 0;
+            let payload = payload.ok_or("invalid KLL sketch")?;
+            let mut packed = None;
+            while fields < payload.len() {
+                let (tag, values) =
+                    protobuf_field(payload, &mut fields).ok_or("invalid KLL sketch")?;
+                if (!floating && tag == 18) || (floating && tag == 10) {
+                    packed = values;
+                }
+            }
+            if let Some(values) = packed {
+                let mut cursor = 0;
+                let mut accumulated = 0_i64;
+                while cursor < values.len() {
+                    let value = if floating {
+                        let end = cursor.checked_add(8).ok_or("invalid KLL sketch")?;
+                        let value = f64::from_le_bytes(
+                            values
+                                .get(cursor..end)
+                                .ok_or("invalid KLL sketch")?
+                                .try_into()
+                                .map_err(|_| "invalid KLL sketch")?,
+                        );
+                        cursor = end;
+                        crate::kll_local::float_key(value)
+                    } else {
+                        accumulated = accumulated.wrapping_add(
+                            protobuf_varint(values, &mut cursor).ok_or("invalid KLL sketch")?
+                                as i64,
+                        );
+                        accumulated
+                    };
+                    visit(value, weight)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn native_rank(bytes: &[u8], floating: bool, key: i64) -> Result<(f64, f64), Box<dyn Error>> {
+    let mut total = 0_u128;
+    let mut less = 0_u128;
+    let mut equal = 0_u128;
+    native_values(bytes, floating, |value, weight| {
+        total += u128::from(weight);
+        if value < key {
+            less += u128::from(weight);
+        } else if value == key {
+            equal += u128::from(weight);
+        }
+        Ok(())
+    })?;
+    if total == 0 {
+        return Err("empty KLL sketch".into());
+    }
+    Ok((
+        less as f64 / total as f64,
+        (less + equal) as f64 / total as f64,
+    ))
+}
+
+pub(crate) fn native_to_local(bytes: &[u8]) -> Result<crate::kll_local::LocalSketch, &'static str> {
+    if bytes.len() > 2 * 1024 * 1024 {
+        return Err("KLL sketch exceeds size limit");
+    }
+    bounded_native_levels(bytes)?;
+    let native = KllSketch::from_bytes(bytes).map_err(|_| "invalid KLL sketch")?;
+    let key = |v| match v {
+        KllValue::Int64(v) => Ok((v, false)),
+        KllValue::Float64(v) => Ok((crate::kll_local::float_key(v), true)),
+        _ => Err("invalid KLL sketch"),
+    };
+    let (min, floating) = key(native.min())?;
+    let (max, max_floating) = key(native.max())?;
+    if floating != max_floating {
+        return Err("invalid KLL sketch");
+    }
+    let mut result = crate::kll_local::LocalSketch::new(floating, native.k())?;
+    native_values(bytes, floating, |value, weight| {
+        result.add_weighted(value, weight)
+    })?;
+    result.set_bounds(min, max)?;
+    Ok(result)
+}
+
+macro_rules! relative_rank {
+    ($name:ident, $array:ty, $datatype:expr, $floating:expr, $key:expr) => {
+        struct $name;
+        impl VArrowScalar for $name {
+            type State = ();
+            fn signatures() -> Vec<ArrowFunctionSignature> {
+                vec![ArrowFunctionSignature::exact(
+                    vec![DataType::Binary, $datatype, DataType::Utf8],
+                    DataType::Float64,
+                )]
+            }
+            fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+                let sketches = input
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<BinaryArray>()
+                    .unwrap();
+                let values = input.column(1).as_any().downcast_ref::<$array>().unwrap();
+                let kinds = input
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let mut out = Vec::with_capacity(input.num_rows());
+                let mut bytes = 0_usize;
+                for i in 0..input.num_rows() {
+                    if sketches.is_null(i) || values.is_null(i) || kinds.is_null(i) {
+                        out.push(None);
+                        continue;
+                    }
+                    let kind = kinds.value(i);
+                    if !matches!(
+                        kind,
+                        "FRACTION_LESS_THAN" | "FRACTION_LESS_THAN_OR_EQUAL" | "MIDPOINT"
+                    ) {
+                        return Err("invalid KLL rank type".into());
+                    }
+                    bytes = bytes.saturating_add(sketches.value(i).len());
+                    if bytes > 256 * 1024 * 1024 {
+                        return Err("KLL extraction exceeds work limit".into());
+                    }
+                    let key = ($key)(values.value(i));
+                    let (lower, upper) = match decode(sketches.value(i), $floating)? {
+                        Sketch::Local(sketch) => (
+                            sketch.rank(key, false).ok_or("empty KLL sketch")?,
+                            sketch.rank(key, true).ok_or("empty KLL sketch")?,
+                        ),
+                        Sketch::Native(_) => native_rank(sketches.value(i), $floating, key)?,
+                    };
+                    out.push(Some(match kind {
+                        "FRACTION_LESS_THAN" => lower,
+                        "FRACTION_LESS_THAN_OR_EQUAL" => upper,
+                        _ => (lower + upper) / 2.0,
+                    }));
+                }
+                Ok(Arc::new(Float64Array::from(out)))
+            }
+        }
+    };
+}
+relative_rank!(RankInt, Int64Array, DataType::Int64, false, |v| v);
+relative_rank!(
+    RankFloat,
+    Float64Array,
+    DataType::Float64,
+    true,
+    crate::kll_local::float_key
+);
 
 macro_rules! point {
     ($name:ident, $array:ty, $variant:ident, $ty:expr, $floating:expr) => {
@@ -256,6 +432,8 @@ quantiles!(
 );
 
 pub fn install(db: &Connection) -> duckdb::Result<()> {
+    db.register_scalar_function::<RankInt>("bq_kll_extract_relative_rank_int64")?;
+    db.register_scalar_function::<RankFloat>("bq_kll_extract_relative_rank_float64")?;
     db.register_scalar_function::<PointInt>("bq_kll_extract_point_int64")?;
     db.register_scalar_function::<PointFloat>("bq_kll_extract_point_float64")?;
     db.register_scalar_function::<QuantilesInt>("bq_kll_extract_int64")?;

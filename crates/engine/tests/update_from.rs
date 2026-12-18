@@ -102,3 +102,81 @@ fn update_from_distinct_operators_and_quoted_from() {
         true
     );
 }
+
+#[test]
+fn derived_and_joined_sources_reject_duplicate_matches_atomically() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.query(
+        "p",
+        "CREATE TABLE d.t AS SELECT 1 id, 0 v UNION ALL SELECT 2, 0",
+        &json!({}),
+    )
+    .unwrap();
+    e.query(
+        "p",
+        "CREATE TABLE d.s AS SELECT 1 id, 10 v UNION ALL SELECT 1, 11 UNION ALL SELECT 2, 20",
+        &json!({}),
+    )
+    .unwrap();
+    e.query(
+        "p",
+        "CREATE TABLE d.x AS SELECT 1 id UNION ALL SELECT 2",
+        &json!({}),
+    )
+    .unwrap();
+    for q in [
+        "UPDATE d.t t SET v=s.v FROM (SELECT id, v FROM d.s) s WHERE t.id=s.id",
+        "UPDATE d.t t SET v=s.v FROM d.s s JOIN d.x x ON s.id=x.id WHERE t.id=s.id",
+        "UPDATE d.t t SET v=s.v FROM d.s s, (SELECT * FROM d.x) x WHERE t.id=s.id AND s.id=x.id",
+    ] {
+        assert!(e.query("p", q, &json!({})).is_err(), "{q}");
+        assert_eq!(
+            e.query("p", "SELECT v FROM d.t ORDER BY id", &json!({}))
+                .unwrap()
+                .rows,
+            vec![json!({"v":0}), json!({"v":0})]
+        );
+    }
+    assert!(
+        e.query(
+            "p",
+            "UPDATE d.t t SET v=s.v FROM d.s s, d.x x WHERE t.id=s.id AND s.id=x.id",
+            &json!({})
+        )
+        .is_err()
+    );
+    e.query("p", "DELETE FROM d.s WHERE v=11", &json!({}))
+        .unwrap();
+    let result = e
+        .query(
+            "p",
+            "UPDATE d.t t SET v=s.v FROM (SELECT id, v FROM d.s) s WHERE t.id=s.id",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(result.dml_affected_rows, Some(2));
+    assert_eq!(
+        e.query("p", "SELECT v FROM d.t ORDER BY id", &json!({}))
+            .unwrap()
+            .rows,
+        vec![json!({"v":10}), json!({"v":20})]
+    );
+    let result = e.query("p", "UPDATE d.t t SET v=s.v+x.id FROM d.s s, (SELECT * FROM d.x) x WHERE t.id=s.id AND s.id=x.id", &json!({})).unwrap();
+    assert_eq!(result.dml_affected_rows, Some(2));
+    assert_eq!(
+        e.query("p", "SELECT v FROM d.t ORDER BY id", &json!({}))
+            .unwrap()
+            .rows,
+        vec![json!({"v":11}), json!({"v":22})]
+    );
+    assert!(
+        e.query(
+            "p",
+            "UPDATE d.t t SET v=s.v+1 FROM d.s s, d.x x WHERE t.id=s.id AND x.id=s.id",
+            &json!({})
+        )
+        .is_err()
+    );
+}

@@ -1,0 +1,172 @@
+use alloc::{
+    borrow::Cow,
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
+
+fn identifier(s: &str) -> bool {
+    let mut c = s.chars();
+    c.next()
+        .is_some_and(|v| v.is_ascii_alphabetic() || v == '_')
+        && c.all(|v| v.is_ascii_alphanumeric() || v == '_')
+}
+
+pub(super) fn aliases(projection: &str) -> Result<Vec<(String, String, usize)>, &'static str> {
+    let chars: Vec<char> = format!("({projection})").chars().collect();
+    let (items, _) = super::function_args(&chars, 0)?;
+    let mut aliases = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let pair = super::clause(item, "AS").or_else(|| {
+            let (expr, alias) = item.trim().rsplit_once(char::is_whitespace)?;
+            (!expr
+                .trim_end()
+                .ends_with(['+', '-', '*', '/', '%', '=', '<', '>']))
+            .then_some((expr.trim(), alias.trim()))
+        });
+        if let Some((expr, alias)) = pair
+            && identifier(alias)
+            && !expr.eq_ignore_ascii_case(alias)
+        {
+            aliases.push((alias.to_string(), expr.to_string(), index + 1));
+        }
+    }
+    Ok(aliases)
+}
+
+pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
+    let Some((prefix, select)) = super::clause(sql, "SELECT") else {
+        return Ok(Cow::Borrowed(sql));
+    };
+    let Some((projection, from)) = super::clause(select, "FROM") else {
+        return Ok(Cow::Borrowed(sql));
+    };
+    let Some((source, group)) = super::clause(from, "GROUP BY") else {
+        return Ok(Cow::Borrowed(sql));
+    };
+    let group_end = [
+        "HAVING",
+        "QUALIFY",
+        "WINDOW",
+        "ORDER BY",
+        "LIMIT",
+        "UNION",
+        "EXCEPT",
+        "INTERSECT",
+    ]
+    .iter()
+    .filter_map(|word| super::clause(group, word).map(|(before, _)| before.len()))
+    .min()
+    .unwrap_or(group.len());
+    let (keys, suffix) = group.split_at(group_end);
+    let aliases = aliases(projection)?;
+    let chars: Vec<char> = format!("({keys})").chars().collect();
+    let (keys, _) = super::function_args(&chars, 0)?;
+    let mut changed = false;
+    let keys: Vec<String> = keys
+        .into_iter()
+        .map(|key| {
+            let matches: Vec<_> = aliases
+                .iter()
+                .filter(|(name, _, _)| name.eq_ignore_ascii_case(key.trim()))
+                .collect();
+            if matches.len() == 1 {
+                changed = true;
+                matches[0].2.to_string()
+            } else {
+                key
+            }
+        })
+        .collect();
+    if !changed {
+        return Ok(Cow::Borrowed(sql));
+    }
+    Ok(Cow::Owned(format!(
+        "{prefix} SELECT {projection} FROM {source} GROUP BY {} {suffix}",
+        keys.join(", ")
+    )))
+}
+
+pub(super) fn qualify(sql: &str) -> Result<Cow<'_, str>, &'static str> {
+    let Some((_, select)) = super::clause(sql, "SELECT") else {
+        return Ok(Cow::Borrowed(sql));
+    };
+    let Some((projection, _)) = super::clause(select, "FROM") else {
+        return Ok(Cow::Borrowed(sql));
+    };
+    let Some((prefix, condition)) = super::clause(sql, "QUALIFY") else {
+        return Ok(Cow::Borrowed(sql));
+    };
+    let end = ["ORDER BY", "LIMIT", "UNION", "EXCEPT", "INTERSECT"]
+        .iter()
+        .filter_map(|word| super::clause(condition, word).map(|(before, _)| before.len()))
+        .min()
+        .unwrap_or(condition.len());
+    let (condition, suffix) = condition.split_at(end);
+    if condition.to_ascii_uppercase().contains("SELECT") {
+        return Ok(Cow::Borrowed(sql));
+    }
+    let aliases: Vec<_> = aliases(projection)?
+        .into_iter()
+        .filter(|(name, expr, _)| {
+            expr.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|part| part.eq_ignore_ascii_case(name))
+                && expr.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || c == '_'
+                        || c.is_ascii_whitespace()
+                        || matches!(c, '+' | '-' | '*' | '/')
+                })
+        })
+        .collect();
+    let chars: Vec<char> = condition.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    let mut changed = false;
+    while i < chars.len() {
+        if matches!(chars[i], '\'' | '"' | '`') {
+            let end = super::skip_quoted(&chars, i).ok_or("unterminated quote")?;
+            out.extend(chars[i..end].iter());
+            i = end;
+        } else if let Some(end) = super::skip_comment(&chars, i)? {
+            out.extend(chars[i..end].iter());
+            i = end;
+        } else if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
+            let start = i;
+            i += 1;
+            while chars
+                .get(i)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+            {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let qualified = chars[..start]
+                .iter()
+                .rev()
+                .find(|c| !c.is_whitespace())
+                .is_some_and(|c| matches!(c, '.' | '@'));
+            let function = chars[i..]
+                .iter()
+                .find(|c| !c.is_whitespace())
+                .is_some_and(|c| *c == '(');
+            let matching: Vec<_> = aliases
+                .iter()
+                .filter(|(name, _, _)| name.eq_ignore_ascii_case(&word))
+                .collect();
+            if !qualified && !function && matching.len() == 1 {
+                out.push_str(&format!("({})", matching[0].1));
+                changed = true;
+            } else {
+                out.push_str(&word);
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    if !changed {
+        return Ok(Cow::Borrowed(sql));
+    }
+    Ok(Cow::Owned(format!("{prefix} QUALIFY {out} {suffix}")))
+}

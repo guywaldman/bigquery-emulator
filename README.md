@@ -91,7 +91,7 @@ All API and export features are enabled by default. Select a subset with `--no-d
 
 HLL initialization supports INT64, STRING, and BYTES; NUMERIC and BIGNUMERIC are not supported. STRING and BYTES sketches share a type marker, so the emulator cannot reject merges between them. Some legacy sketches serialize differently after merging.
 
-KLL sketches created by the emulator use a tagged local DataSketches format and cannot be consumed by BigQuery. BigQuery sketches can be extracted locally, but cannot be merged with local sketches. Local initialization supports precision 1–20,993 and weighted INT64 and FLOAT64 inputs. Its precision mapping uses a 99% rank-error estimate, versus BigQuery’s 99.999% guarantee, and results may differ. Serialized inputs are limited to 2 MiB.
+KLL sketches created by the emulator use a tagged local DataSketches format and cannot be consumed by BigQuery. BigQuery INT64 and FLOAT64 sketches can be extracted or merged with local sketches. Merged output uses the local format. Local initialization accepts precision 1–100,000 and weighted inputs, but caps sketch size above precision 20,993. Its precision mapping uses a 99% rank-error estimate, versus BigQuery’s 99.999% guarantee. Merge accuracy and binary interoperability have not been validated against BigQuery. Serialized inputs are limited to 2 MiB.
 
 `GENERATE_ARRAY` limits each result to 1,048,576 elements and generated values in one execution batch to 2,097,152 elements. Exact numeric generation also limits each batch to 128 MiB.
 

@@ -63,3 +63,21 @@ fn nested_null_concat_does_not_duplicate_operands() {
     assert_eq!(r.schema["fields"][0]["type"], "STRING");
     assert!(r.rows[0]["v"].is_null());
 }
+
+#[test]
+fn deeply_nested_functions_are_bounded() {
+    for depth in [21, 32, 48, 64, 70] {
+        let mut expr = String::from("'x'");
+        for _ in 0..depth {
+            expr = format!("CONCAT({expr}, NULL)");
+        }
+        let result = googlesql::translate("p", None, &format!("SELECT {expr}"));
+        match result {
+            Ok(_) => assert_eq!(depth, 21),
+            Err(error) if depth < 70 => {
+                assert_eq!(error, "bitwise expression nesting limit exceeded")
+            }
+            Err(error) => assert_eq!(error, "function nesting limit exceeded"),
+        }
+    }
+}

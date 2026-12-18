@@ -4,115 +4,13 @@ use chrono::{
 use duckdb::{
     Connection,
     arrow::{
-        array::{
-            Array, BooleanArray, Date32Array, Decimal128Array, Int64Array, RecordBatch, StringArray,
-        },
+        array::{Array, BooleanArray, Decimal128Array, Int64Array, RecordBatch, StringArray},
         datatypes::DataType,
     },
     vscalar::arrow::{ArrowFunctionSignature, VArrowScalar},
 };
 use std::{error::Error, sync::Arc};
-
-fn date_cast_format(format: &str) -> Result<String, Box<dyn Error>> {
-    let mut result = String::new();
-    let mut cursor = 0;
-    while cursor < format.len() {
-        let rest = &format[cursor..];
-        let matched = [("YYYY", "%Y"), ("YY", "%y"), ("MM", "%m"), ("DD", "%d")]
-            .into_iter()
-            .find(|(token, _)| {
-                rest.get(..token.len())
-                    .is_some_and(|s| s.eq_ignore_ascii_case(token))
-            });
-        if let Some((token, replacement)) = matched {
-            result.push_str(replacement);
-            cursor += token.len();
-        } else {
-            let c = rest.chars().next().unwrap();
-            if c.is_alphanumeric() || c == '%' || c == '"' {
-                return Err("Unsupported date format element".into());
-            }
-            result.push(c);
-            cursor += c.len_utf8();
-        }
-    }
-    Ok(result)
-}
-struct ParseFormattedDate;
-impl VArrowScalar for ParseFormattedDate {
-    type State = ();
-    fn signatures() -> Vec<ArrowFunctionSignature> {
-        vec![ArrowFunctionSignature::exact(
-            vec![DataType::Utf8, DataType::Utf8],
-            DataType::Date32,
-        )]
-    }
-    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let formats = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-        let mut out = Vec::with_capacity(values.len());
-        for i in 0..values.len() {
-            if values.is_null(i) || formats.is_null(i) {
-                out.push(None);
-                continue;
-            }
-            let date =
-                NaiveDate::parse_from_str(values.value(i), &date_cast_format(formats.value(i))?)?;
-            if !(1..=9999).contains(&date.year()) {
-                return Err("DATE out of range".into());
-            }
-            out.push(Some(i32::try_from((date - epoch).num_days())?));
-        }
-        Ok(Arc::new(Date32Array::from(out)))
-    }
-}
-struct FormatCastDate;
-impl VArrowScalar for FormatCastDate {
-    type State = ();
-    fn signatures() -> Vec<ArrowFunctionSignature> {
-        vec![ArrowFunctionSignature::exact(
-            vec![DataType::Date32, DataType::Utf8],
-            DataType::Utf8,
-        )]
-    }
-    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<Date32Array>()
-            .unwrap();
-        let formats = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-        let mut out = Vec::with_capacity(values.len());
-        for i in 0..values.len() {
-            if values.is_null(i) || formats.is_null(i) {
-                out.push(None);
-                continue;
-            }
-            let date = epoch
-                .checked_add_signed(chrono::Duration::days(i64::from(values.value(i))))
-                .ok_or("DATE out of range")?;
-            out.push(Some(
-                date.format(&date_cast_format(formats.value(i))?)
-                    .to_string(),
-            ));
-        }
-        Ok(Arc::new(StringArray::from(out)))
-    }
-}
+mod cast;
 
 enum Zone {
     Fixed(FixedOffset),
@@ -132,7 +30,7 @@ impl Zone {
             };
             if parts.is_empty()
                 || parts.len() > 2
-                || parts[0].len() != 2
+                || !(1..=2).contains(&parts[0].len())
                 || (parts.len() == 2 && parts[1].len() != 2)
             {
                 return Err("Invalid time zone".into());
@@ -737,8 +635,7 @@ justify_scalar!(JustifyDays, false, true);
 justify_scalar!(JustifyInterval, true, true);
 
 pub fn install(db: &Connection) -> duckdb::Result<()> {
-    db.register_scalar_function::<ParseFormattedDate>("bq_parse_formatted_date")?;
-    db.register_scalar_function::<FormatCastDate>("bq_format_cast_date")?;
+    cast::install(db)?;
     db.register_scalar_function::<ParseInterval>("bq_parse_interval")?;
     db.register_scalar_function::<JustifyHours>("bq_justify_hours")?;
     db.register_scalar_function::<JustifyDays>("bq_justify_days")?;

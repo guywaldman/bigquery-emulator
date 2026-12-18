@@ -51,3 +51,20 @@ fn dense_and_sparse_distances() {
         assert!(engine.query("p", sql, &json!({})).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn extreme_finite_distances_do_not_silently_overflow() {
+    let engine = Engine::open(None).unwrap();
+    let result = engine.query("p", "SELECT COSINE_DISTANCE([1.79e308,1.79e308],[1.79e308,1.79e308]) AS c, SAFE.EUCLIDEAN_DISTANCE([1e308,1e308],[-1e308,-1e308]) AS safe", &json!({})).unwrap();
+    assert!(result.rows[0]["c"].as_f64().unwrap().abs() < 1e-12);
+    assert!(result.rows[0]["safe"].is_null());
+    assert!(
+        engine
+            .query(
+                "p",
+                "SELECT EUCLIDEAN_DISTANCE([1e308,1e308],[-1e308,-1e308])",
+                &json!({})
+            )
+            .is_err()
+    );
+}

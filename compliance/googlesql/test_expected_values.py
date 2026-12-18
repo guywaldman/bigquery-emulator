@@ -67,6 +67,30 @@ class ExpectedValuesTest(unittest.TestCase):
         actual["error"]["errors"][0]["reason"] = "invalid"
         self.assertFalse(verified_error("ERROR: generic::out_of_range: Array index -1 is out of bounds", 400, actual))
 
+    def test_overlapping_json_update_error_requires_exact_reason(self):
+        expected = "ERROR: generic::out_of_range: Multiple updates to overlapping paths are not allowed."
+        actual = {"error": {"message": "Overlapping update targets", "errors": [{"reason": "invalidQuery"}]}}
+        self.assertTrue(verified_error(expected, 400, actual))
+        self.assertFalse(verified_error(expected, 500, actual))
+        self.assertFalse(verified_error(expected.replace("out_of_range", "invalid_argument"), 400, actual))
+        actual["error"]["message"] = "Invalid query"
+        self.assertFalse(verified_error(expected, 400, actual))
+        actual["error"]["message"] = "Overlapping update targets"
+        actual["error"]["errors"][0]["reason"] = "invalid"
+        self.assertFalse(verified_error(expected, 400, actual))
+
+    def test_update_join_duplicate_match_error(self):
+        expected = "ERROR: generic::out_of_range: UPDATE with join requires that each row of the table being updated correspond with at most one joined row that matches the WHERE clause"
+        actual = {"error": {"message": "UPDATE/MERGE must match at most one source row for each target row", "errors": [{"reason": "invalidQuery"}]}}
+        self.assertTrue(verified_error(expected, 400, actual))
+        self.assertFalse(verified_error(expected, 500, actual))
+        self.assertFalse(verified_error(expected.replace("out_of_range", "invalid_argument"), 400, actual))
+        actual["error"]["message"] = "Invalid query"
+        self.assertFalse(verified_error(expected, 400, actual))
+        actual["error"]["message"] = "UPDATE/MERGE must match at most one source row for each target row"
+        actual["error"]["errors"][0]["reason"] = "invalid"
+        self.assertFalse(verified_error(expected, 400, actual))
+
     def test_civil_time_preserves_precision(self):
         parsed = parse_expected(
             "ARRAY<STRUCT<DATETIME>>[{2006-01-02 03:04:05.123456789}]"

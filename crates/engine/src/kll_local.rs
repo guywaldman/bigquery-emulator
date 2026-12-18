@@ -1,12 +1,14 @@
 use datasketches::{common::SearchCriteria, kll::KllSketch};
 
 pub(crate) const TAG: &[u8] = b"\xffBQ-LOCAL-KLL\0\x01";
+const TAG_BOUNDS: &[u8] = b"\xffBQ-LOCAL-KLL\0\x02";
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct LocalSketch {
     floating: bool,
     sketch: KllSketch<i64>,
+    bounds: Option<(i64, i64)>,
 }
 
 impl LocalSketch {
@@ -15,27 +17,39 @@ impl LocalSketch {
             return Err("invalid KLL precision");
         }
         // DataSketches publishes a 99% rank-error estimate of 2.296 / k^0.9723.
-        let k = ((2.296 * precision as f64).powf(1.0 / 0.9723).ceil() as u64).max(8);
-        if k > u16::MAX as u64 {
-            return Err("KLL precision exceeds local sketch limit");
-        }
+        let k = ((2.296 * precision as f64).powf(1.0 / 0.9723).ceil() as u64)
+            .clamp(8, u64::from(u16::MAX));
         Ok(Self {
             floating,
             sketch: KllSketch::new(k as u16).map_err(|_| "invalid KLL precision")?,
+            bounds: None,
         })
     }
 
     pub(crate) fn add(&mut self, value: i64, weight: i64) -> Result<(), &'static str> {
-        if !(1..=2_147_483_647).contains(&weight)
-            || self
-                .sketch
-                .total_weight()
-                .checked_add(weight as u64)
-                .is_none()
-        {
+        if !(1..=2_147_483_647).contains(&weight) {
             return Err("invalid KLL weight");
         }
-        self.sketch.update_with_weight(value, weight as u64);
+        self.add_weighted(value, weight as u64)
+    }
+
+    pub(crate) fn add_weighted(&mut self, value: i64, weight: u64) -> Result<(), &'static str> {
+        if weight == 0 || self.sketch.total_weight().checked_add(weight).is_none() {
+            return Err("invalid KLL weight");
+        }
+        self.sketch.update_with_weight(value, weight);
+        self.bounds = Some(self.bounds.map_or((value, value), |(min, max)| {
+            (min.min(value), max.max(value))
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn set_bounds(&mut self, min: i64, max: i64) -> Result<(), &'static str> {
+        let (actual_min, actual_max) = self.bounds.ok_or("empty KLL sketch")?;
+        if min > actual_min || max < actual_max || min > max {
+            return Err("invalid KLL bounds");
+        }
+        self.bounds = Some((min, max));
         Ok(())
     }
 
@@ -52,12 +66,27 @@ impl LocalSketch {
             return Err("KLL weight overflow");
         }
         self.sketch.merge(&other.sketch);
+        if let Some((min, max)) = other.bounds {
+            self.bounds = Some(
+                self.bounds
+                    .map_or((min, max), |(a, b)| (a.min(min), b.max(max))),
+            );
+        }
         Ok(())
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::from(TAG);
+        let bounds = self.bounds;
+        let has_external_bounds = bounds.is_some_and(|(min, max)| {
+            self.sketch.min_item() != Some(&min) || self.sketch.max_item() != Some(&max)
+        });
+        let mut bytes = Vec::from(if has_external_bounds { TAG_BOUNDS } else { TAG });
         bytes.push(u8::from(self.floating));
+        if has_external_bounds {
+            let (min, max) = bounds.unwrap();
+            bytes.extend(min.to_le_bytes());
+            bytes.extend(max.to_le_bytes());
+        }
         bytes.extend(self.sketch.serialize());
         bytes
     }
@@ -66,21 +95,63 @@ impl LocalSketch {
         if bytes.len() > MAX_BYTES {
             return Err("KLL sketch exceeds size limit");
         }
-        let bytes = bytes.strip_prefix(TAG).ok_or("incompatible KLL sketch")?;
+        let (bytes, external_bounds) = if let Some(bytes) = bytes.strip_prefix(TAG_BOUNDS) {
+            (bytes, true)
+        } else {
+            (
+                bytes.strip_prefix(TAG).ok_or("incompatible KLL sketch")?,
+                false,
+            )
+        };
         let (&kind, bytes) = bytes.split_first().ok_or("invalid KLL sketch")?;
         if kind > 1 {
             return Err("invalid KLL sketch");
         }
+        let (bytes, bounds) = if external_bounds {
+            let min = i64::from_le_bytes(
+                bytes
+                    .get(..8)
+                    .ok_or("invalid KLL sketch")?
+                    .try_into()
+                    .map_err(|_| "invalid KLL sketch")?,
+            );
+            let max = i64::from_le_bytes(
+                bytes
+                    .get(8..16)
+                    .ok_or("invalid KLL sketch")?
+                    .try_into()
+                    .map_err(|_| "invalid KLL sketch")?,
+            );
+            (&bytes[16..], Some((min, max)))
+        } else {
+            (bytes, None)
+        };
         let sketch = std::panic::catch_unwind(|| KllSketch::deserialize(bytes))
             .map_err(|_| "invalid KLL sketch")?
             .map_err(|_| "invalid KLL sketch")?;
+        let actual = sketch.min_item().copied().zip(sketch.max_item().copied());
+        if let (Some((min, max)), Some((actual_min, actual_max))) = (bounds, actual)
+            && (min > actual_min || max < actual_max || min > max)
+        {
+            return Err("invalid KLL bounds");
+        }
+        if external_bounds && actual.is_none() {
+            return Err("invalid KLL bounds");
+        }
         Ok(Self {
             floating: kind == 1,
             sketch,
+            bounds: bounds.or(actual),
         })
     }
 
     pub(crate) fn point(&self, phi: f64) -> Result<i64, &'static str> {
+        if phi == 0.0 {
+            return self.bounds.map(|x| x.0).ok_or("empty KLL sketch");
+        }
+        if phi == 1.0 {
+            return self.bounds.map(|x| x.1).ok_or("empty KLL sketch");
+        }
         self.sketch
             .quantile(phi, SearchCriteria::Inclusive)
             .map_err(|_| "invalid KLL quantile")?
@@ -89,15 +160,35 @@ impl LocalSketch {
 
     pub(crate) fn quantiles(&self, count: usize) -> Result<Vec<i64>, &'static str> {
         let ranks: Vec<_> = (0..=count).map(|i| i as f64 / count as f64).collect();
-        self.sketch
+        let mut result = self
+            .sketch
             .quantiles(&ranks, SearchCriteria::Inclusive)
             .map_err(|_| "invalid KLL quantile")?
-            .ok_or("empty KLL sketch")
+            .ok_or("empty KLL sketch")?;
+        let (min, max) = self.bounds.ok_or("empty KLL sketch")?;
+        result[0] = min;
+        result[count] = max;
+        Ok(result)
     }
 
     pub(crate) fn floating(&self) -> bool {
         self.floating
     }
+
+    pub(crate) fn rank(&self, value: i64, inclusive: bool) -> Option<f64> {
+        self.sketch.rank(
+            &value,
+            if inclusive {
+                SearchCriteria::Inclusive
+            } else {
+                SearchCriteria::Exclusive
+            },
+        )
+    }
+}
+
+pub(crate) fn is_local(bytes: &[u8]) -> bool {
+    bytes.starts_with(TAG) || bytes.starts_with(TAG_BOUNDS)
 }
 
 pub(crate) fn float_key(value: f64) -> i64 {
@@ -129,7 +220,7 @@ impl<const FLOATING: bool> crate::aggregate::Aggregate for Init<FLOATING> {
 
     fn additional_work(args: &[crate::aggregate::Value<'_>]) -> Result<usize, &'static str> {
         use crate::aggregate::Value;
-        if matches!(args.first(), Some(Value::Null)) {
+        if args.iter().any(|arg| matches!(arg, Value::Null)) {
             return Ok(0);
         }
         let weight = match args.get(2) {
@@ -145,6 +236,9 @@ impl<const FLOATING: bool> crate::aggregate::Aggregate for Init<FLOATING> {
 
     fn update(&mut self, args: &[crate::aggregate::Value<'_>]) -> Result<(), &'static str> {
         use crate::aggregate::Value;
+        if args.iter().any(|arg| matches!(arg, Value::Null)) {
+            return Ok(());
+        }
         let value = match args.first() {
             Some(Value::Null) => return Ok(()),
             Some(Value::Int(value)) if !FLOATING => *value,
@@ -210,7 +304,11 @@ impl crate::aggregate::Aggregate for Merge {
             Some(Value::Bytes(bytes)) => *bytes,
             _ => return Err("invalid KLL input type"),
         };
-        let incoming = LocalSketch::decode(bytes)?;
+        let incoming = if is_local(bytes) {
+            LocalSketch::decode(bytes)?
+        } else {
+            crate::kll::native_to_local(bytes)?
+        };
         if let Some(sketch) = &mut self.sketch {
             sketch.merge(&incoming)?;
         } else {
@@ -275,7 +373,23 @@ mod tests {
         assert_eq!(a.point(0.5).unwrap(), 1);
         assert_eq!(a.point(1.0).unwrap(), 9);
         assert!(LocalSketch::decode(b"invalid").is_err());
-        assert!(LocalSketch::new(false, 100_000).is_err());
+        assert!(LocalSketch::new(false, 100_000).is_ok());
+    }
+    #[test]
+    fn external_bounds_survive_roundtrip_and_merges() {
+        let mut sketch = LocalSketch::new(false, 1000).unwrap();
+        sketch.add_weighted(10, 4).unwrap();
+        sketch.add_weighted(20, 4).unwrap();
+        sketch.set_bounds(1, 30).unwrap();
+        let mut decoded = LocalSketch::decode(&sketch.encode()).unwrap();
+        assert_eq!(decoded.quantiles(2).unwrap(), [1, 10, 30]);
+        let mut other = LocalSketch::new(false, 1000).unwrap();
+        other.add(40, 1).unwrap();
+        decoded.merge(&other).unwrap();
+        let decoded = LocalSketch::decode(&decoded.encode()).unwrap();
+        assert_eq!(decoded.point(0.0).unwrap(), 1);
+        assert_eq!(decoded.point(1.0).unwrap(), 40);
+        assert!(decoded.clone().set_bounds(11, 40).is_err());
     }
     #[test]
     fn corrupt_and_oversized_local_sketches_are_bounded() {
@@ -295,7 +409,8 @@ mod tests {
         oversized.resize(MAX_BYTES + 1, 0);
         assert!(LocalSketch::decode(&oversized).is_err());
         assert!(LocalSketch::new(false, 20993).is_ok());
-        assert!(LocalSketch::new(false, 20994).is_err());
+        assert!(LocalSketch::new(false, 20994).is_ok());
+        assert!(LocalSketch::new(false, 100_001).is_err());
     }
     #[test]
     fn float_order_and_roundtrip() {

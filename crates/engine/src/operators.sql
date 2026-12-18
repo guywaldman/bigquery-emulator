@@ -1,5 +1,7 @@
 CREATE OR REPLACE MACRO bq_internal.field_at(a, i) AS struct_extract_at(a, i + 1);
-CREATE OR REPLACE MACRO bq_internal.subscript(a, i BIGINT) AS
+CREATE OR REPLACE MACRO bq_internal.subscript(a JSON, i VARCHAR) AS
+    CASE WHEN json_type(a) = 'OBJECT' THEN main.json_extract(a, '/' || replace(replace(i, '~', '~0'), '/', '~1')) END,
+    (a, i BIGINT) AS
     a[CASE WHEN i IS NULL OR a IS NULL THEN NULL
            WHEN typeof(a) = 'JSON' THEN IF(i < 0, NULL, i)
            WHEN i < 0 OR i >= len(a) THEN error('array index out of bounds: ' || CAST(i AS VARCHAR))
@@ -192,8 +194,8 @@ CREATE OR REPLACE MACRO bq_internal.quantified_order(a, b, op) AS
             ELSE error('unsupported quantified array ordering with NULL') END), 1)
     ELSE bq_internal.quantified_native_order(a, b, op) END;
 CREATE OR REPLACE MACRO bq_internal.json_subscript(a JSON, i BIGINT) AS
-    CASE WHEN i < 0 THEN NULL ELSE main.json_extract(a, i) END,
-    (a JSON, i VARCHAR) AS main.json_extract(a, i);
+    CASE WHEN i < 0 OR json_type(a) <> 'ARRAY' THEN NULL ELSE main.json_extract(a, i) END,
+    (a JSON, i VARCHAR) AS CASE WHEN json_type(a) = 'OBJECT' THEN main.json_extract(a, '/' || replace(replace(i, '~', '~0'), '/', '~1')) END;
 CREATE OR REPLACE MACRO bq_internal."+"(a STRUCT(__bq_bignumeric VARCHAR), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(a.__bq_bignumeric,b.__bq_bignumeric,'add'),
     (a STRUCT(__bq_bignumeric VARCHAR), b BIGINT) AS bq_big_arithmetic(a.__bq_bignumeric,CAST(b AS VARCHAR),'add'),
     (a BIGINT, b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(CAST(a AS VARCHAR),b.__bq_bignumeric,'add'),
@@ -256,8 +258,23 @@ CREATE OR REPLACE MACRO bq_internal.big_div
     (a BIGINT, b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(CAST(a AS VARCHAR),b.__bq_bignumeric,'div'),
     (a DECIMAL(38,9), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(CAST(a AS VARCHAR),b.__bq_bignumeric,'div'),
     (a STRUCT(__bq_bignumeric VARCHAR), b DECIMAL(38,9)) AS bq_big_arithmetic(a.__bq_bignumeric,CAST(b AS VARCHAR),'div'),
+    (a DECIMAL(38,9), b DECIMAL(38,9)) AS CAST((bq_big_arithmetic(CAST(a AS VARCHAR),CAST(b AS VARCHAR),'div')).__bq_bignumeric AS DECIMAL(38,9)),
+    (a DECIMAL(38,9), b BIGINT) AS CAST((bq_big_arithmetic(CAST(a AS VARCHAR),CAST(b AS VARCHAR),'div')).__bq_bignumeric AS DECIMAL(38,9)),
+    (a BIGINT, b DECIMAL(38,9)) AS CAST((bq_big_arithmetic(CAST(a AS VARCHAR),CAST(b AS VARCHAR),'div')).__bq_bignumeric AS DECIMAL(38,9)),
     (a BIGINT, b BIGINT) AS CASE WHEN b = 0 THEN error('division by zero') ELSE main."//"(a,b) END,
     (a,b) AS CASE WHEN b = 0 THEN error('division by zero') ELSE CAST(trunc(main."/"(a,b)) AS BIGINT) END;
+
+CREATE OR REPLACE MACRO bq_internal.safe_div
+    (a STRUCT(__bq_bignumeric VARCHAR), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(a.__bq_bignumeric,b.__bq_bignumeric,'safe_div'),
+    (a STRUCT(__bq_bignumeric VARCHAR), b BIGINT) AS bq_big_arithmetic(a.__bq_bignumeric,CAST(b AS VARCHAR),'safe_div'),
+    (a BIGINT, b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(CAST(a AS VARCHAR),b.__bq_bignumeric,'safe_div'),
+    (a DECIMAL(38,9), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(CAST(a AS VARCHAR),b.__bq_bignumeric,'safe_div'),
+    (a STRUCT(__bq_bignumeric VARCHAR), b DECIMAL(38,9)) AS bq_big_arithmetic(a.__bq_bignumeric,CAST(b AS VARCHAR),'safe_div'),
+    (a DECIMAL(38,9), b DECIMAL(38,9)) AS TRY_CAST((bq_big_arithmetic(CAST(a AS VARCHAR),CAST(b AS VARCHAR),'safe_div')).__bq_bignumeric AS DECIMAL(38,9)),
+    (a DECIMAL(38,9), b BIGINT) AS TRY_CAST((bq_big_arithmetic(CAST(a AS VARCHAR),CAST(b AS VARCHAR),'safe_div')).__bq_bignumeric AS DECIMAL(38,9)),
+    (a BIGINT, b DECIMAL(38,9)) AS TRY_CAST((bq_big_arithmetic(CAST(a AS VARCHAR),CAST(b AS VARCHAR),'safe_div')).__bq_bignumeric AS DECIMAL(38,9)),
+    (a BIGINT, b BIGINT) AS CASE WHEN b = 0 OR (a = -9223372036854775808 AND b = -1) THEN NULL ELSE main."//"(a,b) END,
+    (a,b) AS CASE WHEN b = 0 THEN NULL ELSE TRY_CAST(trunc(main."/"(a,b)) AS BIGINT) END;
 
 CREATE OR REPLACE MACRO bq_internal.big_mod
     (a STRUCT(__bq_bignumeric VARCHAR), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(a.__bq_bignumeric,b.__bq_bignumeric,'mod'),

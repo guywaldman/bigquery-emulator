@@ -145,6 +145,10 @@ pub(crate) fn query(
         "Division by zero".into()
     } else if text.starts_with("Invalid Input Error: Invalid RANGE_BUCKET boundaries") {
         "RANGE_BUCKET boundaries must be sorted and cannot contain NULL or NaN".into()
+    } else if text.starts_with(
+        "Invalid Input Error: MERGE INTO command cannot affect the same target row more than once.",
+    ) {
+        "UPDATE/MERGE must match at most one source row for each target row".into()
     } else if text.starts_with("Invalid Input Error: JSON is not comparable") {
         "JSON values are not comparable".into()
     } else if text.starts_with("Invalid Input Error: Unequal ARRAY_ZIP lengths") {
@@ -186,7 +190,7 @@ fn integer_cast_range(text: &str) -> Option<String> {
     let (_, rest) = text.split_once(" with value ")?;
     let (value, destination) = rest
         .split_once(" can't be cast because the value is out of range for the destination type ")?;
-    let destination = destination.lines().next()?.trim();
+    let destination = destination.split_whitespace().next()?;
     if !matches!(destination, "INT32" | "INT64" | "UINT32" | "UINT64")
         || value.is_empty()
         || value.len() > 128

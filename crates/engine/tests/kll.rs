@@ -86,15 +86,16 @@ fn local_kll_weighted_merge_and_type_checks() {
         "SELECT KLL_QUANTILES.INIT_INT64(1, 1000, 3)",
         "SELECT KLL_QUANTILES.INIT_INT64(1, wrong => 3)",
         "SELECT KLL_QUANTILES.INIT_INT64(1, weight => 0)",
-        "SELECT KLL_QUANTILES.MERGE_PARTIAL(FROM_BASE64('CHEQCiAEigcYCBoQChoBASIBCioMEgoBAQEBAQEBAQEB'))",
     ] {
         assert!(engine.query("p", sql, &json!({})).is_err(), "{sql}");
     }
+    let high = engine.query("p", "SELECT KLL_QUANTILES.EXTRACT_INT64(KLL_QUANTILES.INIT_INT64(x, 100000), 2) AS q FROM UNNEST([1,2,3]) x", &json!({})).unwrap();
+    assert_eq!(high.rows, vec![json!({"q":[1,2,3]})]);
     assert!(
         engine
             .query(
                 "p",
-                "SELECT KLL_QUANTILES.INIT_INT64(1, 100000)",
+                "SELECT KLL_QUANTILES.INIT_INT64(1, 100001)",
                 &json!({})
             )
             .is_err()
@@ -108,4 +109,49 @@ fn local_kll_weighted_merge_and_type_checks() {
             )
             .is_err()
     );
+}
+
+#[test]
+fn merge_external_sketch_with_local_samples() {
+    let engine = Engine::open(None).unwrap();
+    let sql = "WITH s AS (SELECT FROM_BASE64('CHEQCiAEigcYCBoQChoBASIBCioMEgoBAQEBAQEBAQEB') AS sketch UNION ALL SELECT KLL_QUANTILES.INIT_INT64(11)) SELECT KLL_QUANTILES.MERGE_INT64(sketch, 2) AS q, KLL_QUANTILES.MERGE_POINT_INT64(sketch, 1.0) AS mx FROM s";
+    let result = engine.query("p", sql, &json!({})).unwrap();
+    assert_eq!(result.rows, vec![json!({"q":[1,6,11],"mx":11})]);
+    let sql = "WITH s AS (SELECT FROM_BASE64('CHEQAiAKigcsCBoQChoIAAAAAADwWMAiCAAAAAAA0FjAKhIKEAAAAAAA8FjAAAAAAADQWMA=') AS sketch UNION ALL SELECT KLL_QUANTILES.INIT_FLOAT64(0.0)) SELECT KLL_QUANTILES.MERGE_FLOAT64(sketch, 2) AS q FROM s";
+    let result = engine.query("p", sql, &json!({})).unwrap();
+    assert_eq!(result.rows, vec![json!({"q":[-99.75,-99.25,0.0]})]);
+}
+
+#[test]
+fn relative_rank_uses_weighted_samples_and_nulls() {
+    let engine = Engine::open(None).unwrap();
+    let sql = "WITH s AS (SELECT KLL_QUANTILES.INIT_INT64(x, weight => w) AS sketch FROM UNNEST([STRUCT(1 AS x, 1 AS w), STRUCT(2 AS x, 2 AS w), STRUCT(3 AS x, 1 AS w), STRUCT(100 AS x, CAST(NULL AS INT64) AS w)]) ) SELECT KLL_QUANTILES.EXTRACT_RELATIVE_RANK_INT64(sketch, value => 2) AS lo, KLL_QUANTILES.EXTRACT_RELATIVE_RANK_INT64(sketch, value => 2, rank_type => 'MIDPOINT') AS mid, KLL_QUANTILES.EXTRACT_RELATIVE_RANK_INT64(sketch, value => 2, rank_type => 'FRACTION_LESS_THAN_OR_EQUAL') AS hi, KLL_QUANTILES.EXTRACT_RELATIVE_RANK_INT64(sketch, value => NULL) AS n FROM s";
+    let r = engine.query("p", sql, &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![json!({"lo":0.25,"mid":0.5,"hi":0.75,"n":null})]
+    );
+    assert_eq!(r.schema["fields"][0]["type"], "FLOAT");
+    let sql = "WITH s AS (SELECT KLL_QUANTILES.INIT_DOUBLE(x) AS sketch FROM UNNEST([CAST('NaN' AS DOUBLE), CAST('-inf' AS DOUBLE), 0.0, CAST('+inf' AS DOUBLE)]) x) SELECT KLL_QUANTILES.EXTRACT_RELATIVE_RANK_DOUBLE(sketch, value => CAST('NaN' AS DOUBLE), rank_type => 'FRACTION_LESS_THAN_OR_EQUAL') AS n, KLL_QUANTILES.EXTRACT_RELATIVE_RANK_DOUBLE(sketch, value => 0.0) AS z FROM s";
+    assert_eq!(
+        engine.query("p", sql, &json!({})).unwrap().rows,
+        vec![json!({"n":0.25,"z":0.5})]
+    );
+    let sql = "SELECT KLL_QUANTILES.EXTRACT_RELATIVE_RANK_INT64(FROM_BASE64('CHEQCiAEigcYCBoQChoBASIBCioMEgoBAQEBAQEBAQEB'), value => 5) AS lo, KLL_QUANTILES.EXTRACT_RELATIVE_RANK_INT64(FROM_BASE64('CHEQCiAEigcYCBoQChoBASIBCioMEgoBAQEBAQEBAQEB'), value => 5, rank_type => 'FRACTION_LESS_THAN_OR_EQUAL') AS hi";
+    assert_eq!(
+        engine.query("p", sql, &json!({})).unwrap().rows,
+        vec![json!({"lo":0.4,"hi":0.5})]
+    );
+    let sql = "WITH s AS (SELECT KLL_QUANTILES.INIT_INT64(x) AS sketch FROM UNNEST([1,2]) x UNION ALL SELECT KLL_QUANTILES.INIT_INT64(x) AS sketch FROM UNNEST([2,3]) x) SELECT KLL_QUANTILES.MERGE_RELATIVE_RANK_INT64(sketch, value => 2, rank_type => 'MIDPOINT') AS v FROM s";
+    assert_eq!(
+        engine.query("p", sql, &json!({})).unwrap().rows,
+        vec![json!({"v":0.5})]
+    );
+    for sql in [
+        "SELECT KLL_QUANTILES.EXTRACT_RELATIVE_RANK_INT64(KLL_QUANTILES.INIT_INT64(1), value => 1, rank_type => 'bad')",
+        "SELECT KLL_QUANTILES.EXTRACT_RELATIVE_RANK_INT64(b'bad', value => 1)",
+        "SELECT KLL_QUANTILES.INIT_INT64(1, weight => -1)",
+    ] {
+        assert!(engine.query("p", sql, &json!({})).is_err(), "{sql}");
+    }
 }

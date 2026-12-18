@@ -338,6 +338,21 @@ fn rewrite_float_order(sql: String) -> Result<String, &'static str> {
     let wrapped = format!("({})", &order_tail[..end]);
     let chars: Vec<char> = wrapped.chars().collect();
     let (items, _) = crate::function_args(&chars, 0)?;
+    let aliases = if upper.contains("GROUP BY") {
+        if let Some((_, select)) = crate::clause(&sql, "SELECT") {
+            if let Some((projection, _)) = crate::clause(select, "FROM") {
+                crate::group_alias::aliases(projection)?
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let mut wrap = false;
+    let mut output_names_only = true;
     let mut rewritten = Vec::new();
     for item in items {
         let words: Vec<_> = item.split_whitespace().collect();
@@ -386,7 +401,25 @@ fn rewrite_float_order(sql: String) -> Result<String, &'static str> {
             return Ok(sql);
         }
         let nulls = nulls.unwrap_or(if direction == "ASC" { "FIRST" } else { "LAST" });
+        let matching: Vec<_> = aliases
+            .iter()
+            .filter(|(alias, _, _)| alias.eq_ignore_ascii_case(name))
+            .collect();
+        output_names_only &= matching.len() == 1;
+        if let [(_, expr, _)] = matching.as_slice() {
+            wrap |= expr
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|part| part.eq_ignore_ascii_case(name));
+        }
         rewritten.push(format!("CASE WHEN {name} IS NULL THEN NULL WHEN typeof({name}) IN ('FLOAT','DOUBLE') AND isnan(TRY_CAST({name} AS DOUBLE)) THEN 0 ELSE 1 END {direction} NULLS {nulls}, {item}"));
+    }
+    if wrap && output_names_only {
+        let inner = sql[..order - "ORDER".len()].trim_end();
+        return Ok(format!(
+            "SELECT * FROM ({inner}) AS __bq_ordered ORDER BY {}{}",
+            rewritten.join(", "),
+            &order_tail[end..]
+        ));
     }
     Ok(format!(
         "{} {}{}",

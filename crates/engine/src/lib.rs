@@ -38,6 +38,7 @@ mod regex_extract;
 mod result_names;
 mod rows;
 mod script;
+mod string_agg_bytes;
 mod string_functions;
 mod struct_eq;
 mod temporal;
@@ -393,6 +394,7 @@ impl Engine {
         db.register_aggregates(|raw| unsafe {
             count_having::install(raw)?;
             hll::install_aggregates(raw)?;
+            string_agg_bytes::install(raw)?;
             kll_local::install(raw)
         })?;
         // Builds with ICU inherit the host time zone. Minimal builds already use UTC.
@@ -1423,8 +1425,8 @@ impl Engine {
                 None
             };
             let sql = rewritten.unwrap_or(translated);
-            let sql = if keyword == "UPDATE" && returning.is_none() {
-                update_from::rewrite(&sql).unwrap_or(sql)
+            let sql = if keyword == "UPDATE" {
+                update_from::rewrite(&sql)?.unwrap_or(sql)
             } else {
                 sql
             };

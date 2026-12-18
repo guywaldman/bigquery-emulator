@@ -17,7 +17,9 @@ mod coercion;
 mod comparisons;
 mod functions;
 mod gap_fill;
+mod group_alias;
 mod group_all;
+mod group_rows;
 mod grouping_ordinals;
 mod grouping_projection;
 mod lexer;
@@ -96,7 +98,10 @@ pub fn translate_typed(
                 .get(..prefix.len())
                 .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
         });
-    let sql = grouping_ordinals::rewrite(sql)?;
+    let sql = group_rows::rewrite(sql)?;
+    let sql = group_alias::qualify(&sql)?;
+    let sql = group_alias::rewrite(&sql)?;
+    let sql = grouping_ordinals::rewrite(&sql)?;
     let sql = grouping_projection::rewrite(&sql)?;
     let sql = group_all::rewrite(&sql)?;
     let sql = gap_fill::rewrite(&sql)?;
@@ -773,6 +778,54 @@ fn rewrite_functions_nested(
     names: &mut RewriteNames<'_>,
 ) -> Result<String, &'static str> {
     rewrite_functions_mode(sql, depth, true, names)
+}
+
+#[inline(never)]
+fn rewrite_formatted_cast(
+    arg: &str,
+    safe: bool,
+    depth: usize,
+    names: &mut RewriteNames<'_>,
+) -> Result<Option<String>, &'static str> {
+    let Some((cast, format)) = clause(arg, "FORMAT") else {
+        return Ok(None);
+    };
+    let Some((value, typ)) = clause(cast, "AS") else {
+        return Ok(None);
+    };
+    let typ = typ.trim().to_ascii_uppercase();
+    if !matches!(
+        typ.as_str(),
+        "BYTES" | "STRING" | "DATE" | "TIME" | "DATETIME" | "TIMESTAMP"
+    ) {
+        return Ok(None);
+    }
+    let value = rewrite_functions_nested(value, depth + 1, names)?;
+    let (format, zone) = clause(format, "AT TIME ZONE")
+        .map_or((format, None), |(format, zone)| (format, Some(zone)));
+    let format = rewrite_functions_nested(format, depth + 1, names)?;
+    let zone = if let Some(zone) = zone {
+        rewrite_functions_nested(zone, depth + 1, names)?
+    } else {
+        time_zone::sql().unwrap_or_else(|| "'UTC'".into())
+    };
+    let expression = if typ == "BYTES" {
+        format!("bq_string_to_bytes({value}, {format})")
+    } else if typ == "STRING" {
+        format!("bq_internal.`format_to_string`({value}, {format}, {zone})")
+    } else {
+        let target = if typ == "TIMESTAMP" {
+            "TIMESTAMPTZ"
+        } else {
+            &typ
+        };
+        format!("CAST(bq_parse_civil_format({value}, {format}, '{typ}', {zone}) AS {target})")
+    };
+    Ok(Some(if safe {
+        format!("TRY({expression})")
+    } else {
+        expression
+    }))
 }
 
 fn range_table_position(chars: &[char], end: usize) -> bool {
@@ -1671,295 +1724,12 @@ fn rewrite_functions_mode(
                     continue;
                 }
             }
-            if matches!(upper.as_str(), "CAST" | "SAFE_CAST") && chars.get(open) == Some(&'(') {
-                let (args, end) = function_args(&chars, open)?;
-                let raw_arg: String = chars[open + 1..end - 1].iter().collect();
-                if let Some((value, typ)) = clause(&raw_arg, "AS")
-                    && value.trim().eq_ignore_ascii_case("NULL")
-                {
-                    let upper_type = typ.trim().to_ascii_uppercase();
-                    if upper_type.starts_with("ARRAY<RANGE<") && upper_type.ends_with(">>") {
-                        let target = structured_type(typ.trim(), 0)?;
-                        out.push_str(&format!("CAST(NULL AS {target})"));
-                        i = end;
-                        continue;
-                    }
-                    let target = match upper_type.as_str() {
-                        "RANGE<DATE>" => Some("STRUCT(__bq_range_start DATE, __bq_range_end DATE)"),
-                        "RANGE<DATETIME>" => {
-                            Some("STRUCT(__bq_range_start DATETIME, __bq_range_end DATETIME)")
-                        }
-                        "RANGE<TIMESTAMP>" => {
-                            Some("STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ)")
-                        }
-                        "GEOGRAPHY" if cfg!(feature = "geo") => Some("GEOMETRY"),
-                        _ => None,
-                    };
-                    if let Some(target) = target {
-                        out.push_str(&format!("CAST(NULL AS {target})"));
-                        i = end;
-                        continue;
-                    }
-                }
-                if let Some((value, typ)) = clause(&raw_arg, "AS")
-                    && typ.trim().eq_ignore_ascii_case("JSON")
-                {
-                    let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
-                    let safe_cast = upper == "SAFE_CAST";
-                    let cast = if safe_cast { "TRY_CAST" } else { "CAST" };
-                    let binding = names.get(false)?;
-                    let converted = if cfg!(feature = "geo") {
-                        format!(
-                            "CASE WHEN contains(typeof({binding}), 'GEOMETRY') THEN CAST(bq_json_geography(CAST(to_json({binding}) AS VARCHAR), typeof({binding})) AS JSON) ELSE {cast}({binding} AS JSON) END"
-                        )
-                    } else {
-                        format!("{cast}({binding} AS JSON)")
-                    };
-                    out.push_str(&format!("CAST(list_extract(list_transform([{value}], lambda {binding}: bq_json_validate_cast(CAST(({converted}) AS VARCHAR), typeof({binding}), {safe_cast})), 1) AS JSON)"));
-                    i = end;
-                    continue;
-                }
-                if matches!(upper.as_str(), "CAST" | "SAFE_CAST")
-                    && let Some(zone) = time_zone::sql()
-                    && let [arg] = args.as_slice()
-                    && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
-                    && ["DATE", "TIME", "DATETIME"]
-                        .iter()
-                        .any(|t| typ.eq_ignore_ascii_case(t))
-                    && let Some((value, keyword)) =
-                        before_type.trim_end().rsplit_once(char::is_whitespace)
-                    && keyword.eq_ignore_ascii_case("AS")
-                {
-                    let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
-                    let binding = names.get(false)?;
-                    let cast = if upper == "SAFE_CAST" {
-                        "TRY_CAST"
-                    } else {
-                        "CAST"
-                    };
-                    out.push_str(&format!("list_extract(list_transform([({value})], lambda {binding}: CASE WHEN typeof({binding}) = 'TIMESTAMP WITH TIME ZONE' THEN {cast}(make_timestamp(bq_timezone_local(epoch_us(TRY_CAST({binding} AS TIMESTAMPTZ)), {zone})) AS {typ}) ELSE {cast}({binding} AS {typ}) END), 1)"));
-                    i = end;
-                    continue;
-                }
-                if matches!(upper.as_str(), "CAST" | "SAFE_CAST")
-                    && let Some(zone) = time_zone::sql()
-                    && let [arg] = args.as_slice()
-                    && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
-                    && (typ.eq_ignore_ascii_case("TIMESTAMP")
-                        || typ.eq_ignore_ascii_case("TIMESTAMPTZ"))
-                    && let Some((value, keyword)) =
-                        before_type.trim_end().rsplit_once(char::is_whitespace)
-                    && keyword.eq_ignore_ascii_case("AS")
-                {
-                    let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
-                    let binding = names.get(false)?;
-                    let safe = upper == "SAFE_CAST";
-                    let parse = if safe {
-                        "bq_parse_timestamp_zone_safe"
-                    } else {
-                        "bq_parse_timestamp_zone"
-                    };
-                    let utc = if safe {
-                        "bq_timezone_utc_safe"
-                    } else {
-                        "bq_timezone_utc"
-                    };
-                    let cast = if safe { "TRY_CAST" } else { "CAST" };
-                    let parsed = timestamp_from_micros(&format!(
-                        "{parse}(CAST({binding} AS VARCHAR), {zone})"
-                    ));
-                    let civil = timestamp_from_micros(&format!(
-                        "{utc}(epoch_us({cast}({binding} AS DATETIME)), {zone})"
-                    ));
-                    let cast = format!(
-                        "CASE WHEN typeof({binding}) = 'VARCHAR' THEN {parsed} WHEN typeof({binding}) = 'TIMESTAMP WITH TIME ZONE' THEN {cast}({binding} AS TIMESTAMPTZ) ELSE {civil} END"
-                    );
-                    out.push_str(&format!(
-                        "list_extract(list_transform([({value})], lambda {binding}: {cast}), 1)"
-                    ));
-                    i = end;
-                    continue;
-                }
-                if upper == "CAST"
-                    && let Some((value, typ)) = clause(&raw_arg, "AS")
-                {
-                    let typ = typ.trim();
-                    if typ
-                        .get(..13)
-                        .is_some_and(|s| s.eq_ignore_ascii_case("ARRAY<STRUCT<"))
-                        && typ.ends_with(">>")
-                        && !value.trim().eq_ignore_ascii_case("NULL")
-                    {
-                        let fields = struct_type_fields(&typ[13..typ.len() - 2], 0)?;
-                        let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
-                        let converted = struct_cast_inline("__bq_array_item", &fields)?;
-                        out.push_str(&format!(
-                            "list_transform({value}, lambda __bq_array_item: {converted})"
-                        ));
-                        i = end;
-                        continue;
-                    }
-                }
-                if let [arg] = args.as_slice()
-                    && let Some((value, typ)) = clause(arg, "AS")
-                    && typ.trim().eq_ignore_ascii_case("GEOGRAPHY")
-                    && cfg!(feature = "geo")
-                {
-                    let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
-                    out.push_str(&format!("list_extract(list_transform([{value}], lambda v: CASE WHEN typeof(v) = 'GEOMETRY' THEN CAST(v AS GEOMETRY) ELSE error('invalid GEOGRAPHY cast') END), 1)"));
-                    i = end;
-                    continue;
-                }
-                if upper == "CAST"
-                    && let Some((value, typ)) = clause(&raw_arg, "AS")
-                    && typ
-                        .trim()
-                        .get(..7)
-                        .is_some_and(|s| s.eq_ignore_ascii_case("STRUCT<"))
-                    && typ.trim().ends_with('>')
-                    && !value.trim().eq_ignore_ascii_case("NULL")
-                {
-                    let target = typ.trim();
-                    let fields = struct_type_fields(&target[7..target.len() - 1], 0)?;
-                    let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
-                    out.push_str(&struct_cast(&value, &fields)?);
-                    i = end;
-                    continue;
-                }
-                if let [arg] = args.as_slice()
-                    && let Some((cast, format)) = clause(arg, "FORMAT")
-                    && let Some((value, typ)) = clause(cast, "AS")
-                    && matches!(
-                        typ.trim().to_ascii_uppercase().as_str(),
-                        "BYTES" | "STRING" | "DATE"
-                    )
-                {
-                    let value = rewrite_functions_nested(value, depth + 1, names)?;
-                    let format = rewrite_functions_nested(format, depth + 1, names)?;
-                    let expression = if typ.trim().eq_ignore_ascii_case("BYTES") {
-                        format!("bq_string_to_bytes({value}, {format})")
-                    } else if typ.trim().eq_ignore_ascii_case("DATE") {
-                        format!("bq_parse_formatted_date({value}, {format})")
-                    } else {
-                        format!("bq_internal.`format_to_string`({value}, {format})")
-                    };
-                    out.push_str(&if upper == "SAFE_CAST" {
-                        format!("TRY({expression})")
-                    } else {
-                        expression
-                    });
-                    i = end;
-                    continue;
-                }
-                if let [arg] = args.as_slice()
-                    && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
-                    && typ.eq_ignore_ascii_case("TIMESTAMP(12)")
-                    && let Some((value, keyword)) =
-                        before_type.trim_end().rsplit_once(char::is_whitespace)
-                    && keyword.eq_ignore_ascii_case("AS")
-                {
-                    let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
-                    let safe = upper == "SAFE_CAST";
-                    out.push_str(&format!("(SELECT CASE WHEN v IS NULL THEN NULL ELSE struct_pack(__bq_timestamp_picos := CAST(v AS HUGEINT)) END FROM (SELECT bq_parse_pico_timestamp(CAST({value} AS VARCHAR), {safe}) AS v))"));
-                    i = end;
-                    continue;
-                }
-                if upper == "CAST"
-                    && let [arg] = args.as_slice()
-                    && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
-                    && (typ.eq_ignore_ascii_case("TIMESTAMP")
-                        || typ.eq_ignore_ascii_case("TIMESTAMPTZ"))
-                    && let Some((value, keyword)) =
-                        before_type.trim_end().rsplit_once(char::is_whitespace)
-                    && keyword.eq_ignore_ascii_case("AS")
-                    && value.trim().starts_with('\'')
-                {
-                    let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
-                    let parsed = if let Some(zone) = time_zone::sql() {
-                        format!("bq_parse_timestamp_zone({value}, {zone})")
-                    } else {
-                        format!("bq_parse_timestamp({value})")
-                    };
-                    out.push_str(&timestamp_from_micros(&parsed));
-                    i = end;
-                    continue;
-                }
-                if let [arg] = args.as_slice()
-                    && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
-                    && let Some(target) = match typ.to_ascii_uppercase().as_str() {
-                        "STRING" => Some("VARCHAR"),
-                        "INT64" => Some("BIGINT"),
-                        "FLOAT64" => Some("DOUBLE"),
-                        "NUMERIC" | "DECIMAL" => Some("DECIMAL(38,9)"),
-                        _ => None,
-                    }
-                    && let Some((value, keyword)) =
-                        before_type.trim_end().rsplit_once(char::is_whitespace)
-                    && keyword.eq_ignore_ascii_case("AS")
-                {
-                    let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
-                    let cast = if upper == "SAFE_CAST" {
-                        "TRY_CAST"
-                    } else {
-                        "CAST"
-                    };
-                    if target == "VARCHAR" {
-                        let function = if upper == "SAFE_CAST" {
-                            "safe_string_cast"
-                        } else {
-                            "string_cast"
-                        };
-                        if let Some(zone) = time_zone::sql() {
-                            let binding = names.get(false)?;
-                            out.push_str(&format!("list_extract(list_transform([({value})], lambda {binding}: CASE WHEN typeof({binding}) = 'TIMESTAMP WITH TIME ZONE' THEN bq_format_timestamp_zone(epoch_us(TRY_CAST({binding} AS TIMESTAMPTZ)), {zone}) ELSE bq_internal.`{function}`({binding}) END), 1)"));
-                        } else {
-                            out.push_str(&format!("bq_internal.`{function}`({value})"));
-                        }
-                    } else if target == "BIGINT" {
-                        let function = if upper == "SAFE_CAST" {
-                            "safe_cast_int64"
-                        } else {
-                            "cast_int64"
-                        };
-                        out.push_str(&format!("bq_internal.`{function}`({value})"));
-                    } else {
-                        out.push_str(&format!(
-                            "{cast}(bq_internal.`unwrap_bignumeric`({value}) AS {target})"
-                        ));
-                    }
-                    i = end;
-                    continue;
-                }
-                if let [arg] = args.as_slice()
-                    && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
-                    && matches!(
-                        typ.to_ascii_uppercase().as_str(),
-                        "BIGNUMERIC" | "BIGDECIMAL"
-                    )
-                    && let Some((value, keyword)) =
-                        before_type.trim_end().rsplit_once(char::is_whitespace)
-                    && keyword.eq_ignore_ascii_case("AS")
-                {
-                    let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
-                    let safe = upper == "SAFE_CAST";
-                    out.push_str(&format!(
-                        "bq_internal.`big_cast`({value}, {safe}, false, false)"
-                    ));
-                    i = end;
-                    continue;
-                }
-                if let [arg] = args.as_slice()
-                    && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
-                    && typ.eq_ignore_ascii_case("BYTES")
-                    && let Some((value, keyword)) =
-                        before_type.trim_end().rsplit_once(char::is_whitespace)
-                    && keyword.eq_ignore_ascii_case("AS")
-                {
-                    let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
-                    out.push_str(&format!("bq_internal.`to_bytes`({value})"));
-                    i = end;
-                    continue;
-                }
+            if matches!(upper.as_str(), "CAST" | "SAFE_CAST")
+                && chars.get(open) == Some(&'(')
+                && let Some(end) = rewrite_cast(&upper, &chars, open, &mut out, depth, names)?
+            {
+                i = end;
+                continue;
             }
             if upper == "UNNEST" && chars.get(open) == Some(&'(') {
                 let (args, end) = function_args(&chars, open)?;
@@ -2188,6 +1958,7 @@ fn rewrite_functions_mode(
                         | "MAKE_INTERVAL"
                         | "RANGE_INTERSECT"
                         | "IFERROR"
+                        | "ISERROR"
                         | "NULLIFERROR"
                         | "NULLIF"
                         | "ARRAY_INCLUDES"
@@ -2279,6 +2050,17 @@ fn rewrite_functions_mode(
                         | "EXTRACT_FLOAT64"
                         | "EXTRACT_POINT_INT64"
                         | "EXTRACT_POINT_FLOAT64"
+                        | "EXTRACT_RELATIVE_RANK_INT64"
+                        | "EXTRACT_RELATIVE_RANK_FLOAT64"
+                        | "EXTRACT_RELATIVE_RANK_DOUBLE"
+                        | "MERGE_RELATIVE_RANK_INT64"
+                        | "MERGE_RELATIVE_RANK_FLOAT64"
+                        | "MERGE_RELATIVE_RANK_DOUBLE"
+                        | "INIT_DOUBLE"
+                        | "EXTRACT_DOUBLE"
+                        | "EXTRACT_POINT_DOUBLE"
+                        | "MERGE_DOUBLE"
+                        | "MERGE_POINT_DOUBLE"
                         | "INIT"
                         | "MERGE"
                         | "MERGE_PARTIAL"
@@ -2450,6 +2232,17 @@ fn rewrite_functions_mode(
                             | "EXTRACT_FLOAT64"
                             | "EXTRACT_POINT_INT64"
                             | "EXTRACT_POINT_FLOAT64"
+                            | "EXTRACT_RELATIVE_RANK_INT64"
+                            | "EXTRACT_RELATIVE_RANK_FLOAT64"
+                            | "EXTRACT_RELATIVE_RANK_DOUBLE"
+                            | "MERGE_RELATIVE_RANK_INT64"
+                            | "MERGE_RELATIVE_RANK_FLOAT64"
+                            | "MERGE_RELATIVE_RANK_DOUBLE"
+                            | "INIT_DOUBLE"
+                            | "EXTRACT_DOUBLE"
+                            | "EXTRACT_POINT_DOUBLE"
+                            | "MERGE_DOUBLE"
+                            | "MERGE_POINT_DOUBLE"
                             | "INIT_INT64"
                             | "INIT_FLOAT64"
                             | "MERGE_INT64"
@@ -2458,1820 +2251,29 @@ fn rewrite_functions_mode(
                             | "MERGE_POINT_FLOAT64"
                             | "MERGE_PARTIAL"
                     ) && take_function_namespace(&mut out, "KLL_QUANTILES");
-                let value = match (upper.as_str(), args.as_slice()) {
-                    ("EXTRACT", [arg]) if hll => {
-                        if safe {
-                            safe = false;
-                            format!(
-                                "list_transform([{arg}], lambda v: CASE WHEN v IS NULL THEN CAST(0 AS BIGINT) ELSE bq_hll_safe_extract(v) END)[1]"
-                            )
-                        } else {
-                            format!("coalesce(bq_hll_extract({arg}), CAST(0 AS BIGINT))")
-                        }
-                    }
-                    ("INIT", [arg]) if hll => format!("bq_hll_init({arg}, 15)"),
-                    ("INIT", [arg, precision]) if hll => format!("bq_hll_init({arg}, {precision})"),
-                    (name @ ("MERGE" | "MERGE_PARTIAL"), [arg]) if hll => {
-                        format!("bq_hll_{}({arg})", name.to_ascii_lowercase())
-                    }
-                    (
-                        name @ ("EXTRACT_INT64"
-                        | "EXTRACT_FLOAT64"
-                        | "EXTRACT_POINT_INT64"
-                        | "EXTRACT_POINT_FLOAT64"),
-                        [sketch, arg],
-                    ) if kll => format!("bq_kll_{}({sketch}, {arg})", name.to_ascii_lowercase()),
-                    (name @ ("INIT_INT64" | "INIT_FLOAT64"), [value]) if kll => {
-                        format!("bq_kll_{}({value})", name.to_ascii_lowercase())
-                    }
-                    (name @ ("INIT_INT64" | "INIT_FLOAT64"), [value, precision]) if kll => {
-                        if let Some((label, weight)) = precision.split_once("=>") {
-                            if !label.trim().eq_ignore_ascii_case("weight") {
-                                return Err("invalid KLL named argument");
-                            }
-                            format!(
-                                "bq_kll_{}({value}, 1000, {})",
-                                name.to_ascii_lowercase(),
-                                weight.trim()
-                            )
-                        } else {
-                            format!("bq_kll_{}({value}, {precision})", name.to_ascii_lowercase())
-                        }
-                    }
-                    (name @ ("INIT_INT64" | "INIT_FLOAT64"), [value, precision, weight]) if kll => {
-                        let (label, weight) =
-                            weight.split_once("=>").ok_or("KLL weight must be named")?;
-                        if !label.trim().eq_ignore_ascii_case("weight") || precision.contains("=>")
-                        {
-                            return Err("invalid KLL named argument");
-                        }
-                        format!(
-                            "bq_kll_{}({value}, {precision}, {})",
-                            name.to_ascii_lowercase(),
-                            weight.trim()
-                        )
-                    }
-                    ("MERGE_PARTIAL", [sketch]) if kll => format!("bq_kll_merge_partial({sketch})"),
-                    (
-                        name @ ("MERGE_INT64"
-                        | "MERGE_FLOAT64"
-                        | "MERGE_POINT_INT64"
-                        | "MERGE_POINT_FLOAT64"),
-                        [sketch, arg],
-                    ) if kll => {
-                        let extract = name.replacen("MERGE", "extract", 1).to_ascii_lowercase();
-                        format!("bq_kll_{extract}(bq_kll_merge_partial({sketch}), {arg})")
-                    }
-                    ("CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_DATETIME", [])
-                        if time_zone::sql().is_some() =>
-                    {
-                        let zone = time_zone::sql().unwrap();
-                        let local =
-                            format!("make_timestamp(bq_timezone_local(epoch_us(now()), {zone}))");
-                        match upper.as_str() {
-                            "CURRENT_DATE" => format!("CAST({local} AS DATE)"),
-                            "CURRENT_TIME" => format!("CAST({local} AS TIME)"),
-                            _ => local,
-                        }
-                    }
-                    ("CURRENT_DATE", []) => "CAST(make_timestamp(epoch_us(now())) AS DATE)".into(),
-                    ("CURRENT_TIME", []) => "CAST(make_timestamp(epoch_us(now())) AS TIME)".into(),
-                    ("CURRENT_DATETIME", []) => "make_timestamp(epoch_us(now()))".into(),
-                    ("CURRENT_TIMESTAMP", []) => "now()".into(),
-                    ("CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_DATETIME", [zone]) => {
-                        let value =
-                            format!("make_timestamp(bq_timezone_local(epoch_us(now()), {zone}))");
-                        match upper.as_str() {
-                            "CURRENT_DATE" => format!("CAST({value} AS DATE)"),
-                            "CURRENT_TIME" => format!("CAST({value} AS TIME)"),
-                            _ => value,
-                        }
-                    }
-                    ("DATE", [value]) if time_zone::sql().is_some() => {
-                        let zone = time_zone::sql().unwrap();
-                        format!(
-                            "(SELECT CASE WHEN typeof(v) = 'TIMESTAMP WITH TIME ZONE' THEN CAST(make_timestamp(bq_timezone_local(epoch_us(TRY_CAST(v AS TIMESTAMPTZ)), {zone})) AS DATE) ELSE CAST(v AS DATE) END FROM (SELECT {value} AS v))"
-                        )
-                    }
-                    ("DATE", [value]) => format!("CAST({value} AS DATE)"),
-                    ("TIME", [value]) if time_zone::sql().is_some() => {
-                        let zone = time_zone::sql().unwrap();
-                        format!(
-                            "(SELECT CASE WHEN typeof(v) = 'TIMESTAMP WITH TIME ZONE' THEN CAST(make_timestamp(bq_timezone_local(epoch_us(TRY_CAST(v AS TIMESTAMPTZ)), {zone})) AS TIME) ELSE CAST(v AS TIME) END FROM (SELECT {value} AS v))"
-                        )
-                    }
-                    ("TIME", [value]) => format!(
-                        "(SELECT CASE WHEN typeof(v) = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(v AS DATETIME) AS TIME) ELSE CAST(v AS TIME) END FROM (SELECT {value} AS v))"
-                    ),
-                    ("DATETIME", [value]) if time_zone::sql().is_some() => {
-                        let zone = time_zone::sql().unwrap();
-                        format!(
-                            "(SELECT CASE WHEN typeof(v) = 'TIMESTAMP WITH TIME ZONE' THEN make_timestamp(bq_timezone_local(epoch_us(TRY_CAST(v AS TIMESTAMPTZ)), {zone})) ELSE CAST(v AS DATETIME) END FROM (SELECT {value} AS v))"
-                        )
-                    }
-                    ("DATETIME", [value]) => format!("CAST({value} AS DATETIME)"),
-                    ("TIMESTAMP", [value]) => {
-                        let parsed = if let Some(zone) = time_zone::sql() {
-                            timestamp_from_micros(&format!(
-                                "bq_parse_timestamp_zone(CAST({value} AS VARCHAR), {zone})"
-                            ))
-                        } else {
-                            timestamp_from_micros(&format!(
-                                "bq_parse_timestamp(CAST({value} AS VARCHAR))"
-                            ))
-                        };
-                        if let Some(zone) = time_zone::sql() {
-                            let civil = timestamp_from_micros(&format!(
-                                "bq_timezone_utc(epoch_us(CAST({value} AS DATETIME)), {zone})"
-                            ));
-                            format!(
-                                "CASE WHEN typeof({value}) = 'VARCHAR' THEN {parsed} WHEN typeof({value}) = 'TIMESTAMP WITH TIME ZONE' THEN CAST({value} AS TIMESTAMPTZ) ELSE {civil} END"
-                            )
-                        } else {
-                            format!(
-                                "CASE WHEN typeof({value}) = 'VARCHAR' THEN {parsed} ELSE CAST({value} AS TIMESTAMPTZ) END"
-                            )
-                        }
-                    }
-                    ("DATE", [year, month, day]) => format!("make_date({year}, {month}, {day})"),
-                    ("TIME", [hour, minute, second]) => {
-                        format!("make_time({hour}, {minute}, {second})")
-                    }
-                    ("DATE" | "TIME", [value, zone]) => {
-                        format!(
-                            "CAST(make_timestamp(bq_timezone_local(epoch_us(CAST({value} AS TIMESTAMPTZ)), {zone})) AS {upper})"
-                        )
-                    }
-                    ("TIMESTAMP", [value, zone]) => timestamp_from_micros(&format!(
-                        "bq_timezone_utc(epoch_us(CAST({value} AS DATETIME)), {zone})"
-                    )),
-                    ("DATETIME", [date, time]) => {
-                        format!(
-                            "CASE WHEN typeof({time}) = 'TIME' THEN CAST({date} AS DATE) + CAST({time} AS TIME) ELSE make_timestamp(bq_timezone_local(epoch_us(CAST({date} AS TIMESTAMPTZ)), CAST({time} AS VARCHAR))) END"
-                        )
-                    }
-                    ("DATETIME", [year, month, day, hour, minute, second]) => format!(
-                        "make_timestamp({year}, {month}, {day}, {hour}, {minute}, {second})"
-                    ),
-                    ("ABS" | "SIGN", [value]) => {
-                        let name = upper.to_ascii_lowercase();
-                        if value.starts_with("CAST(list_transform([struct_pack(")
-                            && value.ends_with(" AS DOUBLE)")
-                        {
-                            format!("CAST({name}({value}) AS DOUBLE)")
-                        } else if value.starts_with("CAST(list_transform([struct_pack(")
-                            && value.ends_with(" AS BIGINT)")
-                        {
-                            format!("CAST({name}({value}) AS BIGINT)")
-                        } else if value.starts_with("list_transform([struct_pack(")
-                            && let Some((prefix, body)) = value.rsplit_once("], lambda bq_values: ")
-                            && let Some(body) = body.strip_suffix(")[1]")
-                        {
-                            format!(
-                                "list_extract({prefix}], lambda bq_values: bq_internal.`big_{name}`({body})), 1)"
-                            )
-                        } else {
-                            format!("bq_internal.`big_{name}`({value})")
-                        }
-                    }
-                    ("ROUND" | "TRUNC" | "FLOOR" | "CEIL" | "CEILING", [value]) => {
-                        format!("bq_internal.`big_{}`({value})", upper.to_ascii_lowercase())
-                    }
-                    ("ROUND" | "TRUNC", [value, places]) => format!(
-                        "bq_internal.`big_{}`({value}, {places})",
-                        upper.to_ascii_lowercase()
-                    ),
-                    ("ROUND", [value, places, mode]) => {
-                        format!("bq_internal.`big_round`({value}, {places}, {mode})")
-                    }
-                    ("MIN" | "MAX", [arg])
-                        if !window
-                            && (clause(arg, "HAVING MAX").is_some()
-                                || clause(arg, "HAVING MIN").is_some()) =>
-                    {
-                        let (value, key, key_direction) =
-                            if let Some((value, key)) = clause(arg, "HAVING MAX") {
-                                (value, key, "DESC")
-                            } else {
-                                let (value, key) = clause(arg, "HAVING MIN").unwrap();
-                                (value, key, "ASC")
-                            };
-                        let value_direction = if upper == "MIN" { "ASC" } else { "DESC" };
-                        format!(
-                            "CASE WHEN typeof(first({key})) IN ('FLOAT', 'DOUBLE') AND count_if(isnan(TRY_CAST({key} AS DOUBLE))) > 0 THEN NULL ELSE (arg_min(struct_pack(v := {value}), create_sort_key(bq_internal.`orderable`({key}, {key}), '{key_direction} NULLS LAST', CASE WHEN typeof({value}) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST({value} AS DOUBLE)) THEN 0 ELSE 1 END, 'ASC NULLS LAST', bq_internal.`orderable`({value}, {value}), '{value_direction} NULLS LAST')) FILTER (WHERE {key} IS NOT NULL)).v END"
-                        )
-                    }
-                    ("SUM" | "AVG" | "MIN" | "MAX", [value])
-                        if window
-                            && (upper == "SUM"
-                                || !["big_sum`(", "big_avg`(", "big_min`(", "big_max`("]
-                                    .iter()
-                                    .any(|name| value.contains(name))) =>
-                    {
-                        let mut start = next + 4;
-                        while chars.get(start).is_some_and(|c| c.is_whitespace()) {
-                            start += 1;
-                        }
-                        let finish = if chars.get(start) == Some(&'(') {
-                            function_args(&chars, start)?.1
-                        } else if chars.get(start).is_some_and(|c| *c == '`' || *c == '"') {
-                            skip_quoted(&chars, start).ok_or("unterminated window name")?
-                        } else {
-                            let mut finish = start;
-                            while chars
-                                .get(finish)
-                                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-                            {
-                                finish += 1;
-                            }
-                            if finish == start {
-                                return Err("invalid window clause");
-                            }
-                            finish
-                        };
-                        let clause: String = chars[next..finish].iter().collect();
-                        let clause = rewrite_functions_nested(&clause, depth + 1, names)?;
-                        i = finish;
-                        let distinct = starts_distinct(value);
-                        let value = if distinct {
-                            value.trim_start()[8..].trim_start()
-                        } else {
-                            value
-                        };
-                        let qualifier = if distinct { "DISTINCT " } else { "" };
-                        let input = if upper == "MIN" {
-                            format!("bq_internal.`window_min_input`({value})")
-                        } else if upper == "AVG" {
-                            format!("bq_internal.`window_avg_input`({value})")
-                        } else {
-                            format!("bq_internal.`window_numeric_input`({value})")
-                        };
-                        if upper == "SUM"
-                            && ["big_sum`(", "big_avg`(", "big_min`(", "big_max`("]
-                                .iter()
-                                .any(|name| value.contains(name))
-                        {
-                            format!("cast_to_type(SUM({qualifier}{value}) {clause}, {value})")
-                        } else if upper == "MIN" {
-                            format!(
-                                "bq_internal.`window_min_result`({value}, MIN({qualifier}{input}) {clause})"
-                            )
-                        } else if upper == "AVG" {
-                            format!(
-                                "bq_internal.`window_numeric_avg`({value}, AVG({qualifier}{input}) {clause}, SUM({qualifier}{input}) {clause}, COUNT({qualifier}{input}) {clause})"
-                            )
-                        } else {
-                            let result = if upper == "SUM" {
-                                "window_numeric_sum"
-                            } else {
-                                "window_numeric_result"
-                            };
-                            format!(
-                                "bq_internal.`{result}`({value}, {upper}({qualifier}{input}) {clause})"
-                            )
-                        }
-                    }
-                    ("COUNTIF", [value]) => {
-                        if starts_distinct(value) {
-                            let value = value.trim_start()[8..].trim_start();
-                            format!(
-                                "COUNT(DISTINCT CASE WHEN bq_internal.`countif_bool`({value}) THEN TRUE END)"
-                            )
-                        } else {
-                            format!(
-                                "COUNT(CASE WHEN bq_internal.`countif_bool`({value}) THEN 1 END)"
-                            )
-                        }
-                    }
-                    ("SUM" | "AVG" | "MIN" | "MAX", [value])
-                        if !window
-                            && !sql.to_ascii_uppercase().contains("PIVOT")
-                            && starts_distinct(value)
-                            && !chars.get(next..next + 6).is_some_and(|c| {
-                                c.iter().collect::<String>().eq_ignore_ascii_case("FILTER")
-                            }) =>
-                    {
-                        format!(
-                            "bq_internal.`big_{}_distinct`({})",
-                            upper.to_ascii_lowercase(),
-                            value.trim_start()[8..].trim_start()
-                        )
-                    }
-                    ("SUM" | "AVG" | "MIN" | "MAX", [value])
-                        if !window
-                            && !sql.to_ascii_uppercase().contains("PIVOT")
-                            && !starts_distinct(value)
-                            && !chars.get(next..next + 6).is_some_and(|c| {
-                                c.iter().collect::<String>().eq_ignore_ascii_case("FILTER")
-                            }) =>
-                    {
-                        format!("bq_internal.`big_{}`({value})", upper.to_ascii_lowercase())
-                    }
-                    ("SUM" | "AVG" | "MIN" | "MAX", [value]) => format!("{upper}({value})"),
-                    ("BYTE_LENGTH" | "OCTET_LENGTH", [value]) => {
-                        format!("bq_internal.`byte_length`({value})")
-                    }
-                    ("LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH", [value]) => {
-                        format!("bq_scalar_length({value})")
-                    }
-                    ("ASCII", [value]) => format!("bq_scalar_ascii({value})"),
-                    ("FROM_PROTO", [value]) => format!("bq_from_proto_primitive({value})"),
-                    ("STRING_TO_BYTES", [value, encoding]) => {
-                        format!("bq_string_to_bytes({value}, {encoding})")
-                    }
-                    ("SPLIT_SUBSTR", [value, delimiter, start]) => format!(
-                        "bq_split_substr({value}, {delimiter}, {start}, 9223372036854775807)"
-                    ),
-                    ("SPLIT_SUBSTR", [value, delimiter, start, count]) => {
-                        format!("bq_split_substr({value}, {delimiter}, {start}, {count})")
-                    }
-                    ("BIT_CAST_TO_INT64", [value]) => format!("bq_bit_cast_int64({value})"),
-                    (name @ ("SEC" | "CSC" | "SECH" | "CSCH" | "COTH"), [value]) => format!(
-                        "bq_scalar_{}(CAST({value} AS DOUBLE))",
-                        name.to_ascii_lowercase()
-                    ),
-                    ("UNICODE", [value]) => format!("bq_scalar_unicode({value})"),
-                    ("REVERSE", [value]) => format!("bq_scalar_reverse({value})"),
-                    ("TRANSLATE", [value, source, target]) => {
-                        format!("bq_scalar_translate({value}, {source}, {target})")
-                    }
-                    ("BIT_LENGTH", [value]) => format!("(bq_internal.`byte_length`({value}) * 8)"),
-                    ("TYPEOF", [value]) => format!("bq_type_name(typeof({value}))"),
-                    ("RANGE", [start, end]) => format!("bq_internal.`make_range`({start}, {end})"),
-                    ("BIT_AND" | "BIT_OR" | "BIT_XOR", [arg]) => {
-                        let arg = arg.trim();
-                        let (distinct, arg) = if arg
-                            .get(..8)
-                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("DISTINCT"))
-                            && arg.as_bytes().get(8).is_some_and(u8::is_ascii_whitespace)
-                        {
-                            (true, arg[8..].trim())
-                        } else {
-                            (false, arg)
-                        };
-                        if distinct && window {
-                            return Err("DISTINCT is unsupported for window bit aggregates");
-                        }
-                        let (value, filter) = clause(arg, "WHERE")
-                            .map_or((arg, None), |(value, filter)| {
-                                (value.trim(), Some(filter.trim()))
-                            });
-                        if filter.is_some() && window {
-                            return Err("WHERE is unsupported for window bit aggregates");
-                        }
-                        let value = if value.eq_ignore_ascii_case("NULL") {
-                            "CAST(NULL AS BIGINT)"
-                        } else {
-                            value
-                        };
-                        let value = filter.map_or_else(
-                            || value.to_string(),
-                            |filter| format!("CASE WHEN ({filter}) THEN ({value}) END"),
-                        );
-                        let suffix = if distinct { "_distinct_agg" } else { "_agg" };
-                        format!(
-                            "bq_internal.`{}{suffix}`({value})",
-                            upper.to_ascii_lowercase()
-                        )
-                    }
-                    ("BIT_COUNT", [value]) => format!("bq_bit_count({value})"),
-                    (function @ ("LPAD" | "RPAD"), [value, length]) => {
-                        let value = if value.trim().eq_ignore_ascii_case("NULL") {
-                            "CAST(NULL AS VARCHAR)".into()
-                        } else {
-                            value.clone()
-                        };
-                        format!(
-                            "bq_scalar_{}({value}, {length})",
-                            function.to_ascii_lowercase()
-                        )
-                    }
-                    (function @ ("LPAD" | "RPAD"), [value, length, pattern]) => {
-                        let value_null = value.trim().eq_ignore_ascii_case("NULL");
-                        let pattern_null = pattern.trim().eq_ignore_ascii_case("NULL");
-                        let typed_value = if value_null && pattern_null {
-                            "CAST(NULL AS VARCHAR)".into()
-                        } else if value_null {
-                            format!("cast_to_type(NULL, {pattern})")
-                        } else {
-                            value.clone()
-                        };
-                        let typed_pattern = if pattern_null {
-                            format!("cast_to_type(NULL, {typed_value})")
-                        } else {
-                            pattern.clone()
-                        };
-                        format!(
-                            "bq_scalar_{}({typed_value}, {length}, {typed_pattern})",
-                            function.to_ascii_lowercase()
-                        )
-                    }
-                    ("LOWER" | "LCASE", [value]) => format!("bq_internal.`lower_case`({value})"),
-                    ("UPPER" | "UCASE", [value]) => format!("bq_internal.`upper_case`({value})"),
-                    ("TO_HEX", [value]) => format!("lower(hex({value}))"),
-                    ("SAFE_DIVIDE", [a, b])
-                        if [a, b].iter().any(|v| {
-                            v.to_ascii_uppercase().contains("OVER(")
-                                || v.to_ascii_uppercase().contains("OVER (")
-                        }) =>
-                    {
-                        format!(
-                            "list_transform([struct_pack(a := {a}, b := {b})], lambda v: bq_internal.`safe_divide`(v.a, v.b))[1]"
-                        )
-                    }
-                    ("SAFE_DIVIDE", [a, b]) => format!("bq_internal.`safe_divide`({a}, {b})"),
-                    ("ST_ASGEOJSON", [value]) => format!("CAST(ST_ASGEOJSON({value}) AS VARCHAR)"),
-                    ("SAFE_ADD", [a, b]) => format!("bq_internal.`safe_add`({a}, {b})"),
-                    ("SAFE_SUBTRACT", [a, b]) => format!("bq_internal.`safe_subtract`({a}, {b})"),
-                    ("SAFE_MULTIPLY", [a, b]) => format!("bq_internal.`safe_multiply`({a}, {b})"),
-                    ("PARSE_NUMERIC", [a]) => format!(
-                        "CAST((bq_internal.`big_cast`({a}, {safe}, true, true)).__bq_bignumeric AS DECIMAL(38,9))"
-                    ),
-                    ("PARSE_BIGNUMERIC", [a]) => {
-                        format!("bq_internal.`big_cast`({a}, {safe}, true, false)")
-                    }
-                    ("SAFE_NEGATE", [a]) => format!("bq_internal.`safe_subtract`(0, {a})"),
-                    ("DIV", [a, b]) => format!("bq_internal.`big_div`({a}, {b})"),
-                    ("MOD", [a, b]) => {
-                        let literal = b
-                            .trim()
-                            .strip_prefix("CAST(")
-                            .and_then(|s| s.strip_suffix(" AS BIGINT)"));
-                        let context = out.to_ascii_uppercase();
-                        let partition = context
-                            .rfind("PARTITION BY")
-                            .is_some_and(|p| context.rfind("ORDER BY").is_none_or(|o| p > o));
-                        if partition
-                            && literal
-                                .and_then(|s| s.trim().parse::<i64>().ok())
-                                .is_some_and(|n| n != 0)
-                        {
-                            format!("main.`%`({a}, {b})")
-                        } else {
-                            format!("bq_internal.`big_mod`({a}, {b})")
-                        }
-                    }
-                    ("OFFSET" | "SAFE_OFFSET", [n]) => {
-                        format!("greatest({n} + 1, 0)")
-                    }
-                    ("ORDINAL" | "SAFE_ORDINAL", [n]) => {
-                        format!("greatest({n}, 0)")
-                    }
-                    ("REGEXP_REPLACE", [value, pattern, replacement]) => {
-                        format!("bq_regexp_replace({value}, {pattern}, {replacement})")
-                    }
-                    ("SUBSTR" | "SUBSTRING", [value, position]) => {
-                        format!("bq_substr({value}, {position}, 9223372036854775807)")
-                    }
-                    ("SUBSTR" | "SUBSTRING", [value, position, length]) => format!(
-                        "CASE WHEN {value} IS NULL OR {position} IS NULL OR {length} IS NULL THEN NULL WHEN {length} < 0 THEN {} ELSE bq_substr({value}, {position}, {length}) END",
-                        if safe {
-                            "NULL"
-                        } else {
-                            "error('Negative substring length')"
-                        }
-                    ),
-                    ("LAST_DAY", [value]) => format!("last_day({value})"),
-                    ("LAST_DAY", [value, part]) => last_day(value, part)?,
-                    ("PARSE_TIMESTAMP", [fmt, value]) => parse_timestamp(
-                        fmt,
-                        value,
-                        time_zone::sql().as_deref().unwrap_or("'UTC'"),
-                        safe,
-                    ),
-                    ("PARSE_TIMESTAMP", [fmt, value, zone]) => {
-                        parse_timestamp(fmt, value, zone, safe)
-                    }
-                    (kind @ ("PARSE_DATE" | "PARSE_TIME" | "PARSE_DATETIME"), [fmt, value]) => {
-                        let ty = match kind {
-                            "PARSE_DATE" => "DATE",
-                            "PARSE_TIME" => "TIME",
-                            _ => "DATETIME",
-                        };
-                        let parsed = temporal_parse(fmt, value, kind != "PARSE_TIME", safe);
-                        format!("CAST({parsed} AS {ty})")
-                    }
-                    ("UNIX_DATE", [date]) => format!("date_diff('day', DATE '1970-01-01', {date})"),
-                    ("DATE_FROM_UNIX_DATE", [days]) => {
-                        format!("(DATE '1970-01-01' + CAST({days} AS INTEGER))")
-                    }
-                    ("UNIX_MILLIS", [value]) => format!(
-                        "((epoch_us({value}) // 1000) - CASE WHEN epoch_us({value}) < 0 AND epoch_us({value}) % 1000 <> 0 THEN 1 ELSE 0 END)"
-                    ),
-                    ("UNIX_MICROS", [value]) => format!("epoch_us({value})"),
-                    (
-                        unit @ ("TIMESTAMP_SECONDS" | "TIMESTAMP_MILLIS" | "TIMESTAMP_MICROS"),
-                        [value],
-                    ) => {
-                        let scale = match unit {
-                            "TIMESTAMP_SECONDS" => 1_000_000,
-                            "TIMESTAMP_MILLIS" => 1_000,
-                            _ => 1,
-                        };
-                        format!(
-                            "CAST(CAST(make_timestamp(CAST({value} AS BIGINT) * {scale}) AS VARCHAR) || '+00' AS TIMESTAMPTZ)"
-                        )
-                    }
-                    ("FORMAT_TIMESTAMP", [fmt, value]) => {
-                        if let Some(zone) = time_zone::sql() {
-                            format!(
-                                "strftime(make_timestamp(bq_timezone_local(epoch_us({value}), {zone})), bq_temporal_format({fmt}))"
-                            )
-                        } else {
-                            format!(
-                                "strftime(make_timestamp(epoch_us({value})), bq_temporal_format({fmt}))"
-                            )
-                        }
-                    }
-                    ("FORMAT_TIMESTAMP", [fmt, value, zone]) => {
-                        format!(
-                            "strftime(make_timestamp(bq_timezone_local(epoch_us({value}), {zone})), bq_temporal_format({fmt}))"
-                        )
-                    }
-                    ("TO_JSON_STRING", [value]) | ("TO_JSON_STRING", [value, _]) => {
-                        let pretty = args.get(1).map_or("FALSE", String::as_str);
-                        let binding = names.get(false)?;
-                        let encoded = names.get(true)?;
-                        format!(
-                            "list_extract(list_transform([struct_pack(v := {value}, p := {pretty})], lambda {binding}: list_extract(list_transform([bq_json_stringify(COALESCE(CAST(to_json({binding}.v) AS VARCHAR), 'null'), typeof({binding}.v))], lambda {encoded}: CASE WHEN {binding}.p IS NULL THEN NULL WHEN {encoded} IN ('0.0', '-0.0') THEN '0' WHEN {binding}.p THEN bq_json_pretty({encoded}) ELSE {encoded} END), 1)), 1)"
-                        )
-                    }
-                    ("TO_JSON", [value]) => format!("bq_internal.`to_json_value`({value})"),
-                    ("FLOAT", [value]) | ("FLOAT", [value, _]) => {
-                        let mode = if let Some(option) = args.get(1) {
-                            let (label, mode) =
-                                option.split_once("=>").ok_or("invalid FLOAT option")?;
-                            if !label.trim().eq_ignore_ascii_case("wide_number_mode")
-                                || !matches!(
-                                    mode.trim(),
-                                    "'round'" | "'exact'" | "\"round\"" | "\"exact\""
-                                )
-                            {
-                                return Err("invalid FLOAT option");
-                            }
-                            if mode.trim().contains("exact") {
-                                "'exact'"
-                            } else {
-                                "'round'"
-                            }
-                        } else {
-                            "'round'"
-                        };
-                        let value = if value.trim().eq_ignore_ascii_case("NULL") {
-                            "CAST(NULL AS JSON)"
-                        } else {
-                            value
-                        };
-                        format!("bq_internal.`json_float`({value}, {mode}, {safe})")
-                    }
-                    ("FLOAT64", [value]) | ("FLOAT64", [value, _]) => {
-                        let mode = if let Some(option) = args.get(1) {
-                            let (name, mode) =
-                                option.split_once("=>").ok_or("invalid FLOAT64 option")?;
-                            if !name.trim().eq_ignore_ascii_case("wide_number_mode") {
-                                return Err("invalid FLOAT64 option");
-                            }
-                            mode.trim()
-                        } else {
-                            "'round'"
-                        };
-                        let value = if value.trim().eq_ignore_ascii_case("NULL") {
-                            "CAST(NULL AS JSON)"
-                        } else {
-                            value
-                        };
-                        let binding = names.get(false)?;
-                        format!(
-                            "list_extract(list_transform([{value}], lambda {binding}: CASE WHEN NOT main.`=`(typeof({binding}), 'JSON') THEN error('FLOAT64 requires JSON') WHEN {binding} IS NULL THEN NULL ELSE bq_json_float64(CAST({binding} AS VARCHAR), {mode}, {safe}) END), 1)"
-                        )
-                    }
-                    ("LAX_FLOAT64", [value]) => format!("bq_internal.`lax_float64`({value})"),
-                    ("CHR", [value]) => format!(
-                        "list_extract(list_transform([{value}], lambda v: CASE WHEN v = 0 THEN '' ELSE chr(CAST(v AS INTEGER)) END), 1)"
-                    ),
-                    ("TO_BASE32", [value]) => format!("bq_bytes_to_string({value}, 'base32')"),
-                    ("FROM_BASE32", [value]) => format!("bq_string_to_bytes({value}, 'base32')"),
-                    ("NORMALIZE", [value]) => format!("bq_normalize({value}, 'NFC')"),
-                    ("NORMALIZE_AND_CASEFOLD", [value]) => {
-                        format!("bq_normalize_casefold({value}, 'NFC')")
-                    }
-                    ("CORR", [a, b])
-                        if window
-                            && [a, b].iter().all(|v| {
-                                !v.is_empty()
-                                    && v.chars()
-                                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
-                            }) =>
-                    {
-                        let mut at = next + 4;
-                        while chars.get(at).is_some_and(|c| c.is_whitespace()) {
-                            at += 1;
-                        }
-                        let (spec, safe_spec) = if chars.get(at) == Some(&'(') {
-                            let (_, close) = function_args(&chars, at)?;
-                            let body: String = chars[at + 1..close - 1].iter().collect();
-                            i = close;
-                            let safe = !body.contains(['(', '?', '@']);
-                            (
-                                format!("({})", rewrite_functions_nested(&body, depth + 1, names)?),
-                                safe,
-                            )
-                        } else {
-                            let start = at;
-                            if chars.get(at) == Some(&'`') {
-                                at = skip_quoted(&chars, at).ok_or("unterminated window name")?;
-                            } else {
-                                while chars
-                                    .get(at)
-                                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-                                {
-                                    at += 1;
-                                }
-                            }
-                            if at == start {
-                                return Err("invalid window name");
-                            }
-                            i = at;
-                            let name: String = chars[start..at].iter().collect();
-                            let safe =
-                                !sql.contains(['?', '@']) && safe_corr_named_window(sql, &name);
-                            (name, safe)
-                        };
-                        if safe_spec {
-                            format!(
-                                "CASE WHEN COUNT(CASE WHEN {a} IS NOT NULL AND {b} IS NOT NULL THEN 1 END) OVER {spec} < 2 THEN NULL ELSE corr({a}, {b}) OVER {spec} END"
-                            )
-                        } else {
-                            i = end;
-                            format!("corr({a}, {b})")
-                        }
-                    }
-                    ("CORR", [a, b])
-                        if [a, b].iter().all(|v| {
-                            v.chars()
-                                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
-                        }) && !sql.to_ascii_uppercase().contains("PIVOT")
-                            && !offset_word(&chars, end, false)
-                                .is_some_and(|(word, _)| word.eq_ignore_ascii_case("OVER")) =>
-                    {
-                        format!(
-                            "CASE WHEN COUNT(CASE WHEN {a} IS NOT NULL AND {b} IS NOT NULL THEN 1 END) < 2 THEN NULL ELSE corr({a}, {b}) END"
-                        )
-                    }
-                    ("CORR", [a, b]) => format!("corr({a}, {b})"),
-                    ("EUCLIDEAN_DISTANCE" | "COSINE_DISTANCE", [a, b]) => {
-                        format!("bq_internal.`{}`({a}, {b})", upper.to_ascii_lowercase())
-                    }
-                    (
-                        "VAR_POP" | "VAR_SAMP" | "VARIANCE" | "STDDEV" | "STDDEV_POP"
-                        | "STDDEV_SAMP",
-                        [value],
-                    ) if safe_stat_operand
-                        && !window
-                        && !sql.to_ascii_uppercase().contains("PIVOT")
-                        && !offset_word(&chars, end, false)
-                            .is_some_and(|(word, _)| word.eq_ignore_ascii_case("FILTER")) =>
-                    {
-                        let population = matches!(upper.as_str(), "VAR_POP" | "STDDEV_POP");
-                        let function = if population {
-                            "variance_pop_checked"
-                        } else {
-                            "variance_samp_checked"
-                        };
-                        let variance = format!("bq_internal.`{function}`({value})");
-                        if upper.starts_with("STDDEV") {
-                            format!("sqrt({variance})")
-                        } else {
-                            variance
-                        }
-                    }
-                    ("VAR_POP", [value])
-                        if !value
-                            .trim_start()
-                            .to_ascii_uppercase()
-                            .starts_with("DISTINCT ")
-                            && !sql.to_ascii_uppercase().contains("PIVOT")
-                            && !offset_word(&chars, end, false)
-                                .is_some_and(|(word, _)| word.eq_ignore_ascii_case("OVER")) =>
-                    {
-                        format!("CAST(bq_internal.`variance_pop`({value}) AS DOUBLE)")
-                    }
-                    ("VAR_POP", [value]) => format!("var_pop({value})"),
-                    (
-                        "VAR_SAMP" | "VARIANCE" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP",
-                        [value],
-                    ) => {
-                        format!("{upper}({value})")
-                    }
-                    (
-                        "TO_CODE_POINTS" | "CODE_POINTS_TO_STRING" | "CODE_POINTS_TO_BYTES",
-                        [value],
-                    ) => format!("bq_{}({value})", upper.to_ascii_lowercase()),
-                    ("NORMALIZE", [value, mode]) => {
-                        let mode = mode.trim();
-                        if !["NFC", "NFD", "NFKC", "NFKD"]
-                            .iter()
-                            .any(|m| mode.eq_ignore_ascii_case(m))
-                        {
-                            return Err("Invalid normalization mode");
-                        }
-                        format!("bq_normalize({value}, '{}')", mode.to_ascii_uppercase())
-                    }
-                    ("NORMALIZE_AND_CASEFOLD", [value, mode]) => {
-                        let mode = mode.trim();
-                        if !["NFC", "NFD", "NFKC", "NFKD"]
-                            .iter()
-                            .any(|m| mode.eq_ignore_ascii_case(m))
-                        {
-                            return Err("Invalid normalization mode");
-                        }
-                        format!(
-                            "bq_normalize_casefold({value}, '{}')",
-                            mode.to_ascii_uppercase()
-                        )
-                    }
-                    ("SAFE_CONVERT_BYTES_TO_STRING", [value]) => format!("bq_safe_utf8({value})"),
-                    ("REPLACE", [value, pattern, replacement]) => {
-                        if let Some(collated) = functions::collated_affix("REPLACE", &args) {
-                            collated?
-                        } else {
-                            format!("bq_replace({value}, {pattern}, {replacement})")
-                        }
-                    }
-                    ("TRIM", [value, characters]) => format!("bq_trim({value}, {characters})"),
-                    ("LTRIM", [value, characters]) => format!("bq_ltrim({value}, {characters})"),
-                    ("RTRIM", [value, characters]) => format!("bq_rtrim({value}, {characters})"),
-                    ("TRIM" | "LTRIM" | "RTRIM", [value]) => {
-                        format!("bq_{}({value})", upper.to_ascii_lowercase())
-                    }
-                    (function @ ("STARTS_WITH" | "ENDS_WITH"), [value, pattern]) => {
-                        if let Some(collated) = functions::collated_affix(function, &args) {
-                            collated?
-                        } else {
-                            format!("bq_{}({value}, {pattern})", function.to_ascii_lowercase())
-                        }
-                    }
-                    ("STRPOS", [value, pattern]) => {
-                        if let Some(collated) = functions::collated_affix("STRPOS", &args) {
-                            collated?
-                        } else {
-                            format!("bq_instr({value}, {pattern}, 1, 1)")
-                        }
-                    }
-                    ("LEFT", [value, length]) => format!("bq_substr({value}, 1, {length})"),
-                    ("RIGHT", [value, length]) => {
-                        format!("bq_substr({value}, -({length}), {length})")
-                    }
-                    ("SOUNDEX", [value]) => format!("bq_soundex({value})"),
-                    ("INITCAP", [value]) => format!(
-                        "bq_initcap({value}, ' \t\n\r[](){{}} /|\\\\<>!?@\"^#$&~_,.:;*%+-')"
-                    ),
-                    ("INITCAP", [value, delimiters]) => {
-                        format!("bq_initcap({value}, {delimiters})")
-                    }
-                    ("EDIT_DISTANCE", [a, b]) => format!("bq_edit_distance({a}, {b})"),
-                    ("EDIT_DISTANCE", [a, b, option]) => {
-                        let limit = if let Some((name, limit)) = option.split_once("=>") {
-                            if !name.trim().eq_ignore_ascii_case("max_distance") {
-                                return Err("Invalid EDIT_DISTANCE option");
-                            }
-                            limit.trim()
-                        } else {
-                            option.as_str()
-                        };
-                        format!("bq_edit_distance({a}, {b}, CAST({limit} AS BIGINT))")
-                    }
-                    ("INSTR", _) => {
-                        if let Some(collated) = functions::collated_instr(&args) {
-                            collated?
-                        } else {
-                            functions::Instr::parse(&args)
-                                .ok_or("Invalid INSTR arguments")?
-                                .render()
-                        }
-                    }
-                    ("REGEXP_INSTR", [value, pattern]) => {
-                        format!("bq_regexp_instr({value}, {pattern}, 1, 1, 0)")
-                    }
-                    ("REGEXP_INSTR", [value, pattern, position]) => {
-                        format!("bq_regexp_instr({value}, {pattern}, {position}, 1, 0)")
-                    }
-                    ("REGEXP_INSTR", [value, pattern, position, occurrence]) => {
-                        format!("bq_regexp_instr({value}, {pattern}, {position}, {occurrence}, 0)")
-                    }
-                    ("REGEXP_INSTR", [value, pattern, position, occurrence, end]) => format!(
-                        "bq_regexp_instr({value}, {pattern}, {position}, {occurrence}, {end})"
-                    ),
-                    ("REGEXP_CONTAINS", [a, b]) => format!("bq_regexp_contains({a}, {b})"),
-                    ("REGEXP_EXTRACT_ALL", [value, pattern]) => {
-                        format!("bq_internal.`regexp_extract_all`({value}, {pattern})")
-                    }
-                    ("REGEXP_EXTRACT" | "REGEXP_SUBSTR", [value, pattern]) => {
-                        regex_extract(value, pattern, "1", "1", safe)
-                    }
-                    ("REGEXP_EXTRACT" | "REGEXP_SUBSTR", [value, pattern, position]) => {
-                        regex_extract(value, pattern, position, "1", safe)
-                    }
-                    (
-                        "REGEXP_EXTRACT" | "REGEXP_SUBSTR",
-                        [value, pattern, position, occurrence],
-                    ) => regex_extract(value, pattern, position, occurrence, safe),
-                    ("LOGICAL_AND", [value]) => format!("bool_and({value})"),
-                    ("LOGICAL_OR", [value]) => format!("bool_or({value})"),
-                    ("FORMAT", [_, ..]) => functions::grouped_format(&args)
-                        .or_else(|| functions::dynamic_format(&args))
-                        .or_else(|| functions::text_format(&args))
-                        .unwrap_or_else(|| format!("printf({})", args.join(", "))),
-                    ("SPLIT", [value]) => {
-                        let args = [value.clone(), "','".to_string()];
-                        if let Some(collated) = functions::collated_affix("SPLIT", &args) {
-                            collated?
-                        } else {
-                            format!("string_split({value}, ',')")
-                        }
-                    }
-                    ("SPLIT", [value, delimiter]) => {
-                        if let Some(collated) = functions::collated_affix("SPLIT", &args) {
-                            collated?
-                        } else {
-                            format!("bq_internal.`split_values`({value}, {delimiter})")
-                        }
-                    }
-                    ("CONCAT", [value]) => format!("bq_internal.`concat_one`({value})"),
-                    ("CONCAT", [_, _, ..]) => {
-                        if args
-                            .iter()
-                            .any(|value| value.trim().eq_ignore_ascii_case("NULL"))
-                        {
-                            let exemplar = args
-                                .iter()
-                                .position(|value| !value.trim().eq_ignore_ascii_case("NULL"));
-                            let null = exemplar.map_or_else(
-                                || "CAST(NULL AS VARCHAR)".into(),
-                                |index| format!("cast_to_type(NULL, bq_internal.`concat_one`(__bq_concat.c{index}))"),
-                            );
-                            let fields: Vec<_> = args
-                                .iter()
-                                .enumerate()
-                                .map(|(index, value)| format!("c{index} := ({value})"))
-                                .collect();
-                            let values: Vec<_> = args
-                                .iter()
-                                .enumerate()
-                                .map(|(index, value)| {
-                                    if value.trim().eq_ignore_ascii_case("NULL") {
-                                        null.clone()
-                                    } else {
-                                        format!("__bq_concat.c{index}")
-                                    }
-                                })
-                                .collect();
-                            format!(
-                                "list_extract(list_transform([struct_pack({})], lambda __bq_concat: (({}))), 1)",
-                                fields.join(", "),
-                                values.join(") || (")
-                            )
-                        } else {
-                            format!("(({}))", args.join(") || ("))
-                        }
-                    }
-                    ("ELEMENTWISE_SUM" | "ELEMENTWISE_AVG", [value]) => {
-                        let function = if upper == "ELEMENTWISE_SUM" {
-                            "elementwise_sum"
-                        } else {
-                            "elementwise_avg"
-                        };
-                        let distinct = starts_distinct(value);
-                        let value = if distinct {
-                            value.trim_start()[8..].trim_start()
-                        } else {
-                            value.as_str()
-                        };
-                        if let Some((array, having)) = clause(value, "HAVING") {
-                            if window {
-                                return Err("HAVING is not supported in a window aggregate");
-                            }
-                            let (kind, key) = having
-                                .trim()
-                                .split_once(char::is_whitespace)
-                                .ok_or("invalid aggregate HAVING")?;
-                            let maximum = if kind.eq_ignore_ascii_case("MAX") {
-                                true
-                            } else if kind.eq_ignore_ascii_case("MIN") {
-                                false
-                            } else {
-                                return Err("invalid aggregate HAVING");
-                            };
-                            let suffix = if distinct {
-                                "_having_distinct"
-                            } else {
-                                "_having"
-                            };
-                            format!(
-                                "bq_internal.`{function}{suffix}`({array}, {}, {maximum})",
-                                key.trim()
-                            )
-                        } else if window {
-                            let mut open = next + 4;
-                            while chars.get(open).is_some_and(|c| c.is_whitespace()) {
-                                open += 1;
-                            }
-                            if chars.get(open) != Some(&'(') {
-                                return Err("unsupported named window");
-                            }
-                            let (_, close) = function_args(&chars, open)?;
-                            let spec: String = chars[open + 1..close - 1].iter().collect();
-                            let spec = rewrite_functions_nested(&spec, depth + 1, names)?;
-                            i = close;
-                            let distinct = if distinct { "DISTINCT " } else { "" };
-                            format!(
-                                "bq_internal.`{function}_window`(cast_to_type(NULL, {value}), list({distinct}{value}) OVER ({spec}))"
-                            )
-                        } else if distinct {
-                            format!("bq_internal.`{function}_distinct`({value})")
-                        } else {
-                            format!("bq_internal.`{function}`({value})")
-                        }
-                    }
-                    ("ARRAY_ZIP", _) => array_zip::render(&args, safe)?,
-                    ("RANGE_INTERSECT", [a, b]) => {
-                        format!("bq_internal.`range_intersect`({a}, {b}, {safe})")
-                    }
-                    ("JUSTIFY_HOURS" | "JUSTIFY_DAYS" | "JUSTIFY_INTERVAL", [arg]) => {
-                        format!(
-                            "list_extract(list_transform([{arg}], lambda bq_i: CAST(bq_{}(date_part('year', bq_i) * 12 + date_part('month', bq_i), date_part('day', bq_i), date_part('hour', bq_i) * 3600000000 + date_part('minute', bq_i) * 60000000 + date_part('microsecond', bq_i)) AS INTERVAL)), 1)",
-                            upper.to_ascii_lowercase()
-                        )
-                    }
-                    ("MAKE_INTERVAL", _) => {
-                        let names = ["year", "month", "day", "hour", "minute", "second"];
-                        let funcs = [
-                            "to_years",
-                            "to_months",
-                            "to_days",
-                            "to_hours",
-                            "to_minutes",
-                            "to_seconds",
-                        ];
-                        let mut values: [Option<&str>; 6] = [None; 6];
-                        let mut positional = 0;
-                        let mut named = false;
-                        for arg in &args {
-                            let (index, value) = if let Some((name, value)) = arg.split_once("=>") {
-                                named = true;
-                                (
-                                    names
-                                        .iter()
-                                        .position(|candidate| {
-                                            candidate.eq_ignore_ascii_case(name.trim())
-                                        })
-                                        .ok_or("invalid MAKE_INTERVAL argument")?,
-                                    value.trim(),
-                                )
-                            } else {
-                                if named || positional >= values.len() {
-                                    return Err("invalid MAKE_INTERVAL argument order");
-                                }
-                                let index = positional;
-                                positional += 1;
-                                (index, arg.trim())
-                            };
-                            if value.is_empty() || values[index].replace(value).is_some() {
-                                return Err("duplicate or empty MAKE_INTERVAL argument");
-                            }
-                        }
-                        let mut result = "INTERVAL '0' SECOND".to_string();
-                        for (index, value) in values.into_iter().enumerate() {
-                            if let Some(value) = value {
-                                result = format!("main.`+`({result}, {}({value}))", funcs[index]);
-                            }
-                        }
-                        result
-                    }
-                    ("ARRAY_FILTER", [_, _]) => array_search::render("ARRAY_FIND_ALL", &args)?,
-                    ("ARRAY_TRANSFORM", [array, lambda]) => {
-                        let (variable, expression) = lambda
-                            .split_once("->")
-                            .ok_or("expected array transform lambda")?;
-                        let variable = variable.trim();
-                        if variable.is_empty()
-                            || !variable
-                                .chars()
-                                .next()
-                                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                            || !variable
-                                .chars()
-                                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                        {
-                            return Err("unsupported array transform lambda");
-                        }
-                        let expression = if expression.trim().eq_ignore_ascii_case("NULL") {
-                            "CAST(NULL AS BIGINT)"
-                        } else {
-                            expression
-                        };
-                        format!("list_transform({array}, lambda {variable}: {expression})")
-                    }
-                    ("IFERROR", [value, fallback]) => format!(
-                        "(SELECT CASE WHEN __bq_try_result IS NULL THEN {fallback} ELSE __bq_try_result.value END FROM (SELECT TRY(struct_pack(value := {value})) AS __bq_try_result))"
-                    ),
-                    ("NULLIFERROR", [value]) => format!("TRY({value})"),
-                    ("NULLIF", [left, right]) => format!(
-                        "list_extract(list_transform([struct_pack(a := {left}, b := {right})], lambda v: CASE WHEN bq_internal.`eq`(v.a, v.b) THEN NULL ELSE v.a END), 1)"
-                    ),
-                    ("ARRAY_INCLUDES", [_, target])
-                        if target.split_once("->").is_some_and(|(name, _)| {
-                            let name = name.trim();
-                            !name.is_empty()
-                                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                        }) =>
-                    {
-                        let selected = array_search::render("ARRAY_FIND_ALL", &args)?;
-                        format!("(len({selected}) > 0)")
-                    }
-                    ("ARRAY_INCLUDES", [array, target]) => {
-                        format!("list_contains({array}, {target})")
-                    }
-                    ("ARRAY_INCLUDES_ANY" | "ARRAY_INCLUDES_ALL", [array, target]) => {
-                        let condition = if upper == "ARRAY_INCLUDES_ANY" {
-                            "len(list_filter(__bq_targets, lambda __bq_element: coalesce(list_contains(__bq_array, __bq_element), false))) > 0"
-                        } else {
-                            "len(list_filter(__bq_targets, lambda __bq_element: NOT coalesce(list_contains(__bq_array, __bq_element), false))) = 0"
-                        };
-                        format!(
-                            "(SELECT CASE WHEN __bq_array IS NULL OR __bq_targets IS NULL THEN NULL ELSE {condition} END FROM (SELECT {array} AS __bq_array, {target} AS __bq_targets))"
-                        )
-                    }
-                    ("ARRAY_REDUCE", _) => array_reduce::render(&args, names)?,
-                    ("ARRAY_IS_DISTINCT", [value]) => {
-                        let value = if value.trim().eq_ignore_ascii_case("NULL") {
-                            "CAST(NULL AS BIGINT[])"
-                        } else {
-                            value.as_str()
-                        };
-                        format!(
-                            "(SELECT CASE WHEN a IS NULL THEN NULL ELSE len(list_distinct(a)) + CASE WHEN list_count(a) < len(a) THEN 1 ELSE 0 END = len(a) END FROM (SELECT {value} AS a))"
-                        )
-                    }
-                    ("ARRAY_FIND" | "ARRAY_FIND_ALL" | "ARRAY_OFFSET" | "ARRAY_OFFSETS", _) => {
-                        array_search::render(&upper, &args)?
-                    }
-                    ("ARRAY_FIRST_N", [value, count]) => {
-                        let value = if value.trim().eq_ignore_ascii_case("NULL") {
-                            "CAST(NULL AS BIGINT[])"
-                        } else {
-                            value.as_str()
-                        };
-                        let negative = if safe {
-                            "NULL"
-                        } else {
-                            "error('ARRAY_FIRST_N count must not be negative')"
-                        };
-                        format!(
-                            "(SELECT CASE WHEN a IS NULL OR n IS NULL THEN NULL WHEN typeof(n) NOT IN ('TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT') THEN error('invalid ARRAY_FIRST_N count') WHEN n < 0 THEN {negative} WHEN n >= len(a) THEN a ELSE list_slice(a, 1, CAST(n AS BIGINT)) END FROM (SELECT {value} AS a, {count} AS n))"
-                        )
-                    }
-                    ("ARRAY_FIRST" | "ARRAY_LAST", [value]) => {
-                        let index = if upper == "ARRAY_FIRST" { 1 } else { -1 };
-                        let empty = if safe { "NULL" } else { "error('empty array')" };
-                        format!(
-                            "(SELECT CASE WHEN bq_array IS NULL THEN NULL WHEN len(bq_array) = 0 THEN {empty} ELSE list_extract(bq_array, {index}) END FROM (SELECT {value} AS bq_array))"
-                        )
-                    }
-                    ("ARRAY_CONCAT", [_, _, ..]) => format!("(({}))", args.join(") || (")),
-                    ("ARRAY_TO_STRING", [values, delimiter]) => {
-                        format!("array_to_string({values}, {delimiter})")
-                    }
-                    ("ARRAY_TO_STRING", [values, delimiter, null_text]) => {
-                        format!(
-                            "array_to_string(list_transform({values}, lambda item: coalesce(item, {null_text})), {delimiter})"
-                        )
-                    }
-                    ("GREATEST" | "LEAST", [_, ..]) => format!(
-                        "list_reduce([{}], lambda a,b: CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN typeof(a) IN ('DOUBLE','FLOAT') AND (isnan(TRY_CAST(a AS DOUBLE)) OR isnan(TRY_CAST(b AS DOUBLE))) THEN cast_to_type(CAST('NaN' AS DOUBLE), a) ELSE {upper}(a,b) END)",
-                        args.join(", ")
-                    ),
-                    ("FORMAT_DATE" | "FORMAT_DATETIME", [fmt, value]) => {
-                        format!("strftime({value}, bq_temporal_format({fmt}))")
-                    }
-                    ("FORMAT_TIME", [fmt, value]) => format!(
-                        "strftime(DATE '1970-01-01' + CAST({value} AS TIME), bq_temporal_format({fmt}))"
-                    ),
-                    ("DATE_DIFF" | "DATETIME_DIFF", [end, start, part]) => {
-                        if let Some(offset) = week_offset(part) {
-                            let start = week_start(start, offset);
-                            let end = week_start(end, offset);
-                            format!("(date_diff('day', {start}, {end}) // 7)")
-                        } else {
-                            let part = date_part(part)?;
-                            format!("date_diff('{part}', {start}, {end})")
-                        }
-                    }
-                    ("TIME_DIFF", [end, start, part]) => {
-                        let part = match part.trim().to_ascii_uppercase().as_str() {
-                            "MICROSECOND" => "microsecond",
-                            "MILLISECOND" => "millisecond",
-                            "SECOND" => "second",
-                            "MINUTE" => "minute",
-                            "HOUR" => "hour",
-                            _ => return Err("unsupported TIME_DIFF part"),
-                        };
-                        format!("date_diff('{part}', {start}, {end})")
-                    }
-                    ("TIMESTAMP_DIFF", [end, start, part]) => {
-                        let divisor = match part.trim().to_ascii_uppercase().as_str() {
-                            "MICROSECOND" => 1_i64,
-                            "MILLISECOND" => 1_000,
-                            "SECOND" => 1_000_000,
-                            "MINUTE" => 60_000_000,
-                            "HOUR" => 3_600_000_000,
-                            "DAY" => 86_400_000_000,
-                            _ => return Err("unsupported TIMESTAMP_DIFF part"),
-                        };
-                        format!("((epoch_us({end}) - epoch_us({start})) // {divisor})")
-                    }
-                    ("DATE_ADD", [date, interval]) => {
-                        format!("CAST(({date} + {interval}) AS DATE)")
-                    }
-                    ("DATE_SUB", [date, interval]) => {
-                        format!("CAST(({date} - {interval}) AS DATE)")
-                    }
-                    (
-                        function @ ("DATETIME_ADD" | "DATETIME_SUB" | "TIME_ADD" | "TIME_SUB"
-                        | "TIMESTAMP_ADD" | "TIMESTAMP_SUB"),
-                        [value, interval],
-                    ) => {
-                        let op = if function.ends_with("_ADD") { "+" } else { "-" };
-                        let typ = function.split('_').next().unwrap();
-                        let typ = if typ == "TIMESTAMP" {
-                            "TIMESTAMPTZ"
-                        } else {
-                            typ
-                        };
-                        format!("CAST(({value} {op} {interval}) AS {typ})")
-                    }
-                    ("GENERATE_DATE_ARRAY", [start, end])
-                    | ("GENERATE_DATE_ARRAY", [start, end, _]) => {
-                        let date = |value: &str| {
-                            let value = value.trim();
-                            let chars: Vec<_> = value.chars().collect();
-                            if chars.first() == Some(&'\'')
-                                && skip_quoted(&chars, 0) == Some(chars.len())
-                            {
-                                format!("CAST({value} AS DATE)")
-                            } else {
-                                value.to_string()
-                            }
-                        };
-                        let start = date(start);
-                        let end = date(end);
-                        let step = args.get(2).map_or("INTERVAL 1 DAY", String::as_str);
-                        format!(
-                            "list_transform(generate_series({start}, {end}, {step}), lambda x: CAST(x AS DATE))"
-                        )
-                    }
-                    ("GENERATE_TIMESTAMP_ARRAY", [start, end, step]) => format!(
-                        "list_transform(generate_series(make_timestamp(epoch_us({start})), make_timestamp(epoch_us({end})), {step}), lambda x: {})",
-                        timestamp_from_micros("epoch_us(x)")
-                    ),
-                    (function @ ("DATETIME_TRUNC" | "TIME_TRUNC"), [value, part]) => {
-                        if function == "TIME_TRUNC" {
-                            let part = date_part(part)?;
-                            format!(
-                                "CAST(date_trunc('{part}', DATE '1970-01-01' + CAST({value} AS TIME)) AS TIME)"
-                            )
-                        } else if let Some(offset) = week_offset(part) {
-                            format!("CAST({} AS DATETIME)", week_start(value, offset))
-                        } else {
-                            let part = date_part(part)?;
-                            format!("CAST(date_trunc('{part}', {value}) AS DATETIME)")
-                        }
-                    }
-                    ("TIMESTAMP_TRUNC", [value, part]) => timestamp_trunc(
-                        value,
-                        part,
-                        time_zone::sql().as_deref().unwrap_or("'UTC'"),
-                    )?,
-                    ("TIMESTAMP_TRUNC", [value, part, zone]) => timestamp_trunc(value, part, zone)?,
-                    ("DATE_TRUNC", [date, part]) => {
-                        if let Some(offset) = week_offset(part) {
-                            week_start(date, offset)
-                        } else {
-                            let part = date_part(part)?;
-                            format!("CAST(date_trunc('{part}', {date}) AS DATE)")
-                        }
-                    }
-                    ("UNIX_SECONDS", [value]) => format!(
-                        "((epoch_us({value}) // 1000000) - CASE WHEN epoch_us({value}) < 0 AND epoch_us({value}) % 1000000 <> 0 THEN 1 ELSE 0 END)"
-                    ),
-                    ("APPROX_QUANTILES", [value, n]) => {
-                        let (n, respect) = if let Some((n, _)) = clause(n, "RESPECT NULLS") {
-                            (n, true)
-                        } else if let Some((n, _)) = clause(n, "IGNORE NULLS") {
-                            (n, false)
-                        } else {
-                            (n.as_str(), false)
-                        };
-                        let (distinct, value) = if value
-                            .get(..9)
-                            .is_some_and(|p| p.eq_ignore_ascii_case("DISTINCT "))
-                        {
-                            ("DISTINCT ", value[9..].trim())
-                        } else {
-                            ("", value.as_str())
-                        };
-                        let filter = if respect {
-                            "".to_string()
-                        } else {
-                            format!(" FILTER (WHERE {value} IS NOT NULL)")
-                        };
-                        format!(
-                            "bq_internal.`approx_quantiles`(list({distinct}{value} ORDER BY {value} NULLS FIRST){filter}, {n})"
-                        )
-                    }
-                    ("APPROX_TOP_SUM", [value, weight, n]) => {
-                        let chars: Vec<_> = value.chars().collect();
-                        let numeric = value
-                            .trim_start_matches('-')
-                            .trim()
-                            .strip_prefix("CAST(")
-                            .and_then(|s| {
-                                s.strip_suffix(" AS BIGINT)")
-                                    .or_else(|| s.strip_suffix(" AS DOUBLE)"))
-                            })
-                            .is_some_and(|s| s.parse::<f64>().is_ok());
-                        let constant = numeric
-                            || value.eq_ignore_ascii_case("TRUE")
-                            || value.eq_ignore_ascii_case("FALSE")
-                            || value.eq_ignore_ascii_case("NULL")
-                            || value == "?"
-                            || (value.starts_with('@')
-                                && value[1..]
-                                    .chars()
-                                    .all(|c| c.is_ascii_alphanumeric() || c == '_'))
-                            || (value.starts_with('\'')
-                                && skip_quoted(&chars, 0) == Some(chars.len()));
-                        if constant {
-                            format!(
-                                "(CASE WHEN {n} IS NULL OR {n} <= 0 THEN error('invalid top count') WHEN count(*) = 0 THEN NULL ELSE [struct_pack(value := first({value}), sum := bq_internal.`big_sum`(bq_internal.`top_weight`({weight})))] END)"
-                            )
-                        } else {
-                            format!(
-                                "(CASE WHEN {n} IS NULL OR {n} <= 0 THEN error('invalid top count') ELSE (SELECT list(struct_pack(value := v, sum := total) ORDER BY CAST(bq_big_scaled((TRY_CAST(total AS STRUCT(__bq_bignumeric VARCHAR))).__bq_bignumeric) AS BIGNUM) DESC NULLS LAST, CASE WHEN starts_with(typeof(total), 'DECIMAL') OR typeof(total) IN ('BIGINT', 'INTEGER', 'SMALLINT', 'TINYINT') THEN TRY_CAST(total AS DECIMAL(38,9)) END DESC NULLS LAST, TRY_CAST(total AS DOUBLE) DESC NULLS LAST) FROM (SELECT p.v AS v, bq_internal.`big_sum`(p.w) AS total FROM UNNEST(list(struct_pack(v := {value}, w := bq_internal.`top_weight`({weight})))) AS t(p) GROUP BY p.v ORDER BY CAST(bq_big_scaled((TRY_CAST(total AS STRUCT(__bq_bignumeric VARCHAR))).__bq_bignumeric) AS BIGNUM) DESC NULLS LAST, CASE WHEN starts_with(typeof(total), 'DECIMAL') OR typeof(total) IN ('BIGINT', 'INTEGER', 'SMALLINT', 'TINYINT') THEN TRY_CAST(total AS DECIMAL(38,9)) END DESC NULLS LAST, TRY_CAST(total AS DOUBLE) DESC NULLS LAST LIMIT {n})) END)"
-                            )
-                        }
-                    }
-                    ("APPROX_TOP_COUNT", [value, n]) => format!(
-                        "list_transform(list_slice(list_reverse_sort(list_transform(map_entries(histogram(struct_pack(v := {value}))), lambda e: struct_pack(n := e.value, v := e.key.v))), 1, {n}), lambda e: struct_pack(value := e.v, count := e.n))"
-                    ),
-                    ("JSON_VALUE" | "JSON_EXTRACT_SCALAR", [value]) => {
-                        format!("bq_internal.`json_value`({value}, '$')")
-                    }
-                    ("JSON_QUERY" | "JSON_EXTRACT", [value]) => {
-                        format!("bq_internal.`json_query`({value}, '$')")
-                    }
-                    ("JSON_ARRAY_APPEND" | "JSON_ARRAY_INSERT", [value, rest @ ..])
-                        if rest.len() >= 2 =>
-                    {
-                        let mut pairs = rest;
-                        let mut each = "true".to_string();
-                        if rest.len() % 2 == 1 {
-                            let option = rest.last().unwrap();
-                            let (name, val) =
-                                option.split_once("=>").ok_or("invalid JSON array option")?;
-                            let expected = if upper == "JSON_ARRAY_INSERT" {
-                                "insert_each_element"
-                            } else {
-                                "append_each_element"
-                            };
-                            if !name.trim().eq_ignore_ascii_case(expected) {
-                                return Err("invalid JSON array option");
-                            }
-                            each = val.trim().to_string();
-                            pairs = &rest[..rest.len() - 1];
-                        }
-                        let mut result = value.clone();
-                        for pair in pairs.as_chunks::<2>().0.iter() {
-                            result = format!(
-                                "CAST(bq_json_array_mutation(CAST({result} AS VARCHAR), coalesce(CAST(to_json(CASE WHEN {each} IS NULL THEN NULL ELSE {} END) AS VARCHAR), 'null'), coalesce(CAST(to_json({}) AS VARCHAR), 'null'), coalesce({each}, false) AND ends_with(typeof({}), '[]'), {}) AS JSON)",
-                                pair[0],
-                                pair[1],
-                                pair[1],
-                                upper == "JSON_ARRAY_INSERT"
-                            );
-                        }
-                        result
-                    }
-                    ("JSON_SET", [value, rest @ ..]) if rest.len() >= 2 => {
-                        let mut pairs = rest;
-                        let mut create = "true".to_string();
-                        if rest.len() % 2 == 1 {
-                            let (name, option) = rest
-                                .last()
-                                .unwrap()
-                                .split_once("=>")
-                                .ok_or("invalid JSON_SET option")?;
-                            if !name.trim().eq_ignore_ascii_case("create_if_missing") {
-                                return Err("invalid JSON_SET option");
-                            }
-                            create = option.trim().to_string();
-                            pairs = &rest[..rest.len() - 1];
-                        }
-                        let mut result = value.clone();
-                        for pair in pairs.as_chunks::<2>().0 {
-                            result = format!(
-                                "CAST(bq_json_set(CAST({result} AS VARCHAR), coalesce(CAST(to_json({}) AS VARCHAR), 'null'), coalesce(CAST(to_json({}) AS VARCHAR), 'null'), coalesce({create}, false), ({create}) IS NULL) AS JSON)",
-                                pair[0], pair[1]
-                            );
-                        }
-                        result
-                    }
-                    ("JSON_REMOVE", [value, paths @ ..]) if !paths.is_empty() => {
-                        let mut result = value.clone();
-                        for path in paths {
-                            result = format!(
-                                "CAST(bq_json_remove(CAST({result} AS VARCHAR), coalesce(CAST(to_json({path}) AS VARCHAR), 'null')) AS JSON)"
-                            );
-                        }
-                        result
-                    }
-                    ("JSON_KEYS", [value, rest @ ..]) => {
-                        let mut depth = "NULL";
-                        let mut mode = "'strict'";
-                        let mut seen_depth = false;
-                        let mut seen_mode = false;
-                        for argument in rest {
-                            if let Some((name, value)) = argument.split_once("=>") {
-                                if !name.trim().eq_ignore_ascii_case("mode") || seen_mode {
-                                    return Err("invalid JSON_KEYS option");
-                                }
-                                mode = value.trim();
-                                seen_mode = true;
-                            } else if !seen_depth && !seen_mode {
-                                depth = argument;
-                                seen_depth = true;
-                            } else {
-                                return Err("invalid JSON_KEYS argument");
-                            }
-                        }
-                        format!(
-                            "from_json(bq_json_keys(CAST({value} AS VARCHAR), coalesce(CAST(to_json({depth}) AS VARCHAR), 'null'), coalesce(CAST(to_json({mode}) AS VARCHAR), 'null')), '[\"VARCHAR\"]')"
-                        )
-                    }
-                    ("CONTAINS_SUBSTR", [value, needle, rest @ ..]) => {
-                        let scope = match rest {
-                            [] => "'JSON_VALUES'",
-                            [option] => {
-                                let (name, value) = option
-                                    .split_once("=>")
-                                    .ok_or("invalid CONTAINS_SUBSTR option")?;
-                                if !name.trim().eq_ignore_ascii_case("json_scope") {
-                                    return Err("invalid CONTAINS_SUBSTR option");
-                                }
-                                value.trim()
-                            }
-                            _ => return Err("invalid CONTAINS_SUBSTR arguments"),
-                        };
-                        format!(
-                            "list_extract(list_transform([{value}], lambda v: bq_contains_substr(coalesce(CAST(to_json(v) AS VARCHAR), 'null'), typeof(v), coalesce(CAST(to_json({needle}) AS VARCHAR), 'null'), coalesce(CAST(to_json({scope}) AS VARCHAR), 'null'), v IS NULL)), 1)"
-                        )
-                    }
-                    ("JSON_STRIP_NULLS", [value, rest @ ..]) => {
-                        let mut path = "'$'";
-                        let mut arrays = "true";
-                        let mut empty = "false";
-                        let mut seen_path = false;
-                        let mut seen_arrays = false;
-                        let mut seen_empty = false;
-                        for argument in rest {
-                            if let Some((name, value)) = argument.split_once("=>") {
-                                if name.trim().eq_ignore_ascii_case("include_arrays")
-                                    && !seen_arrays
-                                {
-                                    arrays = value.trim();
-                                    seen_arrays = true;
-                                } else if name.trim().eq_ignore_ascii_case("remove_empty")
-                                    && !seen_empty
-                                {
-                                    empty = value.trim();
-                                    seen_empty = true;
-                                } else {
-                                    return Err("invalid JSON_STRIP_NULLS option");
-                                }
-                            } else if !seen_path && !seen_arrays && !seen_empty {
-                                path = argument;
-                                seen_path = true;
-                            } else {
-                                return Err("invalid JSON_STRIP_NULLS argument");
-                            }
-                        }
-                        format!(
-                            "CAST(bq_json_strip(CAST({value} AS VARCHAR), coalesce(CAST(to_json({path}) AS VARCHAR), 'null'), coalesce({arrays}, false), coalesce({empty}, false), ({arrays}) IS NULL OR ({empty}) IS NULL OR ({path}) IS NULL) AS JSON)"
-                        )
-                    }
-                    ("JSON_VALUE_ARRAY" | "JSON_EXTRACT_STRING_ARRAY", [value]) => {
-                        format!("bq_internal.`json_value_array`({value}, '$')")
-                    }
-                    ("JSON_VALUE_ARRAY" | "JSON_EXTRACT_STRING_ARRAY", [value, path]) => {
-                        format!("bq_internal.`json_value_array`({value}, {path})")
-                    }
-                    (
-                        "LAX_BOOL" | "LAX_STRING" | "LAX_INT32" | "LAX_UINT32" | "LAX_UINT64"
-                        | "LAX_FLOAT" | "LAX_DOUBLE",
-                        [value],
-                    ) => {
-                        format!("bq_internal.`{}`({value})", upper.to_ascii_lowercase())
-                    }
-                    (
-                        "LAX_BOOL_ARRAY" | "LAX_STRING_ARRAY" | "LAX_INT32_ARRAY"
-                        | "LAX_INT64_ARRAY" | "LAX_UINT32_ARRAY" | "LAX_UINT64_ARRAY"
-                        | "LAX_FLOAT_ARRAY" | "LAX_DOUBLE_ARRAY",
-                        [value],
-                    ) => {
-                        let scalar = upper.strip_suffix("_ARRAY").unwrap().to_ascii_lowercase();
-                        format!(
-                            "(SELECT CASE WHEN json_type(__bq_json_array) = 'ARRAY' THEN list_transform(CAST(__bq_json_array AS JSON[]), lambda __bq_json_item: bq_internal.`{scalar}`(__bq_json_item)) END FROM (SELECT {value} AS __bq_json_array))"
-                        )
-                    }
-                    (
-                        name @ ("INT64_ARRAY" | "INT32_ARRAY" | "UINT32_ARRAY" | "UINT64_ARRAY"
-                        | "BOOL_ARRAY" | "STRING_ARRAY" | "FLOAT_ARRAY" | "DOUBLE_ARRAY"
-                        | "FLOAT64_ARRAY"),
-                        [value, options @ ..],
-                    ) if options.len() <= 1 => {
-                        let mode = if let Some(option) = options.first() {
-                            if !matches!(name, "DOUBLE_ARRAY" | "FLOAT64_ARRAY" | "FLOAT_ARRAY") {
-                                return Err("invalid JSON array conversion argument");
-                            }
-                            let (key, mode) = option
-                                .split_once("=>")
-                                .ok_or("invalid JSON array conversion option")?;
-                            if !key.trim().eq_ignore_ascii_case("wide_number_mode")
-                                || !matches!(
-                                    mode.trim(),
-                                    "'round'" | "'exact'" | "\"round\"" | "\"exact\""
-                                )
-                            {
-                                return Err("invalid JSON array conversion option");
-                            }
-                            if mode.trim().contains("exact") {
-                                "'exact'"
-                            } else {
-                                "'round'"
-                            }
-                        } else {
-                            "'round'"
-                        };
-                        let value = if value.trim().eq_ignore_ascii_case("NULL") {
-                            "CAST(NULL AS JSON)"
-                        } else {
-                            value
-                        };
-                        let source = names.get(false)?;
-                        let result = names.get(true)?;
-                        let item = "__bq_json_array_element";
-                        let scalar = match name {
-                            "INT64_ARRAY" => format!("bq_internal.`json_int64`({item}, {safe})"),
-                            "INT32_ARRAY" | "UINT32_ARRAY" | "UINT64_ARRAY" => format!(
-                                "bq_internal.`json_{}`({item}, {safe})",
-                                name.strip_suffix("_ARRAY").unwrap().to_ascii_lowercase()
-                            ),
-                            "FLOAT_ARRAY" => {
-                                format!("bq_internal.`json_float`({item}, {mode}, {safe})")
-                            }
-                            "BOOL_ARRAY" => format!("bq_internal.`json_bool`({item}, {safe})"),
-                            "STRING_ARRAY" => format!("bq_internal.`json_string`({item}, {safe})"),
-                            _ => {
-                                format!("bq_json_float64(CAST({item} AS VARCHAR), {mode}, {safe})")
-                            }
-                        };
-                        let null_item = if safe {
-                            "NULL"
-                        } else {
-                            match name {
-                                "INT64_ARRAY" | "INT32_ARRAY" | "UINT32_ARRAY" | "UINT64_ARRAY" => {
-                                    "error('JSON input is not an integer')"
-                                }
-                                "BOOL_ARRAY" => "error('JSON input is not a boolean')",
-                                "STRING_ARRAY" => "error('JSON input is not a string')",
-                                _ => "error('JSON input is not a number')",
-                            }
-                        };
-                        let scalar =
-                            format!("CASE WHEN {item} IS NULL THEN {null_item} ELSE {scalar} END");
-                        let null_on_error = if safe {
-                            format!(
-                                "CASE WHEN NOT main.`=`(list_count({result}), len({result})) THEN NULL ELSE {result} END"
-                            )
-                        } else {
-                            result.to_string()
-                        };
-                        let not_array = if safe {
-                            "NULL"
-                        } else {
-                            "error('JSON input is not an array')"
-                        };
-                        format!(
-                            "list_extract(list_transform([{value}], lambda {source}: CASE WHEN NOT main.`=`(typeof({source}), 'JSON') THEN error('JSON array conversion requires JSON') WHEN {source} IS NULL THEN NULL WHEN NOT main.`=`(json_type({source}), 'ARRAY') THEN {not_array} ELSE list_extract(list_transform([list_transform(CAST({source} AS JSON[]), lambda {item}: {scalar})], lambda {result}: {null_on_error}), 1) END), 1)"
-                        )
-                    }
-                    (name @ ("INT32" | "UINT32" | "UINT64"), [value]) => {
-                        let value = if value.trim().eq_ignore_ascii_case("NULL") {
-                            "CAST(NULL AS JSON)"
-                        } else {
-                            value
-                        };
-                        format!(
-                            "bq_internal.`json_{}`({value}, {safe})",
-                            name.to_ascii_lowercase()
-                        )
-                    }
-                    ("STRING", [value]) => {
-                        let value = if value.trim().eq_ignore_ascii_case("NULL") {
-                            "CAST(NULL AS JSON)"
-                        } else {
-                            value
-                        };
-                        format!("bq_internal.`string_function`({value}, {safe})")
-                    }
-                    ("INT64" | "BOOL", [value]) => {
-                        let value = if value.trim().eq_ignore_ascii_case("NULL") {
-                            "CAST(NULL AS JSON)"
-                        } else {
-                            value
-                        };
-                        format!(
-                            "bq_internal.`json_{}`({value}, {safe})",
-                            upper.to_ascii_lowercase()
-                        )
-                    }
-                    ("PARSE_JSON", [value]) => {
-                        format!(
-                            "list_transform([{value}], lambda v: CAST(bq_parse_json(v, 'exact', {safe}) AS JSON))[1]"
-                        )
-                    }
-                    ("PARSE_JSON", [value, option]) => {
-                        let (name, mode) =
-                            option.split_once("=>").ok_or("invalid PARSE_JSON option")?;
-                        if !name.trim().eq_ignore_ascii_case("wide_number_mode") {
-                            return Err("invalid PARSE_JSON option");
-                        }
-                        format!(
-                            "list_transform([struct_pack(v := {value}, m := {})], lambda x: CAST(bq_parse_json(x.v, coalesce(x.m, ''), {safe}) AS JSON))[1]",
-                            mode.trim()
-                        )
-                    }
-                    ("JSON_VALUE" | "JSON_EXTRACT_SCALAR", [value, path]) => {
-                        format!("bq_internal.`json_value`({value}, {path})")
-                    }
-                    ("JSON_QUERY" | "JSON_EXTRACT", [value, path]) => {
-                        format!("bq_internal.`json_query`({value}, {path})")
-                    }
-                    ("LAX_INT64", [value]) => format!("bq_internal.`lax_int64`({value})"),
-                    ("JSON_FLATTEN", [value]) => format!("bq_internal.`json_flatten`({value})"),
-                    ("JSON_TYPE", [value]) => format!("bq_internal.`json_kind`({value})"),
-                    ("JSON_QUERY_ARRAY" | "JSON_EXTRACT_ARRAY", [value]) => {
-                        format!("bq_internal.`json_query_array`({value}, '$')")
-                    }
-                    ("JSON_QUERY_ARRAY" | "JSON_EXTRACT_ARRAY", [value, path]) => {
-                        format!("bq_internal.`json_query_array`({value}, {path})")
-                    }
-                    ("EXTRACT", [arg]) => {
-                        let (part, source) = clause(arg, "FROM").ok_or("EXTRACT requires FROM")?;
-                        let value = if let Some((ts, zone)) = clause(source, "AT TIME ZONE") {
-                            format!("make_timestamp(bq_timezone_local(epoch_us({ts}), {zone}))")
-                        } else {
-                            source.to_string()
-                        };
-                        match part.trim().to_ascii_uppercase().as_str() {
-                            "ISOWEEK" => format!("week({value})"),
-                            "DAYOFWEEK" => format!("(dayofweek({value}) + 1)"),
-                            "WEEK" => format!("CAST(strftime({value}, '%U') AS BIGINT)"),
-                            "MICROSECOND" => {
-                                format!("(EXTRACT(MICROSECOND FROM {value}) % 1000000)")
-                            }
-                            "MILLISECOND" => format!("(EXTRACT(MILLISECOND FROM {value}) % 1000)"),
-                            "DATE" | "TIME" | "DATETIME" => format!("CAST({value} AS {part})"),
-                            _ => format!("EXTRACT({part} FROM {value})"),
-                        }
-                    }
-                    ("ANY_VALUE", [arg]) => {
-                        let having = clause(arg, "HAVING MAX")
-                            .map(|(v, key)| (v, key, true))
-                            .or_else(|| clause(arg, "HAVING MIN").map(|(v, key)| (v, key, false)));
-                        if let Some((v, key, maximum)) = having {
-                            let simple = |value: &str| {
-                                value.trim().split('.').all(|part| {
-                                    let mut chars = part.chars();
-                                    chars
-                                        .next()
-                                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                                        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-                                })
-                            };
-                            let function = if maximum { "arg_max" } else { "arg_min" };
-                            if simple(v) && simple(key) {
-                                let preference = if maximum { "IS NOT NULL" } else { "IS NULL" };
-                                format!(
-                                    "CASE WHEN typeof(first({key})) IN ('FLOAT', 'DOUBLE') AND count_if(isnan(TRY_CAST({key} AS DOUBLE))) > 0 THEN NULL ELSE ({function}(struct_pack(v := {v}), struct_pack(k := bq_internal.`orderable`({key}, {key}), prefer := {v} {preference})) FILTER (WHERE {key} IS NOT NULL)).v END"
-                                )
-                            } else {
-                                format!("{function}({v}, {key})")
-                            }
-                        } else {
-                            format!("any_value({arg})")
-                        }
-                    }
-                    ("PERCENTILE_CONT" | "PERCENTILE_DISC", [value, quantile]) => {
-                        if let Some((q, suffix)) = clause(quantile, "RESPECT NULLS") {
-                            if !suffix.trim().is_empty() || !window {
-                                return Err("invalid percentile window");
-                            }
-                            let mut open = next + 4;
-                            while chars.get(open).is_some_and(|c| c.is_whitespace()) {
-                                open += 1;
-                            }
-                            if chars.get(open) != Some(&'(') {
-                                return Err("unsupported named window");
-                            }
-                            let (_, close) = function_args(&chars, open)?;
-                            let spec: String = chars[open + 1..close - 1].iter().collect();
-                            let spec = rewrite_functions_nested(&spec, depth + 1, names)?;
-                            i = close;
-                            let function = if upper == "PERCENTILE_CONT" {
-                                "percentile_respect_cont"
-                            } else {
-                                "percentile_respect_disc"
-                            };
-                            format!(
-                                "bq_internal.`{function}`(list({value} ORDER BY {value} NULLS FIRST) OVER ({spec}), {q})"
-                            )
-                        } else {
-                            let q = clause(quantile, "IGNORE NULLS")
-                                .map_or(quantile.as_str(), |(q, _)| q);
-                            let function = if upper == "PERCENTILE_CONT" {
-                                "quantile_cont"
-                            } else {
-                                "quantile_disc"
-                            };
-                            format!("{function}({value}, {q})")
-                        }
-                    }
-                    ("ARRAY_AGG", [arg]) => {
-                        let limit = clause(arg, "LIMIT");
-                        let arg = limit.map_or(arg.as_str(), |(expr, _)| expr);
-                        let ignore = clause(arg, "IGNORE NULLS");
-                        let respect = clause(arg, "RESPECT NULLS");
-                        if window
-                            && (limit.is_some()
-                                || ignore.is_some()
-                                || respect.is_some()
-                                || starts_distinct(arg)
-                                || clause(arg, "ORDER BY").is_some())
-                        {
-                            return Err("aggregate clauses are unsupported in window ARRAY_AGG");
-                        }
-                        let list = if let Some((expression, order)) = ignore {
-                            let value = if starts_distinct(expression) {
-                                expression[8..].trim_start()
-                            } else {
-                                expression
-                            };
-                            if value.is_empty() {
-                                return Err("invalid ARRAY_AGG expression");
-                            }
-                            format!("list({expression} {order}) FILTER (WHERE {value} IS NOT NULL)")
-                        } else if let Some((expression, order)) = respect {
-                            format!("list({expression} {order})")
-                        } else {
-                            format!("list({arg})")
-                        };
-                        if let Some((_, n)) = limit {
-                            if n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit()) {
-                                return Err("ARRAY_AGG LIMIT must be a non-negative integer");
-                            }
-                            format!("list_slice({list}, 1, {n})")
-                        } else {
-                            list
-                        }
-                    }
-                    ("STRING_AGG" | "ARRAY_CONCAT_AGG", args) if !args.is_empty() => {
-                        let joined = args.join(",");
-                        let limit = clause(&joined, "LIMIT");
-                        let (body, n) = limit.unwrap_or((&joined, ""));
-                        let order = clause(body, "ORDER BY");
-                        if window
-                            && (starts_distinct(body)
-                                || limit.is_some()
-                                || order.is_some()
-                                || upper == "ARRAY_CONCAT_AGG")
-                        {
-                            return Err("invalid window aggregate clauses");
-                        }
-                        if upper == "STRING_AGG" && window {
-                            format!("STRING_AGG({joined})")
-                        } else if upper == "STRING_AGG"
-                            && args.len() == 1
-                            && limit.is_none()
-                            && order.is_none()
-                            && !starts_distinct(body)
-                        {
-                            format!("bq_internal.`string_agg_native`({body})")
-                        } else {
-                            let (values, ordering) = order
-                                .map_or((body, String::new()), |(v, o)| {
-                                    (v, format!(" ORDER BY {o}"))
-                                });
-                            let columns: Vec<char> = format!("({values})").chars().collect();
-                            let (items, _) = function_args(&columns, 0)?;
-                            let [value, rest @ ..] = items.as_slice() else {
-                                return Err("aggregate requires a value");
-                            };
-                            if rest.len() > 1
-                                || (upper == "ARRAY_CONCAT_AGG"
-                                    && (!rest.is_empty() || starts_distinct(value)))
-                            {
-                                return Err("invalid aggregate arguments");
-                            }
-                            let filter = if starts_distinct(value) {
-                                value[8..].trim_start()
-                            } else {
-                                value
-                            };
-                            let list = format!(
-                                "list({value}{ordering}) FILTER (WHERE {filter} IS NOT NULL)"
-                            );
-                            let list = if limit.is_some() {
-                                if n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit()) {
-                                    return Err("aggregate LIMIT must be a non-negative integer");
-                                }
-                                format!("list_slice({list}, 1, {n})")
-                            } else {
-                                list
-                            };
-                            if upper == "ARRAY_CONCAT_AGG" {
-                                format!("flatten({list})")
-                            } else {
-                                let delimiter =
-                                    rest.first().map_or(String::new(), |v| format!(", COALESCE({v}, error('Illegal NULL separator in STRING_AGG'))"));
-                                format!("bq_aggregate_strings({list}{delimiter})")
-                            }
-                        }
-                    }
-                    ("STRUCT", fields) if !fields.is_empty() => {
-                        let mut result = Vec::new();
-                        let aliases: Vec<_> = fields
-                            .iter()
-                            .map(|field| {
-                                clause(field, "AS").map(|(_, name)| name.to_ascii_lowercase())
-                            })
-                            .collect();
-                        for (i, field) in fields.iter().enumerate() {
-                            if let Some((expr, name)) = clause(field, "AS") {
-                                if !valid_struct_alias(name) {
-                                    return Err("invalid STRUCT field name");
-                                }
-                                let name = if aliases
-                                    .iter()
-                                    .filter(|alias| {
-                                        alias.as_deref() == Some(&name.to_ascii_lowercase())
-                                    })
-                                    .count()
-                                    > 1
-                                {
-                                    format!("__bq_duplicate_{i}")
-                                } else {
-                                    name.to_string()
-                                };
-                                result.push(format!("{name} := {expr}"));
-                            } else {
-                                let field_name = field.trim();
-                                let name = if field_name
-                                    .chars()
-                                    .next()
-                                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                                    && field_name
-                                        .chars()
-                                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                                    && !["NULL", "TRUE", "FALSE"]
-                                        .iter()
-                                        .any(|v| field_name.eq_ignore_ascii_case(v))
-                                {
-                                    field_name.to_string()
-                                } else {
-                                    format!("__bq_anon_{i}")
-                                };
-                                result.push(format!("{name} := {field}"));
-                            }
-                        }
-                        format!("struct_pack({})", result.join(", "))
-                    }
-                    _ => return Err("invalid function arguments"),
-                };
+                let (value, new_safe) = rewrite_function_dispatch(FunctionDispatch {
+                    upper: &upper,
+                    args: &args,
+                    hll,
+                    kll,
+                    safe,
+                    sql,
+                    chars: &chars,
+                    out: &out,
+                    next,
+                    end,
+                    window,
+                    safe_stat_operand,
+                    depth,
+                    names,
+                    i: &mut i,
+                })?;
+                safe = new_safe;
                 if safe
                     && !matches!(
                         upper.as_str(),
                         "ARRAY_ZIP"
+                            | "DIV"
                             | "ARRAY_FIRST_N"
                             | "ARRAY_FIRST"
                             | "ARRAY_LAST"
@@ -4346,6 +2348,2122 @@ fn rewrite_functions_mode(
         return Ok(rewritten);
     }
     Ok(out)
+}
+
+struct FunctionDispatch<'a, 'b> {
+    upper: &'a str,
+    args: &'a [String],
+    hll: bool,
+    kll: bool,
+    safe: bool,
+    sql: &'a str,
+    chars: &'a [char],
+    out: &'a str,
+    next: usize,
+    end: usize,
+    window: bool,
+    safe_stat_operand: bool,
+    depth: usize,
+    names: &'a mut RewriteNames<'b>,
+    i: &'a mut usize,
+}
+
+#[inline(never)]
+fn rewrite_function_dispatch(
+    context: FunctionDispatch<'_, '_>,
+) -> Result<(String, bool), &'static str> {
+    let FunctionDispatch {
+        upper,
+        args,
+        hll,
+        kll,
+        mut safe,
+        sql,
+        chars,
+        out,
+        next,
+        end,
+        window,
+        safe_stat_operand,
+        depth,
+        names,
+        i,
+    } = context;
+    let value = match (upper, args) {
+        (
+            name @ ("EXTRACT_RELATIVE_RANK_INT64"
+            | "EXTRACT_RELATIVE_RANK_FLOAT64"
+            | "EXTRACT_RELATIVE_RANK_DOUBLE"
+            | "MERGE_RELATIVE_RANK_INT64"
+            | "MERGE_RELATIVE_RANK_FLOAT64"
+            | "MERGE_RELATIVE_RANK_DOUBLE"),
+            [sketch, value, rest @ ..],
+        ) if kll => {
+            let value = kll_named_argument(value, "value")?;
+            let rank = match rest {
+                [] => "'FRACTION_LESS_THAN'",
+                [rank] => kll_named_argument(rank, "rank_type")?,
+                _ => return Err("invalid KLL rank arguments"),
+            };
+            let typ = if name.ends_with("INT64") {
+                "int64"
+            } else {
+                "float64"
+            };
+            let sketch = if name.starts_with("MERGE_") {
+                format!("bq_kll_merge_partial({sketch})")
+            } else {
+                sketch.clone()
+            };
+            format!("bq_kll_extract_relative_rank_{typ}({sketch}, {value}, {rank})")
+        }
+        (
+            name @ ("INIT_DOUBLE"
+            | "EXTRACT_DOUBLE"
+            | "EXTRACT_POINT_DOUBLE"
+            | "MERGE_DOUBLE"
+            | "MERGE_POINT_DOUBLE"),
+            _,
+        ) if kll => {
+            let alias = name.replace("DOUBLE", "FLOAT64");
+            let nested = FunctionDispatch {
+                upper: &alias,
+                args,
+                hll,
+                kll,
+                safe,
+                sql,
+                chars,
+                out,
+                next,
+                end,
+                window,
+                safe_stat_operand,
+                depth,
+                names,
+                i,
+            };
+            return rewrite_function_dispatch(nested);
+        }
+        ("EXTRACT", [arg]) if hll => {
+            if safe {
+                safe = false;
+                format!(
+                    "list_transform([{arg}], lambda v: CASE WHEN v IS NULL THEN CAST(0 AS BIGINT) ELSE bq_hll_safe_extract(v) END)[1]"
+                )
+            } else {
+                format!("coalesce(bq_hll_extract({arg}), CAST(0 AS BIGINT))")
+            }
+        }
+        ("INIT", [arg]) if hll => format!("bq_hll_init({arg}, 15)"),
+        ("INIT", [arg, precision]) if hll => format!("bq_hll_init({arg}, {precision})"),
+        (name @ ("MERGE" | "MERGE_PARTIAL"), [arg]) if hll => {
+            format!("bq_hll_{}({arg})", name.to_ascii_lowercase())
+        }
+        (
+            name @ ("EXTRACT_INT64"
+            | "EXTRACT_FLOAT64"
+            | "EXTRACT_POINT_INT64"
+            | "EXTRACT_POINT_FLOAT64"),
+            [sketch, arg],
+        ) if kll => format!("bq_kll_{}({sketch}, {arg})", name.to_ascii_lowercase()),
+        (name @ ("INIT_INT64" | "INIT_FLOAT64"), [value]) if kll => {
+            format!("bq_kll_{}({value})", name.to_ascii_lowercase())
+        }
+        (name @ ("INIT_INT64" | "INIT_FLOAT64"), [value, precision]) if kll => {
+            if let Some((label, weight)) = precision.split_once("=>") {
+                if !label.trim().eq_ignore_ascii_case("weight") {
+                    return Err("invalid KLL named argument");
+                }
+                format!(
+                    "bq_kll_{}({value}, 1000, {})",
+                    name.to_ascii_lowercase(),
+                    weight.trim()
+                )
+            } else {
+                format!("bq_kll_{}({value}, {precision})", name.to_ascii_lowercase())
+            }
+        }
+        (name @ ("INIT_INT64" | "INIT_FLOAT64"), [value, precision, weight]) if kll => {
+            let (label, weight) = weight.split_once("=>").ok_or("KLL weight must be named")?;
+            if !label.trim().eq_ignore_ascii_case("weight") || precision.contains("=>") {
+                return Err("invalid KLL named argument");
+            }
+            format!(
+                "bq_kll_{}({value}, {precision}, {})",
+                name.to_ascii_lowercase(),
+                weight.trim()
+            )
+        }
+        ("MERGE_PARTIAL", [sketch]) if kll => format!("bq_kll_merge_partial({sketch})"),
+        (
+            name @ ("MERGE_INT64" | "MERGE_FLOAT64" | "MERGE_POINT_INT64" | "MERGE_POINT_FLOAT64"),
+            [sketch, arg],
+        ) if kll => {
+            let extract = name.replacen("MERGE", "extract", 1).to_ascii_lowercase();
+            format!("bq_kll_{extract}(bq_kll_merge_partial({sketch}), {arg})")
+        }
+        ("CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_DATETIME", [])
+            if time_zone::sql().is_some() =>
+        {
+            let zone = time_zone::sql().unwrap();
+            let local = format!("make_timestamp(bq_timezone_local(epoch_us(now()), {zone}))");
+            match upper {
+                "CURRENT_DATE" => format!("CAST({local} AS DATE)"),
+                "CURRENT_TIME" => format!("CAST({local} AS TIME)"),
+                _ => local,
+            }
+        }
+        ("CURRENT_DATE", []) => "CAST(make_timestamp(epoch_us(now())) AS DATE)".into(),
+        ("CURRENT_TIME", []) => "CAST(make_timestamp(epoch_us(now())) AS TIME)".into(),
+        ("CURRENT_DATETIME", []) => "make_timestamp(epoch_us(now()))".into(),
+        ("CURRENT_TIMESTAMP", []) => "now()".into(),
+        ("CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_DATETIME", [zone]) => {
+            let value = format!("make_timestamp(bq_timezone_local(epoch_us(now()), {zone}))");
+            match upper {
+                "CURRENT_DATE" => format!("CAST({value} AS DATE)"),
+                "CURRENT_TIME" => format!("CAST({value} AS TIME)"),
+                _ => value,
+            }
+        }
+        ("DATE", [value]) if time_zone::sql().is_some() => {
+            let zone = time_zone::sql().unwrap();
+            format!(
+                "(SELECT CASE WHEN typeof(v) = 'TIMESTAMP WITH TIME ZONE' THEN CAST(make_timestamp(bq_timezone_local(epoch_us(TRY_CAST(v AS TIMESTAMPTZ)), {zone})) AS DATE) ELSE CAST(v AS DATE) END FROM (SELECT {value} AS v))"
+            )
+        }
+        ("DATE", [value]) => format!("CAST({value} AS DATE)"),
+        ("TIME", [value]) if time_zone::sql().is_some() => {
+            let zone = time_zone::sql().unwrap();
+            format!(
+                "(SELECT CASE WHEN typeof(v) = 'TIMESTAMP WITH TIME ZONE' THEN CAST(make_timestamp(bq_timezone_local(epoch_us(TRY_CAST(v AS TIMESTAMPTZ)), {zone})) AS TIME) ELSE CAST(v AS TIME) END FROM (SELECT {value} AS v))"
+            )
+        }
+        ("TIME", [value]) => format!(
+            "(SELECT CASE WHEN typeof(v) = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(v AS DATETIME) AS TIME) ELSE CAST(v AS TIME) END FROM (SELECT {value} AS v))"
+        ),
+        ("DATETIME", [value]) if time_zone::sql().is_some() => {
+            let zone = time_zone::sql().unwrap();
+            format!(
+                "(SELECT CASE WHEN typeof(v) = 'TIMESTAMP WITH TIME ZONE' THEN make_timestamp(bq_timezone_local(epoch_us(TRY_CAST(v AS TIMESTAMPTZ)), {zone})) ELSE CAST(v AS DATETIME) END FROM (SELECT {value} AS v))"
+            )
+        }
+        ("DATETIME", [value]) => format!("CAST({value} AS DATETIME)"),
+        ("TIMESTAMP", [value]) => {
+            let parsed = if let Some(zone) = time_zone::sql() {
+                timestamp_from_micros(&format!(
+                    "bq_parse_timestamp_zone(CAST({value} AS VARCHAR), {zone})"
+                ))
+            } else {
+                timestamp_from_micros(&format!("bq_parse_timestamp(CAST({value} AS VARCHAR))"))
+            };
+            if let Some(zone) = time_zone::sql() {
+                let civil = timestamp_from_micros(&format!(
+                    "bq_timezone_utc(epoch_us(CAST({value} AS DATETIME)), {zone})"
+                ));
+                format!(
+                    "CASE WHEN typeof({value}) = 'VARCHAR' THEN {parsed} WHEN typeof({value}) = 'TIMESTAMP WITH TIME ZONE' THEN CAST({value} AS TIMESTAMPTZ) ELSE {civil} END"
+                )
+            } else {
+                format!(
+                    "CASE WHEN typeof({value}) = 'VARCHAR' THEN {parsed} ELSE CAST({value} AS TIMESTAMPTZ) END"
+                )
+            }
+        }
+        ("DATE", [year, month, day]) => format!("make_date({year}, {month}, {day})"),
+        ("TIME", [hour, minute, second]) => {
+            format!("make_time({hour}, {minute}, {second})")
+        }
+        ("DATE" | "TIME", [value, zone]) => {
+            format!(
+                "CAST(make_timestamp(bq_timezone_local(epoch_us(CAST({value} AS TIMESTAMPTZ)), {zone})) AS {upper})"
+            )
+        }
+        ("TIMESTAMP", [value, zone]) => timestamp_from_micros(&format!(
+            "bq_timezone_utc(epoch_us(CAST({value} AS DATETIME)), {zone})"
+        )),
+        ("DATETIME", [date, time]) => {
+            format!(
+                "CASE WHEN typeof({time}) = 'TIME' THEN CAST({date} AS DATE) + CAST({time} AS TIME) ELSE make_timestamp(bq_timezone_local(epoch_us(CAST({date} AS TIMESTAMPTZ)), CAST({time} AS VARCHAR))) END"
+            )
+        }
+        ("DATETIME", [year, month, day, hour, minute, second]) => {
+            format!("make_timestamp({year}, {month}, {day}, {hour}, {minute}, {second})")
+        }
+        ("ABS" | "SIGN", [value]) => {
+            let name = upper.to_ascii_lowercase();
+            if value.starts_with("CAST(list_transform([struct_pack(")
+                && value.ends_with(" AS DOUBLE)")
+            {
+                format!("CAST({name}({value}) AS DOUBLE)")
+            } else if value.starts_with("CAST(list_transform([struct_pack(")
+                && value.ends_with(" AS BIGINT)")
+            {
+                format!("CAST({name}({value}) AS BIGINT)")
+            } else if value.starts_with("list_transform([struct_pack(")
+                && let Some((prefix, body)) = value.rsplit_once("], lambda bq_values: ")
+                && let Some(body) = body.strip_suffix(")[1]")
+            {
+                format!(
+                    "list_extract({prefix}], lambda bq_values: bq_internal.`big_{name}`({body})), 1)"
+                )
+            } else {
+                format!("bq_internal.`big_{name}`({value})")
+            }
+        }
+        ("ROUND" | "TRUNC" | "FLOOR" | "CEIL" | "CEILING", [value]) => {
+            format!("bq_internal.`big_{}`({value})", upper.to_ascii_lowercase())
+        }
+        ("ROUND" | "TRUNC", [value, places]) => format!(
+            "bq_internal.`big_{}`({value}, {places})",
+            upper.to_ascii_lowercase()
+        ),
+        ("ROUND", [value, places, mode]) => {
+            format!("bq_internal.`big_round`({value}, {places}, {mode})")
+        }
+        ("MIN" | "MAX", [arg])
+            if !window
+                && (clause(arg, "HAVING MAX").is_some() || clause(arg, "HAVING MIN").is_some()) =>
+        {
+            let (value, key, key_direction) = if let Some((value, key)) = clause(arg, "HAVING MAX")
+            {
+                (value, key, "DESC")
+            } else {
+                let (value, key) = clause(arg, "HAVING MIN").unwrap();
+                (value, key, "ASC")
+            };
+            let value_direction = if upper == "MIN" { "ASC" } else { "DESC" };
+            format!(
+                "CASE WHEN typeof(first({key})) IN ('FLOAT', 'DOUBLE') AND count_if(isnan(TRY_CAST({key} AS DOUBLE))) > 0 THEN NULL ELSE (arg_min(struct_pack(v := {value}), create_sort_key(bq_internal.`orderable`({key}, {key}), '{key_direction} NULLS LAST', CASE WHEN typeof({value}) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST({value} AS DOUBLE)) THEN 0 ELSE 1 END, 'ASC NULLS LAST', bq_internal.`orderable`({value}, {value}), '{value_direction} NULLS LAST')) FILTER (WHERE {key} IS NOT NULL)).v END"
+            )
+        }
+        ("SUM" | "AVG" | "MIN" | "MAX", [value])
+            if window
+                && (upper == "SUM"
+                    || !["big_sum`(", "big_avg`(", "big_min`(", "big_max`("]
+                        .iter()
+                        .any(|name| value.contains(name))) =>
+        {
+            let mut start = next + 4;
+            while chars.get(start).is_some_and(|c| c.is_whitespace()) {
+                start += 1;
+            }
+            let finish = if chars.get(start) == Some(&'(') {
+                function_args(chars, start)?.1
+            } else if chars.get(start).is_some_and(|c| *c == '`' || *c == '"') {
+                skip_quoted(chars, start).ok_or("unterminated window name")?
+            } else {
+                let mut finish = start;
+                while chars
+                    .get(finish)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                {
+                    finish += 1;
+                }
+                if finish == start {
+                    return Err("invalid window clause");
+                }
+                finish
+            };
+            let clause: String = chars[next..finish].iter().collect();
+            let clause = rewrite_functions_nested(&clause, depth + 1, names)?;
+            *i = finish;
+            let distinct = starts_distinct(value);
+            let value = if distinct {
+                value.trim_start()[8..].trim_start()
+            } else {
+                value
+            };
+            let qualifier = if distinct { "DISTINCT " } else { "" };
+            let input = if upper == "MIN" {
+                format!("bq_internal.`window_min_input`({value})")
+            } else if upper == "AVG" {
+                format!("bq_internal.`window_avg_input`({value})")
+            } else {
+                format!("bq_internal.`window_numeric_input`({value})")
+            };
+            if upper == "SUM"
+                && ["big_sum`(", "big_avg`(", "big_min`(", "big_max`("]
+                    .iter()
+                    .any(|name| value.contains(name))
+            {
+                format!("cast_to_type(SUM({qualifier}{value}) {clause}, {value})")
+            } else if upper == "MIN" {
+                format!(
+                    "bq_internal.`window_min_result`({value}, MIN({qualifier}{input}) {clause})"
+                )
+            } else if upper == "AVG" {
+                format!(
+                    "bq_internal.`window_numeric_avg`({value}, AVG({qualifier}{input}) {clause}, SUM({qualifier}{input}) {clause}, COUNT({qualifier}{input}) {clause})"
+                )
+            } else {
+                let result = if upper == "SUM" {
+                    "window_numeric_sum"
+                } else {
+                    "window_numeric_result"
+                };
+                format!("bq_internal.`{result}`({value}, {upper}({qualifier}{input}) {clause})")
+            }
+        }
+        ("COUNTIF", [value]) => {
+            if starts_distinct(value) {
+                let value = value.trim_start()[8..].trim_start();
+                format!(
+                    "COUNT(DISTINCT CASE WHEN bq_internal.`countif_bool`({value}) THEN TRUE END)"
+                )
+            } else {
+                format!("COUNT(CASE WHEN bq_internal.`countif_bool`({value}) THEN 1 END)")
+            }
+        }
+        ("SUM" | "AVG" | "MIN" | "MAX", [value])
+            if !window
+                && !sql.to_ascii_uppercase().contains("PIVOT")
+                && starts_distinct(value)
+                && !chars.get(next..next + 6).is_some_and(|c| {
+                    c.iter().collect::<String>().eq_ignore_ascii_case("FILTER")
+                }) =>
+        {
+            format!(
+                "bq_internal.`big_{}_distinct`({})",
+                upper.to_ascii_lowercase(),
+                value.trim_start()[8..].trim_start()
+            )
+        }
+        ("SUM" | "AVG" | "MIN" | "MAX", [value])
+            if !window
+                && !sql.to_ascii_uppercase().contains("PIVOT")
+                && !starts_distinct(value)
+                && !chars.get(next..next + 6).is_some_and(|c| {
+                    c.iter().collect::<String>().eq_ignore_ascii_case("FILTER")
+                }) =>
+        {
+            format!("bq_internal.`big_{}`({value})", upper.to_ascii_lowercase())
+        }
+        ("SUM" | "AVG" | "MIN" | "MAX", [value]) => format!("{upper}({value})"),
+        ("BYTE_LENGTH" | "OCTET_LENGTH", [value]) => {
+            format!("bq_internal.`byte_length`({value})")
+        }
+        ("LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH", [value]) => {
+            format!("bq_scalar_length({value})")
+        }
+        ("ASCII", [value]) => format!("bq_scalar_ascii({value})"),
+        ("FROM_PROTO", [value]) => format!("bq_from_proto_primitive({value})"),
+        ("STRING_TO_BYTES", [value, encoding]) => {
+            format!("bq_string_to_bytes({value}, {encoding})")
+        }
+        ("SPLIT_SUBSTR", [value, delimiter, start]) => {
+            format!("bq_split_substr({value}, {delimiter}, {start}, 9223372036854775807)")
+        }
+        ("SPLIT_SUBSTR", [value, delimiter, start, count]) => {
+            format!("bq_split_substr({value}, {delimiter}, {start}, {count})")
+        }
+        ("BIT_CAST_TO_INT64", [value]) => format!("bq_bit_cast_int64({value})"),
+        (name @ ("SEC" | "CSC" | "SECH" | "CSCH" | "COTH"), [value]) => format!(
+            "bq_scalar_{}(CAST({value} AS DOUBLE))",
+            name.to_ascii_lowercase()
+        ),
+        ("UNICODE", [value]) => format!("bq_scalar_unicode({value})"),
+        ("REVERSE", [value]) => format!("bq_scalar_reverse({value})"),
+        ("TRANSLATE", [value, source, target]) => {
+            format!("bq_scalar_translate({value}, {source}, {target})")
+        }
+        ("BIT_LENGTH", [value]) => format!("(bq_internal.`byte_length`({value}) * 8)"),
+        ("TYPEOF", [value]) => format!("bq_type_name(typeof({value}))"),
+        ("RANGE", [start, end]) => format!("bq_internal.`make_range`({start}, {end})"),
+        ("BIT_AND" | "BIT_OR" | "BIT_XOR", [arg]) => {
+            let arg = arg.trim();
+            let (distinct, arg) = if arg
+                .get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("DISTINCT"))
+                && arg.as_bytes().get(8).is_some_and(u8::is_ascii_whitespace)
+            {
+                (true, arg[8..].trim())
+            } else {
+                (false, arg)
+            };
+            if distinct && window {
+                return Err("DISTINCT is unsupported for window bit aggregates");
+            }
+            let (value, filter) = clause(arg, "WHERE").map_or((arg, None), |(value, filter)| {
+                (value.trim(), Some(filter.trim()))
+            });
+            if filter.is_some() && window {
+                return Err("WHERE is unsupported for window bit aggregates");
+            }
+            let value = if value.eq_ignore_ascii_case("NULL") {
+                "CAST(NULL AS BIGINT)"
+            } else {
+                value
+            };
+            let value = filter.map_or_else(
+                || value.to_string(),
+                |filter| format!("CASE WHEN ({filter}) THEN ({value}) END"),
+            );
+            let suffix = if distinct { "_distinct_agg" } else { "_agg" };
+            format!(
+                "bq_internal.`{}{suffix}`({value})",
+                upper.to_ascii_lowercase()
+            )
+        }
+        ("BIT_COUNT", [value]) => format!("bq_bit_count({value})"),
+        (function @ ("LPAD" | "RPAD"), [value, length]) => {
+            let value = if value.trim().eq_ignore_ascii_case("NULL") {
+                "CAST(NULL AS VARCHAR)".into()
+            } else {
+                value.clone()
+            };
+            format!(
+                "bq_scalar_{}({value}, {length})",
+                function.to_ascii_lowercase()
+            )
+        }
+        (function @ ("LPAD" | "RPAD"), [value, length, pattern]) => {
+            let value_null = value.trim().eq_ignore_ascii_case("NULL");
+            let pattern_null = pattern.trim().eq_ignore_ascii_case("NULL");
+            let typed_value = if value_null && pattern_null {
+                "CAST(NULL AS VARCHAR)".into()
+            } else if value_null {
+                format!("cast_to_type(NULL, {pattern})")
+            } else {
+                value.clone()
+            };
+            let typed_pattern = if pattern_null {
+                format!("cast_to_type(NULL, {typed_value})")
+            } else {
+                pattern.clone()
+            };
+            format!(
+                "bq_scalar_{}({typed_value}, {length}, {typed_pattern})",
+                function.to_ascii_lowercase()
+            )
+        }
+        ("LOWER" | "LCASE", [value]) => format!("bq_internal.`lower_case`({value})"),
+        ("UPPER" | "UCASE", [value]) => format!("bq_internal.`upper_case`({value})"),
+        ("TO_HEX", [value]) => format!("lower(hex({value}))"),
+        ("SAFE_DIVIDE", [a, b])
+            if [a, b].iter().any(|v| {
+                v.to_ascii_uppercase().contains("OVER(")
+                    || v.to_ascii_uppercase().contains("OVER (")
+            }) =>
+        {
+            format!(
+                "list_transform([struct_pack(a := {a}, b := {b})], lambda v: bq_internal.`safe_divide`(v.a, v.b))[1]"
+            )
+        }
+        ("SAFE_DIVIDE", [a, b]) => format!("bq_internal.`safe_divide`({a}, {b})"),
+        ("ST_ASGEOJSON", [value]) => format!("CAST(ST_ASGEOJSON({value}) AS VARCHAR)"),
+        ("SAFE_ADD", [a, b]) => format!("bq_internal.`safe_add`({a}, {b})"),
+        ("SAFE_SUBTRACT", [a, b]) => format!("bq_internal.`safe_subtract`({a}, {b})"),
+        ("SAFE_MULTIPLY", [a, b]) => format!("bq_internal.`safe_multiply`({a}, {b})"),
+        ("PARSE_NUMERIC", [a]) => format!(
+            "CAST((bq_internal.`big_cast`({a}, {safe}, true, true)).__bq_bignumeric AS DECIMAL(38,9))"
+        ),
+        ("PARSE_BIGNUMERIC", [a]) => {
+            format!("bq_internal.`big_cast`({a}, {safe}, true, false)")
+        }
+        ("SAFE_NEGATE", [a]) => format!("bq_internal.`safe_subtract`(0, {a})"),
+        ("DIV", [a, b]) => format!(
+            "bq_internal.`{}`({a}, {b})",
+            if safe { "safe_div" } else { "big_div" }
+        ),
+        ("MOD", [a, b]) => {
+            let literal = b
+                .trim()
+                .strip_prefix("CAST(")
+                .and_then(|s| s.strip_suffix(" AS BIGINT)"));
+            let context = out.to_ascii_uppercase();
+            let partition = context
+                .rfind("PARTITION BY")
+                .is_some_and(|p| context.rfind("ORDER BY").is_none_or(|o| p > o));
+            if partition
+                && literal
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .is_some_and(|n| n != 0)
+            {
+                format!("main.`%`({a}, {b})")
+            } else {
+                format!("bq_internal.`big_mod`({a}, {b})")
+            }
+        }
+        ("OFFSET" | "SAFE_OFFSET", [n]) => {
+            format!("greatest({n} + 1, 0)")
+        }
+        ("ORDINAL" | "SAFE_ORDINAL", [n]) => {
+            format!("greatest({n}, 0)")
+        }
+        ("REGEXP_REPLACE", [value, pattern, replacement]) => {
+            format!("bq_regexp_replace({value}, {pattern}, {replacement})")
+        }
+        ("SUBSTR" | "SUBSTRING", [value, position]) => {
+            format!("bq_substr({value}, {position}, 9223372036854775807)")
+        }
+        ("SUBSTR" | "SUBSTRING", [value, position, length]) => format!(
+            "CASE WHEN {value} IS NULL OR {position} IS NULL OR {length} IS NULL THEN NULL WHEN {length} < 0 THEN {} ELSE bq_substr({value}, {position}, {length}) END",
+            if safe {
+                "NULL"
+            } else {
+                "error('Negative substring length')"
+            }
+        ),
+        ("LAST_DAY", [value]) => format!("last_day({value})"),
+        ("LAST_DAY", [value, part]) => last_day(value, part)?,
+        ("PARSE_TIMESTAMP", [fmt, value]) => parse_timestamp(
+            fmt,
+            value,
+            time_zone::sql().as_deref().unwrap_or("'UTC'"),
+            safe,
+        ),
+        ("PARSE_TIMESTAMP", [fmt, value, zone]) => parse_timestamp(fmt, value, zone, safe),
+        (kind @ ("PARSE_DATE" | "PARSE_TIME" | "PARSE_DATETIME"), [fmt, value]) => {
+            let ty = match kind {
+                "PARSE_DATE" => "DATE",
+                "PARSE_TIME" => "TIME",
+                _ => "DATETIME",
+            };
+            let parsed = temporal_parse(fmt, value, kind != "PARSE_TIME", safe);
+            format!("CAST({parsed} AS {ty})")
+        }
+        ("UNIX_DATE", [date]) => format!("date_diff('day', DATE '1970-01-01', {date})"),
+        ("DATE_FROM_UNIX_DATE", [days]) => {
+            format!("(DATE '1970-01-01' + CAST({days} AS INTEGER))")
+        }
+        ("UNIX_MILLIS", [value]) => format!(
+            "((epoch_us({value}) // 1000) - CASE WHEN epoch_us({value}) < 0 AND epoch_us({value}) % 1000 <> 0 THEN 1 ELSE 0 END)"
+        ),
+        ("UNIX_MICROS", [value]) => format!("epoch_us({value})"),
+        (unit @ ("TIMESTAMP_SECONDS" | "TIMESTAMP_MILLIS" | "TIMESTAMP_MICROS"), [value]) => {
+            let scale = match unit {
+                "TIMESTAMP_SECONDS" => 1_000_000,
+                "TIMESTAMP_MILLIS" => 1_000,
+                _ => 1,
+            };
+            format!(
+                "CAST(CAST(make_timestamp(CAST({value} AS BIGINT) * {scale}) AS VARCHAR) || '+00' AS TIMESTAMPTZ)"
+            )
+        }
+        ("FORMAT_TIMESTAMP", [fmt, value]) => {
+            if let Some(zone) = time_zone::sql() {
+                format!(
+                    "strftime(make_timestamp(bq_timezone_local(epoch_us({value}), {zone})), bq_temporal_format({fmt}))"
+                )
+            } else {
+                format!("strftime(make_timestamp(epoch_us({value})), bq_temporal_format({fmt}))")
+            }
+        }
+        ("FORMAT_TIMESTAMP", [fmt, value, zone]) => {
+            format!(
+                "strftime(make_timestamp(bq_timezone_local(epoch_us({value}), {zone})), bq_temporal_format({fmt}))"
+            )
+        }
+        ("TO_JSON_STRING", [value]) | ("TO_JSON_STRING", [value, _]) => {
+            let pretty = args.get(1).map_or("FALSE", String::as_str);
+            let binding = names.get(false)?;
+            let encoded = names.get(true)?;
+            format!(
+                "list_extract(list_transform([struct_pack(v := {value}, p := {pretty})], lambda {binding}: list_extract(list_transform([bq_json_stringify(COALESCE(CAST(to_json({binding}.v) AS VARCHAR), 'null'), typeof({binding}.v))], lambda {encoded}: CASE WHEN {binding}.p IS NULL THEN NULL WHEN {encoded} IN ('0.0', '-0.0') THEN '0' WHEN {binding}.p THEN bq_json_pretty({encoded}) ELSE {encoded} END), 1)), 1)"
+            )
+        }
+        ("TO_JSON", [value]) => format!("bq_internal.`to_json_value`({value})"),
+        ("FLOAT", [value]) | ("FLOAT", [value, _]) => {
+            let mode = if let Some(option) = args.get(1) {
+                let (label, mode) = option.split_once("=>").ok_or("invalid FLOAT option")?;
+                if !label.trim().eq_ignore_ascii_case("wide_number_mode")
+                    || !matches!(
+                        mode.trim(),
+                        "'round'" | "'exact'" | "\"round\"" | "\"exact\""
+                    )
+                {
+                    return Err("invalid FLOAT option");
+                }
+                if mode.trim().contains("exact") {
+                    "'exact'"
+                } else {
+                    "'round'"
+                }
+            } else {
+                "'round'"
+            };
+            let value = if value.trim().eq_ignore_ascii_case("NULL") {
+                "CAST(NULL AS JSON)"
+            } else {
+                value
+            };
+            format!("bq_internal.`json_float`({value}, {mode}, {safe})")
+        }
+        ("FLOAT64", [value]) | ("FLOAT64", [value, _]) => {
+            let mode = if let Some(option) = args.get(1) {
+                let (name, mode) = option.split_once("=>").ok_or("invalid FLOAT64 option")?;
+                if !name.trim().eq_ignore_ascii_case("wide_number_mode") {
+                    return Err("invalid FLOAT64 option");
+                }
+                mode.trim()
+            } else {
+                "'round'"
+            };
+            let value = if value.trim().eq_ignore_ascii_case("NULL") {
+                "CAST(NULL AS JSON)"
+            } else {
+                value
+            };
+            let binding = names.get(false)?;
+            format!(
+                "list_extract(list_transform([{value}], lambda {binding}: CASE WHEN NOT main.`=`(typeof({binding}), 'JSON') THEN error('FLOAT64 requires JSON') WHEN {binding} IS NULL THEN NULL ELSE bq_json_float64(CAST({binding} AS VARCHAR), {mode}, {safe}) END), 1)"
+            )
+        }
+        ("LAX_FLOAT64", [value]) => format!("bq_internal.`lax_float64`({value})"),
+        ("CHR", [value]) => format!(
+            "list_extract(list_transform([{value}], lambda v: CASE WHEN v = 0 THEN '' ELSE chr(CAST(v AS INTEGER)) END), 1)"
+        ),
+        ("TO_BASE32", [value]) => format!("bq_bytes_to_string({value}, 'base32')"),
+        ("FROM_BASE32", [value]) => format!("bq_string_to_bytes({value}, 'base32')"),
+        ("NORMALIZE", [value]) => format!("bq_normalize({value}, 'NFC')"),
+        ("NORMALIZE_AND_CASEFOLD", [value]) => {
+            format!("bq_normalize_casefold({value}, 'NFC')")
+        }
+        ("CORR", [a, b])
+            if window
+                && [a, b].iter().all(|v| {
+                    !v.is_empty()
+                        && v.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+                }) =>
+        {
+            let mut at = next + 4;
+            while chars.get(at).is_some_and(|c| c.is_whitespace()) {
+                at += 1;
+            }
+            let (spec, safe_spec) = if chars.get(at) == Some(&'(') {
+                let (_, close) = function_args(chars, at)?;
+                let body: String = chars[at + 1..close - 1].iter().collect();
+                *i = close;
+                let safe = !body.contains(['(', '?', '@']);
+                (
+                    format!("({})", rewrite_functions_nested(&body, depth + 1, names)?),
+                    safe,
+                )
+            } else {
+                let start = at;
+                if chars.get(at) == Some(&'`') {
+                    at = skip_quoted(chars, at).ok_or("unterminated window name")?;
+                } else {
+                    while chars
+                        .get(at)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    {
+                        at += 1;
+                    }
+                }
+                if at == start {
+                    return Err("invalid window name");
+                }
+                *i = at;
+                let name: String = chars[start..at].iter().collect();
+                let safe = !sql.contains(['?', '@']) && safe_corr_named_window(sql, &name);
+                (name, safe)
+            };
+            if safe_spec {
+                format!(
+                    "CASE WHEN COUNT(CASE WHEN {a} IS NOT NULL AND {b} IS NOT NULL THEN 1 END) OVER {spec} < 2 THEN NULL ELSE corr({a}, {b}) OVER {spec} END"
+                )
+            } else {
+                *i = end;
+                format!("corr({a}, {b})")
+            }
+        }
+        ("CORR", [a, b])
+            if [a, b].iter().all(|v| {
+                v.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+            }) && !sql.to_ascii_uppercase().contains("PIVOT")
+                && !offset_word(chars, end, false)
+                    .is_some_and(|(word, _)| word.eq_ignore_ascii_case("OVER")) =>
+        {
+            format!(
+                "CASE WHEN COUNT(CASE WHEN {a} IS NOT NULL AND {b} IS NOT NULL THEN 1 END) < 2 THEN NULL ELSE corr({a}, {b}) END"
+            )
+        }
+        ("CORR", [a, b]) => format!("corr({a}, {b})"),
+        ("EUCLIDEAN_DISTANCE" | "COSINE_DISTANCE", [a, b]) => {
+            format!("bq_internal.`{}`({a}, {b})", upper.to_ascii_lowercase())
+        }
+        (
+            "VAR_POP" | "VAR_SAMP" | "VARIANCE" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP",
+            [value],
+        ) if safe_stat_operand
+            && !window
+            && !sql.to_ascii_uppercase().contains("PIVOT")
+            && !offset_word(chars, end, false)
+                .is_some_and(|(word, _)| word.eq_ignore_ascii_case("FILTER")) =>
+        {
+            let population = matches!(upper, "VAR_POP" | "STDDEV_POP");
+            let function = if population {
+                "variance_pop_checked"
+            } else {
+                "variance_samp_checked"
+            };
+            let variance = format!("bq_internal.`{function}`({value})");
+            if upper.starts_with("STDDEV") {
+                format!("sqrt({variance})")
+            } else {
+                variance
+            }
+        }
+        ("VAR_POP", [value])
+            if !value
+                .trim_start()
+                .to_ascii_uppercase()
+                .starts_with("DISTINCT ")
+                && !sql.to_ascii_uppercase().contains("PIVOT")
+                && !offset_word(chars, end, false)
+                    .is_some_and(|(word, _)| word.eq_ignore_ascii_case("OVER")) =>
+        {
+            format!("CAST(bq_internal.`variance_pop`({value}) AS DOUBLE)")
+        }
+        ("VAR_POP", [value]) => format!("var_pop({value})"),
+        ("VAR_SAMP" | "VARIANCE" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP", [value]) => {
+            format!("{upper}({value})")
+        }
+        ("TO_CODE_POINTS" | "CODE_POINTS_TO_STRING" | "CODE_POINTS_TO_BYTES", [value]) => {
+            format!("bq_{}({value})", upper.to_ascii_lowercase())
+        }
+        ("NORMALIZE", [value, mode]) => {
+            let mode = mode.trim();
+            if !["NFC", "NFD", "NFKC", "NFKD"]
+                .iter()
+                .any(|m| mode.eq_ignore_ascii_case(m))
+            {
+                return Err("Invalid normalization mode");
+            }
+            format!("bq_normalize({value}, '{}')", mode.to_ascii_uppercase())
+        }
+        ("NORMALIZE_AND_CASEFOLD", [value, mode]) => {
+            let mode = mode.trim();
+            if !["NFC", "NFD", "NFKC", "NFKD"]
+                .iter()
+                .any(|m| mode.eq_ignore_ascii_case(m))
+            {
+                return Err("Invalid normalization mode");
+            }
+            format!(
+                "bq_normalize_casefold({value}, '{}')",
+                mode.to_ascii_uppercase()
+            )
+        }
+        ("SAFE_CONVERT_BYTES_TO_STRING", [value]) => format!("bq_safe_utf8({value})"),
+        ("REPLACE", [value, pattern, replacement]) => {
+            if let Some(collated) = functions::collated_affix("REPLACE", args) {
+                collated?
+            } else {
+                format!("bq_replace({value}, {pattern}, {replacement})")
+            }
+        }
+        ("TRIM", [value, characters]) => format!("bq_trim({value}, {characters})"),
+        ("LTRIM", [value, characters]) => format!("bq_ltrim({value}, {characters})"),
+        ("RTRIM", [value, characters]) => format!("bq_rtrim({value}, {characters})"),
+        ("TRIM" | "LTRIM" | "RTRIM", [value]) => {
+            format!("bq_{}({value})", upper.to_ascii_lowercase())
+        }
+        (function @ ("STARTS_WITH" | "ENDS_WITH"), [value, pattern]) => {
+            if let Some(collated) = functions::collated_affix(function, args) {
+                collated?
+            } else {
+                format!("bq_{}({value}, {pattern})", function.to_ascii_lowercase())
+            }
+        }
+        ("STRPOS", [value, pattern]) => {
+            if let Some(collated) = functions::collated_affix("STRPOS", args) {
+                collated?
+            } else {
+                format!("bq_instr({value}, {pattern}, 1, 1)")
+            }
+        }
+        ("LEFT", [value, length]) => format!("bq_substr({value}, 1, {length})"),
+        ("RIGHT", [value, length]) => {
+            format!("bq_substr({value}, -({length}), {length})")
+        }
+        ("SOUNDEX", [value]) => format!("bq_soundex({value})"),
+        ("INITCAP", [value]) => {
+            format!("bq_initcap({value}, ' \t\n\r[](){{}} /|\\\\<>!?@\"^#$&~_,.:;*%+-')")
+        }
+        ("INITCAP", [value, delimiters]) => {
+            format!("bq_initcap({value}, {delimiters})")
+        }
+        ("EDIT_DISTANCE", [a, b]) => format!("bq_edit_distance({a}, {b})"),
+        ("EDIT_DISTANCE", [a, b, option]) => {
+            let limit = if let Some((name, limit)) = option.split_once("=>") {
+                if !name.trim().eq_ignore_ascii_case("max_distance") {
+                    return Err("Invalid EDIT_DISTANCE option");
+                }
+                limit.trim()
+            } else {
+                option.as_str()
+            };
+            format!("bq_edit_distance({a}, {b}, CAST({limit} AS BIGINT))")
+        }
+        ("INSTR", _) => {
+            if let Some(collated) = functions::collated_instr(args) {
+                collated?
+            } else {
+                functions::Instr::parse(args)
+                    .ok_or("Invalid INSTR arguments")?
+                    .render()
+            }
+        }
+        ("REGEXP_INSTR", [value, pattern]) => {
+            format!("bq_regexp_instr({value}, {pattern}, 1, 1, 0)")
+        }
+        ("REGEXP_INSTR", [value, pattern, position]) => {
+            format!("bq_regexp_instr({value}, {pattern}, {position}, 1, 0)")
+        }
+        ("REGEXP_INSTR", [value, pattern, position, occurrence]) => {
+            format!("bq_regexp_instr({value}, {pattern}, {position}, {occurrence}, 0)")
+        }
+        ("REGEXP_INSTR", [value, pattern, position, occurrence, end]) => {
+            format!("bq_regexp_instr({value}, {pattern}, {position}, {occurrence}, {end})")
+        }
+        ("REGEXP_CONTAINS", [a, b]) => format!("bq_regexp_contains({a}, {b})"),
+        ("REGEXP_EXTRACT_ALL", [value, pattern]) => {
+            format!("bq_internal.`regexp_extract_all`({value}, {pattern})")
+        }
+        ("REGEXP_EXTRACT" | "REGEXP_SUBSTR", [value, pattern]) => {
+            regex_extract(value, pattern, "1", "1", safe)
+        }
+        ("REGEXP_EXTRACT" | "REGEXP_SUBSTR", [value, pattern, position]) => {
+            regex_extract(value, pattern, position, "1", safe)
+        }
+        ("REGEXP_EXTRACT" | "REGEXP_SUBSTR", [value, pattern, position, occurrence]) => {
+            regex_extract(value, pattern, position, occurrence, safe)
+        }
+        ("LOGICAL_AND", [value]) => format!("bool_and({value})"),
+        ("LOGICAL_OR", [value]) => format!("bool_or({value})"),
+        ("FORMAT", [_, ..]) => functions::grouped_format(args)
+            .or_else(|| functions::dynamic_format(args))
+            .or_else(|| functions::text_format(args))
+            .unwrap_or_else(|| format!("printf({})", args.join(", "))),
+        ("SPLIT", [value]) => {
+            let args = [value.clone(), "','".to_string()];
+            if let Some(collated) = functions::collated_affix("SPLIT", &args) {
+                collated?
+            } else {
+                format!("string_split({value}, ',')")
+            }
+        }
+        ("SPLIT", [value, delimiter]) => {
+            if let Some(collated) = functions::collated_affix("SPLIT", args) {
+                collated?
+            } else {
+                format!("bq_internal.`split_values`({value}, {delimiter})")
+            }
+        }
+        ("CONCAT", [value]) => format!("bq_internal.`concat_one`({value})"),
+        ("CONCAT", [_, _, ..]) => {
+            if args
+                .iter()
+                .any(|value| value.trim().eq_ignore_ascii_case("NULL"))
+            {
+                let exemplar = args
+                    .iter()
+                    .position(|value| !value.trim().eq_ignore_ascii_case("NULL"));
+                let null = exemplar.map_or_else(
+                    || "CAST(NULL AS VARCHAR)".into(),
+                    |index| {
+                        format!(
+                            "cast_to_type(NULL, bq_internal.`concat_one`(__bq_concat.c{index}))"
+                        )
+                    },
+                );
+                let fields: Vec<_> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(index, value)| format!("c{index} := ({value})"))
+                    .collect();
+                let values: Vec<_> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(index, value)| {
+                        if value.trim().eq_ignore_ascii_case("NULL") {
+                            null.clone()
+                        } else {
+                            format!("__bq_concat.c{index}")
+                        }
+                    })
+                    .collect();
+                format!(
+                    "list_extract(list_transform([struct_pack({})], lambda __bq_concat: (({}))), 1)",
+                    fields.join(", "),
+                    values.join(") || (")
+                )
+            } else {
+                format!("(({}))", args.join(") || ("))
+            }
+        }
+        ("ELEMENTWISE_SUM" | "ELEMENTWISE_AVG", [value]) => {
+            let function = if upper == "ELEMENTWISE_SUM" {
+                "elementwise_sum"
+            } else {
+                "elementwise_avg"
+            };
+            let distinct = starts_distinct(value);
+            let value = if distinct {
+                value.trim_start()[8..].trim_start()
+            } else {
+                value.as_str()
+            };
+            if let Some((array, having)) = clause(value, "HAVING") {
+                if window {
+                    return Err("HAVING is not supported in a window aggregate");
+                }
+                let (kind, key) = having
+                    .trim()
+                    .split_once(char::is_whitespace)
+                    .ok_or("invalid aggregate HAVING")?;
+                let maximum = if kind.eq_ignore_ascii_case("MAX") {
+                    true
+                } else if kind.eq_ignore_ascii_case("MIN") {
+                    false
+                } else {
+                    return Err("invalid aggregate HAVING");
+                };
+                let suffix = if distinct {
+                    "_having_distinct"
+                } else {
+                    "_having"
+                };
+                format!(
+                    "bq_internal.`{function}{suffix}`({array}, {}, {maximum})",
+                    key.trim()
+                )
+            } else if window {
+                let mut open = next + 4;
+                while chars.get(open).is_some_and(|c| c.is_whitespace()) {
+                    open += 1;
+                }
+                if chars.get(open) != Some(&'(') {
+                    return Err("unsupported named window");
+                }
+                let (_, close) = function_args(chars, open)?;
+                let spec: String = chars[open + 1..close - 1].iter().collect();
+                let spec = rewrite_functions_nested(&spec, depth + 1, names)?;
+                *i = close;
+                let distinct = if distinct { "DISTINCT " } else { "" };
+                format!(
+                    "bq_internal.`{function}_window`(cast_to_type(NULL, {value}), list({distinct}{value}) OVER ({spec}))"
+                )
+            } else if distinct {
+                format!("bq_internal.`{function}_distinct`({value})")
+            } else {
+                format!("bq_internal.`{function}`({value})")
+            }
+        }
+        ("ARRAY_ZIP", _) => array_zip::render(args, safe)?,
+        ("RANGE_INTERSECT", [a, b]) => {
+            format!("bq_internal.`range_intersect`({a}, {b}, {safe})")
+        }
+        ("JUSTIFY_HOURS" | "JUSTIFY_DAYS" | "JUSTIFY_INTERVAL", [arg]) => {
+            format!(
+                "list_extract(list_transform([{arg}], lambda bq_i: CAST(bq_{}(date_part('year', bq_i) * 12 + date_part('month', bq_i), date_part('day', bq_i), date_part('hour', bq_i) * 3600000000 + date_part('minute', bq_i) * 60000000 + date_part('microsecond', bq_i)) AS INTERVAL)), 1)",
+                upper.to_ascii_lowercase()
+            )
+        }
+        ("MAKE_INTERVAL", _) => {
+            let names = ["year", "month", "day", "hour", "minute", "second"];
+            let funcs = [
+                "to_years",
+                "to_months",
+                "to_days",
+                "to_hours",
+                "to_minutes",
+                "to_seconds",
+            ];
+            let mut values: [Option<&str>; 6] = [None; 6];
+            let mut positional = 0;
+            let mut named = false;
+            for arg in args {
+                let (index, value) = if let Some((name, value)) = arg.split_once("=>") {
+                    named = true;
+                    (
+                        names
+                            .iter()
+                            .position(|candidate| candidate.eq_ignore_ascii_case(name.trim()))
+                            .ok_or("invalid MAKE_INTERVAL argument")?,
+                        value.trim(),
+                    )
+                } else {
+                    if named || positional >= values.len() {
+                        return Err("invalid MAKE_INTERVAL argument order");
+                    }
+                    let index = positional;
+                    positional += 1;
+                    (index, arg.trim())
+                };
+                if value.is_empty() || values[index].replace(value).is_some() {
+                    return Err("duplicate or empty MAKE_INTERVAL argument");
+                }
+            }
+            let mut result = "INTERVAL '0' SECOND".to_string();
+            for (index, value) in values.into_iter().enumerate() {
+                if let Some(value) = value {
+                    result = format!("main.`+`({result}, {}({value}))", funcs[index]);
+                }
+            }
+            result
+        }
+        ("ARRAY_FILTER", [_, _]) => array_search::render("ARRAY_FIND_ALL", args)?,
+        ("ARRAY_TRANSFORM", [array, lambda]) => {
+            let (variable, expression) = lambda
+                .split_once("->")
+                .ok_or("expected array transform lambda")?;
+            let variable = variable.trim();
+            if variable.is_empty()
+                || !variable
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                || !variable
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Err("unsupported array transform lambda");
+            }
+            let expression = if expression.trim().eq_ignore_ascii_case("NULL") {
+                "CAST(NULL AS BIGINT)"
+            } else {
+                expression
+            };
+            format!("list_transform({array}, lambda {variable}: {expression})")
+        }
+        ("IFERROR", [value, fallback]) => format!(
+            "(SELECT CASE WHEN __bq_try_result IS NULL THEN {fallback} ELSE __bq_try_result.value END FROM (SELECT TRY(struct_pack(value := {value})) AS __bq_try_result))"
+        ),
+        ("ISERROR", [value]) => format!("(TRY(struct_pack(value := {value})) IS NULL)"),
+        ("NULLIFERROR", [value]) => format!("TRY({value})"),
+        ("NULLIF", [left, right]) => format!(
+            "list_extract(list_transform([struct_pack(a := {left}, b := {right})], lambda v: CASE WHEN bq_internal.`eq`(v.a, v.b) THEN NULL ELSE v.a END), 1)"
+        ),
+        ("ARRAY_INCLUDES", [_, target])
+            if target.split_once("->").is_some_and(|(name, _)| {
+                let name = name.trim();
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            }) =>
+        {
+            let selected = array_search::render("ARRAY_FIND_ALL", args)?;
+            format!("(len({selected}) > 0)")
+        }
+        ("ARRAY_INCLUDES", [array, target]) => {
+            format!("list_contains({array}, {target})")
+        }
+        ("ARRAY_INCLUDES_ANY" | "ARRAY_INCLUDES_ALL", [array, target]) => {
+            let condition = if upper == "ARRAY_INCLUDES_ANY" {
+                "len(list_filter(__bq_targets, lambda __bq_element: coalesce(list_contains(__bq_array, __bq_element), false))) > 0"
+            } else {
+                "len(list_filter(__bq_targets, lambda __bq_element: NOT coalesce(list_contains(__bq_array, __bq_element), false))) = 0"
+            };
+            format!(
+                "(SELECT CASE WHEN __bq_array IS NULL OR __bq_targets IS NULL THEN NULL ELSE {condition} END FROM (SELECT {array} AS __bq_array, {target} AS __bq_targets))"
+            )
+        }
+        ("ARRAY_REDUCE", _) => array_reduce::render(args, names)?,
+        ("ARRAY_IS_DISTINCT", [value]) => {
+            let value = if value.trim().eq_ignore_ascii_case("NULL") {
+                "CAST(NULL AS BIGINT[])"
+            } else {
+                value.as_str()
+            };
+            format!(
+                "(SELECT CASE WHEN a IS NULL THEN NULL ELSE len(list_distinct(a)) + CASE WHEN list_count(a) < len(a) THEN 1 ELSE 0 END = len(a) END FROM (SELECT {value} AS a))"
+            )
+        }
+        ("ARRAY_FIND" | "ARRAY_FIND_ALL" | "ARRAY_OFFSET" | "ARRAY_OFFSETS", _) => {
+            array_search::render(upper, args)?
+        }
+        ("ARRAY_FIRST_N", [value, count]) => {
+            let value = if value.trim().eq_ignore_ascii_case("NULL") {
+                "CAST(NULL AS BIGINT[])"
+            } else {
+                value.as_str()
+            };
+            let negative = if safe {
+                "NULL"
+            } else {
+                "error('ARRAY_FIRST_N count must not be negative')"
+            };
+            format!(
+                "(SELECT CASE WHEN a IS NULL OR n IS NULL THEN NULL WHEN typeof(n) NOT IN ('TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT') THEN error('invalid ARRAY_FIRST_N count') WHEN n < 0 THEN {negative} WHEN n >= len(a) THEN a ELSE list_slice(a, 1, CAST(n AS BIGINT)) END FROM (SELECT {value} AS a, {count} AS n))"
+            )
+        }
+        ("ARRAY_FIRST" | "ARRAY_LAST", [value]) => {
+            let index = if upper == "ARRAY_FIRST" { 1 } else { -1 };
+            let empty = if safe { "NULL" } else { "error('empty array')" };
+            format!(
+                "(SELECT CASE WHEN bq_array IS NULL THEN NULL WHEN len(bq_array) = 0 THEN {empty} ELSE list_extract(bq_array, {index}) END FROM (SELECT {value} AS bq_array))"
+            )
+        }
+        ("ARRAY_CONCAT", [_, _, ..]) => format!("(({}))", args.join(") || (")),
+        ("ARRAY_TO_STRING", [values, delimiter]) => {
+            format!("array_to_string({values}, {delimiter})")
+        }
+        ("ARRAY_TO_STRING", [values, delimiter, null_text]) => {
+            format!(
+                "array_to_string(list_transform({values}, lambda item: coalesce(item, {null_text})), {delimiter})"
+            )
+        }
+        ("GREATEST" | "LEAST", [_, ..]) => format!(
+            "list_reduce([{}], lambda a,b: CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN typeof(a) IN ('DOUBLE','FLOAT') AND (isnan(TRY_CAST(a AS DOUBLE)) OR isnan(TRY_CAST(b AS DOUBLE))) THEN cast_to_type(CAST('NaN' AS DOUBLE), a) ELSE {upper}(a,b) END)",
+            args.join(", ")
+        ),
+        ("FORMAT_DATE" | "FORMAT_DATETIME", [fmt, value]) => {
+            format!("strftime({value}, bq_temporal_format({fmt}))")
+        }
+        ("FORMAT_TIME", [fmt, value]) => format!(
+            "strftime(DATE '1970-01-01' + CAST({value} AS TIME), bq_temporal_format({fmt}))"
+        ),
+        ("DATE_DIFF" | "DATETIME_DIFF", [end, start, part]) => {
+            if let Some(offset) = week_offset(part) {
+                let start = week_start(start, offset);
+                let end = week_start(end, offset);
+                format!("(date_diff('day', {start}, {end}) // 7)")
+            } else {
+                let part = date_part(part)?;
+                format!("date_diff('{part}', {start}, {end})")
+            }
+        }
+        ("TIME_DIFF", [end, start, part]) => {
+            let part = match part.trim().to_ascii_uppercase().as_str() {
+                "MICROSECOND" => "microsecond",
+                "MILLISECOND" => "millisecond",
+                "SECOND" => "second",
+                "MINUTE" => "minute",
+                "HOUR" => "hour",
+                _ => return Err("unsupported TIME_DIFF part"),
+            };
+            format!("date_diff('{part}', {start}, {end})")
+        }
+        ("TIMESTAMP_DIFF", [end, start, part]) => {
+            let divisor = match part.trim().to_ascii_uppercase().as_str() {
+                "MICROSECOND" => 1_i64,
+                "MILLISECOND" => 1_000,
+                "SECOND" => 1_000_000,
+                "MINUTE" => 60_000_000,
+                "HOUR" => 3_600_000_000,
+                "DAY" => 86_400_000_000,
+                _ => return Err("unsupported TIMESTAMP_DIFF part"),
+            };
+            format!("((epoch_us({end}) - epoch_us({start})) // {divisor})")
+        }
+        ("DATE_ADD", [date, interval]) => {
+            format!("CAST(({date} + {interval}) AS DATE)")
+        }
+        ("DATE_SUB", [date, interval]) => {
+            format!("CAST(({date} - {interval}) AS DATE)")
+        }
+        (
+            function @ ("DATETIME_ADD" | "DATETIME_SUB" | "TIME_ADD" | "TIME_SUB" | "TIMESTAMP_ADD"
+            | "TIMESTAMP_SUB"),
+            [value, interval],
+        ) => {
+            let op = if function.ends_with("_ADD") { "+" } else { "-" };
+            let typ = function.split('_').next().unwrap();
+            let typ = if typ == "TIMESTAMP" {
+                "TIMESTAMPTZ"
+            } else {
+                typ
+            };
+            format!("CAST(({value} {op} {interval}) AS {typ})")
+        }
+        ("GENERATE_DATE_ARRAY", [start, end]) | ("GENERATE_DATE_ARRAY", [start, end, _]) => {
+            let date = |value: &str| {
+                let value = value.trim();
+                let chars: Vec<_> = value.chars().collect();
+                if chars.first() == Some(&'\'') && skip_quoted(&chars, 0) == Some(chars.len()) {
+                    format!("CAST({value} AS DATE)")
+                } else {
+                    value.to_string()
+                }
+            };
+            let start = date(start);
+            let end = date(end);
+            let step = args.get(2).map_or("INTERVAL 1 DAY", String::as_str);
+            format!(
+                "list_transform(generate_series({start}, {end}, {step}), lambda x: CAST(x AS DATE))"
+            )
+        }
+        ("GENERATE_TIMESTAMP_ARRAY", [start, end, step]) => format!(
+            "list_transform(generate_series(make_timestamp(epoch_us({start})), make_timestamp(epoch_us({end})), {step}), lambda x: {})",
+            timestamp_from_micros("epoch_us(x)")
+        ),
+        (function @ ("DATETIME_TRUNC" | "TIME_TRUNC"), [value, part]) => {
+            if function == "TIME_TRUNC" {
+                let part = date_part(part)?;
+                format!(
+                    "CAST(date_trunc('{part}', DATE '1970-01-01' + CAST({value} AS TIME)) AS TIME)"
+                )
+            } else if let Some(offset) = week_offset(part) {
+                format!("CAST({} AS DATETIME)", week_start(value, offset))
+            } else {
+                let part = date_part(part)?;
+                format!("CAST(date_trunc('{part}', {value}) AS DATETIME)")
+            }
+        }
+        ("TIMESTAMP_TRUNC", [value, part]) => {
+            timestamp_trunc(value, part, time_zone::sql().as_deref().unwrap_or("'UTC'"))?
+        }
+        ("TIMESTAMP_TRUNC", [value, part, zone]) => timestamp_trunc(value, part, zone)?,
+        ("DATE_TRUNC", [date, part]) => {
+            if let Some(offset) = week_offset(part) {
+                week_start(date, offset)
+            } else {
+                let part = date_part(part)?;
+                format!("CAST(date_trunc('{part}', {date}) AS DATE)")
+            }
+        }
+        ("UNIX_SECONDS", [value]) => format!(
+            "((epoch_us({value}) // 1000000) - CASE WHEN epoch_us({value}) < 0 AND epoch_us({value}) % 1000000 <> 0 THEN 1 ELSE 0 END)"
+        ),
+        ("APPROX_QUANTILES", [value, n]) => {
+            let (n, respect) = if let Some((n, _)) = clause(n, "RESPECT NULLS") {
+                (n, true)
+            } else if let Some((n, _)) = clause(n, "IGNORE NULLS") {
+                (n, false)
+            } else {
+                (n.as_str(), false)
+            };
+            let (distinct, value) = if value
+                .get(..9)
+                .is_some_and(|p| p.eq_ignore_ascii_case("DISTINCT "))
+            {
+                ("DISTINCT ", value[9..].trim())
+            } else {
+                ("", value.as_str())
+            };
+            let filter = if respect {
+                "".to_string()
+            } else {
+                format!(" FILTER (WHERE {value} IS NOT NULL)")
+            };
+            format!(
+                "bq_internal.`approx_quantiles`(list({distinct}{value} ORDER BY {value} NULLS FIRST){filter}, {n})"
+            )
+        }
+        ("APPROX_TOP_SUM", [value, weight, n]) => {
+            let chars: Vec<_> = value.chars().collect();
+            let numeric = value
+                .trim_start_matches('-')
+                .trim()
+                .strip_prefix("CAST(")
+                .and_then(|s| {
+                    s.strip_suffix(" AS BIGINT)")
+                        .or_else(|| s.strip_suffix(" AS DOUBLE)"))
+                })
+                .is_some_and(|s| s.parse::<f64>().is_ok());
+            let constant = numeric
+                || value.eq_ignore_ascii_case("TRUE")
+                || value.eq_ignore_ascii_case("FALSE")
+                || value.eq_ignore_ascii_case("NULL")
+                || value == "?"
+                || (value.starts_with('@')
+                    && value[1..]
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                || (value.starts_with('\'') && skip_quoted(&chars, 0) == Some(chars.len()));
+            if constant {
+                format!(
+                    "(CASE WHEN {n} IS NULL OR {n} <= 0 THEN error('invalid top count') WHEN count(*) = 0 THEN NULL ELSE [struct_pack(value := first({value}), sum := bq_internal.`big_sum`(bq_internal.`top_weight`({weight})))] END)"
+                )
+            } else {
+                format!(
+                    "(CASE WHEN {n} IS NULL OR {n} <= 0 THEN error('invalid top count') ELSE (SELECT list(struct_pack(value := v, sum := total) ORDER BY CAST(bq_big_scaled((TRY_CAST(total AS STRUCT(__bq_bignumeric VARCHAR))).__bq_bignumeric) AS BIGNUM) DESC NULLS LAST, CASE WHEN starts_with(typeof(total), 'DECIMAL') OR typeof(total) IN ('BIGINT', 'INTEGER', 'SMALLINT', 'TINYINT') THEN TRY_CAST(total AS DECIMAL(38,9)) END DESC NULLS LAST, TRY_CAST(total AS DOUBLE) DESC NULLS LAST) FROM (SELECT p.v AS v, bq_internal.`big_sum`(p.w) AS total FROM UNNEST(list(struct_pack(v := {value}, w := bq_internal.`top_weight`({weight})))) AS t(p) GROUP BY p.v ORDER BY CAST(bq_big_scaled((TRY_CAST(total AS STRUCT(__bq_bignumeric VARCHAR))).__bq_bignumeric) AS BIGNUM) DESC NULLS LAST, CASE WHEN starts_with(typeof(total), 'DECIMAL') OR typeof(total) IN ('BIGINT', 'INTEGER', 'SMALLINT', 'TINYINT') THEN TRY_CAST(total AS DECIMAL(38,9)) END DESC NULLS LAST, TRY_CAST(total AS DOUBLE) DESC NULLS LAST LIMIT {n})) END)"
+                )
+            }
+        }
+        ("APPROX_TOP_COUNT", [value, n]) => format!(
+            "list_transform(list_slice(list_reverse_sort(list_transform(map_entries(histogram(struct_pack(v := {value}))), lambda e: struct_pack(n := e.value, v := e.key.v))), 1, {n}), lambda e: struct_pack(value := e.v, count := e.n))"
+        ),
+        ("JSON_VALUE" | "JSON_EXTRACT_SCALAR", [value]) => {
+            format!("bq_internal.`json_value`({value}, '$')")
+        }
+        ("JSON_QUERY" | "JSON_EXTRACT", [value]) => {
+            format!("bq_internal.`json_query`({value}, '$')")
+        }
+        ("JSON_ARRAY_APPEND" | "JSON_ARRAY_INSERT", [value, rest @ ..]) if rest.len() >= 2 => {
+            let mut pairs = rest;
+            let mut each = "true".to_string();
+            if rest.len() % 2 == 1 {
+                let option = rest.last().unwrap();
+                let (name, val) = option.split_once("=>").ok_or("invalid JSON array option")?;
+                let expected = if upper == "JSON_ARRAY_INSERT" {
+                    "insert_each_element"
+                } else {
+                    "append_each_element"
+                };
+                if !name.trim().eq_ignore_ascii_case(expected) {
+                    return Err("invalid JSON array option");
+                }
+                each = val.trim().to_string();
+                pairs = &rest[..rest.len() - 1];
+            }
+            let mut result = value.clone();
+            for pair in pairs.as_chunks::<2>().0.iter() {
+                result = format!(
+                    "CAST(bq_json_array_mutation(CAST({result} AS VARCHAR), coalesce(CAST(to_json(CASE WHEN {each} IS NULL THEN NULL ELSE {} END) AS VARCHAR), 'null'), coalesce(CAST(to_json({}) AS VARCHAR), 'null'), coalesce({each}, false) AND ends_with(typeof({}), '[]'), {}) AS JSON)",
+                    pair[0],
+                    pair[1],
+                    pair[1],
+                    upper == "JSON_ARRAY_INSERT"
+                );
+            }
+            result
+        }
+        ("JSON_SET", [value, rest @ ..]) if rest.len() >= 2 => {
+            let mut pairs = rest;
+            let mut create = "true".to_string();
+            if rest.len() % 2 == 1 {
+                let (name, option) = rest
+                    .last()
+                    .unwrap()
+                    .split_once("=>")
+                    .ok_or("invalid JSON_SET option")?;
+                if !name.trim().eq_ignore_ascii_case("create_if_missing") {
+                    return Err("invalid JSON_SET option");
+                }
+                create = option.trim().to_string();
+                pairs = &rest[..rest.len() - 1];
+            }
+            let mut result = value.clone();
+            for pair in pairs.as_chunks::<2>().0 {
+                result = format!(
+                    "CAST(bq_json_set(CAST({result} AS VARCHAR), coalesce(CAST(to_json({}) AS VARCHAR), 'null'), coalesce(CAST(to_json({}) AS VARCHAR), 'null'), coalesce({create}, false), ({create}) IS NULL) AS JSON)",
+                    pair[0], pair[1]
+                );
+            }
+            result
+        }
+        ("JSON_REMOVE", [value, paths @ ..]) if !paths.is_empty() => {
+            let mut result = value.clone();
+            for path in paths {
+                result = format!(
+                    "CAST(bq_json_remove(CAST({result} AS VARCHAR), coalesce(CAST(to_json({path}) AS VARCHAR), 'null')) AS JSON)"
+                );
+            }
+            result
+        }
+        ("JSON_KEYS", [value, rest @ ..]) => {
+            let mut depth = "NULL";
+            let mut mode = "'strict'";
+            let mut seen_depth = false;
+            let mut seen_mode = false;
+            for argument in rest {
+                if let Some((name, value)) = argument.split_once("=>") {
+                    if !name.trim().eq_ignore_ascii_case("mode") || seen_mode {
+                        return Err("invalid JSON_KEYS option");
+                    }
+                    mode = value.trim();
+                    seen_mode = true;
+                } else if !seen_depth && !seen_mode {
+                    depth = argument;
+                    seen_depth = true;
+                } else {
+                    return Err("invalid JSON_KEYS argument");
+                }
+            }
+            format!(
+                "from_json(bq_json_keys(CAST({value} AS VARCHAR), coalesce(CAST(to_json({depth}) AS VARCHAR), 'null'), coalesce(CAST(to_json({mode}) AS VARCHAR), 'null')), '[\"VARCHAR\"]')"
+            )
+        }
+        ("CONTAINS_SUBSTR", [value, needle, rest @ ..]) => {
+            let scope = match rest {
+                [] => "'JSON_VALUES'",
+                [option] => {
+                    let (name, value) = option
+                        .split_once("=>")
+                        .ok_or("invalid CONTAINS_SUBSTR option")?;
+                    if !name.trim().eq_ignore_ascii_case("json_scope") {
+                        return Err("invalid CONTAINS_SUBSTR option");
+                    }
+                    value.trim()
+                }
+                _ => return Err("invalid CONTAINS_SUBSTR arguments"),
+            };
+            format!(
+                "list_extract(list_transform([{value}], lambda v: bq_contains_substr(coalesce(CAST(to_json(v) AS VARCHAR), 'null'), typeof(v), coalesce(CAST(to_json({needle}) AS VARCHAR), 'null'), coalesce(CAST(to_json({scope}) AS VARCHAR), 'null'), v IS NULL)), 1)"
+            )
+        }
+        ("JSON_STRIP_NULLS", [value, rest @ ..]) => {
+            let mut path = "'$'";
+            let mut arrays = "true";
+            let mut empty = "false";
+            let mut seen_path = false;
+            let mut seen_arrays = false;
+            let mut seen_empty = false;
+            for argument in rest {
+                if let Some((name, value)) = argument.split_once("=>") {
+                    if name.trim().eq_ignore_ascii_case("include_arrays") && !seen_arrays {
+                        arrays = value.trim();
+                        seen_arrays = true;
+                    } else if name.trim().eq_ignore_ascii_case("remove_empty") && !seen_empty {
+                        empty = value.trim();
+                        seen_empty = true;
+                    } else {
+                        return Err("invalid JSON_STRIP_NULLS option");
+                    }
+                } else if !seen_path && !seen_arrays && !seen_empty {
+                    path = argument;
+                    seen_path = true;
+                } else {
+                    return Err("invalid JSON_STRIP_NULLS argument");
+                }
+            }
+            format!(
+                "CAST(bq_json_strip(CAST({value} AS VARCHAR), coalesce(CAST(to_json({path}) AS VARCHAR), 'null'), coalesce({arrays}, false), coalesce({empty}, false), ({arrays}) IS NULL OR ({empty}) IS NULL OR ({path}) IS NULL) AS JSON)"
+            )
+        }
+        ("JSON_VALUE_ARRAY" | "JSON_EXTRACT_STRING_ARRAY", [value]) => {
+            format!("bq_internal.`json_value_array`({value}, '$')")
+        }
+        ("JSON_VALUE_ARRAY" | "JSON_EXTRACT_STRING_ARRAY", [value, path]) => {
+            format!("bq_internal.`json_value_array`({value}, {path})")
+        }
+        (
+            "LAX_BOOL" | "LAX_STRING" | "LAX_INT32" | "LAX_UINT32" | "LAX_UINT64" | "LAX_FLOAT"
+            | "LAX_DOUBLE",
+            [value],
+        ) => {
+            format!("bq_internal.`{}`({value})", upper.to_ascii_lowercase())
+        }
+        (
+            "LAX_BOOL_ARRAY" | "LAX_STRING_ARRAY" | "LAX_INT32_ARRAY" | "LAX_INT64_ARRAY"
+            | "LAX_UINT32_ARRAY" | "LAX_UINT64_ARRAY" | "LAX_FLOAT_ARRAY" | "LAX_DOUBLE_ARRAY",
+            [value],
+        ) => {
+            let scalar = upper.strip_suffix("_ARRAY").unwrap().to_ascii_lowercase();
+            format!(
+                "(SELECT CASE WHEN json_type(__bq_json_array) = 'ARRAY' THEN list_transform(CAST(__bq_json_array AS JSON[]), lambda __bq_json_item: bq_internal.`{scalar}`(__bq_json_item)) END FROM (SELECT {value} AS __bq_json_array))"
+            )
+        }
+        (
+            name @ ("INT64_ARRAY" | "INT32_ARRAY" | "UINT32_ARRAY" | "UINT64_ARRAY" | "BOOL_ARRAY"
+            | "STRING_ARRAY" | "FLOAT_ARRAY" | "DOUBLE_ARRAY" | "FLOAT64_ARRAY"),
+            [value, options @ ..],
+        ) if options.len() <= 1 => {
+            let mode = if let Some(option) = options.first() {
+                if !matches!(name, "DOUBLE_ARRAY" | "FLOAT64_ARRAY" | "FLOAT_ARRAY") {
+                    return Err("invalid JSON array conversion argument");
+                }
+                let (key, mode) = option
+                    .split_once("=>")
+                    .ok_or("invalid JSON array conversion option")?;
+                if !key.trim().eq_ignore_ascii_case("wide_number_mode")
+                    || !matches!(
+                        mode.trim(),
+                        "'round'" | "'exact'" | "\"round\"" | "\"exact\""
+                    )
+                {
+                    return Err("invalid JSON array conversion option");
+                }
+                if mode.trim().contains("exact") {
+                    "'exact'"
+                } else {
+                    "'round'"
+                }
+            } else {
+                "'round'"
+            };
+            let value = if value.trim().eq_ignore_ascii_case("NULL") {
+                "CAST(NULL AS JSON)"
+            } else {
+                value
+            };
+            let source = names.get(false)?;
+            let result = names.get(true)?;
+            let item = "__bq_json_array_element";
+            let scalar = match name {
+                "INT64_ARRAY" => format!("bq_internal.`json_int64`({item}, {safe})"),
+                "INT32_ARRAY" | "UINT32_ARRAY" | "UINT64_ARRAY" => format!(
+                    "bq_internal.`json_{}`({item}, {safe})",
+                    name.strip_suffix("_ARRAY").unwrap().to_ascii_lowercase()
+                ),
+                "FLOAT_ARRAY" => {
+                    format!("bq_internal.`json_float`({item}, {mode}, {safe})")
+                }
+                "BOOL_ARRAY" => format!("bq_internal.`json_bool`({item}, {safe})"),
+                "STRING_ARRAY" => format!("bq_internal.`json_string`({item}, {safe})"),
+                _ => {
+                    format!("bq_json_float64(CAST({item} AS VARCHAR), {mode}, {safe})")
+                }
+            };
+            let null_item = if safe {
+                "NULL"
+            } else {
+                match name {
+                    "INT64_ARRAY" | "INT32_ARRAY" | "UINT32_ARRAY" | "UINT64_ARRAY" => {
+                        "error('JSON input is not an integer')"
+                    }
+                    "BOOL_ARRAY" => "error('JSON input is not a boolean')",
+                    "STRING_ARRAY" => "error('JSON input is not a string')",
+                    _ => "error('JSON input is not a number')",
+                }
+            };
+            let scalar = format!("CASE WHEN {item} IS NULL THEN {null_item} ELSE {scalar} END");
+            let null_on_error = if safe {
+                format!(
+                    "CASE WHEN NOT main.`=`(list_count({result}), len({result})) THEN NULL ELSE {result} END"
+                )
+            } else {
+                result.to_string()
+            };
+            let not_array = if safe {
+                "NULL"
+            } else {
+                "error('JSON input is not an array')"
+            };
+            format!(
+                "list_extract(list_transform([{value}], lambda {source}: CASE WHEN NOT main.`=`(typeof({source}), 'JSON') THEN error('JSON array conversion requires JSON') WHEN {source} IS NULL THEN NULL WHEN NOT main.`=`(json_type({source}), 'ARRAY') THEN {not_array} ELSE list_extract(list_transform([list_transform(CAST({source} AS JSON[]), lambda {item}: {scalar})], lambda {result}: {null_on_error}), 1) END), 1)"
+            )
+        }
+        (name @ ("INT32" | "UINT32" | "UINT64"), [value]) => {
+            let value = if value.trim().eq_ignore_ascii_case("NULL") {
+                "CAST(NULL AS JSON)"
+            } else {
+                value
+            };
+            format!(
+                "bq_internal.`json_{}`({value}, {safe})",
+                name.to_ascii_lowercase()
+            )
+        }
+        ("STRING", [value]) => {
+            let value = if value.trim().eq_ignore_ascii_case("NULL") {
+                "CAST(NULL AS JSON)"
+            } else {
+                value
+            };
+            format!("bq_internal.`string_function`({value}, {safe})")
+        }
+        ("INT64" | "BOOL", [value]) => {
+            let value = if value.trim().eq_ignore_ascii_case("NULL") {
+                "CAST(NULL AS JSON)"
+            } else {
+                value
+            };
+            format!(
+                "bq_internal.`json_{}`({value}, {safe})",
+                upper.to_ascii_lowercase()
+            )
+        }
+        ("PARSE_JSON", [value]) => {
+            format!(
+                "list_transform([{value}], lambda v: CAST(bq_parse_json(v, 'exact', {safe}) AS JSON))[1]"
+            )
+        }
+        ("PARSE_JSON", [value, option]) => {
+            let (name, mode) = option.split_once("=>").ok_or("invalid PARSE_JSON option")?;
+            if !name.trim().eq_ignore_ascii_case("wide_number_mode") {
+                return Err("invalid PARSE_JSON option");
+            }
+            format!(
+                "list_transform([struct_pack(v := {value}, m := {})], lambda x: CAST(bq_parse_json(x.v, coalesce(x.m, ''), {safe}) AS JSON))[1]",
+                mode.trim()
+            )
+        }
+        ("JSON_VALUE" | "JSON_EXTRACT_SCALAR", [value, path]) => {
+            format!("bq_internal.`json_value`({value}, {path})")
+        }
+        ("JSON_QUERY" | "JSON_EXTRACT", [value, path]) => {
+            format!("bq_internal.`json_query`({value}, {path})")
+        }
+        ("LAX_INT64", [value]) => format!("bq_internal.`lax_int64`({value})"),
+        ("JSON_FLATTEN", [value]) => format!("bq_internal.`json_flatten`({value})"),
+        ("JSON_TYPE", [value]) => format!("bq_internal.`json_kind`({value})"),
+        ("JSON_QUERY_ARRAY" | "JSON_EXTRACT_ARRAY", [value]) => {
+            format!("bq_internal.`json_query_array`({value}, '$')")
+        }
+        ("JSON_QUERY_ARRAY" | "JSON_EXTRACT_ARRAY", [value, path]) => {
+            format!("bq_internal.`json_query_array`({value}, {path})")
+        }
+        ("EXTRACT", [arg]) => {
+            let (part, source) = clause(arg, "FROM").ok_or("EXTRACT requires FROM")?;
+            let value = if let Some((ts, zone)) = clause(source, "AT TIME ZONE") {
+                format!("make_timestamp(bq_timezone_local(epoch_us({ts}), {zone}))")
+            } else {
+                source.to_string()
+            };
+            match part.trim().to_ascii_uppercase().as_str() {
+                "ISOWEEK" => format!("week({value})"),
+                "DAYOFWEEK" => format!("(dayofweek({value}) + 1)"),
+                "WEEK" => format!("CAST(strftime({value}, '%U') AS BIGINT)"),
+                "MICROSECOND" => {
+                    format!("(EXTRACT(MICROSECOND FROM {value}) % 1000000)")
+                }
+                "MILLISECOND" => format!("(EXTRACT(MILLISECOND FROM {value}) % 1000)"),
+                "DATE" | "TIME" | "DATETIME" => format!("CAST({value} AS {part})"),
+                _ => format!("EXTRACT({part} FROM {value})"),
+            }
+        }
+        ("ANY_VALUE", [arg]) => {
+            let having = clause(arg, "HAVING MAX")
+                .map(|(v, key)| (v, key, true))
+                .or_else(|| clause(arg, "HAVING MIN").map(|(v, key)| (v, key, false)));
+            if let Some((v, key, maximum)) = having {
+                let simple = |value: &str| {
+                    value.trim().split('.').all(|part| {
+                        let mut chars = part.chars();
+                        chars
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    })
+                };
+                let function = if maximum { "arg_max" } else { "arg_min" };
+                if simple(v) && simple(key) {
+                    let preference = if maximum { "IS NOT NULL" } else { "IS NULL" };
+                    format!(
+                        "CASE WHEN typeof(first({key})) IN ('FLOAT', 'DOUBLE') AND count_if(isnan(TRY_CAST({key} AS DOUBLE))) > 0 THEN NULL ELSE ({function}(struct_pack(v := {v}), struct_pack(k := bq_internal.`orderable`({key}, {key}), prefer := {v} {preference})) FILTER (WHERE {key} IS NOT NULL)).v END"
+                    )
+                } else {
+                    format!("{function}({v}, {key})")
+                }
+            } else {
+                format!("any_value({arg})")
+            }
+        }
+        ("PERCENTILE_CONT" | "PERCENTILE_DISC", [value, quantile]) => {
+            if let Some((q, suffix)) = clause(quantile, "RESPECT NULLS") {
+                if !suffix.trim().is_empty() || !window {
+                    return Err("invalid percentile window");
+                }
+                let mut open = next + 4;
+                while chars.get(open).is_some_and(|c| c.is_whitespace()) {
+                    open += 1;
+                }
+                if chars.get(open) != Some(&'(') {
+                    return Err("unsupported named window");
+                }
+                let (_, close) = function_args(chars, open)?;
+                let spec: String = chars[open + 1..close - 1].iter().collect();
+                let spec = rewrite_functions_nested(&spec, depth + 1, names)?;
+                *i = close;
+                let function = if upper == "PERCENTILE_CONT" {
+                    "percentile_respect_cont"
+                } else {
+                    "percentile_respect_disc"
+                };
+                format!(
+                    "bq_internal.`{function}`(list({value} ORDER BY {value} NULLS FIRST) OVER ({spec}), {q})"
+                )
+            } else {
+                let q = clause(quantile, "IGNORE NULLS").map_or(quantile.as_str(), |(q, _)| q);
+                let function = if upper == "PERCENTILE_CONT" {
+                    "quantile_cont"
+                } else {
+                    "quantile_disc"
+                };
+                format!("{function}({value}, {q})")
+            }
+        }
+        ("ARRAY_AGG", [arg]) => {
+            let limit = clause(arg, "LIMIT");
+            let arg = limit.map_or(arg.as_str(), |(expr, _)| expr);
+            let ignore = clause(arg, "IGNORE NULLS");
+            let respect = clause(arg, "RESPECT NULLS");
+            if window
+                && (limit.is_some()
+                    || ignore.is_some()
+                    || respect.is_some()
+                    || starts_distinct(arg)
+                    || clause(arg, "ORDER BY").is_some())
+            {
+                return Err("aggregate clauses are unsupported in window ARRAY_AGG");
+            }
+            let list = if let Some((expression, order)) = ignore {
+                let value = if starts_distinct(expression) {
+                    expression[8..].trim_start()
+                } else {
+                    expression
+                };
+                if value.is_empty() {
+                    return Err("invalid ARRAY_AGG expression");
+                }
+                format!("list({expression} {order}) FILTER (WHERE {value} IS NOT NULL)")
+            } else if let Some((expression, order)) = respect {
+                format!("list({expression} {order})")
+            } else {
+                format!("list({arg})")
+            };
+            if let Some((_, n)) = limit {
+                if n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit()) {
+                    return Err("ARRAY_AGG LIMIT must be a non-negative integer");
+                }
+                format!("list_slice({list}, 1, {n})")
+            } else {
+                list
+            }
+        }
+        ("STRING_AGG" | "ARRAY_CONCAT_AGG", args) if !args.is_empty() => {
+            let joined = args.join(",");
+            let limit = clause(&joined, "LIMIT");
+            let (body, n) = limit.unwrap_or((&joined, ""));
+            let order = clause(body, "ORDER BY");
+            if window
+                && (starts_distinct(body)
+                    || limit.is_some()
+                    || order.is_some()
+                    || upper == "ARRAY_CONCAT_AGG")
+            {
+                return Err("invalid window aggregate clauses");
+            }
+            if upper == "STRING_AGG" && window {
+                format!("bq_internal.`string_agg_window`({joined})")
+            } else if upper == "STRING_AGG"
+                && args.len() == 1
+                && limit.is_none()
+                && order.is_none()
+                && !starts_distinct(body)
+            {
+                format!("bq_internal.`string_agg_native`({body})")
+            } else {
+                let (values, ordering) = order.map_or((body, String::new()), |(v, o)| {
+                    (v, format!(" ORDER BY {o}"))
+                });
+                let columns: Vec<char> = format!("({values})").chars().collect();
+                let (items, _) = function_args(&columns, 0)?;
+                let [value, rest @ ..] = items.as_slice() else {
+                    return Err("aggregate requires a value");
+                };
+                if rest.len() > 1
+                    || (upper == "ARRAY_CONCAT_AGG" && (!rest.is_empty() || starts_distinct(value)))
+                {
+                    return Err("invalid aggregate arguments");
+                }
+                let filter = if starts_distinct(value) {
+                    value[8..].trim_start()
+                } else {
+                    value
+                };
+                let list = format!("list({value}{ordering}) FILTER (WHERE {filter} IS NOT NULL)");
+                let list = if limit.is_some() {
+                    if n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit()) {
+                        return Err("aggregate LIMIT must be a non-negative integer");
+                    }
+                    format!("list_slice({list}, 1, {n})")
+                } else {
+                    list
+                };
+                if upper == "ARRAY_CONCAT_AGG" {
+                    format!("flatten({list})")
+                } else {
+                    let delimiter = rest.first().map_or(String::new(), |v| {
+                        format!(", COALESCE({v}, error('Illegal NULL separator in STRING_AGG'))")
+                    });
+                    format!("bq_aggregate_strings({list}{delimiter})")
+                }
+            }
+        }
+        ("STRUCT", fields) if !fields.is_empty() => {
+            let mut result = Vec::new();
+            let aliases: Vec<_> = fields
+                .iter()
+                .map(|field| clause(field, "AS").map(|(_, name)| name.to_ascii_lowercase()))
+                .collect();
+            for (i, field) in fields.iter().enumerate() {
+                if let Some((expr, name)) = clause(field, "AS") {
+                    if !valid_struct_alias(name) {
+                        return Err("invalid STRUCT field name");
+                    }
+                    let name = if aliases
+                        .iter()
+                        .filter(|alias| alias.as_deref() == Some(&name.to_ascii_lowercase()))
+                        .count()
+                        > 1
+                    {
+                        format!("__bq_duplicate_{i}")
+                    } else {
+                        name.to_string()
+                    };
+                    result.push(format!("{name} := {expr}"));
+                } else {
+                    let field_name = field.trim();
+                    let name = if field_name
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                        && field_name
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        && !["NULL", "TRUE", "FALSE"]
+                            .iter()
+                            .any(|v| field_name.eq_ignore_ascii_case(v))
+                    {
+                        field_name.to_string()
+                    } else {
+                        format!("__bq_anon_{i}")
+                    };
+                    result.push(format!("{name} := {field}"));
+                }
+            }
+            format!("struct_pack({})", result.join(", "))
+        }
+        _ => return Err("invalid function arguments"),
+    };
+    Ok((value, safe))
+}
+
+fn kll_named_argument<'a>(arg: &'a str, expected: &str) -> Result<&'a str, &'static str> {
+    let (name, value) = arg.split_once("=>").ok_or("KLL argument must be named")?;
+    if !name.trim().eq_ignore_ascii_case(expected) || value.trim().is_empty() {
+        return Err("invalid KLL named argument");
+    }
+    Ok(value.trim())
+}
+
+#[inline(never)]
+fn rewrite_cast(
+    upper: &str,
+    chars: &[char],
+    open: usize,
+    out: &mut String,
+    depth: usize,
+    names: &mut RewriteNames<'_>,
+) -> Result<Option<usize>, &'static str> {
+    if matches!(upper, "CAST" | "SAFE_CAST") && chars.get(open) == Some(&'(') {
+        let (args, end) = function_args(chars, open)?;
+        let raw_arg: String = chars[open + 1..end - 1].iter().collect();
+        if let Some((value, typ)) = clause(&raw_arg, "AS")
+            && value.trim().eq_ignore_ascii_case("NULL")
+        {
+            let upper_type = typ.trim().to_ascii_uppercase();
+            if upper_type.starts_with("ARRAY<RANGE<") && upper_type.ends_with(">>") {
+                let target = structured_type(typ.trim(), 0)?;
+                out.push_str(&format!("CAST(NULL AS {target})"));
+                return Ok(Some(end));
+            }
+            let target = match upper_type.as_str() {
+                "RANGE<DATE>" => Some("STRUCT(__bq_range_start DATE, __bq_range_end DATE)"),
+                "RANGE<DATETIME>" => {
+                    Some("STRUCT(__bq_range_start DATETIME, __bq_range_end DATETIME)")
+                }
+                "RANGE<TIMESTAMP>" => {
+                    Some("STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ)")
+                }
+                "GEOGRAPHY" if cfg!(feature = "geo") => Some("GEOMETRY"),
+                _ => None,
+            };
+            if let Some(target) = target {
+                out.push_str(&format!("CAST(NULL AS {target})"));
+                return Ok(Some(end));
+            }
+        }
+        if let Some((value, typ)) = clause(&raw_arg, "AS")
+            && typ.trim().eq_ignore_ascii_case("JSON")
+        {
+            let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
+            let safe_cast = upper == "SAFE_CAST";
+            let cast = if safe_cast { "TRY_CAST" } else { "CAST" };
+            let binding = names.get(false)?;
+            let converted = if cfg!(feature = "geo") {
+                format!(
+                    "CASE WHEN contains(typeof({binding}), 'GEOMETRY') THEN CAST(bq_json_geography(CAST(to_json({binding}) AS VARCHAR), typeof({binding})) AS JSON) ELSE {cast}({binding} AS JSON) END"
+                )
+            } else {
+                format!("{cast}({binding} AS JSON)")
+            };
+            out.push_str(&format!("CAST(list_extract(list_transform([{value}], lambda {binding}: bq_json_validate_cast(CAST(({converted}) AS VARCHAR), typeof({binding}), {safe_cast})), 1) AS JSON)"));
+            return Ok(Some(end));
+        }
+        if matches!(upper, "CAST" | "SAFE_CAST")
+            && let Some(zone) = time_zone::sql()
+            && let [arg] = args.as_slice()
+            && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
+            && ["DATE", "TIME", "DATETIME"]
+                .iter()
+                .any(|t| typ.eq_ignore_ascii_case(t))
+            && let Some((value, keyword)) = before_type.trim_end().rsplit_once(char::is_whitespace)
+            && keyword.eq_ignore_ascii_case("AS")
+        {
+            let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
+            let binding = names.get(false)?;
+            let cast = if upper == "SAFE_CAST" {
+                "TRY_CAST"
+            } else {
+                "CAST"
+            };
+            out.push_str(&format!("list_extract(list_transform([({value})], lambda {binding}: CASE WHEN typeof({binding}) = 'TIMESTAMP WITH TIME ZONE' THEN {cast}(make_timestamp(bq_timezone_local(epoch_us(TRY_CAST({binding} AS TIMESTAMPTZ)), {zone})) AS {typ}) ELSE {cast}({binding} AS {typ}) END), 1)"));
+            return Ok(Some(end));
+        }
+        if matches!(upper, "CAST" | "SAFE_CAST")
+            && let [arg] = args.as_slice()
+            && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
+            && (typ.eq_ignore_ascii_case("TIMESTAMP") || typ.eq_ignore_ascii_case("TIMESTAMPTZ"))
+            && let Some((value, keyword)) = before_type.trim_end().rsplit_once(char::is_whitespace)
+            && keyword.eq_ignore_ascii_case("AS")
+        {
+            let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
+            let binding = names.get(false)?;
+            let zone = time_zone::sql().unwrap_or_else(|| "'UTC'".to_string());
+            let safe = upper == "SAFE_CAST";
+            let parse = if safe {
+                "bq_parse_timestamp_zone_safe"
+            } else {
+                "bq_parse_timestamp_zone"
+            };
+            let utc = if safe {
+                "bq_timezone_utc_safe"
+            } else {
+                "bq_timezone_utc"
+            };
+            let cast = if safe { "TRY_CAST" } else { "CAST" };
+            let parsed =
+                timestamp_from_micros(&format!("{parse}(CAST({binding} AS VARCHAR), {zone})"));
+            let civil = timestamp_from_micros(&format!(
+                "{utc}(epoch_us({cast}({binding} AS DATETIME)), {zone})"
+            ));
+            let cast = format!(
+                "CASE WHEN typeof({binding}) = 'VARCHAR' THEN {parsed} WHEN typeof({binding}) = 'TIMESTAMP WITH TIME ZONE' THEN {cast}({binding} AS TIMESTAMPTZ) ELSE {civil} END"
+            );
+            out.push_str(&format!(
+                "list_extract(list_transform([({value})], lambda {binding}: {cast}), 1)"
+            ));
+            return Ok(Some(end));
+        }
+        if upper == "CAST"
+            && let Some((value, typ)) = clause(&raw_arg, "AS")
+        {
+            let typ = typ.trim();
+            if typ
+                .get(..13)
+                .is_some_and(|s| s.eq_ignore_ascii_case("ARRAY<STRUCT<"))
+                && typ.ends_with(">>")
+                && !value.trim().eq_ignore_ascii_case("NULL")
+            {
+                let fields = struct_type_fields(&typ[13..typ.len() - 2], 0)?;
+                let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
+                let converted = struct_cast_inline("__bq_array_item", &fields)?;
+                out.push_str(&format!(
+                    "list_transform({value}, lambda __bq_array_item: {converted})"
+                ));
+                return Ok(Some(end));
+            }
+        }
+        if let [arg] = args.as_slice()
+            && let Some((value, typ)) = clause(arg, "AS")
+            && typ.trim().eq_ignore_ascii_case("GEOGRAPHY")
+            && cfg!(feature = "geo")
+        {
+            let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
+            out.push_str(&format!("list_extract(list_transform([{value}], lambda v: CASE WHEN typeof(v) = 'GEOMETRY' THEN CAST(v AS GEOMETRY) ELSE error('invalid GEOGRAPHY cast') END), 1)"));
+            return Ok(Some(end));
+        }
+        if upper == "CAST"
+            && let Some((value, typ)) = clause(&raw_arg, "AS")
+            && typ
+                .trim()
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case("STRUCT<"))
+            && typ.trim().ends_with('>')
+            && !value.trim().eq_ignore_ascii_case("NULL")
+        {
+            let target = typ.trim();
+            let fields = struct_type_fields(&target[7..target.len() - 1], 0)?;
+            let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
+            out.push_str(&struct_cast(&value, &fields)?);
+            return Ok(Some(end));
+        }
+        if let [arg] = args.as_slice()
+            && let Some(expression) =
+                rewrite_formatted_cast(arg, upper == "SAFE_CAST", depth, names)?
+        {
+            out.push_str(&expression);
+            return Ok(Some(end));
+        }
+        if let [arg] = args.as_slice()
+            && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
+            && typ.eq_ignore_ascii_case("TIMESTAMP(12)")
+            && let Some((value, keyword)) = before_type.trim_end().rsplit_once(char::is_whitespace)
+            && keyword.eq_ignore_ascii_case("AS")
+        {
+            let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
+            let safe = upper == "SAFE_CAST";
+            out.push_str(&format!("(SELECT CASE WHEN v IS NULL THEN NULL ELSE struct_pack(__bq_timestamp_picos := CAST(v AS HUGEINT)) END FROM (SELECT bq_parse_pico_timestamp(CAST({value} AS VARCHAR), {safe}) AS v))"));
+            return Ok(Some(end));
+        }
+        if let [arg] = args.as_slice()
+            && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
+            && let Some(target) = match typ.to_ascii_uppercase().as_str() {
+                "STRING" => Some("VARCHAR"),
+                "INT64" => Some("BIGINT"),
+                "FLOAT64" => Some("DOUBLE"),
+                "BOOL" | "BOOLEAN" => Some("BOOLEAN"),
+                "NUMERIC" | "DECIMAL" => Some("DECIMAL(38,9)"),
+                _ => None,
+            }
+            && let Some((value, keyword)) = before_type.trim_end().rsplit_once(char::is_whitespace)
+            && keyword.eq_ignore_ascii_case("AS")
+        {
+            let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
+            let cast = if upper == "SAFE_CAST" {
+                "TRY_CAST"
+            } else {
+                "CAST"
+            };
+            if target == "VARCHAR" {
+                let function = if upper == "SAFE_CAST" {
+                    "safe_string_cast"
+                } else {
+                    "string_cast"
+                };
+                if let Some(zone) = time_zone::sql() {
+                    let binding = names.get(false)?;
+                    out.push_str(&format!("list_extract(list_transform([({value})], lambda {binding}: CASE WHEN typeof({binding}) = 'TIMESTAMP WITH TIME ZONE' THEN bq_format_timestamp_zone(epoch_us(TRY_CAST({binding} AS TIMESTAMPTZ)), {zone}) ELSE bq_internal.`{function}`({binding}) END), 1)"));
+                } else {
+                    out.push_str(&format!("bq_internal.`{function}`({value})"));
+                }
+            } else if target == "BOOLEAN" {
+                let function = if upper == "SAFE_CAST" {
+                    "safe_cast_bool"
+                } else {
+                    "cast_bool"
+                };
+                out.push_str(&format!("bq_internal.`{function}`({value})"));
+            } else if target == "BIGINT" {
+                let function = if upper == "SAFE_CAST" {
+                    "safe_cast_int64"
+                } else {
+                    "cast_int64"
+                };
+                out.push_str(&format!("bq_internal.`{function}`({value})"));
+            } else {
+                out.push_str(&format!(
+                    "{cast}(bq_internal.`unwrap_bignumeric`({value}) AS {target})"
+                ));
+            }
+            return Ok(Some(end));
+        }
+        if let [arg] = args.as_slice()
+            && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
+            && matches!(
+                typ.to_ascii_uppercase().as_str(),
+                "BIGNUMERIC" | "BIGDECIMAL"
+            )
+            && let Some((value, keyword)) = before_type.trim_end().rsplit_once(char::is_whitespace)
+            && keyword.eq_ignore_ascii_case("AS")
+        {
+            let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
+            let safe = upper == "SAFE_CAST";
+            out.push_str(&format!(
+                "bq_internal.`big_cast`({value}, {safe}, false, false)"
+            ));
+            return Ok(Some(end));
+        }
+        if let [arg] = args.as_slice()
+            && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
+            && typ.eq_ignore_ascii_case("BYTES")
+            && let Some((value, keyword)) = before_type.trim_end().rsplit_once(char::is_whitespace)
+            && keyword.eq_ignore_ascii_case("AS")
+        {
+            let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
+            out.push_str(&format!("bq_internal.`to_bytes`({value})"));
+            return Ok(Some(end));
+        }
+    }
+    Ok(None)
 }
 
 fn date_part(part: &str) -> Result<&str, &'static str> {

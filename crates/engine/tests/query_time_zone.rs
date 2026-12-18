@@ -142,3 +142,66 @@ fn system_time_zone_is_scoped_to_script_or_session() {
         "Asia/Kolkata"
     );
 }
+
+#[test]
+fn formatted_temporal_casts_use_query_and_explicit_time_zones() {
+    let e = Engine::open(None).unwrap();
+    let config = json!({"connectionProperties":[{"key":"time_zone","value":"Etc/GMT+7"}]});
+    let sql = "SELECT UNIX_MICROS(CAST('2134-05-06' AS TIMESTAMP FORMAT 'yyyy-mm-dd')) AS a, UNIX_MICROS(CAST('2134-05-06' AS TIMESTAMP FORMAT 'yyyy-mm-dd' AT TIME ZONE '-08')) AS b, CAST('1234-05-06 07:08:09' AS DATETIME FORMAT 'yyyy-mm-dd hh24:mi:ss') AS c, CAST(CAST('07:08:09' AS TIME FORMAT 'hh24:mi:ss') AS STRING) AS d, SAFE_CAST('bad' AS TIMESTAMP FORMAT 'yyyy-mm-dd') AS bad";
+    let row = e.query("p", sql, &config).unwrap().rows.remove(0);
+    assert_eq!(row["a"], 5_186_185_200_000_000_i64);
+    assert_eq!(
+        row["b"].as_i64().unwrap() - row["a"].as_i64().unwrap(),
+        3_600_000_000
+    );
+    assert_eq!(row["c"], "1234-05-06T07:08:09");
+    assert_eq!(row["d"], "07:08:09");
+    assert!(row["bad"].is_null());
+    let sql = "SELECT CAST(DATETIME '1234-05-06 07:08:09.123456' AS STRING FORMAT 'HH24:MI:SS.FF6 DD/MM/YYYY') AS civil, CAST(TIMESTAMP '1234-05-06 07:08:09-10' AS STRING FORMAT 'HH12:MI:SS PM DD/MM/YYYY TZH:TZM' AT TIME ZONE '-08:00') AS zoned, CAST('2020-06-03 00:00:53.123456' AS DATETIME FORMAT 'YYYY-MM-DD HH24:MI:SS.FF6') AS parsed";
+    let row = e.query("p", sql, &json!({})).unwrap().rows.remove(0);
+    assert_eq!(row["civil"], "07:08:09.123456 06/05/1234");
+    assert_eq!(row["zoned"], "09:08:09 AM 06/05/1234 -08:00");
+    assert_eq!(row["parsed"], "2020-06-03T00:00:53.123456");
+}
+
+#[test]
+fn formatted_fractions_and_input_offsets() {
+    let e = Engine::open(None).unwrap();
+    for digits in 1..=6 {
+        let sql = format!(
+            "SELECT CAST(CAST('01:02:03.123456' AS TIME FORMAT 'HH24:MI:SS.FF{digits}') AS STRING FORMAT 'HH24:MI:SS.FF{digits}') AS v"
+        );
+        let result = e.query("p", &sql, &json!({})).unwrap();
+        let expected = [
+            "01:02:03.1",
+            "01:02:03.12",
+            "01:02:03.123",
+            "01:02:03.1235",
+            "01:02:03.12346",
+            "01:02:03.123456",
+        ];
+        assert_eq!(result.rows[0]["v"], expected[digits - 1]);
+    }
+    let sql = "SELECT UNIX_MICROS(CAST('1970-01-01 05:30:00+05:30' AS TIMESTAMP FORMAT 'YYYY-MM-DD HH24:MI:SSTZH:TZM' AT TIME ZONE '-08')) AS a, UNIX_MICROS(CAST('1970-01-01 08:00:00+08' AS TIMESTAMP FORMAT 'YYYY-MM-DD HH24:MI:SSTZH')) AS b, UNIX_MICROS(CAST('2021-11-07 01:30:00' AS TIMESTAMP FORMAT 'YYYY-MM-DD HH24:MI:SS' AT TIME ZONE 'America/Los_Angeles')) AS c, SAFE_CAST('bad' AS TIME FORMAT 'HH24:MI:SS.FF1') AS bad";
+    let row = e.query("p", sql, &json!({})).unwrap().rows.remove(0);
+    assert_eq!(row["a"], 0);
+    assert_eq!(row["b"], 0);
+    assert_eq!(row["c"], 1_636_273_800_000_000_i64);
+    assert!(row["bad"].is_null());
+    let sql = "SELECT CAST(TIMESTAMP '2021-03-14 09:59:59.999999+00' AS STRING FORMAT 'HH24:MI:SS.FF1 TZH:TZM' AT TIME ZONE 'America/Los_Angeles') AS v";
+    assert_eq!(
+        e.query("p", sql, &json!({})).unwrap().rows[0]["v"],
+        "03:00:00.0 -07:00"
+    );
+    let sql = "SELECT CAST(s AS DATE FORMAT f) AS v FROM UNNEST([STRUCT('2024-02-29' AS s, 'YYYY-MM-DD' AS f), STRUCT('01/03/2024' AS s, 'DD/MM/YYYY' AS f)]) ORDER BY v";
+    let result = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(result.rows[0]["v"], "2024-02-29");
+    assert_eq!(result.rows[1]["v"], "2024-03-01");
+    for sql in [
+        "SELECT SAFE_CAST(TIME '07:08:09' AS STRING FORMAT 'MM') AS v",
+        "SELECT SAFE_CAST('1234' AS DATETIME FORMAT 'TZH') AS v",
+        "SELECT SAFE_CAST('1234' AS TIMESTAMP FORMAT 'YYYY' AT TIME ZONE 'abc') AS v",
+    ] {
+        assert!(e.query("p", sql, &json!({})).unwrap().rows[0]["v"].is_null());
+    }
+}

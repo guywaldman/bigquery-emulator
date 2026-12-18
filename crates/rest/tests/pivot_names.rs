@@ -50,3 +50,43 @@ async fn pivot_multi_aggregate_aliases_and_duplicate_keys() {
     );
     assert!(fields.iter().all(|f| f["type"] == "INTEGER"));
 }
+
+#[tokio::test]
+async fn pivot_string_and_bytes_aggregates() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine.query("p", "CREATE TABLE p AS SELECT 1 g, 'a' k, 2 n, 'b' v, b'bb' b UNION ALL SELECT 1, 'a', 1, 'a', b'aa'", &json!({})).unwrap();
+    let app = bq_rest::router(
+        engine,
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let query = "SELECT * FROM (SELECT g,k,n,v,b FROM p) PIVOT(STRING_AGG(v, '-' ORDER BY n) AS s, STRING_AGG(b, b'-' ORDER BY n) AS b FOR k IN ('a','b'))";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":query,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(
+        body["rows"][0]["f"],
+        json!([{"v":"1"},{"v":"a-b"},{"v":"YWEtYmI="},{"v":null},{"v":null}])
+    );
+    let fields = body["schema"]["fields"].as_array().unwrap();
+    assert_eq!(
+        fields
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["g", "s_a", "b_a", "s_b", "b_b"]
+    );
+    assert_eq!(fields[1]["type"], "STRING");
+    assert_eq!(fields[2]["type"], "BYTES");
+}

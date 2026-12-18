@@ -3190,6 +3190,7 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<CodePointsToBytes>("bq_code_points_to_bytes")?;
     db.register_scalar_function::<AggregateStrings>("bq_aggregate_strings")?;
     db.execute_batch("CREATE OR REPLACE MACRO bq_internal.string_agg_native (v BLOB) AS unhex(string_agg(hex(v), '2C')), (v) AS string_agg(v)")?;
+    db.execute_batch("CREATE OR REPLACE MACRO bq_internal.string_agg_window (v BLOB) AS bq_string_agg_bytes(v), (v) AS string_agg(v), (v BLOB, d BLOB) AS bq_string_agg_bytes(v, d), (v, d) AS string_agg(v, d)")?;
     db.register_scalar_function::<NormalizeCasefold>("bq_normalize_casefold")?;
     db.register_scalar_function::<Like>("bq_like")?;
     db.register_scalar_function::<CollatedLike>("bq_collated_like")?;

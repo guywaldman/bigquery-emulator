@@ -76,9 +76,31 @@ fn calculate(
         if norm_a == 0.0 || norm_b == 0.0 {
             return Err("Cosine distance requires nonzero vectors".into());
         }
+        if (norm_a.is_infinite() || norm_b.is_infinite())
+            && pairs.clone().all(|(a, b)| a.is_finite() && b.is_finite())
+        {
+            let scale_a = pairs.clone().map(|(a, _)| a.abs()).fold(0.0_f64, f64::max);
+            let scale_b = pairs.clone().map(|(_, b)| b.abs()).fold(0.0_f64, f64::max);
+            let scaled_a = pairs
+                .clone()
+                .fold(0.0_f64, |n, (a, _)| n.hypot(a / scale_a));
+            let scaled_b = pairs
+                .clone()
+                .fold(0.0_f64, |n, (_, b)| n.hypot(b / scale_b));
+            return Ok(1.0
+                - pairs
+                    .map(|(a, b)| (a / scale_a / scaled_a) * (b / scale_b / scaled_b))
+                    .sum::<f64>());
+        }
         Ok(1.0 - pairs.map(|(a, b)| (a / norm_a) * (b / norm_b)).sum::<f64>())
     } else {
-        Ok(pairs.fold(0.0_f64, |n, (a, b)| n.hypot(a - b)))
+        let (result, all_finite) = pairs.fold((0.0_f64, true), |(n, finite), (a, b)| {
+            (n.hypot(a - b), finite && a.is_finite() && b.is_finite())
+        });
+        if all_finite && !result.is_finite() {
+            return Err("Euclidean distance overflow".into());
+        }
+        Ok(result)
     }
 }
 
