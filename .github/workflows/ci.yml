@@ -35,8 +35,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
-      - run: cargo check --locked --no-default-features --features bundled,rest
-      - run: cargo check --locked --no-default-features --features bundled,grpc
+      - run: cargo check --locked --no-default-features --features rest
+      - run: cargo check --locked --no-default-features --features grpc
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: e2e/go/go.mod
