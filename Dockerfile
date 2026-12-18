@@ -12,4 +12,5 @@ COPY --from=builder /src/target/release/bigquery-emulator /usr/local/bin/
 WORKDIR /tmp
 USER 65534:65534
 EXPOSE 9050 9060
+STOPSIGNAL SIGINT
 ENTRYPOINT ["bigquery-emulator", "--host", "0.0.0.0"]
