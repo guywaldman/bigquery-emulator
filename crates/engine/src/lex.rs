@@ -97,6 +97,13 @@ pub(super) fn has_lateral_array_subquery(sql: &str) -> bool {
 }
 
 pub(super) fn retry_correlated_generated_array(sql: &str) -> Option<String> {
+    retry_correlated_generated_array_inner(sql, 0)
+}
+
+fn retry_correlated_generated_array_inner(sql: &str, depth_limit: usize) -> Option<String> {
+    if depth_limit >= 32 {
+        return None;
+    }
     let contains = |word: &[u8]| {
         sql.as_bytes()
             .windows(word.len())
@@ -120,7 +127,47 @@ pub(super) fn retry_correlated_generated_array(sql: &str) -> Option<String> {
         for (index, token) in parameters.into_iter().enumerate().rev() {
             numbered.replace_range(token.start..token.end, &format!("${}", index + 1));
         }
-        return retry_correlated_generated_array(&numbered);
+        return retry_correlated_generated_array_inner(&numbered, depth_limit + 1);
+    }
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if token.quoted
+            || token.text != "("
+            || !tokens.get(index + 1).is_some_and(|next| {
+                !next.quoted
+                    && ["SELECT", "WITH"]
+                        .iter()
+                        .any(|word| next.text.eq_ignore_ascii_case(word))
+            })
+        {
+            index += 1;
+            continue;
+        }
+        let mut level = 1usize;
+        let mut close = index + 1;
+        while close < tokens.len() && level > 0 {
+            if !tokens[close].quoted && tokens[close].text == "(" {
+                level += 1;
+            }
+            if !tokens[close].quoted && tokens[close].text == ")" {
+                level -= 1;
+            }
+            close += 1;
+        }
+        if level != 0 {
+            return None;
+        }
+        let begin = token.end;
+        let end = tokens[close - 1].start;
+        if let Some(rewritten) =
+            retry_correlated_generated_array_inner(&sql[begin..end], depth_limit + 1)
+        {
+            let mut result = sql.to_owned();
+            result.replace_range(begin..end, &rewritten);
+            return Some(result);
+        }
+        index = close;
     }
     let mut depth = 0usize;
     let mut select = None;

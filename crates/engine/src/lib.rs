@@ -1730,21 +1730,36 @@ impl Engine {
                 match db.prepare(&prepared_sql) {
                     Err(error)
                         if !internal
-                            && error
+                            && (error
                                 .to_string()
-                                .starts_with("Binder Error: Referenced column ") =>
+                                .contains("has multiple overloads that match")
+                                || error
+                                    .to_string()
+                                    .starts_with("Binder Error: Referenced column ")) =>
                     {
-                        if let Some(rewritten) = lex::retry_unnest_struct_fields(&prepared_sql) {
-                            prepared_sql = rewritten;
-                            db.prepare(&prepared_sql).map_err(|e| {
-                                diagnostics::query(
-                                    e,
-                                    Some(&original_sql),
-                                    default_project,
-                                    default,
-                                    &location,
-                                )
-                            })?
+                        let referenced_column = error
+                            .to_string()
+                            .starts_with("Binder Error: Referenced column ");
+                        if let Some(candidate) = lex::retry_unnest_struct_fields(&prepared_sql) {
+                            match db.prepare(&candidate) {
+                                Ok(stmt) => {
+                                    prepared_sql = candidate;
+                                    stmt
+                                }
+                                Err(retry_error) => {
+                                    return Err(diagnostics::query(
+                                        if referenced_column {
+                                            retry_error
+                                        } else {
+                                            error
+                                        },
+                                        Some(&original_sql),
+                                        default_project,
+                                        default,
+                                        &location,
+                                    ));
+                                }
+                            }
                         } else {
                             return Err(diagnostics::query(
                                 error,

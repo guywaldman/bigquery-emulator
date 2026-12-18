@@ -720,8 +720,13 @@ fn rewrite_inner(sql: String, depth: usize) -> Result<String, &'static str> {
         }
         let stat_kind = |value: &str| {
             let upper = value.to_ascii_uppercase();
-            let covariance = upper.contains("COVAR_POP(") || upper.contains("COVAR_SAMP(");
-            let typed = covariance
+            let floating_stat = upper.contains("COVAR_POP(")
+                || upper.contains("COVAR_SAMP(")
+                || upper.contains("CORR(")
+                || (upper.contains("BIG_SUM")
+                    && upper.contains("LAMBDA BQ_VALUES")
+                    && upper.contains(" AS DOUBLE)"));
+            let typed = floating_stat
                 || value.contains("lambda bq_values")
                     && [
                         "STDDEV_SAMP(",
@@ -734,16 +739,16 @@ fn rewrite_inner(sql: String, depth: usize) -> Result<String, &'static str> {
                     ]
                     .iter()
                     .any(|name| upper.contains(name));
-            (typed, covariance)
+            (typed, floating_stat)
         };
-        let (left_stat, left_covariance) = stat_kind(&lhs);
-        let (right_stat, right_covariance) = stat_kind(&rhs);
+        let (left_stat, left_floating_stat) = stat_kind(&lhs);
+        let (right_stat, right_floating_stat) = stat_kind(&rhs);
         if (left_stat && numeric_literal(&rhs)) || (right_stat && numeric_literal(&lhs)) {
             out.truncate(start);
             if negate {
                 out.push_str("NOT ");
             }
-            if left_covariance || right_covariance {
+            if left_floating_stat || right_floating_stat {
                 out.push_str(&format!(
                     "bq_internal.`stat_{op}`(CAST({lhs} AS DOUBLE), CAST({rhs} AS DOUBLE))"
                 ));

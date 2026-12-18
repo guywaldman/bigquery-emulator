@@ -116,6 +116,20 @@ pub(super) fn rewrite(
     values: &[duckdb::types::Value],
     cancellation: Option<&crate::QueryCancellation>,
 ) -> Result<Option<String>> {
+    rewrite_inner(db, sql, values, cancellation, 0, true)
+}
+
+fn rewrite_inner(
+    db: &Connection,
+    sql: &str,
+    values: &[duckdb::types::Value],
+    cancellation: Option<&crate::QueryCancellation>,
+    nesting: usize,
+    scan_nested: bool,
+) -> Result<Option<String>> {
+    if nesting >= 32 {
+        return Ok(None);
+    }
     let contains = |word: &[u8]| {
         sql.as_bytes()
             .windows(word.len())
@@ -191,6 +205,86 @@ pub(super) fn rewrite(
         return Ok(None);
     };
     let prefix = &sql[..prefix_end];
+    let mut depth = 0usize;
+    for (i, token) in tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| scan_nested && token.start >= prefix_end)
+    {
+        if token.quoted {
+            continue;
+        }
+        match token.text.as_str() {
+            "(" | "[" => depth += 1,
+            ")" | "]" => depth = depth.saturating_sub(1),
+            _ if depth == 0
+                && token.text.eq_ignore_ascii_case("FROM")
+                && tokens.get(i + 1).is_some_and(|t| t.text == "(")
+                && tokens
+                    .get(i + 2)
+                    .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("SELECT")) =>
+            {
+                let mut level = 0usize;
+                for end in tokens.iter().skip(i + 1) {
+                    if end.quoted {
+                        continue;
+                    }
+                    match end.text.as_str() {
+                        "(" => level += 1,
+                        ")" => {
+                            level = level.saturating_sub(1);
+                            if level == 0 {
+                                let start = tokens[i + 2].start;
+                                let inner = format!("{prefix}{}", &sql[start..end.start]);
+                                let mut params = Vec::new();
+                                for (index, param) in tokens
+                                    .iter()
+                                    .filter(|t| !t.quoted && t.text == "?")
+                                    .enumerate()
+                                {
+                                    let Some(value) = values.get(index) else {
+                                        return Ok(None);
+                                    };
+                                    if param.start < prefix_end
+                                        || param.start >= start && param.start < end.start
+                                    {
+                                        params.push(value.clone());
+                                    }
+                                }
+                                if let Some(rewritten) = rewrite_inner(
+                                    db,
+                                    &inner,
+                                    &params,
+                                    cancellation,
+                                    nesting + 1,
+                                    true,
+                                )? && let Some(rewritten) = rewritten.strip_prefix(prefix)
+                                {
+                                    let mut result = sql.to_owned();
+                                    result.replace_range(start..end.start, rewritten);
+                                    return Ok(Some(
+                                        rewrite_inner(
+                                            db,
+                                            &result,
+                                            values,
+                                            cancellation,
+                                            nesting + 1,
+                                            false,
+                                        )?
+                                        .unwrap_or(result),
+                                    ));
+                                }
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
     let mut depth = 0usize;
     let mut unions = Vec::new();
     let mut suffix = sql.len();

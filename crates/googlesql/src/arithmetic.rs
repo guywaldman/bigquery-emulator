@@ -420,7 +420,7 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
             || v.starts_with("CORR(")
             || v.contains("COVAR_POP(")
             || v.contains("COVAR_SAMP(")
-            || (approximate && v.ends_with(" AS DOUBLE)"))
+            || v.ends_with(" AS DOUBLE)")
     }) || (approximate && operators.contains(&'/'));
     let integer_grouping = grouping
         && values.iter().all(|value| {
@@ -504,15 +504,19 @@ fn rewrite_aggregate_arithmetic(sql: &str) -> Option<String> {
         .collect::<Vec<_>>();
     let mut from = from.to_string();
     if let Some((before, order)) = super::clause(&from, "ORDER BY") {
+        let (order, limit) = super::clause(order, "LIMIT")
+            .map_or((order, String::new()), |(order, limit)| {
+                (order, format!(" LIMIT {limit}"))
+            });
         let (order, direction) = order_direction(order);
         if let Some((_, alias)) = aliases
             .iter()
             .find(|(expr, _)| expr.eq_ignore_ascii_case(order.trim()))
         {
-            from = format!("{before} ORDER BY {alias} {direction}");
+            from = format!("{before} ORDER BY {alias} {direction}{limit}");
             changed = true;
         } else if let Some(order) = aggregate_expression(order) {
-            from = format!("{before} ORDER BY {order} {direction}");
+            from = format!("{before} ORDER BY {order} {direction}{limit}");
             changed = true;
         }
     }
@@ -682,6 +686,43 @@ fn rewrite_window_groups(sql: &str, depth: usize) -> Option<String> {
             let end = super::skip_quoted(&chars, i)?;
             out.extend(chars[i..end].iter());
             i = end;
+        } else if chars[i] == '-'
+            && out
+                .trim_end()
+                .chars()
+                .next_back()
+                .is_none_or(|c| matches!(c, '(' | ',' | '+' | '-' | '*' | '/'))
+            || chars[i] == '-'
+                && out.split_whitespace().next_back().is_some_and(|word| {
+                    ["SELECT", "THEN", "ELSE"]
+                        .iter()
+                        .any(|k| word.eq_ignore_ascii_case(k))
+                })
+        {
+            let mut start = i + 1;
+            while chars.get(start).is_some_and(|c| c.is_whitespace()) {
+                start += 1;
+            }
+            if let Some(name) = [
+                "bq_internal.`window_numeric_sum`",
+                "bq_internal.\"window_numeric_sum\"",
+            ]
+            .into_iter()
+            .find(|name| {
+                chars
+                    .get(start..start + name.len())
+                    .is_some_and(|value| value.iter().copied().eq(name.chars()))
+            }) && chars.get(start + name.len()) == Some(&'(')
+            {
+                let end = super::function_args(&chars, start + name.len()).ok()?.1;
+                let value: String = chars[start..end].iter().collect();
+                out.push_str(&format!("list_transform([{value}], lambda v: -v)[1]"));
+                i = end;
+                changed = true;
+            } else {
+                out.push('-');
+                i += 1;
+            }
         } else if chars[i] == '(' {
             let (_, end) = super::function_args(&chars, i).ok()?;
             let inner: String = chars[i + 1..end - 1].iter().collect();

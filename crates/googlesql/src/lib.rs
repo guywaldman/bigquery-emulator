@@ -31,6 +31,7 @@ mod pipe;
 mod pipe_if;
 mod pivot_names;
 mod quantified;
+mod query_blocks;
 mod range_sessionize;
 mod recursive_sets;
 mod stat_aggregation;
@@ -81,6 +82,20 @@ pub fn translate(
 ) -> Result<(String, Vec<Parameter>), &'static str> {
     translate_typed(project, default, sql, &|_| Ok(None))
 }
+
+fn rewrite_aliases(sql: &str) -> Result<alloc::borrow::Cow<'_, str>, &'static str> {
+    let qualified = group_alias::qualify(sql)?;
+    let having = group_alias::having(&qualified)?;
+    let rewritten = group_alias::rewrite(&having)?;
+    if matches!(qualified, alloc::borrow::Cow::Borrowed(_))
+        && matches!(having, alloc::borrow::Cow::Borrowed(_))
+        && matches!(rewritten, alloc::borrow::Cow::Borrowed(_))
+    {
+        Ok(alloc::borrow::Cow::Borrowed(sql))
+    } else {
+        Ok(alloc::borrow::Cow::Owned(rewritten.into_owned()))
+    }
+}
 /// Translates SQL and records parameter order, using the supplied parameter types.
 pub fn translate_typed(
     project: &str,
@@ -105,10 +120,9 @@ pub fn translate_typed(
             .get(..prefix.len())
             .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
     });
-    let sql = struct_star::rewrite(sql)?;
+    let sql = query_blocks::rewrite(sql, struct_star::rewrite)?;
     let sql = group_rows::rewrite(&sql)?;
-    let sql = group_alias::qualify(&sql)?;
-    let sql = group_alias::rewrite(&sql)?;
+    let sql = query_blocks::rewrite(&sql, rewrite_aliases)?;
     let sql = grouping_ordinals::rewrite(&sql)?;
     let sql = grouping_projection::rewrite(&sql)?;
     let sql = group_all::rewrite(&sql)?;
@@ -634,7 +648,12 @@ pub fn translate_typed(
             table = false;
         }
     }
-    let out = arithmetic::rewrite(out);
+    let out = query_blocks::rewrite(&out, |sql| {
+        Ok(alloc::borrow::Cow::Owned(arithmetic::rewrite(
+            String::from(sql),
+        )))
+    })?
+    .into_owned();
     cancellation::check()?;
     Ok((out, params))
 }
@@ -2625,7 +2644,15 @@ fn rewrite_function_dispatch(
         }
         ("ABS" | "SIGN", [value]) => {
             let name = upper.to_ascii_lowercase();
-            if value.starts_with("CAST(list_transform([struct_pack(")
+            let upper_value = value.to_ascii_uppercase();
+            if upper_value.contains("WINDOW_NUMERIC_SUM") {
+                format!("list_transform([{value}], lambda v: bq_internal.`big_{name}`(v))[1]")
+            } else if ["COVAR_POP(", "COVAR_SAMP(", "CORR("]
+                .iter()
+                .any(|function| upper_value.contains(function))
+            {
+                format!("{name}(CAST({value} AS DOUBLE))")
+            } else if value.starts_with("CAST(list_transform([struct_pack(")
                 && value.ends_with(" AS DOUBLE)")
             {
                 format!("CAST({name}({value}) AS DOUBLE)")
@@ -2875,8 +2902,11 @@ fn rewrite_function_dispatch(
         ("TO_HEX", [value]) => format!("lower(hex({value}))"),
         ("SAFE_DIVIDE", [a, b])
             if [a, b].iter().any(|v| {
-                v.to_ascii_uppercase().contains("OVER(")
-                    || v.to_ascii_uppercase().contains("OVER (")
+                let upper = v.to_ascii_uppercase();
+                upper.contains("OVER(")
+                    || upper.contains("OVER (")
+                    || upper.contains("BIG_SUM")
+                    || upper.contains("COUNT(")
             }) =>
         {
             format!(
@@ -3124,7 +3154,7 @@ fn rewrite_function_dispatch(
                     .is_some_and(|(word, _)| word.eq_ignore_ascii_case("OVER")) =>
         {
             format!(
-                "CASE WHEN COUNT(CASE WHEN {a} IS NOT NULL AND {b} IS NOT NULL THEN 1 END) < 2 THEN NULL ELSE corr({a}, {b}) END"
+                "(CASE WHEN main.`<`(COUNT(CASE WHEN {a} IS NOT NULL AND {b} IS NOT NULL THEN 1 END), CAST(2 AS BIGINT)) THEN NULL ELSE corr({a}, {b}) END)"
             )
         }
         ("CORR", [a, b]) => format!("corr({a}, {b})"),
@@ -4651,8 +4681,10 @@ fn temporal_parse(fmt: &str, value: &str, default_year: bool, safe: bool) -> Str
     let function = if safe { "try_strptime" } else { "strptime" };
     let trimmed = fmt.trim();
     let chars: Vec<char> = trimmed.chars().collect();
-    let literal = if chars.first() == Some(&'\'') && skip_quoted(&chars, 0) == Some(chars.len()) {
-        literals::decode_string(&trimmed[1..trimmed.len() - 1], '\'', true).ok()
+    let literal = if let Some(&quote @ ('\'' | '"')) = chars.first()
+        && skip_quoted(&chars, 0) == Some(chars.len())
+    {
+        literals::decode_string(&trimmed[1..trimmed.len() - 1], quote, true).ok()
     } else {
         None
     };
