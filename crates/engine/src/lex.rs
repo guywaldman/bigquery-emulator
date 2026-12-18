@@ -96,6 +96,192 @@ pub(super) fn has_lateral_array_subquery(sql: &str) -> bool {
         })
 }
 
+pub(super) fn retry_correlated_generated_array(sql: &str) -> Option<String> {
+    let contains = |word: &[u8]| {
+        sql.as_bytes()
+            .windows(word.len())
+            .any(|part| part.eq_ignore_ascii_case(word))
+    };
+    if !contains(b"UNNEST") || !(contains(b"GENERATE_ARRAY") || contains(b"JSON_QUERY_ARRAY")) {
+        return None;
+    }
+    let tokens = tokens(sql, false);
+    if !is_read_only_select(&tokens) {
+        return None;
+    }
+    let parameters = tokens
+        .iter()
+        .filter(|token| !token.quoted && token.text == "?")
+        .collect::<Vec<_>>();
+    if !parameters.is_empty() {
+        let mut numbered = sql.to_owned();
+        for (index, token) in parameters.into_iter().enumerate().rev() {
+            numbered.replace_range(token.start..token.end, &format!("${}", index + 1));
+        }
+        return retry_correlated_generated_array(&numbered);
+    }
+    let mut depth = 0usize;
+    let mut select = None;
+    let mut from = None;
+    let mut join = None;
+    for (i, token) in tokens.iter().enumerate() {
+        if token.quoted {
+            continue;
+        }
+        if token.text == "(" {
+            depth += 1;
+            continue;
+        }
+        if token.text == ")" {
+            depth = depth.checked_sub(1)?;
+            continue;
+        }
+        if depth != 0 {
+            continue;
+        }
+        if from.is_none() && token.text.eq_ignore_ascii_case("SELECT") {
+            select = Some(i);
+        }
+        if from.is_none() && token.text.eq_ignore_ascii_case("FROM") {
+            from = Some(i);
+            continue;
+        }
+        if let Some(start) = from {
+            if token.text.eq_ignore_ascii_case("JOIN") {
+                if tokens
+                    .get(i + 1)
+                    .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("UNNEST"))
+                {
+                    let prefix = if i > start + 2
+                        && tokens[i - 1].text.eq_ignore_ascii_case("OUTER")
+                        && tokens[i - 2].text.eq_ignore_ascii_case("LEFT")
+                    {
+                        i - 2
+                    } else if i > start + 1
+                        && ["CROSS", "LEFT", "INNER"]
+                            .iter()
+                            .any(|word| tokens[i - 1].text.eq_ignore_ascii_case(word))
+                    {
+                        i - 1
+                    } else if i > start + 1
+                        && ["RIGHT", "FULL", "OUTER"]
+                            .iter()
+                            .any(|word| tokens[i - 1].text.eq_ignore_ascii_case(word))
+                    {
+                        return None;
+                    } else {
+                        i
+                    };
+                    join = Some((prefix, i + 1));
+                }
+                break;
+            }
+            if token.text == ","
+                || ["WHERE", "GROUP", "ORDER", "QUALIFY", "LIMIT", "UNION"]
+                    .iter()
+                    .any(|word| token.text.eq_ignore_ascii_case(word))
+            {
+                break;
+            }
+        }
+    }
+    let from = from?;
+    let (join_start, unnest) = join?;
+    let select = select?;
+    for index in select + 1..from {
+        if !tokens[index].quoted
+            && tokens[index].text == "*"
+            && !(index >= 2
+                && tokens[index - 1].text == "("
+                && tokens[index - 2].text.eq_ignore_ascii_case("COUNT")
+                && tokens.get(index + 1).is_some_and(|token| token.text == ")"))
+            && !(index > select + 1
+                && !["(", ",", ".", "SELECT"]
+                    .iter()
+                    .any(|text| tokens[index - 1].text.eq_ignore_ascii_case(text))
+                && tokens.get(index + 1).is_some_and(|token| {
+                    !["FROM", ")", ","]
+                        .iter()
+                        .any(|text| token.text.eq_ignore_ascii_case(text))
+                }))
+        {
+            return None;
+        }
+    }
+    if join_start <= from + 1 || tokens.get(unnest + 1)?.text != "(" {
+        return None;
+    }
+    let mut nesting = 1usize;
+    let mut close = unnest + 2;
+    while close < tokens.len() && nesting != 0 {
+        if !tokens[close].quoted {
+            if tokens[close].text == "(" {
+                nesting += 1;
+            }
+            if tokens[close].text == ")" {
+                nesting -= 1;
+            }
+        }
+        if nesting != 0 {
+            close += 1;
+        }
+    }
+    if close >= tokens.len() {
+        return None;
+    }
+    let expression = sql[tokens[unnest + 1].end..tokens[close].start].trim();
+    let upper = expression.to_ascii_uppercase();
+    if !upper.contains("GENERATE_ARRAY") && !upper.contains("JSON_QUERY_ARRAY") {
+        return None;
+    }
+    let last = join_start - 1;
+    let alias = if tokens[last].text == ")" {
+        if last < from + 4 || tokens[last - 2].text != "(" {
+            return None;
+        }
+        &tokens[last - 3].text
+    } else {
+        &tokens[last].text
+    };
+    if alias.is_empty() || !alias.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let source = sql[tokens[from + 1].start..tokens[join_start].start].trim();
+    let scalar_alias = source
+        .trim_start()
+        .to_ascii_uppercase()
+        .starts_with("UNNEST(")
+        && tokens[last].text == ")"
+        && tokens[last - 1].text.eq_ignore_ascii_case(alias);
+    if !scalar_alias {
+        for index in (select + 1..from).chain(close + 1..tokens.len()) {
+            if tokens[index].text.eq_ignore_ascii_case(alias)
+                && tokens.get(index + 1).is_none_or(|next| next.text != ".")
+                && index
+                    .checked_sub(1)
+                    .and_then(|previous| tokens.get(previous))
+                    .is_none_or(|previous| previous.text != ".")
+            {
+                return None;
+            }
+        }
+    }
+    let mut generated = "__bq_lateral_array".to_owned();
+    let lowercase = sql.to_ascii_lowercase();
+    while lowercase.contains(&generated) {
+        generated.push('_');
+    }
+    Some(format!(
+        "{}(SELECT *, {expression} AS {} FROM {source}) AS {} {}{}{}",
+        &sql[..tokens[from + 1].start],
+        googlesql::ident(&generated),
+        googlesql::ident(alias),
+        &sql[tokens[join_start].start..tokens[unnest + 1].end],
+        googlesql::ident(&generated),
+        &sql[tokens[close].start..]
+    ))
+}
+
 pub(super) fn retry_scalar_projection(sql: &str) -> Option<String> {
     let words = tokens(sql, false);
     if !is_read_only_select(&words) {
@@ -677,6 +863,47 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
 #[cfg(test)]
 mod correlation_tests {
     use super::*;
+
+    #[test]
+    fn generated_array_retry_rejects_exposed_source_structs_and_mutations() {
+        for sql in [
+            "SELECT * FROM t CROSS JOIN UNNEST(bq_internal.generate_array(1,t.n)) x(x)",
+            "SELECT to_json(t) FROM t CROSS JOIN UNNEST(bq_internal.generate_array(1,t.n)) x(x)",
+            "SELECT count(struct_pack(*)) FROM t CROSS JOIN UNNEST(bq_internal.generate_array(1,t.n)) x(x)",
+            "SELECT x FROM t CROSS JOIN UNNEST(bq_internal.generate_array(1,t.n)) x(x) WHERE to_json(t) IS NOT NULL",
+            "INSERT INTO dest SELECT x FROM t CROSS JOIN UNNEST(bq_internal.generate_array(1,t.n)) x(x)",
+        ] {
+            assert!(retry_correlated_generated_array(sql).is_none(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn parameterized_preflight_does_not_execute_volatile_source() {
+        let engine = crate::Engine::open(None).unwrap();
+        engine
+            .lock()
+            .unwrap()
+            .execute_batch("CREATE SEQUENCE main.__bq_retry_sequence START 1")
+            .unwrap();
+        let config = serde_json::json!({"parameterMode":"POSITIONAL", "queryParameters":[{"parameterType":{"type":"INT64"},"parameterValue":{"value":"2"}},{"parameterType":{"type":"INT64"},"parameterValue":{"value":"1"}}]});
+        let sql = "WITH t AS (SELECT nextval('__bq_retry_sequence') AS id, ? AS n) SELECT id, x FROM t CROSS JOIN UNNEST(GENERATE_ARRAY(?,n)) x ORDER BY x";
+        let result = engine.query("p", sql, &config).unwrap();
+        assert_eq!(
+            result.rows,
+            vec![
+                serde_json::json!({"id":1,"x":1}),
+                serde_json::json!({"id":1,"x":2})
+            ]
+        );
+        let next: i64 = engine
+            .lock()
+            .unwrap()
+            .query_row("SELECT nextval('__bq_retry_sequence')", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(next, 2);
+    }
 
     #[test]
     fn scalar_retry_keeps_table_and_array_subqueries() {

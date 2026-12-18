@@ -195,6 +195,43 @@ fn has_aggregate(value: &str) -> bool {
     ]
     .iter()
     .any(|name| upper.contains(name))
+        || (upper.contains("LIST") && contains_list_aggregate(value))
+}
+
+fn contains_list_aggregate(value: &str) -> bool {
+    let chars: Vec<char> = value.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if let Ok(Some(end)) = super::skip_comment(&chars, i) {
+            i = end;
+        } else if matches!(chars[i], '\'' | '"' | '`') {
+            let Some(end) = super::skip_quoted(&chars, i) else {
+                return false;
+            };
+            i = end;
+        } else if (i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_'))
+            && chars.get(i..i + 4).is_some_and(|w| {
+                w[0].eq_ignore_ascii_case(&'l')
+                    && w[1].eq_ignore_ascii_case(&'i')
+                    && w[2].eq_ignore_ascii_case(&'s')
+                    && w[3].eq_ignore_ascii_case(&'t')
+            })
+            && chars
+                .get(i + 4)
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == '_'))
+        {
+            i += 4;
+            while chars.get(i).is_some_and(|c| c.is_whitespace()) {
+                i += 1;
+            }
+            if chars.get(i) == Some(&'(') {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
@@ -229,6 +266,23 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
         }
         if chars.get(i) == Some(&'(') {
             i = super::function_args(&chars, i).ok()?.1;
+        }
+        while chars.get(i) == Some(&'.') {
+            i += 1;
+            if matches!(chars.get(i), Some('"' | '`')) {
+                i = super::skip_quoted(&chars, i)?;
+            } else {
+                let start = i;
+                while chars
+                    .get(i)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                {
+                    i += 1;
+                }
+                if i == start {
+                    return None;
+                }
+            }
         }
         let after_function = i;
         while chars.get(i).is_some_and(|c| c.is_whitespace()) {

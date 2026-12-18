@@ -82,3 +82,79 @@ fn bytes_string_aggregate_in_pivot() {
     );
     assert_eq!(r.schema["fields"][1]["type"], "BYTES");
 }
+
+#[test]
+fn integer_sum_pivot_unpivot_preserves_type_and_json() {
+    let e = Engine::open(None).unwrap();
+    e.query(
+        "p",
+        "CREATE TABLE p2 AS SELECT 'a' k, 5050000 v UNION ALL SELECT 'b', 7",
+        &json!({}),
+    )
+    .unwrap();
+    let pivot = "(SELECT k,v FROM p2) PIVOT(SUM(v) AS total FOR k IN ('a','b','c'))";
+    let r = e
+        .query("p", &format!("SELECT * FROM {pivot}"), &json!({}))
+        .unwrap();
+    assert_eq!(
+        r.rows,
+        vec![json!({"total_a":5050000,"total_b":7,"total_c":null})]
+    );
+    assert!(
+        r.schema["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["type"] == "INTEGER")
+    );
+    let q = format!(
+        "SELECT k, v, TYPEOF(v) AS typ, TO_JSON_STRING(STRUCT(v AS v)) AS j FROM (SELECT * FROM {pivot}) UNPIVOT(v FOR k IN (total_a,total_b,total_c)) ORDER BY k"
+    );
+    let r = e.query("p", &q, &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            json!({"k":"total_a","v":5050000,"typ":"INT64","j":"{\"v\":5050000}"}),
+            json!({"k":"total_b","v":7,"typ":"INT64","j":"{\"v\":7}"})
+        ]
+    );
+    assert_eq!(r.schema["fields"][1]["type"], "INTEGER");
+    let r=e.query("p","SELECT * FROM (SELECT k,v FROM p2) PIVOT(SUM(v) AS total, COUNT(*) AS n FOR k IN ('a','b'))",&json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![json!({"total_a":5050000,"n_a":1,"total_b":7,"n_b":1})]
+    );
+}
+
+#[test]
+fn pivot_sum_preserves_numeric_and_float_types_and_overflow() {
+    let e = Engine::open(None).unwrap();
+    e.query("p", "CREATE TABLE p3 AS SELECT 'a' k, NUMERIC '1.25' n, CAST(1.5 AS FLOAT64) f UNION ALL SELECT 'a', NUMERIC '2.5', CAST(2.5 AS FLOAT64)", &json!({})).unwrap();
+    let r=e.query("p", "SELECT * FROM (SELECT k,n,f FROM p3) PIVOT(SUM(n) AS sn, SUM(f) AS sf FOR k IN ('a','b'))", &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![json!({"sn_a":"3.750000000","sf_a":4.0,"sn_b":null,"sf_b":null})]
+    );
+    let fields = r.schema["fields"].as_array().unwrap();
+    assert_eq!(
+        fields
+            .iter()
+            .map(|f| f["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["NUMERIC", "FLOAT", "NUMERIC", "FLOAT"]
+    );
+    e.query(
+        "p",
+        "CREATE TABLE p4 AS SELECT 'a' k, 9223372036854775807 v UNION ALL SELECT 'a', 1",
+        &json!({}),
+    )
+    .unwrap();
+    assert!(
+        e.query(
+            "p",
+            "SELECT * FROM (SELECT k,v FROM p4) PIVOT(SUM(v) AS total FOR k IN ('a'))",
+            &json!({})
+        )
+        .is_err()
+    );
+}

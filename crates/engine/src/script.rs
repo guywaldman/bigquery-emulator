@@ -424,6 +424,164 @@ struct Runner<'a> {
     cleanup_ids: Vec<String>,
     output: Option<QueryResult>,
 }
+fn temp_struct_update(db: &duckdb::Connection, sql: &str) -> Result<Option<String>> {
+    let tokens = lex::tokens(sql, false);
+    if tokens.len() < 7 || !tokens[0].text.eq_ignore_ascii_case("UPDATE") {
+        return Ok(None);
+    }
+    let Some(set) = tokens
+        .iter()
+        .position(|t| !t.quoted && t.text.eq_ignore_ascii_case("SET"))
+    else {
+        return Ok(None);
+    };
+    if tokens
+        .get(set + 2)
+        .is_none_or(|t| t.quoted || t.text != ".")
+        || tokens
+            .get(set + 4)
+            .is_none_or(|t| t.quoted || t.text != "=")
+    {
+        return Ok(None);
+    }
+    let target = &tokens[1];
+    if tokens.get(2).is_some_and(|t| !t.quoted && t.text == ".") {
+        return Ok(None);
+    }
+    let temporary: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM duckdb_tables() WHERE temporary AND lower(table_name)=lower(?))",
+        [&target.text], |row| row.get(0),
+    )?;
+    if !temporary {
+        return Ok(None);
+    }
+    let mut depth = 0usize;
+    let mut end = tokens.len();
+    for (index, token) in tokens.iter().enumerate().skip(set + 5) {
+        if token.quoted {
+            continue;
+        }
+        match token.text.as_str() {
+            "(" | "[" => depth += 1,
+            ")" | "]" => depth = depth.saturating_sub(1),
+            "," if depth == 0 => return Ok(None),
+            ";" if depth == 0 => {
+                end = index;
+                break;
+            }
+            word if depth == 0 && word.eq_ignore_ascii_case("WHERE") => {
+                end = index;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let end_byte = tokens.get(end).map_or(sql.len(), |t| t.start);
+    let value = sql[tokens[set + 4].end..end_byte].trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let root = googlesql::ident(&tokens[set + 1].text);
+    let field = googlesql::ident(&tokens[set + 3].text);
+    let field_literal = tokens[set + 3].text.replace('\'', "''");
+    Ok(Some(format!(
+        "{} {root}=CASE WHEN typeof(struct_extract({root}, '{field_literal}')) IS NULL THEN NULL WHEN {root} IS NULL THEN NULL ELSE struct_update({root}, {field}:=({value})) END {}",
+        &sql[..tokens[set].end],
+        &sql[end_byte..]
+    )))
+}
+
+fn temp_array_types(sql: &str) -> String {
+    fn rewrite(chars: &[char], depth: usize) -> String {
+        if depth > 64 {
+            return chars.iter().collect();
+        }
+        let mut out = String::new();
+        let mut i = 0;
+        while i < chars.len() {
+            if matches!(chars[i], '\'' | '"' | '`') {
+                let quote = chars[i];
+                out.push(quote);
+                i += 1;
+                while i < chars.len() {
+                    let c = chars[i];
+                    out.push(c);
+                    i += 1;
+                    if c == quote {
+                        if chars.get(i) == Some(&quote) {
+                            out.push(quote);
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            } else if (i == 0 || !chars[i - 1].is_ascii_alphanumeric() && chars[i - 1] != '_')
+                && chars
+                    .get(i..i + 5)
+                    .is_some_and(|v| v.iter().map(|c| c.to_ascii_uppercase()).eq("ARRAY".chars()))
+            {
+                let mut open = i + 5;
+                while chars.get(open).is_some_and(|c| c.is_whitespace()) {
+                    open += 1;
+                }
+                if chars.get(open) != Some(&'<') {
+                    out.push(chars[i]);
+                    i += 1;
+                    continue;
+                }
+                let mut depth = 1usize;
+                let mut end = open + 1;
+                while end < chars.len() && depth > 0 {
+                    if chars[end] == '<' {
+                        depth += 1;
+                    }
+                    if chars[end] == '>' {
+                        depth -= 1;
+                    }
+                    end += 1;
+                }
+                if depth != 0 {
+                    out.push(chars[i]);
+                    i += 1;
+                    continue;
+                }
+                out.push_str(&rewrite(&chars[open + 1..end - 1], depth + 1));
+                out.push_str("[]");
+                i = end;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+    let tokens = lex::tokens(sql, false);
+    if !tokens.get(4).is_some_and(|t| !t.quoted && t.text == "(") {
+        return sql.to_owned();
+    }
+    let mut depth = 0usize;
+    for token in tokens.iter().skip(4) {
+        if !token.quoted && token.text == "(" {
+            depth += 1;
+        }
+        if !token.quoted && token.text == ")" {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                let start = tokens[4].end;
+                let body: Vec<char> = sql[start..token.start].chars().collect();
+                return format!(
+                    "{}{}{}",
+                    &sql[..start],
+                    rewrite(&body, 0),
+                    &sql[token.start..]
+                );
+            }
+        }
+    }
+    sql.to_owned()
+}
+
 impl Runner<'_> {
     fn record_sql_job(&mut self, sql: &str, start: i64) {
         let size = if sql.len() <= 64 * 1024 { sql.len() } else { 0 };
@@ -450,9 +608,163 @@ impl Runner<'_> {
         self.next_id += 1;
         format!("__bq_script_{}_{}", self.script_id, self.next_id)
     }
-    fn rewrite(&self, sql: &str) -> String {
+    fn source_columns(
+        &self,
+        prefix: &str,
+        source: &str,
+    ) -> Result<std::collections::HashSet<String>> {
+        let query = self.rewrite_inner(&format!("{prefix} SELECT * FROM {source}"), false)?;
+        let invalid_scope = || Error::InvalidQuery("Cannot resolve script variable scope".into());
+        let (native, values) = bind_sql(self.project, self.default, &query, self.config)
+            .map_err(|_| invalid_scope())?;
+        let mut stmt = self
+            .db
+            .prepare(&format!("DESCRIBE {native}"))
+            .map_err(|_| invalid_scope())?;
+        let mut rows = stmt
+            .query(duckdb::params_from_iter(values.iter()))
+            .map_err(|_| invalid_scope())?;
+        let mut columns = std::collections::HashSet::new();
+        while let Some(row) = rows.next().map_err(|_| invalid_scope())? {
+            columns.insert(
+                row.get::<_, String>(0)
+                    .map_err(|_| invalid_scope())?
+                    .to_ascii_lowercase(),
+            );
+        }
+        Ok(columns)
+    }
+    fn rewrite(&self, sql: &str) -> Result<String> {
+        self.rewrite_inner(sql, true)
+    }
+    fn rewrite_inner(&self, sql: &str, inspect_columns: bool) -> Result<String> {
         let tokens = lex::tokens(sql, true);
-        let mut shadowed = std::collections::HashSet::new();
+        let mut depths = Vec::with_capacity(tokens.len());
+        let mut depth = 0usize;
+        for token in &tokens {
+            if !token.quoted && token.text == ")" {
+                depth = depth.saturating_sub(1);
+            }
+            depths.push(depth);
+            if !token.quoted && token.text == "(" {
+                depth += 1;
+            }
+        }
+        let declaration = if tokens
+            .first()
+            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("CREATE"))
+            && tokens.get(1).is_some_and(|t| {
+                !t.quoted
+                    && ["TEMP", "TEMPORARY"]
+                        .iter()
+                        .any(|w| t.text.eq_ignore_ascii_case(w))
+            })
+            && tokens
+                .get(2)
+                .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("TABLE"))
+            && tokens.get(4).is_some_and(|t| !t.quoted && t.text == "(")
+        {
+            (5..tokens.len())
+                .find(|&i| !tokens[i].quoted && tokens[i].text == ")" && depths[i] == depths[4])
+                .map(|end| (4, end))
+        } else {
+            None
+        };
+        let insert_columns = if tokens
+            .first()
+            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("INSERT"))
+            && tokens
+                .get(1)
+                .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("INTO"))
+            && tokens.get(3).is_some_and(|t| !t.quoted && t.text == "(")
+        {
+            (4..tokens.len())
+                .find(|&i| !tokens[i].quoted && tokens[i].text == ")" && depths[i] == depths[3])
+                .map(|end| (3, end))
+        } else {
+            None
+        };
+        let mut scopes = Vec::new();
+        if inspect_columns && !self.variables.is_empty() {
+            if tokens
+                .first()
+                .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("UPDATE"))
+                && let Some(set) = tokens
+                    .iter()
+                    .position(|t| !t.quoted && t.text.eq_ignore_ascii_case("SET"))
+                && tokens[set + 1..]
+                    .iter()
+                    .any(|t| !t.quoted && self.variables.contains_key(&t.text.to_ascii_lowercase()))
+            {
+                let source = &sql[tokens[0].end..tokens[set].start];
+                scopes.push((0, tokens.len(), 0, self.source_columns("", source)?));
+            }
+            for (start, token) in tokens.iter().enumerate() {
+                if token.quoted || !token.text.eq_ignore_ascii_case("SELECT") {
+                    continue;
+                }
+                let level = depths[start];
+                let end = (start + 1..tokens.len())
+                    .find(|&i| {
+                        depths[i] < level
+                            || (depths[i] == level
+                                && !tokens[i].quoted
+                                && ["UNION", "EXCEPT", "INTERSECT"]
+                                    .iter()
+                                    .any(|w| tokens[i].text.eq_ignore_ascii_case(w)))
+                    })
+                    .unwrap_or(tokens.len());
+                let from = (start + 1..end).find(|&i| {
+                    depths[i] == level
+                        && !tokens[i].quoted
+                        && tokens[i].text.eq_ignore_ascii_case("FROM")
+                });
+                let mut columns = std::collections::HashSet::new();
+                if let Some(from) = from {
+                    let source_end = (from + 1..end)
+                        .find(|&i| {
+                            depths[i] == level
+                                && !tokens[i].quoted
+                                && [
+                                    "WHERE", "GROUP", "HAVING", "QUALIFY", "WINDOW", "ORDER",
+                                    "LIMIT",
+                                ]
+                                .iter()
+                                .any(|w| tokens[i].text.eq_ignore_ascii_case(w))
+                        })
+                        .unwrap_or(end);
+                    let candidate = (start + 1..from).chain(source_end..end).any(|i| {
+                        let t = &tokens[i];
+                        !t.quoted
+                            && self.variables.contains_key(&t.text.to_ascii_lowercase())
+                            && !tokens.get(i.wrapping_sub(1)).is_some_and(|p| {
+                                !p.quoted
+                                    && (p.text == "."
+                                        || p.text == "@"
+                                        || p.text.eq_ignore_ascii_case("AS"))
+                            })
+                            && !tokens.get(i + 1).is_some_and(|n| n.text == "(")
+                    });
+                    if candidate {
+                        let end_byte = tokens.get(source_end).map_or(sql.len(), |t| t.start);
+                        let source = &sql[tokens[from].end..end_byte];
+                        let prefix = if level == 0
+                            && sql[..token.start]
+                                .trim_start()
+                                .get(..4)
+                                .is_some_and(|w| w.eq_ignore_ascii_case("WITH"))
+                        {
+                            &sql[..token.start]
+                        } else {
+                            ""
+                        };
+                        columns = self.source_columns(prefix, source)?;
+                    }
+                }
+                scopes.push((start, end, level, columns));
+            }
+        }
+        let mut unnests = Vec::new();
         for (i, token) in tokens.iter().enumerate() {
             if token.quoted
                 || !token.text.eq_ignore_ascii_case("UNNEST")
@@ -481,7 +793,18 @@ impl Runner<'_> {
                                     .chars()
                                     .all(|c| c.is_ascii_alphanumeric() || c == '_')
                         }) {
-                            shadowed.insert(alias.text.to_ascii_lowercase());
+                            let owner = scopes
+                                .iter()
+                                .filter(|(start, end, _, _)| *start <= i && i < *end)
+                                .max_by_key(|(start, _, level, _)| (*level, *start))
+                                .map(|(start, _, _, _)| *start);
+                            unnests.push((
+                                i,
+                                end,
+                                alias.start,
+                                alias.text.to_ascii_lowercase(),
+                                owner,
+                            ));
                         }
                         break;
                     }
@@ -498,16 +821,80 @@ impl Runner<'_> {
                 replacements.push((token.start, tokens[i + 1].end, String::new()));
                 continue;
             }
+            if declaration.is_some_and(|(start, end)| start < i && i < end)
+                || insert_columns.is_some_and(|(start, end)| start < i && i < end)
+                || unnests
+                    .iter()
+                    .any(|(_, _, alias, _, _)| *alias == token.start)
+            {
+                continue;
+            }
+            let previous = tokens.get(i.wrapping_sub(1));
+            let next = tokens.get(i + 1);
+            let implicit_alias = previous.is_some_and(|p| {
+                token.start > p.end
+                    && (p.quoted
+                        || p.text
+                            .chars()
+                            .last()
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == ')'))
+                    && ![
+                        "SELECT", "DISTINCT", "ALL", "THEN", "ELSE", "WHEN", "BY", "AND", "OR",
+                        "NOT", "IS", "FROM", "OFFSET", "LIMIT", "INTERVAL",
+                    ]
+                    .iter()
+                    .any(|w| p.text.eq_ignore_ascii_case(w))
+            }) && next.is_none_or(|n| {
+                !n.quoted
+                    && [",", ")", ";", "FROM"]
+                        .iter()
+                        .any(|w| n.text.eq_ignore_ascii_case(w))
+            });
+            let relation_from = previous
+                .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("FROM"))
+                && (i >= 2 && tokens[i - 2].text.eq_ignore_ascii_case("DELETE")
+                    || (0..i.saturating_sub(1))
+                        .rev()
+                        .take_while(|&j| depths[j] >= depths[i])
+                        .any(|j| {
+                            depths[j] == depths[i]
+                                && !tokens[j].quoted
+                                && tokens[j].text.eq_ignore_ascii_case("SELECT")
+                        }));
             if token.quoted
+                || implicit_alias
+                || relation_from
+                || previous.is_some_and(|t| {
+                    !t.quoted
+                        && ["AS", "JOIN", "INTO", "UPDATE", "TABLE"]
+                            .iter()
+                            .any(|word| t.text.eq_ignore_ascii_case(word))
+                })
                 || tokens.get(i.wrapping_sub(1)).is_some_and(|t| t.text == ".")
                 || tokens.get(i.wrapping_sub(1)).is_some_and(|t| t.text == "@")
                 || tokens.get(i + 1).is_some_and(|t| t.text == "(")
             {
                 continue;
             }
-            if !shadowed.contains(&token.text.to_ascii_lowercase())
-                && let Some(name) = self.variables.get(&token.text.to_ascii_lowercase())
-            {
+            let scope = scopes
+                .iter()
+                .filter(|(start, end, _, _)| *start <= i && i < *end)
+                .max_by_key(|(start, _, level, _)| (*level, *start));
+            let key = token.text.to_ascii_lowercase();
+            let in_own_unnest = unnests.iter().any(|(start, end, _, alias, owner)| {
+                *start < i
+                    && i < *end
+                    && alias == &key
+                    && scope.is_some_and(|s| Some(s.0) == *owner)
+            });
+            let column = !in_own_unnest
+                && scope.is_some_and(|(start, _, _, columns)| {
+                    columns.contains(&key)
+                        || unnests
+                            .iter()
+                            .any(|(_, _, _, alias, owner)| alias == &key && *owner == Some(*start))
+                });
+            if !column && let Some(name) = self.variables.get(&token.text.to_ascii_lowercase()) {
                 replacements.push((
                     token.start,
                     token.end,
@@ -518,10 +905,10 @@ impl Runner<'_> {
         for (start, end, value) in replacements.into_iter().rev() {
             output.replace_range(start..end, &value);
         }
-        output
+        Ok(output)
     }
     fn bind(&self, sql: &str, config: &Value) -> Result<(String, Vec<duckdb::types::Value>)> {
-        let source = self.rewrite(sql);
+        let source = self.rewrite(sql)?;
         let (sql, values) = bind_sql(self.project, self.default, &source, config)?;
         Ok((wildcard::expand(self.db, sql)?, values))
     }
@@ -544,6 +931,9 @@ impl Runner<'_> {
             .db
             .prepare(&sql)
             .map_err(|e| diagnostics::query(e, Some(source), self.project, self.default, "US"))?;
+        let logical_types: Vec<_> = (0..stmt.column_count())
+            .map(|index| stmt.column_logical_type(index))
+            .collect();
         let stream = stmt
             .stream_arrow(duckdb::params_from_iter(values.iter()))
             .map_err(|e| diagnostics::query(e, Some(source), self.project, self.default, "US"))?;
@@ -553,7 +943,16 @@ impl Runner<'_> {
             .fields()
             .iter()
             .zip(names)
-            .map(|(field, name)| field.as_ref().clone().with_name(name))
+            .enumerate()
+            .map(|(index, (field, name))| {
+                logical_types
+                    .get(index)
+                    .map_or_else(
+                        || field.as_ref().clone(),
+                        |typ| json_schema::annotate(field, typ),
+                    )
+                    .with_name(name)
+            })
             .collect::<Vec<_>>();
         let renamed = std::sync::Arc::new(arrow_schema::Schema::new_with_metadata(
             fields,
@@ -564,9 +963,20 @@ impl Runner<'_> {
         let mut bytes = 0usize;
         for batch in stream {
             let batch = batch?;
-            let batch =
-                arrow_array::RecordBatch::try_new(renamed.clone(), batch.columns().to_vec())
-                    .map_err(|e| Error::Internal(e.to_string()))?;
+            let columns = batch
+                .columns()
+                .iter()
+                .zip(renamed.fields())
+                .map(|(array, field)| {
+                    if array.data_type() == field.data_type() {
+                        Ok(array.clone())
+                    } else {
+                        json_schema::retype(array, field.data_type())
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let batch = arrow_array::RecordBatch::try_new(renamed.clone(), columns)
+                .map_err(|e| Error::Internal(e.to_string()))?;
             let data = encode_json_rows(&batch)?;
             bytes = bytes.saturating_add(data.len());
             if bytes > 10 * 1024 * 1024 {
@@ -1110,9 +1520,9 @@ impl Runner<'_> {
                     window[0].start,
                     window[2].end,
                     format!(
-                        "struct_extract(`{}`, '{}')",
+                        "(`{}`).`{}`",
                         window[0].text.replace('`', "\\`"),
-                        window[2].text.replace('\'', "''")
+                        window[2].text.replace('`', "\\`")
                     ),
                 ));
             }
@@ -1409,6 +1819,33 @@ impl Runner<'_> {
                         let temporary_table = is(0, "CREATE")
                             && (is(1, "TEMP") || is(1, "TEMPORARY"))
                             && is(2, "TABLE");
+                        let temporary_alter = if is(0, "ALTER") && is(1, "TABLE") {
+                            let index = if is(2, "_SESSION")
+                                && tokens.get(3).is_some_and(|t| t.text == ".")
+                            {
+                                4
+                            } else {
+                                2
+                            };
+                            if let Some(target) = tokens.get(index)
+                                && tokens.get(index + 1).is_some_and(|t| {
+                                    !t.quoted
+                                        && ["ADD", "DROP", "RENAME"]
+                                            .iter()
+                                            .any(|word| t.text.eq_ignore_ascii_case(word))
+                                })
+                                && is(index + 2, "COLUMN")
+                            {
+                                self.db.query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM duckdb_tables() WHERE temporary AND lower(table_name) = lower(?))",
+                                    [&target.text], |row| row.get::<_, bool>(0),
+                                )?
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
                         let transaction = (is(0, "BEGIN") || is(0, "COMMIT") || is(0, "ROLLBACK"))
                             && (tokens.len() == 1 || is(1, "TRANSACTION"));
                         let dml =
@@ -1484,10 +1921,20 @@ impl Runner<'_> {
                             self.record_sql_job(sql, job_start);
                             continue;
                         }
-                        if !temporary_table && !transaction && !dml {
+                        if !temporary_table && !temporary_alter && !transaction && !dml {
                             return Err(Error::InvalidQuery("Unsupported script statement".into()));
                         }
                         let (native, values) = self.bind(sql, self.config)?;
+                        let native = if temporary_table {
+                            temp_array_types(&native)
+                        } else {
+                            native
+                        };
+                        let native = if is(0, "UPDATE") {
+                            temp_struct_update(self.db, &native)?.unwrap_or(native)
+                        } else {
+                            native
+                        };
                         if values.is_empty() {
                             self.db.execute_batch(&native)?;
                         } else {

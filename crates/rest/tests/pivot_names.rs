@@ -90,3 +90,41 @@ async fn pivot_string_and_bytes_aggregates() {
     assert_eq!(fields[1]["type"], "STRING");
     assert_eq!(fields[2]["type"], "BYTES");
 }
+
+#[tokio::test]
+async fn integer_pivot_unpivot_keeps_type_and_json() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .query(
+            "p",
+            "CREATE TABLE p2 AS SELECT 'a' k, 5050000 v UNION ALL SELECT 'b', 7",
+            &json!({}),
+        )
+        .unwrap();
+    let app = bq_rest::router(
+        engine,
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let query = "SELECT k,v,TYPEOF(v) AS typ,TO_JSON_STRING(STRUCT(v AS v)) AS j FROM (SELECT * FROM (SELECT k,v FROM p2) PIVOT(SUM(v) AS total FOR k IN ('a','b'))) UNPIVOT(v FOR k IN (total_a,total_b)) ORDER BY k";
+    let r = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":query,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = r.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(r.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["schema"]["fields"][1]["type"], "INTEGER");
+    assert_eq!(
+        body["rows"],
+        json!([{"f":[{"v":"total_a"},{"v":"5050000"},{"v":"INT64"},{"v":"{\"v\":5050000}"}]},{"f":[{"v":"total_b"},{"v":"7"},{"v":"INT64"},{"v":"{\"v\":7}"}]}])
+    );
+}

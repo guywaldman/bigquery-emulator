@@ -4,7 +4,7 @@ use duckdb::{
     core::{LogicalTypeHandle, LogicalTypeId},
 };
 
-fn projection(
+pub(super) fn projection(
     value: &str,
     left: &LogicalTypeHandle,
     right: &LogicalTypeHandle,
@@ -60,7 +60,7 @@ pub(super) fn rewrite(
             .windows(word.len())
             .any(|w| w.eq_ignore_ascii_case(word))
     };
-    if !contains(b"UNION") || !contains(b"STRUCT") {
+    if !(contains(b"INTERSECT") || contains(b"EXCEPT") || contains(b"UNION")) {
         return Ok(None);
     }
     if let Some(control) = cancellation {
@@ -140,14 +140,12 @@ pub(super) fn rewrite(
         match token.text.as_str() {
             "(" | "[" => depth += 1,
             ")" | "]" => depth = depth.saturating_sub(1),
-            _ if depth == 0 && token.text.eq_ignore_ascii_case("UNION") => {
-                unions.push(index);
-            }
             _ if depth == 0
-                && (token.text.eq_ignore_ascii_case("INTERSECT")
-                    || token.text.eq_ignore_ascii_case("EXCEPT")) =>
+                && ["UNION", "INTERSECT", "EXCEPT"]
+                    .iter()
+                    .any(|op| token.text.eq_ignore_ascii_case(op)) =>
             {
-                return Ok(None);
+                unions.push(index);
             }
             _ if depth == 0
                 && (token.text.eq_ignore_ascii_case("ORDER")

@@ -93,13 +93,18 @@ pub fn translate_typed(
         return Ok((index, Vec::new()));
     }
     let statement = sql.trim_start();
-    let create_table = ["CREATE TABLE ", "CREATE OR REPLACE TABLE "]
-        .iter()
-        .any(|prefix| {
-            statement
-                .get(..prefix.len())
-                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
-        });
+    let create_table = [
+        "CREATE TABLE ",
+        "CREATE OR REPLACE TABLE ",
+        "CREATE TEMP TABLE ",
+        "CREATE TEMPORARY TABLE ",
+    ]
+    .iter()
+    .any(|prefix| {
+        statement
+            .get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+    });
     let sql = struct_star::rewrite(sql)?;
     let sql = group_rows::rewrite(&sql)?;
     let sql = group_alias::qualify(&sql)?;
@@ -1459,6 +1464,13 @@ fn rewrite_functions_mode(
                     {
                         end += 1;
                     }
+                    let mut call_open = end;
+                    while chars.get(call_open).is_some_and(|c| c.is_whitespace()) {
+                        call_open += 1;
+                    }
+                    if chars.get(call_open) == Some(&'(') {
+                        end = function_args(&chars, call_open)?.1;
+                    }
                     let mut unit = end;
                     while chars.get(unit).is_some_and(|c| c.is_whitespace()) {
                         unit += 1;
@@ -1483,8 +1495,9 @@ fn rewrite_functions_mode(
                     .iter()
                     .any(|p| part.eq_ignore_ascii_case(p))
                     {
+                        let expression: String = chars[sign..end].iter().collect();
                         out.push_str("INTERVAL (");
-                        out.extend(chars[sign..end].iter());
+                        out.push_str(&rewrite_functions_nested(&expression, depth + 1, names)?);
                         out.push(')');
                         i = end;
                         continue;
