@@ -53,7 +53,7 @@ Sessions retain a project-scoped connection for one hour of inactivity, with a l
 cargo run --release --locked -p bq-engine --features bundled --example index_bench
 ```
 
-The `geo` feature preserves `GEOGRAPHY` types through expressions and new table columns, with WKT, WKB and GeoJSON conversion. It supports geometry inspection, spherical line length and polygon area, point distances, and point operations. Polygon–point predicates use planar edges; antimeridian-crossing polygons and general geometry set operations are unsupported. Overlapping geometry components are not normalized. Existing VARCHAR-backed geography columns remain readable.
+The `geo` feature preserves `GEOGRAPHY` types through expressions and new table columns, with WKT, WKB and GeoJSON conversion. It supports geometry inspection, spherical line length and polygon area, point distances, and point operations. Polygon–point predicates use planar edges; antimeridian-crossing polygons and general geometry set operations are unsupported. Overlapping geometry components are not normalized. Existing VARCHAR-backed geography columns remain readable. Point aggregates materialize each input group and reject more than one million input values or points, or 64 MiB of serialized input.
 
 ## Exports
 

@@ -6,6 +6,7 @@ from expected_values import (
     parse_dml_expected,
     parse_expected,
     parse_null_array_expected,
+    parameter_from_field,
     schema_matches,
     verified_error,
 )
@@ -220,6 +221,19 @@ class ExpectedValuesTest(unittest.TestCase):
         self.assertTrue(compare_response(actual, parsed))
         actual["rows"][0]["f"][0]["v"] = "[1577872800.000002, UNBOUNDED)"
         self.assertFalse(compare_response(actual, parsed))
+
+    def test_array_parameter_encoding_requires_nullness_evidence(self):
+        field = {"name": "arr", "type": "INTEGER", "mode": "REPEATED"}
+        expected_type = {"type": "ARRAY", "arrayType": {"type": "INT64"}}
+        result = parameter_from_field(field, {"v": [{"v": "1"}, {"v": None}]}, "[1,NULL] AS arr")
+        self.assertEqual(result["parameterType"], expected_type)
+        self.assertEqual(result["parameterValue"], {"arrayValues": [{"value": "1"}, {"value": None}]})
+        self.assertEqual(parameter_from_field(field, {"v": []}, "CAST(NULL AS ARRAY<INT64>) AS arr")["parameterValue"], {"value": None})
+        self.assertEqual(parameter_from_field(field, {"v": []}, "ARRAY<INT64>[] AS arr")["parameterValue"], {"arrayValues": []})
+        with self.assertRaises(Unsupported):
+            parameter_from_field(field, {"v": []}, "some_function() AS arr")
+        with self.assertRaises(Unsupported):
+            parameter_from_field({**field, "type": "RECORD"}, {"v": []}, "[] AS arr")
 
     def test_incomplete_and_ambiguous(self):
         parsed = parse_expected("ARRAY<STRUCT<INT64>>[{1}]")

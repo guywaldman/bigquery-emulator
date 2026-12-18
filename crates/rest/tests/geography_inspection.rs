@@ -130,3 +130,41 @@ async fn geography_expression_and_null_keep_logical_schema() {
         .collect();
     assert_eq!(types, ["STRING", "GEOGRAPHY", "GEOGRAPHY", "GEOGRAPHY"]);
 }
+
+#[tokio::test]
+async fn point_aggregates_preserve_duplicates_for_centroid() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let sql = "WITH t AS (SELECT ST_GEOGPOINT(1,5) g UNION ALL SELECT ST_GEOGPOINT(1,2) UNION ALL SELECT ST_GEOGPOINT(1,-1) UNION ALL SELECT ST_GEOGPOINT(1,-1) UNION ALL SELECT CAST(NULL AS GEOGRAPHY)) SELECT ST_UNION_AGG(g) AS u, ST_Y(ST_CENTROID_AGG(g)) AS y FROM t";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"][0]["f"][0]["v"], "MULTIPOINT(1 -1, 1 2, 1 5)");
+    assert!(
+        (body["rows"][0]["f"][1]["v"]
+            .as_str()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+            - 1.24961422620969)
+            .abs()
+            < 1e-10
+    );
+    assert_eq!(body["schema"]["fields"][0]["type"], "GEOGRAPHY");
+    assert_eq!(body["schema"]["fields"][1]["type"], "FLOAT");
+}

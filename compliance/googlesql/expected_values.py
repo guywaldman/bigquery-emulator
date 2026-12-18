@@ -65,6 +65,44 @@ def verified_error(expected, status, response):
     return bool(match and message == f"Array index {int(match[1])} is out of bounds")
 
 
+def parameter_from_field(field, cell, directive):
+    aliases = {"INTEGER": "INT64", "FLOAT": "FLOAT64", "BOOLEAN": "BOOL"}
+    kind = aliases.get(field.get("type"), field.get("type"))
+    if kind not in {
+        "INT64", "FLOAT64", "BOOL", "STRING", "BYTES", "NUMERIC", "BIGNUMERIC",
+        "DATE", "TIME", "DATETIME", "TIMESTAMP",
+    }:
+        raise Unsupported("parameter type")
+    typ = {"type": kind}
+    value = cell.get("v")
+    if field.get("mode") == "REPEATED":
+        if not isinstance(value, list) or any(
+            not isinstance(item, dict) or "v" not in item for item in value
+        ):
+            raise Unsupported("array parameter value")
+        typ = {"type": "ARRAY", "arrayType": typ}
+        if not value:
+            name = re.escape(field.get("name", ""))
+            alias = r"\s+AS\s+`?" + name + r"`?\s*$"
+            candidate = next(
+                (part for part in split_items(directive) if re.search(alias, part, re.I)),
+                None,
+            )
+            if candidate is None:
+                raise Unsupported("ambiguous empty array parameter")
+            expr = re.sub(alias, "", candidate, flags=re.I).strip()
+            if re.fullmatch(r"CAST\s*\(\s*NULL\s+AS\s+ARRAY\s*<[^<>]+>\s*\)", expr, re.I):
+                return {"name": field["name"], "parameterType": typ, "parameterValue": {"value": None}}
+            if not re.fullmatch(r"(?:ARRAY\s*<[^<>]+>\s*)?\[\s*\]", expr, re.I):
+                raise Unsupported("ambiguous empty array parameter")
+        return {
+            "name": field["name"],
+            "parameterType": typ,
+            "parameterValue": {"arrayValues": [{"value": item["v"]} for item in value]},
+        }
+    return {"name": field["name"], "parameterType": typ, "parameterValue": {"value": value}}
+
+
 def parse_json(text):
     def invalid_constant(value):
         raise ValueError(value)

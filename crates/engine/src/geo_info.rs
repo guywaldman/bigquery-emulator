@@ -117,7 +117,8 @@ impl VArrowScalar for Info {
 }
 pub(crate) fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<Info>("bq_geo_info")?;
-    db.register_scalar_function::<Measure>("bq_geo_measure")
+    db.register_scalar_function::<Measure>("bq_geo_measure")?;
+    db.register_scalar_function::<PointAggregate>("bq_geo_point_aggregate")
 }
 
 fn point(value: &Value) -> Result<[f64; 3], Box<dyn Error>> {
@@ -267,5 +268,178 @@ impl VArrowScalar for Measure {
             )?));
         }
         Ok(Arc::new(Float64Array::from(out)))
+    }
+}
+fn collect_points(
+    value: &Value,
+    out: &mut Vec<(f64, f64)>,
+    depth: usize,
+) -> Result<(), Box<dyn Error>> {
+    if depth > 64 {
+        return Err("geography nesting limit exceeded".into());
+    }
+    let kind = value["type"].as_str().ok_or("invalid geography")?;
+    let mut add = |coords: &Value| -> Result<(), Box<dyn Error>> {
+        let coords = coords.as_array().ok_or("invalid geography point")?;
+        if coords.is_empty() {
+            return Ok(());
+        }
+        let mut lon = coords
+            .first()
+            .and_then(Value::as_f64)
+            .ok_or("invalid longitude")?;
+        let lat = coords
+            .get(1)
+            .and_then(Value::as_f64)
+            .ok_or("invalid latitude")?;
+        if !lon.is_finite() || !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+            return Err("invalid geography point".into());
+        }
+        if lon == 180.0 {
+            lon = -180.0;
+        }
+        if lat.abs() == 90.0 {
+            lon = 0.0;
+        }
+        if out.len() >= 1_000_000 {
+            return Err("geography aggregate point limit exceeded".into());
+        }
+        out.push((
+            if lon == 0.0 { 0.0 } else { lon },
+            if lat == 0.0 { 0.0 } else { lat },
+        ));
+        Ok(())
+    };
+    match kind {
+        "Point" => add(&value["coordinates"]),
+        "MultiPoint" => {
+            for point in value["coordinates"]
+                .as_array()
+                .ok_or("invalid multipoint")?
+            {
+                add(point)?;
+            }
+            Ok(())
+        }
+        "GeometryCollection" => {
+            for child in value["geometries"].as_array().ok_or("invalid collection")? {
+                collect_points(child, out, depth + 1)?;
+            }
+            Ok(())
+        }
+        _ => Err("only point geographies are supported".into()),
+    }
+}
+struct PointAggregate;
+impl VArrowScalar for PointAggregate {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        use duckdb::arrow::datatypes::Field;
+        let list = DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)));
+        vec![ArrowFunctionSignature::exact(
+            vec![list, DataType::Boolean],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        use duckdb::arrow::array::{BooleanArray, ListArray};
+        let lists = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .ok_or("invalid geography list")?;
+        let modes = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .ok_or("invalid geography mode")?;
+        let mut output = Vec::with_capacity(lists.len());
+        for i in 0..lists.len() {
+            if lists.is_null(i) || modes.is_null(i) {
+                output.push(None);
+                continue;
+            }
+            let array = lists.value(i);
+            let values = array
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or("invalid geography list")?;
+            if values.len() > 1_000_000 {
+                return Err("geography aggregate input limit exceeded".into());
+            }
+            let mut points = Vec::new();
+            let mut scratch = Vec::new();
+            let mut any = false;
+            let mut total_bytes = 0usize;
+            let (mut x, mut y, mut z) = (0.0, 0.0, 0.0);
+            let mut count = 0usize;
+            for j in 0..values.len() {
+                if values.is_null(j) {
+                    continue;
+                }
+                any = true;
+                let value = values.value(j);
+                total_bytes = total_bytes
+                    .checked_add(value.len())
+                    .ok_or("geography aggregate input limit exceeded")?;
+                if total_bytes > 64 * 1024 * 1024 {
+                    return Err("geography aggregate input limit exceeded".into());
+                }
+                scratch.clear();
+                collect_points(&serde_json::from_str(value)?, &mut scratch, 0)?;
+                if scratch.len() > 1 {
+                    scratch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+                    scratch.dedup();
+                }
+                count = count
+                    .checked_add(scratch.len())
+                    .ok_or("geography aggregate point limit exceeded")?;
+                if count > 1_000_000 {
+                    return Err("geography aggregate point limit exceeded".into());
+                }
+                if modes.value(i) {
+                    for (lon, lat) in &scratch {
+                        let lon = lon.to_radians();
+                        let lat = lat.to_radians();
+                        x += lat.cos() * lon.cos();
+                        y += lat.cos() * lon.sin();
+                        z += lat.sin();
+                    }
+                } else {
+                    points.extend_from_slice(&scratch);
+                }
+            }
+            if !any {
+                output.push(None);
+                continue;
+            }
+            if count == 0 {
+                output.push(Some("GEOMETRYCOLLECTION EMPTY".to_owned()));
+                continue;
+            }
+            if modes.value(i) {
+                let lon = y.atan2(x).to_degrees();
+                let lat = z.atan2(x.hypot(y)).to_degrees();
+                output.push(Some(format!("POINT({lon} {lat})")));
+            } else {
+                use std::fmt::Write;
+                points.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+                points.dedup();
+                if points.len() == 1 {
+                    output.push(Some(format!("POINT({} {})", points[0].0, points[0].1)));
+                } else {
+                    let mut text = String::from("MULTIPOINT(");
+                    for (index, (x, y)) in points.iter().enumerate() {
+                        if index > 0 {
+                            text.push_str(", ");
+                        }
+                        write!(&mut text, "{x} {y}")?;
+                    }
+                    text.push(')');
+                    output.push(Some(text));
+                }
+            }
+        }
+        Ok(Arc::new(StringArray::from(output)))
     }
 }

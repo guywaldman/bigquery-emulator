@@ -131,7 +131,10 @@ def main():
             "-ra",
             "-n",
             workers,
-            "--timeout=8",
+            # Sequential SDK futures use randomized polling sleeps during reconnect.
+            "--timeout=30"
+            if args.suite == "storage" and args.abort_append_after is not None
+            else "--timeout=8",
             "--timeout-method=signal",
             f"--junitxml={output / 'results.xml'}",
         ]

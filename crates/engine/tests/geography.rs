@@ -469,3 +469,36 @@ fn geography_json_null_and_nested_collection() {
         "{\"g\":\"GEOMETRYCOLLECTION(POINT(10 10), LINESTRING(4 0, 5 1))\",\"s\":\"POINT (unchanged)\"}"
     );
 }
+
+#[test]
+fn geography_point_aggregates_keep_duplicates_for_centroid() {
+    let e = Engine::open(None).unwrap();
+    let q = "WITH t AS (SELECT ST_GEOGPOINT(1,5) g UNION ALL SELECT ST_GEOGPOINT(1,2) UNION ALL SELECT ST_GEOGPOINT(1,-1) UNION ALL SELECT ST_GEOGPOINT(1,-1) UNION ALL SELECT CAST(NULL AS GEOGRAPHY)) SELECT ST_ASTEXT(ST_UNION_AGG(g)) u, ST_Y(ST_CENTROID_AGG(g)) y, TYPEOF(ST_CENTROID_AGG(g)) typ FROM t";
+    let r = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(r.rows[0]["u"], "MULTIPOINT(1 -1, 1 2, 1 5)");
+    assert!((r.rows[0]["y"].as_f64().unwrap() - 1.24961422620969).abs() < 1e-10);
+    assert_eq!(r.rows[0]["typ"], "GEOGRAPHY");
+    assert!(
+        e.query(
+            "p",
+            "SELECT ST_UNION_AGG(ST_GEOGFROMTEXT('LINESTRING(0 0,1 1)'))",
+            &json!({})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn geography_point_aggregates_handle_groups_empty_and_dateline() {
+    let e = Engine::open(None).unwrap();
+    let q = "SELECT ST_ASTEXT(ST_UNION_AGG(g)) u, ST_X(ST_CENTROID_AGG(g)) x, ST_Y(ST_CENTROID_AGG(g)) y FROM UNNEST([ST_GEOGPOINT(179,0),ST_GEOGPOINT(-179,0),CAST(NULL AS GEOGRAPHY)]) g";
+    let r = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(r.rows[0]["u"], "MULTIPOINT(-179 0, 179 0)");
+    assert!((r.rows[0]["x"].as_f64().unwrap().abs() - 180.0).abs() < 1e-9);
+    assert_eq!(r.rows[0]["y"], 0.0);
+    let q = "WITH t AS (SELECT CAST(NULL AS GEOGRAPHY) g) SELECT ST_UNION_AGG(g) u, ST_CENTROID_AGG(g) c FROM t";
+    let r = e.query("p", q, &json!({})).unwrap();
+    assert!(r.rows[0]["u"].is_null());
+    assert!(r.rows[0]["c"].is_null());
+    assert_eq!(r.schema["fields"][0]["type"], "GEOGRAPHY");
+}

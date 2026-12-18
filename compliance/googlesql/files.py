@@ -17,6 +17,7 @@ from expected_values import (
     parse_dml_expected,
     parse_expected,
     parse_null_array_expected,
+    parameter_from_field,
     schema_matches,
     type_mapped,
     verified_error,
@@ -348,43 +349,17 @@ try:
                         pstatus != 200
                         or len(rr) != 1
                         or len(fs) != len(rr[0].get("f", []))
-                        or any(
-                            f.get("type")
-                            not in (
-                                "INTEGER",
-                                "INT64",
-                                "FLOAT",
-                                "FLOAT64",
-                                "BOOLEAN",
-                                "BOOL",
-                                "STRING",
-                                "BYTES",
-                                "NUMERIC",
-                                "BIGNUMERIC",
-                                "DATE",
-                                "TIME",
-                                "DATETIME",
-                                "TIMESTAMP",
-                            )
-                            for f in fs
-                        )
                     ):
                         record("skip_parameter_setup", str((pstatus, pj))[:250])
                         continue
-                    params = [
-                        {
-                            "name": f["name"],
-                            "parameterType": {
-                                "type": {
-                                    "INTEGER": "INT64",
-                                    "FLOAT": "FLOAT64",
-                                    "BOOLEAN": "BOOL",
-                                }.get(f["type"], f["type"])
-                            },
-                            "parameterValue": {"value": v.get("v")},
-                        }
-                        for f, v in zip(fs, rr[0]["f"])
-                    ]
+                    try:
+                        params = [
+                            parameter_from_field(field, value, pd)
+                            for field, value in zip(fs, rr[0]["f"])
+                        ]
+                    except Unsupported as exc:
+                        record("skip_parameter_setup", str(exc))
+                        continue
                 elif re.search(r"@\w+", sql):
                     record("skip_parameter_dependency", str(dirs)[:250])
                     continue
