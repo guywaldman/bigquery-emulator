@@ -39,3 +39,57 @@ async fn query_timezone_is_scoped_and_validated() {
     let (status,_)=query(&app,json!({"query":sql,"useLegacySql":false,"connectionProperties":[{"key":"time_zone","value":"invalid/zone"}]})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn system_timezone_persists_only_in_its_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, created) = query(
+        &app,
+        json!({"query":"SET @@time_zone = 'Asia/Kolkata'", "createSession":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let job_id = created["jobReference"]["jobId"].as_str().unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/bigquery/v2/projects/p/jobs/{job_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let job: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    let session = job["statistics"]["sessionInfo"]["sessionId"]
+        .as_str()
+        .unwrap();
+    let sql = "SELECT @@time_zone AS zone, UNIX_MICROS(TIMESTAMP '1970-01-01 00:00:00') AS ts";
+    let properties = json!([{"key":"session_id", "value":session}]);
+    let (status, result) = query(
+        &app,
+        json!({"query":sql, "connectionProperties":properties}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["rows"][0]["f"][0]["v"], "Asia/Kolkata");
+    assert_eq!(result["rows"][0]["f"][1]["v"], "-19800000000");
+    let (status, _) = query(
+        &app,
+        json!({"query":"SET @@time_zone = 'invalid/zone'", "connectionProperties":properties}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, result) = query(
+        &app,
+        json!({"query":sql, "connectionProperties":properties}),
+    )
+    .await;
+    assert_eq!(result["rows"][0]["f"][0]["v"], "Asia/Kolkata");
+    let (_, result) = query(&app, json!({"query":sql})).await;
+    assert_eq!(result["rows"][0]["f"][0]["v"], "UTC");
+}

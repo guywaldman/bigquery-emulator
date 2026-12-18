@@ -91,3 +91,54 @@ fn query_time_zones_are_isolated_across_threads() {
         }
     });
 }
+
+#[test]
+fn system_time_zone_is_scoped_to_script_or_session() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT @@time_zone AS zone, UNIX_MICROS(TIMESTAMP '1970-01-01 00:00:00') AS ts";
+    let row = e
+        .query(
+            "p",
+            &format!("SET @@time_zone = 'Asia/Kolkata'; {sql}"),
+            &json!({}),
+        )
+        .unwrap()
+        .rows
+        .remove(0);
+    assert_eq!(row["zone"], "Asia/Kolkata");
+    assert_eq!(row["ts"], -19_800_000_000_i64);
+    let row = e.query("p", "DECLARE time_zone STRING DEFAULT 'ordinary'; SET @@time_zone = 'UTC'; SELECT time_zone AS local, @@time_zone AS system", &json!({})).unwrap().rows.remove(0);
+    assert_eq!(row["local"], "ordinary");
+    assert_eq!(row["system"], "UTC");
+    assert_eq!(
+        e.query("p", sql, &json!({})).unwrap().rows[0]["zone"],
+        "UTC"
+    );
+    e.create_session("p", "one").unwrap();
+    e.create_session("p", "two").unwrap();
+    let one = json!({"__sessionId":"one"});
+    let two = json!({"__sessionId":"two"});
+    e.query("p", "SET @@time_zone = 'Asia/Kolkata'", &one)
+        .unwrap();
+    let row = e.query("p", sql, &one).unwrap().rows.remove(0);
+    assert_eq!(row["zone"], "Asia/Kolkata");
+    assert_eq!(row["ts"], -19_800_000_000_i64);
+    assert_eq!(e.query("p", sql, &two).unwrap().rows[0]["zone"], "UTC");
+    assert!(
+        e.query("p", "SET @@time_zone = 'invalid/zone'", &one)
+            .is_err()
+    );
+    assert_eq!(
+        e.query("p", sql, &one).unwrap().rows[0]["zone"],
+        "Asia/Kolkata"
+    );
+    let override_config =
+        json!({"__sessionId":"one", "connectionProperties":[{"key":"time_zone", "value":"UTC"}]});
+    let row = e.query("p", sql, &override_config).unwrap().rows.remove(0);
+    assert_eq!(row["zone"], "UTC");
+    assert_eq!(row["ts"], 0);
+    assert_eq!(
+        e.query("p", sql, &one).unwrap().rows[0]["zone"],
+        "Asia/Kolkata"
+    );
+}

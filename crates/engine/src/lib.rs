@@ -422,7 +422,6 @@ impl Engine {
         db.execute_batch(include_str!("bignumeric.sql"))?;
         generate_array::install(&db)?;
         db.execute_batch(include_str!("operators.sql"))?;
-        db.execute_batch(include_str!("array_search_comparisons.sql"))?;
         db.execute_batch(include_str!("numeric_functions.sql"))?;
         db.execute_batch(include_str!("distance.sql"))?;
         db.execute_batch(include_str!("math.sql"))?;
@@ -1926,7 +1925,7 @@ impl Engine {
     pub fn query(&self, p: &str, sql: &str, config: &Value) -> Result<QueryResult> {
         self.with_translation_cancellation(|| {
             if script::is_script(sql) {
-                script::execute(self, p, sql, config)
+                googlesql::with_session_time_zone(|| script::execute(self, p, sql, config))
             } else {
                 self.query_mode(p, sql, config, QueryMode::GoogleSql)
             }
@@ -2103,6 +2102,8 @@ fn bind_sql(
             .filter(|zone| temporal::valid_time_zone(zone))
             .ok_or_else(|| Error::Invalid("Invalid time zone".into()))?;
         googlesql::with_time_zone(zone, translate)
+    } else if config["__sessionId"].is_string() {
+        googlesql::with_session_time_zone(translate)
     } else {
         translate()
     }

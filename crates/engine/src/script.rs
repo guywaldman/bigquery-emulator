@@ -12,6 +12,7 @@ enum Statement {
         names: Vec<String>,
         values: Vec<String>,
     },
+    SetTimeZone(String),
     If {
         branches: Vec<(String, Vec<Statement>)>,
         otherwise: Vec<Statement>,
@@ -173,6 +174,19 @@ impl<'a> Parser<'a> {
         }
         if self.is("SET") {
             self.pos += 1;
+            if self.is("@") {
+                self.eat("@")?;
+                self.eat("@")?;
+                if !self.name()?.eq_ignore_ascii_case("time_zone") {
+                    return Err(Error::InvalidQuery("Unknown system variable".into()));
+                }
+                self.eat("=")?;
+                let value = self.until(&[";"])?;
+                if self.pos < self.tokens.len() {
+                    self.eat(";")?;
+                }
+                return Ok(Statement::SetTimeZone(value));
+            }
             let tuple = self.is("(");
             if tuple {
                 self.pos += 1;
@@ -486,6 +500,7 @@ impl Runner<'_> {
             }
             if token.quoted
                 || tokens.get(i.wrapping_sub(1)).is_some_and(|t| t.text == ".")
+                || tokens.get(i.wrapping_sub(1)).is_some_and(|t| t.text == "@")
                 || tokens.get(i + 1).is_some_and(|t| t.text == "(")
             {
                 continue;
@@ -1223,6 +1238,14 @@ impl Runner<'_> {
                     default,
                 } => self.declare(names, typ, default)?,
                 Statement::Set { names, values } => self.assign(names, values)?,
+                Statement::SetTimeZone(value) => {
+                    let zone = self.string(value)?;
+                    if !temporal::valid_time_zone(&zone) {
+                        return Err(Error::Invalid("Invalid time zone".into()));
+                    }
+                    self.db
+                        .execute("SET VARIABLE __bq_time_zone = ?", [&zone])?;
+                }
                 Statement::If {
                     branches,
                     otherwise,
@@ -1492,9 +1515,11 @@ impl Runner<'_> {
 
 pub(super) fn statement_type(sql: &str) -> Option<&'static str> {
     let first = googlesql::first_keyword(sql);
-    if ["DECLARE", "EXECUTE", "IF", "WHILE", "LOOP", "REPEAT", "FOR"]
-        .iter()
-        .any(|word| first.eq_ignore_ascii_case(word))
+    if [
+        "DECLARE", "EXECUTE", "IF", "WHILE", "LOOP", "REPEAT", "FOR", "SET",
+    ]
+    .iter()
+    .any(|word| first.eq_ignore_ascii_case(word))
     {
         return Some("SCRIPT");
     }

@@ -886,7 +886,7 @@ pub(super) fn lower_lambda_between(predicate: &str, variable: &str) -> Option<St
         return None;
     }
     Some(format!(
-        "(bq_internal.`array_search_ge`({variable}, {low}) AND bq_internal.`array_search_le`({variable}, {high}))"
+        "(bq_internal.`ge`({variable}, {low}) AND bq_internal.`le`({variable}, {high}))"
     ))
 }
 

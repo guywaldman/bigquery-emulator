@@ -2,6 +2,7 @@
 extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
+mod aggregate_filter;
 mod arithmetic;
 mod array_reduce;
 mod array_search;
@@ -11,7 +12,7 @@ mod bitwise;
 mod cancellation;
 mod time_zone;
 #[cfg(feature = "std")]
-pub use time_zone::with_time_zone;
+pub use time_zone::{with_session_time_zone, with_time_zone};
 mod coercion;
 mod comparisons;
 mod functions;
@@ -114,6 +115,7 @@ pub fn translate_typed(
     let sql = coercion::rewrite(&sql)?;
     cancellation::check()?;
     let (sql, numbered_parameters) = literals::type_numbers(&sql)?;
+    let sql = aggregate_filter::rewrite(&sql)?;
     let rewritten = rewrite_functions(&sql, 0)?;
     cancellation::check()?;
     let rewritten = comparisons::rewrite(rewritten)?;
@@ -275,6 +277,20 @@ pub fn translate_typed(
             continue;
         }
         if c == '@' {
+            if chars.get(i + 1) == Some(&'@') {
+                i += 2;
+                let start = i;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let name: String = chars[start..i].iter().collect();
+                if !name.eq_ignore_ascii_case("time_zone") {
+                    return Err("Unknown system variable");
+                }
+                out.push_str(default_time_zone.as_deref().unwrap_or("'UTC'"));
+                table = false;
+                continue;
+            }
             i += 1;
             let name: String = if chars.get(i) == Some(&'`') {
                 let end = skip_quoted(&chars, i).ok_or("invalid named parameter")?;

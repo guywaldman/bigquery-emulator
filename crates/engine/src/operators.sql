@@ -56,6 +56,8 @@ CREATE OR REPLACE MACRO bq_internal.orderable
     (a STRUCT(__bq_range_start DATE, __bq_range_end DATE), b STRUCT(__bq_range_start DATE, __bq_range_end DATE)) AS bq_internal.range_key(a),
     (a STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP), b STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP)) AS bq_internal.range_key(a),
     (a STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ), b STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ)) AS bq_internal.range_key(a),
+    (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CAST(a.__bq_bignumeric AS DOUBLE),
+    (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS a,
     (a STRUCT(__bq_bignumeric VARCHAR), b) AS bq_internal.big_scaled(a),
     (a BIGINT, b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_scaled(a),
     (a, b) AS CASE WHEN typeof(a) = 'JSON' OR starts_with(typeof(a), 'STRUCT(') THEN error('type is not orderable') ELSE a END;
@@ -64,41 +66,41 @@ CREATE OR REPLACE MACRO bq_internal.lt
     (a STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP), b STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE bq_internal.range_key(a) < bq_internal.range_key(b) END,
     (a STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ), b STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE bq_internal.range_key(a) < bq_internal.range_key(b) END,
     (a BIGINT, b BIGINT) AS a < b,
-    (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(b) THEN false ELSE CAST(a.__bq_bignumeric AS DOUBLE) < b END,
-    (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(a) THEN false ELSE a < CAST(b.__bq_bignumeric AS DOUBLE) END,
     (a STRUCT(__bq_bignumeric VARCHAR), b DECIMAL(38,9)) AS bq_internal.big_scaled(a) < bq_internal.big_scaled(b),
     (a DECIMAL(38,9), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_scaled(a) < bq_internal.big_scaled(b),
-    (a,b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN ((typeof(a) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(a AS DOUBLE))) OR (typeof(b) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(b AS DOUBLE)))) THEN false ELSE bq_internal.orderable(a,b) < bq_internal.orderable(b,a) END;
+    (a,b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL
+           WHEN ((typeof(a) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(a AS DOUBLE))) OR (typeof(b) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(b AS DOUBLE)))) THEN false
+           ELSE bq_internal.orderable(a,b) < bq_internal.orderable(b,a) END;
 CREATE OR REPLACE MACRO bq_internal.le
     (a STRUCT(__bq_range_start DATE, __bq_range_end DATE), b STRUCT(__bq_range_start DATE, __bq_range_end DATE)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE bq_internal.range_key(a) <= bq_internal.range_key(b) END,
     (a STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP), b STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE bq_internal.range_key(a) <= bq_internal.range_key(b) END,
     (a STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ), b STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE bq_internal.range_key(a) <= bq_internal.range_key(b) END,
     (a BIGINT, b BIGINT) AS a <= b,
-    (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(b) THEN false ELSE CAST(a.__bq_bignumeric AS DOUBLE) <= b END,
-    (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(a) THEN false ELSE a <= CAST(b.__bq_bignumeric AS DOUBLE) END,
     (a STRUCT(__bq_bignumeric VARCHAR), b DECIMAL(38,9)) AS bq_internal.big_scaled(a) <= bq_internal.big_scaled(b),
     (a DECIMAL(38,9), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_scaled(a) <= bq_internal.big_scaled(b),
-    (a,b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN ((typeof(a) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(a AS DOUBLE))) OR (typeof(b) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(b AS DOUBLE)))) THEN false ELSE bq_internal.orderable(a,b) <= bq_internal.orderable(b,a) END;
+    (a,b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL
+           WHEN ((typeof(a) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(a AS DOUBLE))) OR (typeof(b) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(b AS DOUBLE)))) THEN false
+           ELSE bq_internal.orderable(a,b) <= bq_internal.orderable(b,a) END;
 CREATE OR REPLACE MACRO bq_internal.gt
     (a STRUCT(__bq_range_start DATE, __bq_range_end DATE), b STRUCT(__bq_range_start DATE, __bq_range_end DATE)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE bq_internal.range_key(a) > bq_internal.range_key(b) END,
     (a STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP), b STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE bq_internal.range_key(a) > bq_internal.range_key(b) END,
     (a STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ), b STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE bq_internal.range_key(a) > bq_internal.range_key(b) END,
     (a BIGINT, b BIGINT) AS a > b,
-    (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(b) THEN false ELSE CAST(a.__bq_bignumeric AS DOUBLE) > b END,
-    (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(a) THEN false ELSE a > CAST(b.__bq_bignumeric AS DOUBLE) END,
     (a STRUCT(__bq_bignumeric VARCHAR), b DECIMAL(38,9)) AS bq_internal.big_scaled(a) > bq_internal.big_scaled(b),
     (a DECIMAL(38,9), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_scaled(a) > bq_internal.big_scaled(b),
-    (a,b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN ((typeof(a) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(a AS DOUBLE))) OR (typeof(b) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(b AS DOUBLE)))) THEN false ELSE bq_internal.orderable(a,b) > bq_internal.orderable(b,a) END;
+    (a,b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL
+           WHEN ((typeof(a) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(a AS DOUBLE))) OR (typeof(b) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(b AS DOUBLE)))) THEN false
+           ELSE bq_internal.orderable(a,b) > bq_internal.orderable(b,a) END;
 CREATE OR REPLACE MACRO bq_internal.ge
     (a STRUCT(__bq_range_start DATE, __bq_range_end DATE), b STRUCT(__bq_range_start DATE, __bq_range_end DATE)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE bq_internal.range_key(a) >= bq_internal.range_key(b) END,
     (a STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP), b STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE bq_internal.range_key(a) >= bq_internal.range_key(b) END,
     (a STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ), b STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE bq_internal.range_key(a) >= bq_internal.range_key(b) END,
     (a BIGINT, b BIGINT) AS a >= b,
-    (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(b) THEN false ELSE CAST(a.__bq_bignumeric AS DOUBLE) >= b END,
-    (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN isnan(a) THEN false ELSE a >= CAST(b.__bq_bignumeric AS DOUBLE) END,
     (a STRUCT(__bq_bignumeric VARCHAR), b DECIMAL(38,9)) AS bq_internal.big_scaled(a) >= bq_internal.big_scaled(b),
     (a DECIMAL(38,9), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_scaled(a) >= bq_internal.big_scaled(b),
-    (a,b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN ((typeof(a) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(a AS DOUBLE))) OR (typeof(b) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(b AS DOUBLE)))) THEN false ELSE bq_internal.orderable(a,b) >= bq_internal.orderable(b,a) END;
+    (a,b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL
+           WHEN ((typeof(a) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(a AS DOUBLE))) OR (typeof(b) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST(b AS DOUBLE)))) THEN false
+           ELSE bq_internal.orderable(a,b) >= bq_internal.orderable(b,a) END;
 CREATE OR REPLACE MACRO bq_internal.to_bytes(a VARCHAR) AS encode(a),
     (a BLOB) AS a;
 CREATE OR REPLACE MACRO bq_internal.byte_length(a VARCHAR) AS octet_length(encode(a)),
