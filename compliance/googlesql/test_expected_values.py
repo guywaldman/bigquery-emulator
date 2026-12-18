@@ -131,6 +131,22 @@ class ExpectedValuesTest(unittest.TestCase):
         actual["schema"]["fields"][0]["type"] = "FLOAT"
         self.assertFalse(compare_response(actual, parsed))
 
+    def test_interval_components_and_precision_are_exact(self):
+        parsed = parse_expected("ARRAY<STRUCT<INTERVAL, INTERVAL>>[{-1-2 3 -0:0:0.000000001, 0-0 0 24:0:0}]")
+        actual = response([{"type": "INTERVAL"}, {"type": "INTERVAL"}],
+                          [{"f": [{"v": "-1-2 3 -0:00:00.000000001"}, {"v": "0-0 0 24:00:00"}]}])
+        self.assertTrue(compare_response(actual, parsed))
+        actual["rows"][0]["f"][0]["v"] = "-1-2 3 0:00:00"
+        self.assertFalse(compare_response(actual, parsed))
+        actual["rows"][0]["f"][0]["v"] = "-1-2 3 -0:00:00.000000001"
+        actual["rows"][0]["f"][1]["v"] = "0-0 1 0:00:00"
+        self.assertFalse(compare_response(actual, parsed))
+        actual["rows"][0]["f"][1]["v"] = "0-0 0 24:00:00"
+        actual["schema"]["fields"][1]["type"] = "STRING"
+        self.assertFalse(compare_response(actual, parsed))
+        with self.assertRaises(Unsupported):
+            parse_expected("ARRAY<STRUCT<INTERVAL>>[{0-0 0 0:0:0.0000000001}]")
+
     def test_special_field_names_remain_checked(self):
         self.assertEqual(explicit_aliases("SELECT 1 AS `a b`, 2 AS c"), ["a b", "c"])
         with self.assertRaises(Unsupported):

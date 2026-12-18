@@ -1,3 +1,4 @@
+mod array_path;
 mod bignumeric;
 mod external_arrow;
 pub use external_arrow::{external_arrow_batch, external_arrow_batch_with_precision};
@@ -1598,6 +1599,12 @@ impl Engine {
             if !internal
                 && let Some(rewritten) =
                     union_struct::rewrite(db, &prepared_sql, &values, self.cancellation.as_deref())?
+            {
+                prepared_sql = rewritten;
+            }
+            if !internal
+                && let Some(rewritten) =
+                    array_path::rewrite(db, &prepared_sql, self.cancellation.as_deref())?
             {
                 prepared_sql = rewritten;
             }

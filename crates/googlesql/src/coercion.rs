@@ -13,6 +13,7 @@ enum Kind {
     Big,
     Float,
     String,
+    Bool,
 }
 
 fn kind(value: &str) -> Option<Kind> {
@@ -23,6 +24,9 @@ fn kind(value: &str) -> Option<Kind> {
         && super::skip_quoted(&chars, 0) == Some(chars.len())
     {
         return Some(Kind::String);
+    }
+    if upper == "TRUE" || upper == "FALSE" {
+        return Some(Kind::Bool);
     }
     if upper == "NULL" {
         return Some(Kind::Null);
@@ -83,6 +87,9 @@ fn promote(values: &mut [String]) -> Result<(), &'static str> {
     let Some(kinds): Option<Vec<_>> = values.iter().map(|v| kind(v)).collect() else {
         return Ok(());
     };
+    if kinds.contains(&Kind::Bool) && kinds.iter().any(|k| !matches!(k, Kind::Bool | Kind::Null)) {
+        return Ok(());
+    }
     if kinds.contains(&Kind::String)
         && kinds
             .iter()

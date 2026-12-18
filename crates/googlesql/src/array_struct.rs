@@ -66,6 +66,61 @@ fn fields(value: &str) -> Result<Option<Vec<(String, String)>>, &'static str> {
     Ok(Some(result))
 }
 
+fn nested_arrays(values: &[String], depth: usize) -> Result<Option<Vec<String>>, &'static str> {
+    let mut items = Vec::new();
+    let mut lengths = Vec::with_capacity(values.len());
+    for value in values {
+        crate::cancellation::check()?;
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("NULL") {
+            lengths.push(None);
+            continue;
+        }
+        let chars: Vec<char> = value.chars().collect();
+        if chars.first() == Some(&'[') {
+            let (inner, end) = crate::function_args(&chars, 0)?;
+            if end != chars.len() {
+                return Ok(None);
+            }
+            lengths.push(Some(inner.len()));
+            items.extend(inner);
+            continue;
+        }
+        if value
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("CAST"))
+            && chars.get(4) == Some(&'(')
+            && let Ok((args, end)) = crate::function_args(&chars, 4)
+            && end == chars.len()
+            && args.len() == 1
+            && let Some((expr, typ)) = crate::clause(&args[0], "AS")
+            && expr.trim().eq_ignore_ascii_case("NULL")
+            && typ
+                .trim()
+                .get(..6)
+                .is_some_and(|s| s.eq_ignore_ascii_case("ARRAY<"))
+        {
+            lengths.push(None);
+            continue;
+        }
+        return Ok(None);
+    }
+    let Some(normalized) = normalize(&items, depth + 1)? else {
+        return Ok(None);
+    };
+    let mut offset = 0;
+    let mut result = Vec::with_capacity(values.len());
+    for (value, len) in values.iter().zip(lengths) {
+        if let Some(len) = len {
+            result.push(format!("[{}]", normalized[offset..offset + len].join(", ")));
+            offset += len;
+        } else {
+            result.push(crate::rewrite_functions(value, depth + 1)?);
+        }
+    }
+    Ok(Some(result))
+}
+
 pub(super) fn normalize(
     items: &[String],
     depth: usize,
@@ -103,7 +158,10 @@ pub(super) fn normalize(
                     .map_or("NULL".to_string(), |row| row[index].1.clone())
             })
             .collect();
-        nested.push(normalize(&values, depth + 1)?);
+        nested.push(match normalize(&values, depth + 1)? {
+            Some(value) => Some(value),
+            None => nested_arrays(&values, depth + 1)?,
+        });
     }
     let mut output = Vec::with_capacity(items.len());
     for (row_index, row) in parsed.iter().enumerate() {

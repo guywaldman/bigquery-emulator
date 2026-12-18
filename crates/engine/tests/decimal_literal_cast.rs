@@ -23,3 +23,19 @@ fn decimal_cast_reparses_direct_float_literals_without_changing_float_expression
     assert_eq!(r.rows[0]["n"], json!(null));
     assert_eq!(r.rows[0]["small"], "0.001500000");
 }
+
+#[test]
+fn union_boolean_column_preserves_decimal_window_precision() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT MIN(v) OVER () AS lo, MAX(v) OVER () AS hi FROM (SELECT TRUE AS flag, CAST(NULL AS NUMERIC) AS v UNION ALL SELECT FALSE, 3.5 UNION ALL SELECT TRUE, NUMERIC '-99999999999999999999999999999.999999999') ORDER BY flag LIMIT 1";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(r.rows[0]["lo"], "-99999999999999999999999999999.999999999");
+    assert_eq!(r.rows[0]["hi"], "3.500000000");
+    assert_eq!(r.schema["fields"][0]["type"], "NUMERIC");
+    assert_eq!(
+        e.query("p", "SELECT 0.1 + 0.2 = 0.3 AS same", &json!({}))
+            .unwrap()
+            .rows[0]["same"],
+        false
+    );
+}

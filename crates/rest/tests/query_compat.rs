@@ -971,3 +971,19 @@ async fn numeric_variance_preserves_high_precision_and_nonfinite_semantics() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["rows"][0]["f"][0]["v"], "true");
 }
+
+#[tokio::test]
+async fn numeric_window_over_union_with_boolean_columns_is_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(&app, "SELECT MIN(v) OVER () AS lo FROM (SELECT TRUE AS flag, CAST(NULL AS NUMERIC) AS v UNION ALL SELECT FALSE, 3.5 UNION ALL SELECT TRUE, NUMERIC '-99999999999999999999999999999.999999999') LIMIT 1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["schema"]["fields"][0]["type"], "NUMERIC");
+    assert_eq!(
+        body["rows"][0]["f"][0]["v"],
+        "-99999999999999999999999999999.999999999"
+    );
+}

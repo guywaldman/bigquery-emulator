@@ -31,6 +31,29 @@ class RangeValue:
 
 
 @dataclass(frozen=True)
+class IntervalValue:
+    months: int
+    days: int
+    nanoseconds: int
+
+
+def parse_interval(text):
+    match = re.fullmatch(
+        r"([+-]?)(\d+)-(\d+)\s+([+-]?\d+)\s+([+-]?)(\d+):(\d+):(\d+)(?:\.(\d{1,9}))?",
+        text,
+    )
+    if not match:
+        raise Unsupported("interval representation")
+    year_sign, years, months, days, time_sign, hours, minutes, seconds, fraction = match.groups()
+    if int(months) >= 12 or int(minutes) >= 60 or int(seconds) >= 60:
+        raise Unsupported("interval representation")
+    total_months = (int(years) * 12 + int(months)) * (-1 if year_sign == "-" else 1)
+    nanos = ((int(hours) * 60 + int(minutes)) * 60 + int(seconds)) * 1_000_000_000
+    nanos += int((fraction or "").ljust(9, "0"))
+    return IntervalValue(total_months, int(days), nanos * (-1 if time_sign == "-" else 1))
+
+
+@dataclass(frozen=True)
 class JsonValue:
     value: object
 
@@ -269,6 +292,7 @@ def parse_type(text):
         "DATETIME",
         "TIMESTAMP",
         "JSON",
+        "INTERVAL",
     }:
         raise Unsupported("unsupported scalar type")
     return Type(kind, name=name)
@@ -282,6 +306,8 @@ def parse_scalar(text, typ):
             return JsonValue(parse_json(text))
         except (ValueError, TypeError) as e:
             raise Unsupported("JSON value") from e
+    if typ.kind == "INTERVAL":
+        return parse_interval(text.strip("\"'"))
     if typ.kind == "BOOL":
         if text.lower() not in ("true", "false"):
             raise Unsupported("boolean")
@@ -509,6 +535,11 @@ def value_matches(actual, expected, typ, field):
         return actual is None
     if actual is None:
         return False
+    if typ.kind == "INTERVAL":
+        try:
+            return isinstance(actual, str) and parse_interval(actual) == expected
+        except Unsupported:
+            return False
     if typ.kind == "RANGE":
         if not isinstance(actual, str):
             return False
