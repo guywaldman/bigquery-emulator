@@ -63,6 +63,16 @@ fn stores_pico_timestamps_losslessly() {
         e.query("p", "SELECT ts + INTERVAL 1 DAY FROM `p.d.t`", &json!({}))
             .is_err()
     );
+    assert_eq!(
+        e.query(
+            "p",
+            "SELECT TYPEOF(ts) AS typ FROM `p.d.t` LIMIT 1",
+            &json!({})
+        )
+        .unwrap()
+        .rows[0]["typ"],
+        "TIMESTAMP"
+    );
 }
 
 #[test]

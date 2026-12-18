@@ -1,5 +1,65 @@
 use super::*;
 
+fn cache_key(project: &str, query: &Value, dry_run: bool) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    if dry_run
+        || query["useQueryCache"] == false
+        || query["createSession"] == true
+        || query["connectionProperties"]
+            .as_array()
+            .is_some_and(|properties| !properties.is_empty())
+        || !query["destinationTable"].is_null()
+        || !bq_engine::cacheable_query(query["query"].as_str()?)
+    {
+        return None;
+    }
+    let mut query = query.as_object()?.clone();
+    for field in [
+        "requestId",
+        "maxResults",
+        "timeoutMs",
+        "useQueryCache",
+        "formatOptions",
+        "queryResultsFormat",
+        "arrowSerializationOptions",
+    ] {
+        query.remove(field);
+    }
+    let mut hash = Sha256::new();
+    hash.update(project.as_bytes());
+    hash.update([0]);
+    hash.update(serde_json::to_vec(&query).ok()?);
+    Some(hash.finalize().into())
+}
+
+fn cached_query(
+    cache: &Mutex<HashMap<[u8; 32], std::sync::Weak<Job>>>,
+    key: &[u8; 32],
+) -> Option<(Value, Value, Vec<arrow_array::RecordBatch>)> {
+    let job = cache.lock().ok()?.get(key)?.upgrade()?;
+    let snapshot = job.anonymous.as_ref()?;
+    let mut statistics = job.resource["statistics"].clone();
+    statistics["query"]["cacheHit"] = json!(true);
+    Some((job.result.clone(), statistics, snapshot.batches.clone()))
+}
+
+fn remember_query(
+    cache: &Mutex<HashMap<[u8; 32], std::sync::Weak<Job>>>,
+    key: [u8; 32],
+    job: &Arc<Job>,
+) {
+    if job.anonymous.is_none() {
+        return;
+    }
+    let mut cache = cache.lock().unwrap();
+    if cache.len() >= 1024 {
+        cache.retain(|_, job| job.strong_count() > 0);
+    }
+    if cache.len() < 1024 {
+        cache.insert(key, Arc::downgrade(job));
+    }
+}
+
 pub(super) async fn query(
     State(a): State<App>,
     Path(p): Path<String>,
@@ -13,8 +73,20 @@ pub(super) async fn query(
     let jobs = a.jobs.clone();
     let engine = a.engine.clone();
     let dry_run = v["dryRun"].as_bool().unwrap_or(false);
+    let query_cache = a.query_cache.clone();
+    let cache_id = cache_key(&p, &v, dry_run);
     let (out, batches, query_config, project, mut stats, location) = run(move || {
-        let (out, stats, batches) = execute_query(&a.engine, &a.exports, &p, &v, dry_run, false)?;
+        let (out, mut stats, batches) = if let Some(cached) = cache_id
+            .as_ref()
+            .and_then(|key| cached_query(&a.query_cache, key))
+        {
+            cached
+        } else {
+            execute_query(&a.engine, &a.exports, &p, &v, dry_run, false)?
+        };
+        if cache_id.is_some() && stats["query"]["cacheHit"].is_null() {
+            stats["query"]["cacheHit"] = json!(false);
+        }
         let location = v["location"]
             .as_str()
             .map(str::to_owned)
@@ -52,6 +124,9 @@ pub(super) async fn query(
         register_anonymous(&engine, &jobs[&key])?;
         jobs[&key].clone()
     };
+    if let Some(cache_id) = cache_id {
+        remember_query(&query_cache, cache_id, &job);
+    }
     let arrow = job.resource["configuration"]["query"]["queryResultsFormat"] == "ARROW";
     let mut out = if arrow {
         if let Some(snapshot) = &job.anonymous {
@@ -509,6 +584,9 @@ pub(super) async fn execute_job(
         )?;
     }
     let mut config = v["configuration"].clone();
+    let cache_id = cache_key(&p, &config["query"], dry_run);
+    let query_cache = a.query_cache.clone();
+    let cache_lookup = query_cache.clone();
     if let Some(query) = config.get_mut("query") {
         query["location"] = reference["location"].clone();
     }
@@ -562,7 +640,19 @@ pub(super) async fn execute_job(
             engine.copy_job_tables(&sources, (dp, dd, dt), copy)?;
             Ok((json!({"jobComplete":true}), json!({"copy":{}}), vec![]))
         } else {
-            execute_query(&engine, &exports, &project, &config["query"], dry_run, true)
+            if let Some(cached) = cache_id
+                .as_ref()
+                .and_then(|key| cached_query(&cache_lookup, key))
+            {
+                Ok(cached)
+            } else {
+                let (result, mut stats, batches) =
+                    execute_query(&engine, &exports, &project, &config["query"], dry_run, true)?;
+                if cache_id.is_some() {
+                    stats["query"]["cacheHit"] = json!(false);
+                }
+                Ok((result, stats, batches))
+            }
         }
     })
     .await;
@@ -602,6 +692,9 @@ pub(super) async fn execute_job(
         put_job(&mut jobs, key, job.clone(), Value::Null, vec![])?;
     } else {
         register_anonymous(&registry_engine, &jobs[&key])?;
+        if let Some(cache_id) = cache_id {
+            remember_query(&query_cache, cache_id, &jobs[&key]);
+        }
     }
     Ok(Json(job))
 }

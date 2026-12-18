@@ -37,6 +37,8 @@ Storage historical reads use an in-memory cache of successful append-job snapsho
 
 Jobs run synchronously and cannot be cancelled. Dry runs validate a single query or DML statement. SELECT dry-run byte counts approximate DuckDB scan cardinalities using fixed column widths; other statements report zero. The in-memory job cache holds up to 1,024 jobs or 64 MiB. SELECT results without a destination are available through REST and Storage Read until their job is deleted or evicted. These temporary tables support top-level field selection and sampling. Row restrictions require a physical table. Queries with explicit destinations have a 10 MiB JSON limit. Loads are limited to 64 MiB and 100,000 rows.
 
+Query-result caching reuses retained job snapshots for a conservative subset of deterministic, table-free SELECTs. Queries that reference tables, sessions, volatile functions or unrecognized functions execute normally.
+
 ## Indexes and geography
 
 `CREATE SEARCH INDEX ix ON dataset.items (id)` creates a DuckDB adaptive radix tree index for selective lookups. Use `DROP SEARCH INDEX ix ON dataset.items` to remove it. Full-text search, analyzers and `ALL COLUMNS` are unsupported.

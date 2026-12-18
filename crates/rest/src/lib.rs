@@ -64,6 +64,7 @@ struct App {
     engine: bq_engine::Engine,
     exports: bq_export::Destinations,
     jobs: Arc<Mutex<HashMap<String, Arc<Job>>>>,
+    query_cache: Arc<Mutex<HashMap<[u8; 32], std::sync::Weak<Job>>>>,
     uploads: Arc<Mutex<HashMap<String, jobs::Upload>>>,
 }
 
@@ -158,6 +159,7 @@ pub fn router(engine: bq_engine::Engine, exports: bq_export::Destinations) -> Ro
         engine,
         exports,
         jobs: Default::default(),
+        query_cache: Default::default(),
         uploads: Default::default(),
     };
     Router::new()

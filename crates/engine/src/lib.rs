@@ -95,6 +95,132 @@ use googlesql::{ns, tbl};
 pub fn table_sql(p: &str, d: &str, t: &str) -> Result<String> {
     Ok(format!("SELECT * FROM {}", tbl(p, d, t)))
 }
+pub fn cacheable_query(sql: &str) -> bool {
+    let tokens = lex::tokens(sql, true);
+    if !tokens
+        .first()
+        .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("SELECT"))
+    {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut from_depths = std::collections::BTreeSet::new();
+    for (i, token) in tokens.iter().enumerate() {
+        let word = token.text.to_ascii_uppercase();
+        if i > 0
+            && !token.quoted
+            && matches!(
+                word.as_str(),
+                "SELECT" | "JOIN" | "UNION" | "INTERSECT" | "EXCEPT"
+            )
+        {
+            return false;
+        }
+        if !token.quoted
+            && matches!(
+                word.as_str(),
+                "CURRENT_DATE"
+                    | "CURRENT_TIME"
+                    | "CURRENT_DATETIME"
+                    | "CURRENT_TIMESTAMP"
+                    | "CURRENT_USER"
+                    | "SESSION_USER"
+                    | "RAND"
+                    | "GENERATE_UUID"
+                    | "ERROR"
+            )
+        {
+            return false;
+        }
+        if !token.quoted && matches!(word.as_str(), "FROM" | "JOIN") {
+            if !tokens
+                .get(i + 1)
+                .is_some_and(|next| !next.quoted && next.text.eq_ignore_ascii_case("UNNEST"))
+                || !tokens.get(i + 2).is_some_and(|next| next.text == "(")
+            {
+                return false;
+            }
+            from_depths.insert(depth);
+        }
+        if !token.quoted
+            && matches!(
+                word.as_str(),
+                "WHERE" | "GROUP" | "ORDER" | "HAVING" | "LIMIT" | "QUALIFY" | "UNION"
+            )
+            && from_depths.contains(&depth)
+        {
+            from_depths.remove(&depth);
+        }
+        if token.text == "," && from_depths.contains(&depth) {
+            return false;
+        }
+        if token.text == ";" && i + 1 != tokens.len() {
+            return false;
+        }
+        if token.text == "@" && tokens.get(i + 1).is_some_and(|t| t.text == "@") {
+            return false;
+        }
+        if tokens.get(i + 1).is_some_and(|t| t.text == "(")
+            && (token.quoted
+                || i.checked_sub(1)
+                    .and_then(|index| tokens.get(index))
+                    .is_some_and(|t| t.text == ".")
+                || !matches!(
+                    word.as_str(),
+                    "SELECT"
+                        | "AS"
+                        | "IN"
+                        | "OVER"
+                        | "UNNEST"
+                        | "GENERATE_ARRAY"
+                        | "GENERATE_DATE_ARRAY"
+                        | "GENERATE_TIMESTAMP_ARRAY"
+                        | "REPEAT"
+                        | "LENGTH"
+                        | "CONCAT"
+                        | "SUBSTR"
+                        | "SUBSTRING"
+                        | "LOWER"
+                        | "UPPER"
+                        | "ABS"
+                        | "CAST"
+                        | "SAFE_CAST"
+                        | "IF"
+                        | "COALESCE"
+                        | "NULLIF"
+                        | "STRUCT"
+                        | "ARRAY"
+                        | "ARRAY_AGG"
+                        | "SUM"
+                        | "COUNT"
+                        | "AVG"
+                        | "MIN"
+                        | "MAX"
+                        | "MOD"
+                        | "ROUND"
+                        | "FLOOR"
+                        | "CEIL"
+                        | "CEILING"
+                        | "TRUNC"
+                        | "FORMAT"
+                        | "TO_JSON_STRING"
+                        | "ROW_NUMBER"
+                        | "RANK"
+                ))
+        {
+            return false;
+        }
+        match token.text.as_str() {
+            "(" => depth += 1,
+            ")" => {
+                depth = depth.saturating_sub(1);
+                from_depths.retain(|d| *d <= depth);
+            }
+            _ => {}
+        }
+    }
+    true
+}
 impl Engine {
     pub fn open(path: Option<&Path>) -> Result<Self> {
         let db = match path {

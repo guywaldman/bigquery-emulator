@@ -1548,3 +1548,52 @@ async fn picosecond_timestamps_preserve_values_and_wire_precision() {
         "1969-12-31T23:59:59.999999000001Z"
     );
 }
+
+#[tokio::test]
+async fn table_free_query_cache_reuses_snapshots_and_renders_requested_format() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let base = "/bigquery/v2/projects/p";
+    let sql = "SELECT TIMESTAMP '2025-01-01 00:00:00 UTC' AS ts";
+    let (_, first) = call(
+        &app,
+        "POST",
+        &format!("{base}/queries"),
+        json!({"query":sql,"useQueryCache":true}),
+    )
+    .await;
+    let (_, second) = call(
+        &app,
+        "POST",
+        &format!("{base}/queries"),
+        json!({"query":sql,"useQueryCache":true,"formatOptions":{"useInt64Timestamp":true}}),
+    )
+    .await;
+    let first_id = first["jobReference"]["jobId"].as_str().unwrap();
+    let second_id = second["jobReference"]["jobId"].as_str().unwrap();
+    let (_, first_job) = call(&app, "GET", &format!("{base}/jobs/{first_id}"), Value::Null).await;
+    let (_, second_job) = call(
+        &app,
+        "GET",
+        &format!("{base}/jobs/{second_id}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(first_job["statistics"]["query"]["cacheHit"], false);
+    assert_eq!(second_job["statistics"]["query"]["cacheHit"], true);
+    assert_eq!(first["rows"][0]["f"][0]["v"], "1735689600.000000000");
+    assert_eq!(second["rows"][0]["f"][0]["v"], "1735689600000000");
+    let (_, bypass) = call(
+        &app,
+        "POST",
+        &format!("{base}/queries"),
+        json!({"query":sql,"useQueryCache":false}),
+    )
+    .await;
+    let id = bypass["jobReference"]["jobId"].as_str().unwrap();
+    let (_, job) = call(&app, "GET", &format!("{base}/jobs/{id}"), Value::Null).await;
+    assert_ne!(job["statistics"]["query"]["cacheHit"], true);
+}
