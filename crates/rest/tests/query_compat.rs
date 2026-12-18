@@ -1004,3 +1004,16 @@ async fn elementwise_decimal_averages_preserve_type_and_precision() {
         "1.50000000000000000000000000000000000001"
     );
 }
+
+#[tokio::test]
+async fn temporary_sql_aggregate_function_executes_in_script() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status,body)=query(&app,"CREATE TEMP AGGREGATE FUNCTION squares(x INT64) AS (SUM(x*x)); SELECT squares(x) AS n FROM UNNEST([1,2,3]) x").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
+    assert_eq!(body["rows"][0]["f"][0]["v"], "14");
+}

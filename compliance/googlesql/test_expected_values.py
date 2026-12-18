@@ -206,6 +206,14 @@ class ExpectedValuesTest(unittest.TestCase):
         result["schema"]["fields"][0]["type"] = "STRING"
         self.assertFalse(compare_response(result, parsed))
 
+    def test_expected_leading_comments_do_not_change_values(self):
+        expected = "# reference comment\nARRAY<STRUCT<STRING>>[{\"# value\"}]"
+        row_type, rows = parse_expected(expected)
+        result = response([{"name": "value", "type": "STRING"}], [{"f": [{"v": "# value"}]}])
+        self.assertTrue(compare_response(result, (row_type, rows)))
+        result["rows"][0]["f"][0]["v"] = "different"
+        self.assertFalse(compare_response(result, (row_type, rows)))
+
     def test_verified_json_and_separator_errors_are_specific(self):
         def error(message):
             return {"error": {"message": message, "errors": [{"reason": "invalidQuery"}]}}
@@ -226,6 +234,18 @@ class ExpectedValuesTest(unittest.TestCase):
         fractional_width = "ERROR: generic::out_of_range: The provided JSON number: 1.5 cannot be converted to an uint32"
         self.assertTrue(verified_error(fractional_width, 400, error("JSON number has a fractional part")))
         self.assertFalse(verified_error(fractional_width, 400, error("JSON number is out of UINT32 range")))
+        utf8 = "ERROR: generic::out_of_range: Invalid cast of bytes to UTF8 string"
+        ascii_error = "ERROR: generic::out_of_range: Failed to decode invalid ASCII string"
+        self.assertTrue(verified_error(utf8, 400, error("Invalid UTF-8 bytes")))
+        self.assertTrue(verified_error(ascii_error, 400, error("Invalid ASCII input")))
+        self.assertFalse(verified_error(utf8, 400, error("Invalid ASCII input")))
+        self.assertFalse(verified_error(ascii_error, 400, error("Invalid query")))
+        cast_range = "ERROR: generic::out_of_range: uint32 out of range: -1"
+        self.assertTrue(verified_error(cast_range, 400, error("UINT32 cast out of range: -1")))
+        self.assertFalse(verified_error(cast_range, 400, error("UINT32 cast out of range: -2")))
+        self.assertFalse(verified_error(cast_range, 400, error("INT32 cast out of range: -1")))
+        self.assertFalse(verified_error(cast_range, 400, error("Invalid query")))
+        self.assertFalse(verified_error(cast_range, 500, error("UINT32 cast out of range: -1")))
         nonfinite = "ERROR: generic::out_of_range: NaN is not a valid JSON number"
         self.assertTrue(verified_error(nonfinite, 400, error("NaN is not a valid JSON number")))
         self.assertFalse(verified_error(nonfinite, 400, error("Infinity is not a valid JSON number")))

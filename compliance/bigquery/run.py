@@ -8,7 +8,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import threading
 import tempfile
 
 import buckets
@@ -87,7 +86,7 @@ def main():
         objects = stack.enter_context(tempfile.TemporaryDirectory())
         bucket_endpoint = stack.enter_context(buckets.serve(objects))
         env, server = stack.enter_context(
-            module.server(export_dir=objects, log_level="info")
+            module.server(export_dir=objects, log_level="info", log_path=output / "server.log")
         )
         env["STORAGE_EMULATOR_HOST"] = bucket_endpoint
         if args.abort_append_after is not None:
@@ -97,13 +96,6 @@ def main():
                 )
             )
 
-        def drain():
-            with (output / "server.log").open("w") as log:
-                for line in server.stderr:
-                    log.write(line)
-                    log.flush()
-
-        threading.Thread(target=drain, daemon=True).start()
         env.pop("BIGQUERY_EMULATOR_HOST", None)
         env.update(PYTHONPATH=str(HERE), PROJECT_ID="local-test-project")
         if args.fixtures:

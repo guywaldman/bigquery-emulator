@@ -1075,6 +1075,46 @@ impl VArrowScalar for CollatedSplit {
 }
 struct CollatedStartsWith;
 struct CollatedEndsWith;
+struct CollatedLike;
+impl VArrowScalar for CollatedLike {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8, DataType::Utf8, DataType::Utf8],
+            DataType::Boolean,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let patterns = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let specs = input
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let mut result = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if values.is_null(i) || patterns.is_null(i) || specs.is_null(i) {
+                result.push(None);
+            } else {
+                result.push(Some(crate::collation::like(
+                    values.value(i),
+                    patterns.value(i),
+                    specs.value(i),
+                )?));
+            }
+        }
+        Ok(Arc::new(BooleanArray::from(result)))
+    }
+}
 struct CollationKey;
 impl VArrowScalar for CollationKey {
     type State = ();
@@ -2400,7 +2440,9 @@ impl VArrowScalar for BytesToString {
                 return Err("Encoded result too large".into());
             }
             let result = match format.as_str() {
-                "utf8" | "utf-8" => std::str::from_utf8(value)?.to_owned(),
+                "utf8" | "utf-8" => std::str::from_utf8(value)
+                    .map_err(|_| "Invalid UTF-8 bytes")?
+                    .to_owned(),
                 "ascii" if value.is_ascii() => std::str::from_utf8(value)?.to_owned(),
                 "ascii" => return Err("Invalid ASCII input".into()),
                 "base32" => {
@@ -2981,6 +3023,7 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.execute_batch("CREATE OR REPLACE MACRO bq_internal.string_agg_native (v BLOB) AS unhex(string_agg(hex(v), '2C')), (v) AS string_agg(v)")?;
     db.register_scalar_function::<NormalizeCasefold>("bq_normalize_casefold")?;
     db.register_scalar_function::<Like>("bq_like")?;
+    db.register_scalar_function::<CollatedLike>("bq_collated_like")?;
     db.register_scalar_function::<SplitBytes>("bq_split_bytes")?;
     db.execute_batch("CREATE OR REPLACE MACRO bq_internal.split_values (v BLOB, d BLOB) AS bq_split_bytes(v,d), (v,d) AS string_split(v,d)")?;
     db.register_scalar_function::<SafeUtf8>("bq_safe_utf8")?;

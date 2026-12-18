@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
@@ -16,7 +17,7 @@ binary = target / "debug" / ("bigquery-emulator.exe" if os.name == "nt" else "bi
 
 
 @contextmanager
-def server(*, database=None, export_dir=None, token=None, storage_endpoint=None, log_level="info"):
+def server(*, database=None, export_dir=None, token=None, storage_endpoint=None, log_level="info", log_path=None):
     env = dict(os.environ, CARGO_TARGET_DIR=str(target))
     env.pop("STORAGE_EMULATOR_HOST", None)
     if storage_endpoint:
@@ -37,11 +38,25 @@ def server(*, database=None, export_dir=None, token=None, storage_endpoint=None,
             text=True,
         ) as process,
     ):
+        reader = None
+        errors = []
         try:
             rest = process.stderr.readline().strip()
             grpc = process.stderr.readline().strip()
             if not rest.startswith("REST ") or not grpc.startswith("Storage gRPC "):
                 raise RuntimeError(f"Emulator startup failed\n{rest}\n{grpc}")
+            if log_path is not None:
+                def drain():
+                    try:
+                        with Path(log_path).open("w") as log:
+                            for line in process.stderr:
+                                log.write(line)
+                                log.flush()
+                    except Exception as error:
+                        errors.append(error)
+
+                reader = threading.Thread(target=drain, daemon=True)
+                reader.start()
             env.update(
                 BIGQUERY_ENDPOINT=rest.removeprefix("REST "),
                 BIGQUERY_STORAGE_ENDPOINT=grpc.removeprefix("Storage gRPC "),
@@ -49,12 +64,26 @@ def server(*, database=None, export_dir=None, token=None, storage_endpoint=None,
             )
             yield env, process
         finally:
+            unexpected_exit = reader is not None and process.poll() is not None
+            forced_stop = False
             if process.poll() is None:
                 process.send_signal(signal.SIGINT if os.name == "posix" else signal.SIGTERM)
                 try:
                     process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     process.kill()
+                    process.wait()
+                    forced_stop = True
+            if reader is not None:
+                reader.join(timeout=5)
+                if reader.is_alive():
+                    raise RuntimeError("Emulator log reader did not stop")
+                if errors:
+                    raise RuntimeError("Failed to capture emulator log") from errors[0]
+                if forced_stop:
+                    raise RuntimeError("Emulator did not stop gracefully")
+                if unexpected_exit or process.returncode not in (0, -signal.SIGINT, -signal.SIGTERM):
+                    raise RuntimeError(f"Emulator exited unexpectedly: {process.returncode}")
 
 
 @contextmanager

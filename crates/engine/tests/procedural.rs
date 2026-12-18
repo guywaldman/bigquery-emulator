@@ -152,3 +152,72 @@ fn temp_udf_typed_parameters_and_returns() {
     assert_eq!(r.schema["fields"][0]["type"], "NUMERIC");
     assert_eq!(r.rows[0]["v"], "123456789.123456789");
 }
+
+#[test]
+fn temporary_aggregate_function_is_scoped_to_script() {
+    let e = bq_engine::Engine::open(None).unwrap();
+    let r=e.query("p", "CREATE TEMP AGGREGATE FUNCTION sq(x INT64) AS (SUM(x*x)); SELECT sq(x) AS n FROM UNNEST([1,2,3]) x", &serde_json::json!({})).unwrap();
+    assert_eq!(r.rows[0]["n"], 14);
+    assert!(
+        e.query("p", "SELECT sq(1)", &serde_json::json!({}))
+            .is_err()
+    );
+}
+
+#[test]
+fn temporary_aggregate_function_evaluates_arguments_once() {
+    let e = bq_engine::Engine::open(None).unwrap();
+    let r=e.query("p", "CREATE TEMP AGGREGATE FUNCTION stable(x FLOAT64) AS (SUM(x-x)); SELECT stable(RAND()) AS v FROM UNNEST([1,2,3])", &serde_json::json!({})).unwrap();
+    assert_eq!(r.rows[0]["v"], 0.0);
+    assert!(
+        e.query(
+            "p",
+            "CREATE TEMP AGGREGATE FUNCTION bad(x INT64) AS (SUM(x) + SUM(x)); SELECT bad(1)",
+            &serde_json::json!({})
+        )
+        .is_err()
+    );
+    let r=e.query("p", "CREATE TEMP AGGREGATE FUNCTION total(x ANY TYPE) AS (SUM(x)); SELECT total(x) AS n FROM UNNEST([1,2,3]) x", &serde_json::json!({})).unwrap();
+    assert_eq!(r.rows[0]["n"], 6);
+}
+
+#[test]
+fn temporary_aggregate_functions_follow_session_lifetime() {
+    let e = bq_engine::Engine::open(None).unwrap();
+    e.create_session("p", "one").unwrap();
+    e.create_session("p", "two").unwrap();
+    let one = serde_json::json!({"__sessionId":"one"});
+    let two = serde_json::json!({"__sessionId":"two"});
+    e.query(
+        "p",
+        "CREATE TEMP AGGREGATE FUNCTION total(x INT64) AS (SUM(x))",
+        &one,
+    )
+    .unwrap();
+    assert_eq!(
+        e.query("p", "SELECT total(x) AS n FROM UNNEST([1,2]) x", &one)
+            .unwrap()
+            .rows[0]["n"],
+        3
+    );
+    assert!(
+        e.query("p", "SELECT total(x) FROM UNNEST([1]) x", &two)
+            .is_err()
+    );
+}
+
+#[test]
+fn temporary_nullary_aggregate_counts_rows() {
+    let e = bq_engine::Engine::open(None).unwrap();
+    let r=e.query("p", "CREATE TEMP AGGREGATE FUNCTION c() AS (COUNT(*)); SELECT c() AS n FROM UNNEST([1,2,3]) x", &serde_json::json!({})).unwrap();
+    assert_eq!(r.rows[0]["n"], 3);
+}
+
+#[test]
+fn temporary_aggregate_validates_unused_typed_arguments() {
+    let e = bq_engine::Engine::open(None).unwrap();
+    assert!(e.query("p", "CREATE TEMP AGGREGATE FUNCTION n(x INT64) AS (COUNT(*)); SELECT n(x) FROM UNNEST(['invalid']) x", &serde_json::json!({})).is_err());
+    let r=e.query("p", "CREATE TEMP AGGREGATE FUNCTION n(x INT64) AS (COUNT(*)); SELECT n(x) AS n FROM UNNEST([1,2]) x", &serde_json::json!({})).unwrap();
+    assert_eq!(r.rows[0]["n"], 2);
+    assert!(e.query("p", "CREATE TEMP AGGREGATE FUNCTION n(x INT64) AS (COUNT(*)); SELECT n(x) FROM UNNEST(['invalid']) x WHERE FALSE", &serde_json::json!({})).is_err());
+}

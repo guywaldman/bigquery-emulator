@@ -789,19 +789,25 @@ impl Runner<'_> {
             .execute_batch(&format!("DROP TABLE {}", googlesql::ident(&temp)))?;
         result
     }
-    fn create_temp_function(&self, sql: &str, tokens: &[lex::Token]) -> Result<()> {
+    fn create_temp_function(
+        &self,
+        sql: &str,
+        tokens: &[lex::Token],
+        aggregate: bool,
+    ) -> Result<()> {
         let is = |i: usize, word: &str| {
             tokens
                 .get(i)
                 .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
         };
+        let offset = usize::from(aggregate);
         let name = tokens
-            .get(3)
+            .get(3 + offset)
             .ok_or_else(|| Error::InvalidQuery("Missing function name".into()))?;
-        if !is(4, "(") {
+        if !is(4 + offset, "(") {
             return Err(Error::InvalidQuery("Invalid function arguments".into()));
         }
-        let mut index = 5;
+        let mut index = 5 + offset;
         let mut arguments: Vec<(String, Option<String>)> = Vec::new();
         while !is(index, ")") {
             let argument = tokens
@@ -869,6 +875,134 @@ impl Runner<'_> {
             || !tokens.last().is_some_and(|t| !t.quoted && t.text == ")")
         {
             return Err(Error::InvalidQuery("Invalid function body".into()));
+        }
+        if aggregate {
+            if arguments.iter().any(|(_, typ)| {
+                typ.as_ref()
+                    .is_some_and(|t| t.to_ascii_uppercase().contains("NOT AGGREGATE"))
+            }) {
+                return Err(Error::InvalidQuery(
+                    "NOT AGGREGATE arguments are unsupported".into(),
+                ));
+            }
+            let body = sql[tokens[index + 1].end..tokens.last().unwrap().start].to_owned();
+            let body_tokens = lex::tokens(&body, true);
+            let allowed = ["SUM", "AVG", "MIN", "MAX", "COUNT"];
+            if body_tokens.len() < 3
+                || body_tokens[0].quoted
+                || !allowed
+                    .iter()
+                    .any(|name| body_tokens[0].text.eq_ignore_ascii_case(name))
+                || body_tokens[1].text != "("
+                || body_tokens.last().is_none_or(|t| t.text != ")")
+            {
+                return Err(Error::InvalidQuery(
+                    "Unsupported aggregate function body".into(),
+                ));
+            }
+            let mut depth = 0usize;
+            for (i, token) in body_tokens.iter().enumerate().skip(1) {
+                if !token.quoted && token.text == "(" {
+                    depth += 1;
+                }
+                if !token.quoted && token.text == ")" {
+                    depth = depth.checked_sub(1).ok_or_else(|| {
+                        Error::InvalidQuery("Invalid aggregate function body".into())
+                    })?;
+                    if depth == 0 && i + 1 != body_tokens.len() {
+                        return Err(Error::InvalidQuery(
+                            "Unsupported aggregate function body".into(),
+                        ));
+                    }
+                }
+                if i > 1
+                    && !token.quoted
+                    && (allowed
+                        .iter()
+                        .any(|name| token.text.eq_ignore_ascii_case(name))
+                        || ["SELECT", "DISTINCT", "HAVING", "ORDER", "LIMIT"]
+                            .iter()
+                            .any(|name| token.text.eq_ignore_ascii_case(name)))
+                {
+                    return Err(Error::InvalidQuery(
+                        "Unsupported aggregate function body".into(),
+                    ));
+                }
+            }
+            if depth != 0 {
+                return Err(Error::InvalidQuery(
+                    "Invalid aggregate function body".into(),
+                ));
+            }
+            let (body, values) = bind_sql(self.project, None, &body, &json!({}))?;
+            if !values.is_empty() {
+                return Err(Error::InvalidQuery(
+                    "Temporary function parameters are unsupported".into(),
+                ));
+            }
+            let translated = lex::tokens(&body, true);
+            let open = translated
+                .iter()
+                .position(|t| !t.quoted && t.text == "(")
+                .ok_or_else(|| Error::InvalidQuery("Invalid aggregate function body".into()))?;
+            let close = translated
+                .last()
+                .filter(|t| !t.quoted && t.text == ")")
+                .ok_or_else(|| Error::InvalidQuery("Invalid aggregate function body".into()))?;
+            let mut inner = body[translated[open].end..close.start].to_owned();
+            let inner_tokens = lex::tokens(&inner, true);
+            let mut replacements = Vec::new();
+            let mut bindings = Vec::new();
+            for (argument, typ) in &arguments {
+                let mut used = false;
+                for (i, token) in inner_tokens.iter().enumerate() {
+                    if (token.quoted && inner.as_bytes()[token.start] != b'"')
+                        || inner_tokens
+                            .get(i.wrapping_sub(1))
+                            .is_some_and(|t| t.text == "." || t.text.eq_ignore_ascii_case("AS"))
+                        || inner_tokens.get(i + 1).is_some_and(|t| t.text == "(")
+                    {
+                        continue;
+                    }
+                    if argument.trim_matches('"').eq_ignore_ascii_case(&token.text) {
+                        replacements.push((
+                            token.start,
+                            token.end,
+                            format!("__bq_udaf_args.{argument}"),
+                        ));
+                        used = true;
+                    }
+                }
+                if used {
+                    let value = if let Some(typ) = typ {
+                        self.udf_cast(argument, typ, "argument")?
+                    } else {
+                        argument.clone()
+                    };
+                    bindings.push(format!("{argument} := {value}"));
+                }
+            }
+            replacements.sort_unstable_by_key(|(start, _, _)| *start);
+            for (start, end, replacement) in replacements.into_iter().rev() {
+                inner.replace_range(start..end, &replacement);
+            }
+            let inner = if bindings.is_empty() {
+                inner
+            } else {
+                format!(
+                    "list_extract(list_transform([struct_pack({})], lambda __bq_udaf_args: {inner}), 1)",
+                    bindings.join(",")
+                )
+            };
+            let body = format!("{}({inner})", &body[..translated[open].start]);
+            return self.finish_temp_function(
+                &name.text,
+                &arguments,
+                body,
+                return_type,
+                false,
+                false,
+            );
         }
         let mut body = sql[tokens[index + 1].end..tokens.last().unwrap().start].to_owned();
         let body_tokens = lex::tokens(&body, true);
@@ -972,12 +1106,30 @@ impl Runner<'_> {
         for (start, end, replacement) in replacements.into_iter().rev() {
             body.replace_range(start..end, &replacement);
         }
-        let (mut body, values) = bind_sql(self.project, None, &body, &json!({}))?;
+        let (body, values) = bind_sql(self.project, None, &body, &json!({}))?;
         if !values.is_empty() {
             return Err(Error::InvalidQuery(
                 "Temporary function parameters are unsupported".into(),
             ));
         }
+        self.finish_temp_function(
+            &name.text,
+            &arguments,
+            body,
+            return_type,
+            has_subquery,
+            true,
+        )
+    }
+    fn finish_temp_function(
+        &self,
+        name: &str,
+        arguments: &[(String, Option<String>)],
+        mut body: String,
+        return_type: Option<&str>,
+        has_subquery: bool,
+        bind_arguments: bool,
+    ) -> Result<()> {
         if let Some(typ) = return_type {
             let value = self.udf_cast("__bq_udf_result", typ, "return")?;
             body = if has_subquery {
@@ -988,7 +1140,7 @@ impl Runner<'_> {
                 )
             };
         }
-        for (argument, typ) in arguments.iter().rev() {
+        for (argument, typ) in arguments.iter().rev().filter(|_| bind_arguments) {
             let value = if let Some(typ) = typ {
                 self.udf_cast(argument, typ, "argument")?
             } else {
@@ -1002,12 +1154,30 @@ impl Runner<'_> {
         }
         let names = arguments
             .iter()
-            .map(|(name, _)| name.as_str())
-            .collect::<Vec<_>>()
+            .map(|(name, typ)| {
+                if bind_arguments || typ.is_none() {
+                    return Ok(name.clone());
+                }
+                let typ = typ.as_deref().unwrap_or_default();
+                let sql_type = match typ.to_ascii_uppercase().as_str() {
+                    "INT64" | "INTEGER" => "BIGINT",
+                    "FLOAT64" | "FLOAT" => "DOUBLE",
+                    "STRING" => "VARCHAR",
+                    "BYTES" => "BLOB",
+                    "BOOL" | "BOOLEAN" => "BOOLEAN",
+                    _ => {
+                        return Err(Error::InvalidQuery(
+                            "Unsupported aggregate function argument type".into(),
+                        ));
+                    }
+                };
+                Ok(format!("{name} {sql_type}"))
+            })
+            .collect::<Result<Vec<_>>>()?
             .join(",");
         self.db.execute_batch(&format!(
             "CREATE TEMP MACRO {}({names}) AS ({body})",
-            googlesql::ident(&name.text)
+            googlesql::ident(name)
         ))?;
         Ok(())
     }
@@ -1202,9 +1372,11 @@ impl Runner<'_> {
                             .get(i)
                             .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
                     };
-                    if is(0, "CREATE") && (is(1, "TEMP") || is(1, "TEMPORARY")) && is(2, "FUNCTION")
+                    if is(0, "CREATE")
+                        && (is(1, "TEMP") || is(1, "TEMPORARY"))
+                        && (is(2, "FUNCTION") || (is(2, "AGGREGATE") && is(3, "FUNCTION")))
                     {
-                        self.create_temp_function(sql, &tokens)?;
+                        self.create_temp_function(sql, &tokens, is(2, "AGGREGATE"))?;
                     } else if matches!(
                         googlesql::first_keyword(sql).to_ascii_uppercase().as_str(),
                         "SELECT" | "WITH"
@@ -1319,7 +1491,11 @@ pub(super) fn is_script(sql: &str) -> bool {
                 "TEMP" | "TEMPORARY"
             )
             && !tokens[2].quoted
-            && tokens[2].text.eq_ignore_ascii_case("FUNCTION")
+            && (tokens[2].text.eq_ignore_ascii_case("FUNCTION")
+                || (tokens[2].text.eq_ignore_ascii_case("AGGREGATE")
+                    && tokens
+                        .get(3)
+                        .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("FUNCTION"))))
         {
             return true;
         }

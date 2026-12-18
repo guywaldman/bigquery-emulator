@@ -34,6 +34,74 @@ pub(crate) fn sort_key(_: &str, _: &str) -> Result<Vec<u8>, &'static str> {
     Err("ICU collation support is unavailable")
 }
 
+pub(crate) fn like(text: &str, pattern: &str, spec: &str) -> Result<bool, &'static str> {
+    if pattern.len() > 1024 * 1024 {
+        return Err("Collated LIKE exceeds work limit");
+    }
+    let empty = sort_key("", spec)?;
+    let mut parts = vec![String::new()];
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => parts
+                .last_mut()
+                .unwrap()
+                .push(chars.next().ok_or("Invalid LIKE pattern")?),
+            '%' if parts.last().is_some_and(|p| !p.is_empty()) => {
+                if parts.len() >= 1024 {
+                    return Err("Collated LIKE exceeds work limit");
+                }
+                parts.push(String::new());
+            }
+            '%' if parts.len() == 1 => parts.push(String::new()),
+            '%' => {}
+            '_' => return Err("Collated LIKE underscore is unsupported"),
+            _ => parts.last_mut().unwrap().push(c),
+        }
+    }
+    if text.len().saturating_mul(parts.len()) > 16 * 1024 * 1024 {
+        return Err("Collated LIKE exceeds work limit");
+    }
+    if parts.len() == 1 {
+        return Ok(sort_key(text, spec)? == sort_key(&parts[0], spec)?);
+    }
+    let mut remaining = text;
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() || sort_key(part, spec)? == empty {
+            continue;
+        }
+        let last_anchored = i + 1 == parts.len();
+        let direction = if last_anchored {
+            Direction::Last
+        } else {
+            Direction::First
+        };
+        let Some((start, end)) = find(remaining, part, spec, direction)? else {
+            return Ok(false);
+        };
+        let byte_offset = |n: usize| -> Option<usize> {
+            let mut utf16 = 0;
+            for (i, ch) in remaining.char_indices() {
+                if utf16 == n {
+                    return Some(i);
+                }
+                utf16 += ch.len_utf16();
+            }
+            (utf16 == n).then_some(remaining.len())
+        };
+        let start = byte_offset(start).ok_or("Invalid collation match boundary")?;
+        let end = byte_offset(end).ok_or("Invalid collation match boundary")?;
+        if i == 0 && sort_key(&remaining[..start], spec)? != empty {
+            return Ok(false);
+        }
+        if last_anchored && sort_key(&remaining[end..], spec)? != empty {
+            return Ok(false);
+        }
+        remaining = &remaining[end..];
+    }
+    Ok(true)
+}
+
 #[cfg(feature = "collation")]
 mod icu {
     use super::Direction;

@@ -116,6 +116,44 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                 continue;
             }
             let contents: String = chars[at + 1..end - 1].iter().collect();
+            let mut lhs = Cow::Borrowed(lhs);
+            let mut tuple_args = args;
+            let mut collation: Option<String> = None;
+            let mut has_collation = false;
+            let tuple = !unnest
+                && !crate::first_keyword(&contents).eq_ignore_ascii_case("SELECT")
+                && !crate::first_keyword(&contents).eq_ignore_ascii_case("WITH");
+            if tuple && op.contains("LIKE") {
+                let mut unwrap = |value: &mut String| -> Result<(), &'static str> {
+                    if let Some((plain, spec)) = crate::functions::unwrap_collation(value) {
+                        has_collation = true;
+                        let neutral = spec.trim() == "''" || spec.trim() == "\"\"";
+                        if !neutral {
+                            if collation.as_ref().is_some_and(|old| {
+                                !old.trim()
+                                    .trim_matches(['\'', '"'])
+                                    .eq_ignore_ascii_case(spec.trim().trim_matches(['\'', '"']))
+                            }) {
+                                return Err("Conflicting collations");
+                            }
+                            collation = Some(spec);
+                        }
+                        *value = plain;
+                    }
+                    Ok(())
+                };
+                if crate::functions::unwrap_collation(lhs.as_ref()).is_some() {
+                    unwrap(lhs.to_mut())?;
+                }
+                for arg in &mut tuple_args {
+                    unwrap(arg)?;
+                }
+            }
+            let contents = if tuple && has_collation {
+                tuple_args.join(", ")
+            } else {
+                contents
+            };
             let source = if unnest {
                 format!("UNNEST({contents}) AS __bq_quant(__bq_value)")
             } else if crate::first_keyword(&contents).eq_ignore_ascii_case("SELECT")
@@ -131,8 +169,18 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                 ("FALSE", "FALSE", "TRUE")
             };
             let comparison = if op.contains("LIKE") {
+                let predicate = if let Some(spec) = collation.filter(|spec| {
+                    !spec
+                        .trim()
+                        .trim_matches(['\'', '"'])
+                        .eq_ignore_ascii_case("binary")
+                }) {
+                    format!("bq_collated_like(__bq_left, __bq_value, {spec})")
+                } else {
+                    "bq_like(__bq_left, __bq_value)".into()
+                };
                 format!(
-                    "{}bq_like(__bq_left, __bq_value)",
+                    "{}{predicate}",
                     if op.starts_with("NOT") { "NOT " } else { "" }
                 )
             } else if matches!(op, "<" | ">" | "<=" | ">=") {

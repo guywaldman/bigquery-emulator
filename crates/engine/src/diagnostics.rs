@@ -86,6 +86,8 @@ pub(crate) fn query(
     } else if text.starts_with("Parser Error:") {
         "Syntax error in query".into()
     } else if let Some(message) = [
+        "Invalid UTF-8 bytes",
+        "Invalid ASCII input",
         "Invalid regular expression",
         "Regular expression has more than one capturing group",
         "Invalid REGEXP_INSTR argument",
@@ -164,12 +166,33 @@ pub(crate) fn query(
         || text.starts_with("Binder Error: No function matches")
     {
         "No matching signature for function or operator".into()
+    } else if let Some(message) = integer_cast_range(&text) {
+        message
     } else if text.starts_with("Conversion Error:") || text.starts_with("Out of Range Error:") {
         "Invalid value or type in query".into()
     } else {
         "Invalid query".into()
     };
     Error::InvalidQuery(message)
+}
+
+fn integer_cast_range(text: &str) -> Option<String> {
+    let text = text.strip_prefix("Conversion Error: Type ")?;
+    let (_, rest) = text.split_once(" with value ")?;
+    let (value, destination) = rest
+        .split_once(" can't be cast because the value is out of range for the destination type ")?;
+    let destination = destination.lines().next()?.trim();
+    if !matches!(destination, "INT32" | "INT64" | "UINT32" | "UINT64")
+        || value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.' | b'e' | b'E'))
+        || value.parse::<f64>().is_err()
+    {
+        return None;
+    }
+    Some(format!("{destination} cast out of range: {value}"))
 }
 
 fn location(sql: &str, name: &str) -> Option<String> {

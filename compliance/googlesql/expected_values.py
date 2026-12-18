@@ -126,6 +126,26 @@ def verified_error(expected, status, response):
             return abs(number) > Decimal("3.4028234663852886e38") and message == "JSON number is out of FLOAT range"
         except (InvalidOperation, OverflowError, ValueError):
             return False
+    if re.fullmatch(r"ERROR:\s*generic::out_of_range:\s*(?:Invalid cast of bytes to UTF8 string|A string is not valid UTF-8\.)\s*", expected):
+        return message == "Invalid UTF-8 bytes"
+    if re.fullmatch(r"ERROR:\s*generic::out_of_range:\s*Failed to decode invalid ASCII string\s*", expected):
+        return message == "Invalid ASCII input"
+    cast_range = re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*(int32|int64|uint32|uint64) out of range:\s*([^\s]+)\s*",
+        expected,
+        re.I,
+    )
+    if cast_range:
+        kind = cast_range[1].upper()
+        prefix = f"{kind} cast out of range: "
+        if not message.startswith(prefix):
+            return False
+        try:
+            expected_value, actual_value = Decimal(cast_range[2]), Decimal(message[len(prefix):])
+            low, high = {"INT32": (-(1 << 31), (1 << 31)-1), "INT64": (-(1 << 63), (1 << 63)-1), "UINT32": (0, (1 << 32)-1), "UINT64": (0, (1 << 64)-1)}[kind]
+            return expected_value.is_finite() and actual_value == expected_value and not low <= expected_value <= high
+        except InvalidOperation:
+            return False
     nonfinite_json = re.fullmatch(
         r"ERROR:\s*generic::out_of_range:\s*(NaN|-?Infinity) is not a valid JSON number\s*", expected
     )
@@ -458,6 +478,11 @@ def parse_null_array_expected(text):
 
 def parse_expected(text):
     text = text.strip()
+    while text.startswith("#"):
+        _, separator, text = text.partition("\n")
+        if not separator:
+            raise Unsupported("result envelope")
+        text = text.lstrip()
     if "\nERROR:" in text:
         raise Unsupported("conditional expectation")
     note = "NOTE: Reference implementation reports non-determinism."

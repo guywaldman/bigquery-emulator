@@ -4,6 +4,17 @@ use arrow_array::{
 use arrow_schema::{DataType, IntervalUnit};
 use std::sync::Arc;
 
+fn contains_interval(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Interval(IntervalUnit::MonthDayNano) => true,
+        DataType::List(field) | DataType::LargeList(field) => contains_interval(field.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| contains_interval(field.data_type())),
+        _ => false,
+    }
+}
+
 pub(super) fn convert(array: &ArrayRef) -> Option<ArrayRef> {
     match array.data_type() {
         DataType::Interval(IntervalUnit::MonthDayNano) => {
@@ -50,6 +61,12 @@ pub(super) fn convert(array: &ArrayRef) -> Option<ArrayRef> {
             )))
         }
         DataType::Struct(fields) => {
+            if !fields
+                .iter()
+                .any(|field| contains_interval(field.data_type()))
+            {
+                return None;
+            }
             let values = array.as_any().downcast_ref::<StructArray>()?;
             let mut changed = false;
             let columns: Vec<_> = values

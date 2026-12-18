@@ -289,7 +289,7 @@ try:
             setup_ok = setup_status < 400 and setup_status != 0
             contents = f.read_text(errors="replace")
             needs_session = bool(
-                re.search(r"\bCREATE\s+TEMP(?:ORARY)?\s+FUNCTION\b", contents, re.I)
+                re.search(r"\bCREATE\s+TEMP(?:ORARY)?\s+(?:AGGREGATE\s+)?FUNCTION\b", contents, re.I)
             )
             if needs_session:
                 active_session = start_session(url)

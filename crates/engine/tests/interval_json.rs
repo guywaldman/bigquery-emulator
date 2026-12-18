@@ -16,11 +16,13 @@ fn nested_intervals_use_google_sql_text() {
 #[test]
 fn interval_division_truncates_to_microseconds() {
     let e = Engine::open(None).unwrap();
-    let sql = "SELECT INTERVAL '0.000008' SECOND / 3 AS a, INTERVAL '0.000008' SECOND / -3 AS b, INTERVAL 1 MONTH / 12 AS c";
+    let sql = "SELECT INTERVAL '0.000008' SECOND / 3 AS a, INTERVAL '0.000008' SECOND / -3 AS b, INTERVAL 1 MONTH / 12 AS c, CAST(INTERVAL '-1-2 -3 -4:5:6.789' YEAR TO SECOND AS STRING) AS s";
     let result = e.query("p", sql, &json!({})).unwrap();
     assert_eq!(
         result.rows,
-        vec![json!({"a":"0-0 0 0:0:0.000002","b":"0-0 0 -0:0:0.000002","c":"0-0 2 12:0:0"})]
+        vec![
+            json!({"a":"0-0 0 0:0:0.000002","b":"0-0 0 -0:0:0.000002","c":"0-0 2 12:0:0","s":"-1-2 -3 -4:5:6.789"})
+        ]
     );
     assert!(
         e.query("p", "SELECT INTERVAL 1 SECOND / 0", &json!({}))
