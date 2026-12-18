@@ -54,8 +54,10 @@ class Server:
             "rss_peak_mib": int(proc["VmHWM"].split()[0]) / 1024,
         }
 
-    def query(self, sql):
-        result, elapsed = self.req("/queries", {"query": sql, "useLegacySql": False, "useQueryCache": False})
+    def query(self, sql, **options):
+        result, elapsed = self.req(
+            "/queries", {"query": sql, "useLegacySql": False, "useQueryCache": False, **options}
+        )
         if not result.get("jobComplete"):
             raise ValueError(f"incomplete query: {result}")
         return [[int(cell["v"]) for cell in row["f"]] for row in result.get("rows", [])], elapsed
@@ -102,7 +104,7 @@ def start(command, port):
         )
 
 
-def profile(command, port, iterations, batches):
+def profile(command, port, iterations, batches, join):
     with start(command, port) as server:
         result = {
             "image_id": docker("inspect", "-f", "{{.Image}}", server.name),
@@ -141,15 +143,29 @@ def profile(command, port, iterations, batches):
                 [[k, len(range(k, size, 8)), sum(range(k, size, 8))] for k in range(8)],
             ),
             "point": (f"SELECT id FROM {table} WHERE id = {point}", [[point]]),
+            "parameter": (f"SELECT id FROM {table} WHERE id = @id", [[point]]),
             "cte": (
                 f"WITH ranked AS (SELECT k,id,ROW_NUMBER() OVER (PARTITION BY k ORDER BY id DESC) AS rn FROM {table}) SELECT k,SUM(id) AS total FROM ranked WHERE rn <= 3 GROUP BY k ORDER BY k",
                 [[k, sum(range(k, size, 8)[-3:])] for k in range(8)],
             ),
         }
+        if join:
+            queries["join"] = (
+                f"SELECT SUM(b.id) AS total FROM {table} a JOIN {table} b ON a.id = b.id",
+                [[size * (size - 1) // 2]],
+            )
         for case, (sql, expected) in queries.items():
             samples[case] = []
+            options = {}
+            if case == "parameter":
+                options = {
+                    "parameterMode": "NAMED",
+                    "queryParameters": [
+                        {"name": "id", "parameterType": {"type": "INT64"}, "parameterValue": {"value": str(point)}}
+                    ],
+                }
             for i in range(iterations + 3):
-                rows, elapsed = server.query(sql)
+                rows, elapsed = server.query(sql, **options)
                 if rows != expected:
                     raise ValueError(f"{case}: expected {expected}, got {rows}")
                 if i >= 3:
@@ -178,6 +194,7 @@ def main():
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--iterations", type=int, default=20)
     parser.add_argument("--batches", type=int, default=10, help="number of 1000-row insert batches")
+    parser.add_argument("--join", action="store_true", help="include a full self-join on unique keys")
     parser.add_argument("--output", type=pathlib.Path, required=True)
     args = parser.parse_args()
     if min(args.rounds, args.iterations, args.batches) < 1:
@@ -212,7 +229,7 @@ def main():
     for round_no in range(args.rounds):
         offset = round_no % len(labels)
         for label in labels[offset:] + labels[:offset]:
-            trial = profile(images[label], ports[label], args.iterations, args.batches)
+            trial = profile(images[label], ports[label], args.iterations, args.batches, args.join)
             trials[label].append(trial)
             print(
                 f"{label} trial {round_no + 1}: {json.dumps(trial['latency'])}",
@@ -255,6 +272,7 @@ def main():
             "rounds": args.rounds,
             "iterations": args.iterations,
             "batches": args.batches,
+            "join": args.join,
         },
         "baseline": baseline,
         "aggregate": aggregate,

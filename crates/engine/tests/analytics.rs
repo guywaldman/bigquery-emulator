@@ -274,8 +274,6 @@ fn typed_query_parameters() {
         ]
     );
     assert_eq!(result.schema["fields"][7]["mode"], "REPEATED");
-    let invalid = json!({"queryParameters":[{"name":"n","parameterType":{"type":"BIGNUMERIC"},"parameterValue":{"value":"1"}}]});
-    assert!(engine.query("p", "SELECT @n", &invalid).is_err());
 }
 
 #[test]

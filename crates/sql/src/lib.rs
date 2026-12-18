@@ -1,5 +1,6 @@
 #![no_std]
 extern crate alloc;
+mod comparisons;
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     format,
@@ -51,6 +52,7 @@ pub fn translate_typed(
         return Ok((index, Vec::new()));
     }
     let rewritten = rewrite_functions(sql, 0)?;
+    let rewritten = comparisons::rewrite(rewritten)?;
     let rewritten = rewrite_bitwise(&rewritten, 0)?;
     let chars: Vec<char> = rewritten.chars().collect();
     let mut out = String::new();
@@ -487,6 +489,7 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
             && !chars[i - 1].is_whitespace()
             && let Some((start, array_literal)) = subscript_operand(&out)
             && let Some((index, end)) = subscript_content(&chars, i)
+            && !index.trim().is_empty()
         {
             let trimmed = index.trim();
             let mut method = None;
@@ -542,6 +545,14 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
             if method.is_none() && array_literal && trimmed.parse::<i64>().is_ok() {
                 method = Some("offset".into());
             }
+            if method.is_none() && !out[start..].starts_with('.') {
+                let array = out[start..].to_string();
+                out.truncate(start);
+                let index = rewrite_functions(argument, depth + 1)?;
+                out.push_str(&format!("bq_internal.`subscript`({array}, {index})"));
+                i = end;
+                continue;
+            }
             if let Some(method) = method {
                 let array = out[start..].to_string();
                 out.truncate(start);
@@ -573,6 +584,42 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
             let mut open = i;
             while chars.get(open).is_some_and(|c| c.is_whitespace()) {
                 open += 1;
+            }
+            if upper == "INTERVAL" {
+                let mut sign = i;
+                loop {
+                    while chars.get(sign).is_some_and(|c| c.is_whitespace()) {
+                        sign += 1;
+                    }
+                    if let Some(end) = (sign < chars.len())
+                        .then(|| skip_comment(&chars, sign))
+                        .transpose()?
+                        .flatten()
+                    {
+                        sign = end;
+                    } else {
+                        break;
+                    }
+                }
+                if chars.get(sign) == Some(&'-') {
+                    let mut number = sign + 1;
+                    while chars.get(number).is_some_and(|c| c.is_whitespace()) {
+                        number += 1;
+                    }
+                    let mut end = number;
+                    while chars.get(end).is_some_and(|c| c.is_ascii_digit()) {
+                        end += 1;
+                    }
+                    if end > number && chars.get(end).is_none_or(|c| c.is_whitespace()) {
+                        out.push_str(&name);
+                        out.extend(chars[i..sign].iter());
+                        out.push_str("'-");
+                        out.extend(chars[number..end].iter());
+                        out.push('\'');
+                        i = end;
+                        continue;
+                    }
+                }
             }
             if upper == "LIKE" {
                 let quant_start = open;
@@ -821,10 +868,10 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                         format!("((epoch_us({end}) - epoch_us({start})) // {divisor})")
                     }
                     ("DATE_ADD", [date, interval]) => {
-                        format!("CAST(({date} + {}) AS DATE)", normalize_interval(interval))
+                        format!("CAST(({date} + {interval}) AS DATE)")
                     }
                     ("DATE_SUB", [date, interval]) => {
-                        format!("CAST(({date} - {}) AS DATE)", normalize_interval(interval))
+                        format!("CAST(({date} - {interval}) AS DATE)")
                     }
                     ("DATE_TRUNC", [date, part]) => {
                         if let Some(offset) = week_offset(part) {
@@ -1035,48 +1082,37 @@ fn simple_operand_start(out: &str) -> Option<usize> {
     subscript_operand(out).map(|v| v.0)
 }
 fn subscript_operand(out: &str) -> Option<(usize, bool)> {
-    let end = out.len();
-    let last = out.chars().next_back()?;
-    if last == ']' || last == ')' {
-        let open = if last == ']' { '[' } else { '(' };
-        let mut depth = 0usize;
-        for (pos, c) in out.char_indices().rev() {
-            if c == last {
-                depth += 1;
-            } else if c == open {
-                depth -= 1;
-                if depth == 0 {
-                    if last == ']' {
-                        return Some((pos, true));
+    let mut start = out.len();
+    let mut chars = out.char_indices().rev().peekable();
+    while let Some(&(pos, c)) = chars.peek() {
+        if (c == ')' || c == ']') && (start == out.len() || out[start..].starts_with('.')) {
+            let open = if c == ']' { '[' } else { '(' };
+            let mut depth = 0;
+            for (i, token) in chars.by_ref() {
+                if token == c {
+                    depth += 1;
+                } else if token == open {
+                    depth -= 1;
+                    if depth == 0 {
+                        start = i;
+                        break;
                     }
-                    let mut start = pos;
-                    while start > 0 {
-                        let (p, c) = out[..start].char_indices().next_back().unwrap();
-                        if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
-                            start = p;
-                        } else {
-                            break;
-                        }
-                    }
-                    return Some((start, false));
                 }
             }
-        }
-        None
-    } else if last.is_ascii_alphanumeric() || last == '_' {
-        let mut start = end;
-        while start > 0 {
-            let (p, c) = out[..start].char_indices().next_back().unwrap();
-            if c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '@' {
-                start = p;
-            } else {
-                break;
+            if depth != 0 {
+                return None;
             }
+            if c == ']' {
+                return Some((start, true));
+            }
+        } else if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@' | '?' | '`') {
+            start = pos;
+            chars.next();
+        } else {
+            break;
         }
-        Some((start, false))
-    } else {
-        None
     }
+    (start != out.len()).then_some((start, false))
 }
 fn skip_comment(chars: &[char], start: usize) -> Result<Option<usize>, &'static str> {
     let c = chars[start];
@@ -1374,7 +1410,7 @@ fn function_args(chars: &[char], open: usize) -> Result<(Vec<String>, usize), &'
     Err("unterminated function call")
 }
 
-pub fn is_dml(mut sql: &str) -> bool {
+pub fn first_keyword(mut sql: &str) -> &str {
     loop {
         sql = sql.trim_start();
         if let Some(rest) = sql.strip_prefix("--").or_else(|| sql.strip_prefix('#')) {
@@ -1385,10 +1421,13 @@ pub fn is_dml(mut sql: &str) -> bool {
             break;
         }
     }
-    let word = sql
-        .split(|c: char| !c.is_ascii_alphabetic())
+    sql.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .next()
-        .unwrap_or("");
+        .unwrap_or("")
+}
+
+pub fn is_dml(sql: &str) -> bool {
+    let word = first_keyword(sql);
     ["INSERT", "UPDATE", "DELETE", "MERGE"]
         .iter()
         .any(|v| word.eq_ignore_ascii_case(v))
@@ -1495,19 +1534,6 @@ fn translate_index(
         tbl(p, d, t),
         result.join(", ")
     )))
-}
-
-fn normalize_interval(interval: &str) -> String {
-    let trimmed = interval.trim();
-    if let Some((keyword, rest)) = trimmed.split_once(char::is_whitespace)
-        && keyword.eq_ignore_ascii_case("INTERVAL")
-        && let Some(rest) = rest.trim_start().strip_prefix('-')
-        && !rest.starts_with('-')
-    {
-        format!("- INTERVAL {}", rest.trim_start())
-    } else {
-        trimmed.to_string()
-    }
 }
 
 #[cfg(test)]

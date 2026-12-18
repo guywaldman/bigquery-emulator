@@ -21,10 +21,11 @@ docker run --rm -p 127.0.0.1:9050:9050 -p 127.0.0.1:9060:9060 bigquery-emulator
 
 - List projects, filter datasets by label and manage tables, views and SQL scalar routines. Table and routine IAM policies support get/set with etags. Policies, dataset access, partitioning, clustering and expiration are metadata only.
 - Insert nested and repeated data with `tabledata.insertAll`, page through rows, run queries and manage query, load, copy and extract jobs. Loads accept multipart and resumable uploads or `gs://` objects.
-- Query with GoogleSQL table references, typed parameters, arrays, structs, CTEs, joins, window functions and common DDL and DML including `MERGE`. Selected `INFORMATION_SCHEMA` columns are available for `TABLES`, `COLUMNS`, `SCHEMATA` and `INDEXES`.
+- Query with typed parameters, arrays, structs, CTEs, joins, window functions and common DDL and DML including `MERGE`. Wildcard queries support `_TABLE_SUFFIX` and up to 1,000 matching tables. `CREATE TABLE` supports time and integer-range partitioning and up to four clustering columns.
+- Inspect selected `INFORMATION_SCHEMA` columns for `TABLES`, `COLUMNS`, `SCHEMATA` and `INDEXES`.
 - Storage v1 supports Arrow and Avro reads with projection, filters, offsets and stream splitting. Sessions that fit the shared 64 MiB snapshot budget support up to 32 parallel streams. Larger reads fall back to one stream over current data. Write protobuf or Arrow batches to default, committed, pending or buffered streams.
 
-GoogleSQL translation is partial. Parameters support common scalars, arrays and structs. `BIGNUMERIC`, `RANGE` and `INTERVAL` parameters are unsupported. Use `OFFSET` or `ORDINAL` for array columns and parameters. Bare subscripts, comparisons of structs containing nulls and JSON comparisons can follow DuckDB semantics. Wildcard tables and `CREATE TABLE` with `PARTITION BY` or `CLUSTER BY` are unsupported. The translator limits each query to 1,024 CTEs and 512 levels of parenthesis nesting.
+Parameters include `BIGNUMERIC`, `INTERVAL` and ranges of `DATE`, `DATETIME` or `TIMESTAMP`. Exact `BIGNUMERIC` arithmetic covers addition, subtraction and negation. Simple SELECT comparisons reject JSON and compare structs by field position with SQL null semantics. Complex expressions and DML can still follow DuckDB semantics. Queries are limited to 1,024 CTEs and 512 levels of parenthesis nesting.
 
 Discovery lists the full upstream API. Dataset undelete, models, row access policies, service account lookup and IAM permission checks are unsupported. Adding a repeated field inside an existing record is unsupported.
 
@@ -85,7 +86,7 @@ The suite includes interrupted uploads, stream retries, crash recovery and a sho
 
 With Terraform and `rustup component add llvm-tools-preview`, run `python3 scripts/coverage.py` to combine workspace and E2E coverage. It writes `target/cov/lcov.info` and checks 90% line coverage of Rust sources under `src` and `crates/*/src`. Pass `--system-duckdb` for dynamic linking.
 
-Compare Docker images using the first as the baseline. The benchmark checks results and records request latency, PID 1 RSS and cgroup v2 memory. Each image needs `cat` and must serve project `e2e` on port 9050 or the port given by `--port label=port`.
+Compare Docker images using the first as the baseline. The benchmark checks results and records request latency, PID 1 RSS and cgroup v2 memory. Add `--join` to include a full self-join. Each image needs `cat` and must serve project `e2e` on port 9050 or the port given by `--port label=port`.
 
 ```sh
 python3 scripts/benchmark.py --image 'baseline=your-image --project=e2e' \

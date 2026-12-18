@@ -412,6 +412,20 @@ fn cell_scalar(v: &Value, field: &Value) -> Value {
     if v.is_null() {
         return Value::Null;
     }
+    if field["type"] == "BIGNUMERIC" && v.is_object() {
+        return v["__bq_bignumeric"].clone();
+    }
+    if field["type"] == "RANGE" {
+        let bound = |key: &str| {
+            let value = cell_scalar(&v[key], &field["rangeElementType"]);
+            value.as_str().unwrap_or("UNBOUNDED").to_owned()
+        };
+        return Value::String(format!(
+            "[{}, {})",
+            bound("__bq_range_start"),
+            bound("__bq_range_end")
+        ));
+    }
     if let Some(fields) = field["fields"].as_array() {
         return json!({"f": fields.iter().map(|f| json!({"v":cell(&v[f["name"].as_str().unwrap_or("")],f)})).collect::<Vec<_>>()});
     }
@@ -492,6 +506,15 @@ fn convert_timestamp_cell(value: &mut Value, field: &Value) {
     }
 }
 fn convert_timestamp_scalar(value: &mut Value, field: &Value) {
+    if field["type"] == "RANGE"
+        && field["rangeElementType"]["type"] == "TIMESTAMP"
+        && let Some((start, end)) = value
+            .as_str()
+            .and_then(|v| v.strip_prefix('[')?.strip_suffix(')')?.split_once(", "))
+    {
+        let micros = |s: &str| timestamp_micros(s).unwrap_or_else(|| s.to_owned());
+        *value = Value::String(format!("[{}, {})", micros(start), micros(end)));
+    }
     if field["type"] == "TIMESTAMP"
         && let Some(text) = value.as_str()
         && let Some(micros) = timestamp_micros(text)

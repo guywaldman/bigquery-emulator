@@ -52,6 +52,46 @@ try:
     assert row.n == decimal.Decimal("12345678901234567890.123456789")
     assert row.b == b"\x00\x01\x02" and row.ts == datetime.datetime(2024, 2, 29, 12, 34, 56, tzinfo=datetime.timezone.utc)
     assert row.nil is None and row.nulls == 1 and row.text == "hello"
+    exact = decimal.Decimal("12345678901234567890123456789012345678.12345678901234567890123456789012345678")
+    day = datetime.date(2024, 2, 29)
+    stamp = datetime.datetime(2024, 2, 29, 2, 3, 4, 123456, datetime.timezone.utc)
+    parameters = [
+        bigquery.ScalarQueryParameter("n", "BIGNUMERIC", exact),
+        bigquery.ArrayQueryParameter("arr", "BIGNUMERIC", [exact, -decimal.Decimal("0.00001")]),
+        bigquery.ScalarQueryParameter("span", "INTERVAL", "1-2 3 4:5:6.000007"),
+        bigquery.RangeQueryParameter("DATE", day, None, name="days"),
+        bigquery.RangeQueryParameter("TIMESTAMP", None, stamp, name="times"),
+    ]
+    result = client.query(
+        "SELECT @n AS n, @arr AS arr, @span AS span, @days AS days, @times AS times",
+        job_config=bigquery.QueryJobConfig(query_parameters=parameters),
+    ).result()
+    row = next(iter(result))
+    assert row.n == exact and row.arr == [exact, decimal.Decimal("-0.00001")]
+    assert (row.span.years, row.span.months, row.span.days, row.span.microseconds) == (1, 2, 3, 7)
+    assert row.days == {"start": day, "end": None}
+    assert row.times == {"start": None, "end": stamp}
+    prefix = f"{project}.{dataset_id}.daily_"
+    for year in (2024, 2025):
+        shard = f"{prefix}{year}"
+        client.query(
+            f"CREATE TABLE `{shard}` PARTITION BY dt CLUSTER BY id "
+            f"AS SELECT DATE '{year}-03-01' AS dt, {year} AS id"
+        ).result()
+        metadata = client.get_table(shard)
+        assert metadata.time_partitioning.field == "dt"
+        assert metadata.clustering_fields == ["id"]
+    suffix = bigquery.ScalarQueryParameter("suffix", "STRING", "2025")
+    rows = client.query(
+        f"SELECT *, _TABLE_SUFFIX AS shard FROM `{prefix}*` WHERE _TABLE_SUFFIX = @suffix",
+        job_config=bigquery.QueryJobConfig(query_parameters=[suffix]),
+    ).result()
+    assert [tuple(r.values()) for r in rows] == [(datetime.date(2025, 3, 1), 2025, "2025")]
+    row = next(iter(client.query(
+        "SELECT STRUCT(1 AS i, NULL AS j) = STRUCT(1 AS a, 2 AS b) AS unknown, "
+        "STRUCT(1 AS i, NULL AS j) != STRUCT(0 AS a, NULL AS b) AS different"
+    ).result()))
+    assert row.unknown is None and row.different is True
     cycle = f"{project}.{dataset_id}.cycle"
     for _ in range(2):
         client.query(f"CREATE TABLE `{cycle}` (id INT64)").result()

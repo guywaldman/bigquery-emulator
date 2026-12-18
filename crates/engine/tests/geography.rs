@@ -110,7 +110,7 @@ fn nested_geography_and_failed_load_are_atomic() {
     let row = &engine
         .query(
             "p",
-            "SELECT ST_X(positions[1]) AS x FROM `p.d.t`",
+            "SELECT ST_X(positions[0]) AS x FROM `p.d.t`",
             &json!({}),
         )
         .unwrap()

@@ -35,6 +35,61 @@ proptest! {
     }
 
     #[test]
+    fn parameter_shapes(n in 1..28u32, s in "[a-zé]{1,8}", flag in any::<bool>()) {
+        let engine = Engine::open(None).unwrap();
+        let date = format!("2024-02-{n:02}");
+        let scalars = [
+            ("STRING", s), ("BOOL", flag.to_string()), ("INT64", n.to_string()),
+            ("FLOAT64", format!("{n}.25")), ("NUMERIC", format!("{n}.123456789")),
+            ("BIGNUMERIC", format!("{n}.{:038}", n)), ("BYTES", "AP8=".to_string()),
+            ("JSON", format!(r#"{{"n":{n}}}"#)), ("DATE", date.clone()),
+            ("TIME", format!("10:11:{n:02}.123456")), ("DATETIME", format!("{date}T12:34:56")),
+            ("TIMESTAMP", format!("{date}T12:34:56+02:00")), ("INTERVAL", format!("0-0 {n} 1:2:3")),
+            #[cfg(feature="geo")]
+            ("GEOGRAPHY", format!("POINT ({n} {n})")),
+        ].into_iter().map(|(kind, value)| (json!({"type":kind}), json!({"value":value})));
+        let ranges = [
+            ("DATE", date.clone()),
+            ("DATETIME", format!("{date}T12:34:56.123456")),
+            ("TIMESTAMP", format!("{date}T12:34:56+02:00")),
+        ].into_iter().map(|(kind, value)| (
+            json!({"type":"RANGE","rangeElementType":{"type":kind}}),
+            json!({"rangeValue":{"start":{"value":value}}}),
+        ));
+        for (t, v) in scalars.chain(ranges) {
+            let kind = &t["type"];
+            let arr = json!({"type":"ARRAY","arrayType":t});
+            let record = json!({"type":"STRUCT","structTypes":[{"name":"items","type":arr}]});
+            let nested = json!({"structValues":{"items":{"arrayValues":[{"value":null},v]}}});
+            let mut params = json!([
+                {"parameterType":t,"parameterValue":v},
+                {"parameterType":arr,"parameterValue":{"arrayValues":[v]}},
+                {"parameterType":record,"parameterValue":nested},
+                {"parameterType":{"type":"ARRAY","arrayType":record},"parameterValue":{"arrayValues":[nested]}},
+                {"parameterType":t,"parameterValue":{"value":null}}
+            ]);
+            for named in [false, true] {
+                let sql = if named {
+                    for (i, param) in params.as_array_mut().unwrap().iter_mut().enumerate() {
+                        param["name"] = json!(format!("p{i}"));
+                    }
+                    "SELECT @p0 AS a, @p1[0] AS b, @p2.items[1] AS c, @p3[0].items[1] AS d, @p4 AS nil"
+                } else {
+                    "SELECT ? AS a, ?[0] AS b, (?).items[1] AS c, ?[0].items[1] AS d, ? AS nil"
+                };
+                let config = json!({"queryParameters":params});
+                let result = engine.query("p", sql, &config).unwrap_or_else(|e| panic!("{kind}: {e}"));
+                let row = &result.rows[0];
+                prop_assert!(!row["a"].is_null(), "{kind}");
+                prop_assert!(row["nil"].is_null(), "{kind}");
+                for name in ["b","c","d"] {
+                    prop_assert_eq!(&row[name], &row["a"], "{} {}", kind, name);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn null_logic_and_comparisons(a in any::<bool>(), b in any::<bool>(), n in -100i64..100) {
         let engine = Engine::open(None).unwrap();
         let sql = format!("SELECT {a} AND NULL AS x, {a} OR NULL AS y, NOT {b} AS z, {n} BETWEEN -10 AND 10 AS inside, {n} IN (1, \

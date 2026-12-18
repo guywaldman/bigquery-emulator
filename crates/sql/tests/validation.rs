@@ -114,3 +114,44 @@ fn rejects_invalid_struct_and_quantifiers() {
         assert!(translate("p", None, sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn rewrites_explicit_structured_comparisons_and_subscripts() {
+    let (sql, _) = translate(
+        "p",
+        None,
+        "SELECT STRUCT(1 AS x) = STRUCT(2 AS y), JSON '[1]' <> JSON '[2]', a[0] FROM t",
+    )
+    .unwrap();
+    assert!(
+        sql.contains("bq_internal.\"eq\"(struct_pack(x := 1), struct_pack(y := 2))"),
+        "{sql}"
+    );
+    assert!(
+        sql.contains("NOT bq_internal.\"eq\"(JSON '[1]', JSON '[2]')"),
+        "{sql}"
+    );
+    assert!(sql.contains("bq_internal.\"subscript\"(a, 0)"), "{sql}");
+}
+
+#[test]
+fn scalar_literal_predicate_stays_native_for_index_scan() {
+    let (sql, _) = translate("p", Some("d"), "SELECT id FROM t WHERE id = 42").unwrap();
+    assert!(sql.contains("id = 42"), "{sql}");
+    assert!(!sql.contains("bq_internal.\"eq\""), "{sql}");
+}
+
+#[test]
+fn typed_literals_and_case_are_not_partially_rewritten() {
+    for sql in [
+        "SELECT @d = DATE '2024-01-01'",
+        "SELECT DATE '2024-01-01' = @d",
+        "SELECT @d = DATETIME '2024-01-01 00:00:00'",
+        "SELECT TIME '12:00:00' = @d",
+        "SELECT @d = INTERVAL 1 DAY",
+        "SELECT id FROM t WHERE id = CASE WHEN TRUE THEN 1 ELSE 2 END",
+    ] {
+        let (rewritten, _) = translate("p", None, sql).unwrap();
+        assert!(!rewritten.contains("bq_internal.\"eq\""), "{rewritten}");
+    }
+}

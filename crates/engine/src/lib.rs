@@ -1,10 +1,13 @@
 mod catalog;
+mod ddl;
 #[cfg(feature = "geo")]
 mod geo;
 mod jobs;
+mod lex;
 mod rows;
 pub use jobs::schema_from_arrow;
 mod types;
+mod wildcard;
 use arrow_array::{Array, ArrayRef, StringArray};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use duckdb::Connection;
@@ -68,10 +71,14 @@ impl Engine {
             db.execute_batch("SET GLOBAL TimeZone='UTC'")?;
         }
         db.execute_batch("SET enable_external_access=false; SET GLOBAL default_null_order='NULLS_FIRST_ON_ASC_LAST_ON_DESC'; SET lock_configuration=true; CREATE TABLE IF NOT EXISTS bq_datasets (project VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,name)); CREATE TABLE IF NOT EXISTS bq_routines (project VARCHAR, dataset VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,dataset,name))")?;
+        db.execute_batch(include_str!("bignumeric.sql"))?;
         db.execute_batch(include_str!("operators.sql"))?;
         db.execute_batch(include_str!("json.sql"))?;
+        db.execute_batch(include_str!("ranges.sql"))?;
         #[cfg(feature = "geo")]
         geo::install(&db)?;
+        #[cfg(not(feature = "geo"))]
+        db.execute_batch("SET search_path='bq_internal,main'")?;
         Ok(Self {
             db: Arc::new(Mutex::new(db)),
         })
@@ -166,7 +173,7 @@ impl Engine {
         appender.flush()?;
         Ok(())
     }
-    /// Executes a query and delivers Arrow batches, including an empty batch for an empty result.
+    /// Streams Arrow batches, preserving the schema of empty result sets.
     pub fn stream(
         &self,
         p: &str,
@@ -200,49 +207,20 @@ impl Engine {
             .pointer("/defaultDataset/projectId")
             .and_then(Value::as_str)
             .unwrap_or(p);
-        let configured = config["queryParameters"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let mut named = std::collections::HashMap::with_capacity(configured.len());
-        for entry in configured {
-            if let Some(name) = entry["name"].as_str()
-                && named.insert(name, entry).is_some()
-            {
-                return Err(Error::Invalid(format!("duplicate parameter {name}")));
-            }
+        if !internal && ddl::execute(self, default_project, default, sql, config)? {
+            return Ok(());
         }
-        let lookup = |parameter: &bq_sql::Parameter| match parameter {
-            bq_sql::Parameter::Named(name) => named.get(name.as_str()).copied(),
-            bq_sql::Parameter::Positional(index) => configured.get(*index),
-        };
-        let (sql, params) = if internal {
+        let (sql, values) = if internal {
             (sql.to_owned(), Vec::new())
         } else {
-            bq_sql::translate_typed(default_project, default, sql, &|parameter| {
-                lookup(parameter)
-                    .map(|entry| types::parameter_sql_type(&entry["parameterType"], 0))
-                    .transpose()
-            })
-            .map_err(|e| Error::Invalid(e.into()))?
+            bind_sql(default_project, default, sql, config)?
         };
-        let values = params
-            .iter()
-            .map(|parameter| {
-                let entry = lookup(parameter).ok_or_else(|| {
-                    Error::Invalid(match parameter {
-                        bq_sql::Parameter::Named(name) => format!("missing parameter {name}"),
-                        bq_sql::Parameter::Positional(_) => "missing positional parameter".into(),
-                    })
-                })?;
-                types::parameter(&entry["parameterType"], &entry["parameterValue"])
-            })
-            .collect::<Result<Vec<_>>>()?;
         let db = self.lock()?.try_clone()?;
         #[cfg(feature = "geo")]
         geo::configure(&db)?;
         #[cfg(not(feature = "geo"))]
         db.execute_batch("SET search_path='bq_internal,main'")?;
+        let sql = wildcard::expand(&db, sql)?;
         let large_with = sql.len() > 1024
             && sql
                 .as_bytes()
@@ -410,6 +388,49 @@ impl Engine {
         result.schema = metadata["schema"].clone();
         Ok(result)
     }
+}
+
+fn bind_sql(
+    project: &str,
+    default: Option<&str>,
+    sql: &str,
+    config: &Value,
+) -> Result<(String, Vec<duckdb::types::Value>)> {
+    let configured = config["queryParameters"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut named = std::collections::HashMap::with_capacity(configured.len());
+    for entry in configured {
+        if let Some(name) = entry["name"].as_str()
+            && named.insert(name, entry).is_some()
+        {
+            return Err(Error::Invalid(format!("duplicate parameter {name}")));
+        }
+    }
+    let lookup = |parameter: &bq_sql::Parameter| match parameter {
+        bq_sql::Parameter::Named(name) => named.get(name.as_str()).copied(),
+        bq_sql::Parameter::Positional(index) => configured.get(*index),
+    };
+    let (sql, params) = bq_sql::translate_typed(project, default, sql, &|parameter| {
+        lookup(parameter)
+            .map(|entry| types::parameter_sql_type(&entry["parameterType"], 0))
+            .transpose()
+    })
+    .map_err(|e| Error::Invalid(e.into()))?;
+    let values = params
+        .iter()
+        .map(|parameter| {
+            let entry = lookup(parameter).ok_or_else(|| {
+                Error::Invalid(match parameter {
+                    bq_sql::Parameter::Named(name) => format!("missing parameter {name}"),
+                    bq_sql::Parameter::Positional(_) => "missing positional parameter".into(),
+                })
+            })?;
+            types::parameter(&entry["parameterType"], &entry["parameterValue"])
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((sql, values))
 }
 
 fn transaction(db: &Connection, operation: impl FnOnce() -> Result<()>) -> Result<()> {

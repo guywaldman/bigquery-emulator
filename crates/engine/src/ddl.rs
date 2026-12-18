@@ -1,0 +1,322 @@
+use super::*;
+
+fn invalid(message: &str) -> Error {
+    Error::Invalid(message.into())
+}
+
+fn integer_type(typ: &str) -> bool {
+    ["BIGINT", "INTEGER", "SMALLINT", "TINYINT"]
+        .iter()
+        .any(|t| typ.eq_ignore_ascii_case(t))
+}
+
+fn identifier(s: &str) -> Result<&str> {
+    let s = s.trim().trim_matches('`');
+    if s.is_empty() || !s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        return Err(invalid("invalid column name"));
+    }
+    Ok(s)
+}
+
+fn partition_metadata<'a>(
+    resource: &mut Value,
+    partition: Option<&'a str>,
+) -> Result<Option<(&'a str, &'static str)>> {
+    let mut partition_type = None;
+    if let Some(expr) = partition {
+        let expr = expr.trim();
+        let (func, args) = if let Some((func, args)) = expr.split_once('(') {
+            (
+                func.trim().to_ascii_uppercase(),
+                args.strip_suffix(')')
+                    .ok_or_else(|| invalid("invalid partition expression"))?
+                    .trim(),
+            )
+        } else {
+            (String::new(), expr)
+        };
+        if func == "RANGE_BUCKET" {
+            let (field, range) = args
+                .split_once(',')
+                .ok_or_else(|| invalid("invalid range partition"))?;
+            let field = identifier(field)?;
+            let range = range.trim();
+            let (name, args) = range
+                .split_once('(')
+                .ok_or_else(|| invalid("invalid range partition"))?;
+            if !name.trim().eq_ignore_ascii_case("GENERATE_ARRAY") {
+                return Err(invalid("invalid range partition"));
+            }
+            let numbers = args
+                .strip_suffix(')')
+                .ok_or_else(|| invalid("invalid range partition"))?
+                .split(',')
+                .map(|s| {
+                    s.trim()
+                        .parse::<i64>()
+                        .map_err(|_| invalid("invalid range partition"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if !(2..=3).contains(&numbers.len()) {
+                return Err(invalid("invalid range partition"));
+            }
+            let step = numbers.get(2).copied().unwrap_or(1);
+            if numbers[0] >= numbers[1] || step <= 0 {
+                return Err(invalid("invalid range partition"));
+            }
+            resource["rangePartitioning"] = json!({"field":field,"range":{"start":numbers[0].to_string(),"end":numbers[1].to_string(),"interval":step.to_string()}});
+            partition_type = Some((field, "BIGINT"));
+        } else {
+            let (field, granularity, expected) = if expr.eq_ignore_ascii_case("_PARTITIONDATE") {
+                (None, "DAY", "DATE")
+            } else if func.is_empty() {
+                (Some(identifier(expr)?), "DAY", "DATE")
+            } else if func == "DATE" {
+                (
+                    if args.eq_ignore_ascii_case("_PARTITIONTIME") {
+                        None
+                    } else {
+                        Some(identifier(args)?)
+                    },
+                    "DAY",
+                    "TEMPORAL",
+                )
+            } else if matches!(
+                func.as_str(),
+                "DATE_TRUNC" | "TIMESTAMP_TRUNC" | "DATETIME_TRUNC"
+            ) {
+                let (field, granularity) = args
+                    .split_once(',')
+                    .ok_or_else(|| invalid("invalid partition expression"))?;
+                let granularity = granularity.trim();
+                if !["HOUR", "DAY", "MONTH", "YEAR"]
+                    .iter()
+                    .any(|v| granularity.eq_ignore_ascii_case(v))
+                    || func == "DATE_TRUNC" && granularity.eq_ignore_ascii_case("HOUR")
+                {
+                    return Err(invalid("invalid partition granularity"));
+                }
+                (
+                    if field.trim().eq_ignore_ascii_case("_PARTITIONTIME") {
+                        None
+                    } else {
+                        Some(identifier(field)?)
+                    },
+                    granularity,
+                    if func == "DATE_TRUNC" {
+                        "DATE"
+                    } else if func == "TIMESTAMP_TRUNC" {
+                        "TIMESTAMP WITH TIME ZONE"
+                    } else {
+                        "TIMESTAMP"
+                    },
+                )
+            } else {
+                return Err(invalid("invalid partition expression"));
+            };
+            resource["timePartitioning"] = json!({"type":granularity.to_ascii_uppercase()});
+            if let Some(field) = field {
+                resource["timePartitioning"]["field"] = json!(field);
+                partition_type = Some((field, expected));
+            }
+        }
+    }
+    Ok(partition_type)
+}
+
+pub(super) fn execute(
+    engine: &Engine,
+    project: &str,
+    default: Option<&str>,
+    sql: &str,
+    config: &Value,
+) -> Result<bool> {
+    if !bq_sql::first_keyword(sql).eq_ignore_ascii_case("CREATE") {
+        return Ok(false);
+    }
+    let tokens = crate::lex::tokens(sql, true);
+    let keyword = |i: usize, word: &str| {
+        tokens
+            .get(i)
+            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
+    };
+    let mut words = Vec::new();
+    let mut depth = 0usize;
+    for (i, token) in tokens.iter().enumerate() {
+        if token.quoted {
+            continue;
+        }
+        match token.text.as_str() {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            _ if depth == 0 => {
+                let kind = if keyword(i, "PARTITION") && keyword(i + 1, "BY") {
+                    Some(("PARTITION BY", tokens[i + 1].end))
+                } else if keyword(i, "CLUSTER") && keyword(i + 1, "BY") {
+                    Some(("CLUSTER BY", tokens[i + 1].end))
+                } else if keyword(i, "AS") {
+                    Some(("AS", token.end))
+                } else {
+                    None
+                };
+                if let Some((kind, end)) = kind {
+                    words.push((token.start, end, kind));
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(first) = words
+        .iter()
+        .position(|(_, _, kind)| *kind == "PARTITION BY" || *kind == "CLUSTER BY")
+    else {
+        return Ok(false);
+    };
+    if words.iter().take(first).any(|(_, _, kind)| *kind == "AS") {
+        return Ok(false);
+    }
+    let mut i = 1;
+    let replace = keyword(i, "OR") && keyword(i + 1, "REPLACE");
+    if replace {
+        i += 2;
+    }
+    if !keyword(i, "TABLE") {
+        return Err(invalid("partitioning requires CREATE TABLE"));
+    }
+    i += 1;
+    let if_not_exists = keyword(i, "IF") && keyword(i + 1, "NOT") && keyword(i + 2, "EXISTS");
+    if if_not_exists {
+        i += 3;
+    }
+    let name_token = tokens.get(i).ok_or_else(|| invalid("invalid table name"))?;
+    let name_start = name_token.start;
+    let mut name_end = name_token.end;
+    if !name_token.quoted {
+        while tokens.get(i + 1).is_some_and(|t| t.text == ".") && tokens.get(i + 2).is_some() {
+            i += 2;
+            name_end = tokens[i].end;
+        }
+    }
+    let name = sql[name_start..name_end].trim_matches('`');
+    let parts: Vec<_> = name.split('.').collect();
+    let (p, d, t) = match parts.as_slice() {
+        [p, d, t] => (*p, *d, *t),
+        [d, t] => (project, *d, *t),
+        [t] => (
+            project,
+            default.ok_or_else(|| invalid("default dataset required"))?,
+            *t,
+        ),
+        _ => return Err(invalid("invalid table name")),
+    };
+    if p.is_empty() || d.is_empty() || t.is_empty() {
+        return Err(invalid("invalid table name"));
+    }
+    let mut partition = None;
+    let mut clustering = None;
+    let mut after = sql.len();
+    for (idx, (start, end, kind)) in words.iter().enumerate().skip(first) {
+        if *kind == "AS" {
+            after = *start;
+            break;
+        }
+        let next = words.get(idx + 1).map_or(sql.len(), |x| x.0);
+        let value = tokens
+            .iter()
+            .filter(|t| t.start >= *end && t.end <= next && t.text != ";")
+            .map(|t| &sql[t.start..t.end])
+            .collect::<String>();
+        match *kind {
+            "PARTITION BY" if partition.is_none() && clustering.is_none() => {
+                partition = Some(value)
+            }
+            "CLUSTER BY" if clustering.is_none() => clustering = Some(value),
+            _ => return Err(invalid("duplicate partition or cluster clause")),
+        }
+    }
+    let fields = clustering
+        .as_deref()
+        .map(|s| s.split(',').map(identifier).collect::<Result<Vec<_>>>())
+        .transpose()?
+        .unwrap_or_default();
+    if fields.len() > 4
+        || fields
+            .iter()
+            .enumerate()
+            .any(|(i, f)| fields[..i].iter().any(|x| x.eq_ignore_ascii_case(f)))
+    {
+        return Err(invalid("invalid clustering columns"));
+    }
+    let dataset = engine.get_dataset(p, d)?;
+    let now = catalog::now_ms();
+    let mut resource = json!({
+        "kind":"bigquery#table", "id":format!("{p}:{d}.{t}"),
+        "selfLink":format!("https://www.googleapis.com/bigquery/v2/projects/{p}/datasets/{d}/tables/{t}"),
+        "type":"TABLE", "tableReference":{"projectId":p,"datasetId":d,"tableId":t},
+        "location":dataset["location"], "creationTime":now, "lastModifiedTime":now
+    });
+    let partition_type = partition_metadata(&mut resource, partition.as_deref())?;
+    if after != sql.len() && partition.is_some() && partition_type.is_none() {
+        return Err(invalid("ingestion-time partitioning does not support CTAS"));
+    }
+    if !fields.is_empty() {
+        resource["clustering"] = json!({"fields":fields});
+    }
+    let native = format!("{} {}", &sql[..words[first].0], &sql[after..]);
+    let (native, values) = bind_sql(project, default, &native, config)?;
+    let db = engine.lock()?;
+    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema=? AND table_name=?)", duckdb::params![ns(p,d),t], |r| r.get(0))?;
+    if exists && if_not_exists {
+        return Ok(true);
+    }
+    if exists && !replace {
+        return Err(Error::Conflict("table already exists".into()));
+    }
+    let native = crate::wildcard::expand(&db, native)?;
+    transaction(&db, || {
+        db.execute(&native, duckdb::params_from_iter(values.iter()))?;
+        let mut stmt = db.prepare("SELECT column_name, data_type FROM information_schema.columns WHERE table_schema=? AND table_name=?")?;
+        let columns = stmt
+            .query_map(duckdb::params![ns(p, d), t], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let find = |name: &str| {
+            columns
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .ok_or_else(|| invalid("partition or clustering column not found"))
+        };
+        if let Some((field, expected)) = partition_type {
+            let typ = &find(field)?.1;
+            if !typ.eq_ignore_ascii_case(expected)
+                && !(expected == "BIGINT" && integer_type(typ))
+                && !(expected == "TEMPORAL"
+                    && (typ.eq_ignore_ascii_case("TIMESTAMP")
+                        || typ.eq_ignore_ascii_case("TIMESTAMP WITH TIME ZONE")))
+            {
+                return Err(invalid("invalid partition field type"));
+            }
+        }
+        for field in &fields {
+            let typ = &find(field)?.1;
+            if !integer_type(typ)
+                && !typ.to_ascii_uppercase().starts_with("DECIMAL(")
+                && ![
+                    "VARCHAR",
+                    "BOOLEAN",
+                    "DATE",
+                    "TIMESTAMP",
+                    "TIMESTAMP WITH TIME ZONE",
+                    "GEOMETRY",
+                ]
+                .iter()
+                .any(|t| typ.eq_ignore_ascii_case(t))
+            {
+                return Err(invalid("invalid clustering field type"));
+            }
+        }
+        catalog::set_resource(&db, p, d, t, false, &resource)
+    })?;
+    Ok(true)
+}
