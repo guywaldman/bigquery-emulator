@@ -811,3 +811,33 @@ async fn decimal_cast_literals_preserve_exact_input() {
     assert_eq!(body["schema"]["fields"][0]["type"], "NUMERIC");
     assert_eq!(body["schema"]["fields"][1]["type"], "BIGNUMERIC");
 }
+
+#[tokio::test]
+async fn bignumeric_order_works_for_computed_and_array_subqueries() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    let app = bq_rest::router(
+        engine,
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    assert_eq!(query(&app, "CREATE TABLE `p.d.t` AS SELECT BIGNUMERIC '222' AS x UNION ALL SELECT BIGNUMERIC '3' UNION ALL SELECT BIGNUMERIC '-1000' UNION ALL SELECT BIGNUMERIC '-123456789'").await.0, StatusCode::OK);
+    let (status, body) = query(&app, "SELECT x FROM `p.d.t` ORDER BY x * 2 DESC").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["rows"],
+        json!([{"f":[{"v":"222"}]},{"f":[{"v":"3"}]},{"f":[{"v":"-1000"}]},{"f":[{"v":"-123456789"}]}])
+    );
+    let (status, body) = query(
+        &app,
+        "SELECT * FROM UNNEST(ARRAY(SELECT x FROM `p.d.t` ORDER BY x ASC)) x WITH OFFSET pos",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["rows"],
+        json!([{"f":[{"v":"-123456789"},{"v":"0"}]},{"f":[{"v":"-1000"},{"v":"1"}]},{"f":[{"v":"3"},{"v":"2"}]},{"f":[{"v":"222"},{"v":"3"}]}])
+    );
+}

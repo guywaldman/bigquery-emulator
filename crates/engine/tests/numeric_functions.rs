@@ -209,6 +209,66 @@ fn projected_bignumeric_order() {
 }
 
 #[test]
+fn bignumeric_computed_order_is_numeric() {
+    let e = Engine::open(None).unwrap();
+    let r = e.query("p", "SELECT x FROM UNNEST([BIGNUMERIC '222', BIGNUMERIC '-1000.0000000000000000001', BIGNUMERIC '3', BIGNUMERIC '-123456789.1234567890123456789']) AS x ORDER BY x * 2 DESC", &json!({})).unwrap();
+    let values: Vec<_> = r
+        .rows
+        .iter()
+        .map(|row| row["x"]["__bq_bignumeric"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        values,
+        [
+            "222",
+            "3",
+            "-1000.0000000000000000001",
+            "-123456789.1234567890123456789"
+        ]
+    );
+    for op in ["+", "-", "*", "/"] {
+        let sql = format!(
+            "SELECT x FROM UNNEST([BIGNUMERIC '10', BIGNUMERIC '-2', BIGNUMERIC '3']) AS x ORDER BY x {op} 2 ASC"
+        );
+        let r = e.query("p", &sql, &json!({})).unwrap();
+        let values: Vec<_> = r
+            .rows
+            .iter()
+            .map(|row| row["x"]["__bq_bignumeric"].as_str().unwrap())
+            .collect();
+        assert_eq!(values, ["-2", "3", "10"], "{op}");
+    }
+}
+
+#[test]
+fn bignumeric_order_inside_array_subquery_is_numeric() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.query("p", "CREATE TABLE `p.d.t` AS SELECT BIGNUMERIC '222' AS x UNION ALL SELECT BIGNUMERIC '3' UNION ALL SELECT BIGNUMERIC '-1000' UNION ALL SELECT BIGNUMERIC '-123456789'", &json!({})).unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT * FROM UNNEST(ARRAY(SELECT x FROM `p.d.t` ORDER BY x ASC)) x WITH OFFSET pos",
+            &json!({}),
+        )
+        .unwrap();
+    let values: Vec<_> = r
+        .rows
+        .iter()
+        .map(|row| row["x"]["__bq_bignumeric"].as_str().unwrap())
+        .collect();
+    assert_eq!(values, ["-123456789", "-1000", "3", "222"]);
+    assert_eq!(
+        r.rows
+            .iter()
+            .map(|row| row["pos"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [0, 1, 2, 3]
+    );
+}
+
+#[test]
 fn math_domain_and_safe_calls() {
     let engine = Engine::open(None).unwrap();
     for sql in [
@@ -352,4 +412,29 @@ fn arithmetic_preserves_numeric_types() {
     let r = e.query("p", "SELECT 1 + 2 AS i, NUMERIC '0.1' + NUMERIC '0.2' AS d, DATE '2024-01-01' + INTERVAL 1 DAY AS t", &json!({})).unwrap();
     assert_eq!(r.rows[0]["i"], 3);
     assert_eq!(r.rows[0]["d"], "0.300000000");
+}
+
+#[test]
+fn nested_order_leaves_session_and_cte_scopes_intact() {
+    let e = Engine::open(None).unwrap();
+    e.create_session("p", "s").unwrap();
+    let session = json!({"__sessionId":"s"});
+    e.query(
+        "p",
+        "CREATE TEMP TABLE t (x INT64) AS SELECT 2 AS x",
+        &session,
+    )
+    .unwrap();
+    let r = e
+        .query(
+            "p",
+            "WITH c AS (SELECT x FROM t) SELECT * FROM UNNEST(ARRAY(SELECT x FROM c ORDER BY x)) x",
+            &session,
+        )
+        .unwrap();
+    assert_eq!(r.rows, vec![json!({"x":2})]);
+    assert_eq!(
+        e.query("p", "SELECT x FROM t", &session).unwrap().rows,
+        vec![json!({"x":2})]
+    );
 }

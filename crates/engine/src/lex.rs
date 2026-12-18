@@ -556,6 +556,23 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
         if matches.len() == 1 && kinds[matches[0]] != OrderingKind::Other {
             let source = sources[matches[0]];
             let mut end = key.end;
+            let arithmetic = if kinds[matches[0]] == OrderingKind::Big {
+                match (tokens.get(i + 1), tokens.get(i + 2)) {
+                    (Some(op), Some(value))
+                        if !op.quoted
+                            && matches!(op.text.as_str(), "+" | "-" | "*" | "/")
+                            && !value.quoted
+                            && value.text.parse::<i64>().is_ok() =>
+                    {
+                        end = value.end;
+                        i += 2;
+                        Some(format!("{source} {} {}", op.text, value.text))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let replacement = if kinds[matches[0]] == OrderingKind::Range {
                 let desc = tokens
                     .get(i + 1)
@@ -592,7 +609,10 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
                     "CASE WHEN {source} IS NULL THEN NULL ELSE 1 END {direction} NULLS {whole_nulls}, ({source}).__bq_range_start {direction} NULLS {lower_nulls}, ({source}).__bq_range_end {direction} NULLS {upper_nulls}"
                 )
             } else if kinds[matches[0]] == OrderingKind::Big {
-                format!("bq_internal.big_scaled({source})")
+                format!(
+                    "bq_internal.big_scaled({})",
+                    arithmetic.as_deref().unwrap_or(source)
+                )
             } else {
                 let direction = if tokens
                     .get(i + 1)

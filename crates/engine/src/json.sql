@@ -91,3 +91,11 @@ CREATE OR REPLACE MACRO bq_internal.to_json_value(v) AS
             END
         ), 1)
     ), 1);
+
+CREATE OR REPLACE MACRO bq_internal.json_flatten(v) AS
+    list_extract(list_transform([v], lambda x:
+        CASE WHEN x IS NULL THEN NULL
+             WHEN typeof(x) <> 'JSON' THEN error('JSON_FLATTEN requires JSON')
+             ELSE list_transform(bq_json_flatten(CAST(x AS VARCHAR)), lambda j: CAST(j AS JSON))
+        END
+    ), 1);

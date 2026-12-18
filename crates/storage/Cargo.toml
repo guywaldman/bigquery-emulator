@@ -30,5 +30,6 @@ tonic = "0.12"
 tracing = "0.1"
 
 [dev-dependencies]
+arrow-schema = "60"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tracing-subscriber = { version = "0.3", features = ["fmt"] }

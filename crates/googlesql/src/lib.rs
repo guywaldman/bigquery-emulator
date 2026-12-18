@@ -2029,6 +2029,7 @@ fn rewrite_functions_mode(
                         | "LAX_INT64"
                         | "JSON_QUERY_ARRAY"
                         | "JSON_TYPE"
+                        | "JSON_FLATTEN"
                         | "EXTRACT"
                         | "EXTRACT_INT64"
                         | "EXTRACT_FLOAT64"
@@ -3357,6 +3358,7 @@ fn rewrite_functions_mode(
                         format!("bq_internal.`json_query`({value}, {path})")
                     }
                     ("LAX_INT64", [value]) => format!("bq_internal.`lax_int64`({value})"),
+                    ("JSON_FLATTEN", [value]) => format!("bq_internal.`json_flatten`({value})"),
                     ("JSON_TYPE", [value]) => format!("bq_internal.`json_kind`({value})"),
                     ("JSON_QUERY_ARRAY" | "JSON_EXTRACT_ARRAY", [value]) => {
                         format!("bq_internal.`json_query_array`({value}, '$')")

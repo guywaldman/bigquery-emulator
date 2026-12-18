@@ -17,9 +17,11 @@ mod hashes;
 mod history;
 mod hll;
 mod jobs;
+mod json_flatten;
 mod json_mutation;
 mod kll;
 mod lex;
+mod nested_order;
 mod numeric_functions;
 mod partition;
 mod regex_extract;
@@ -397,6 +399,7 @@ impl Engine {
         kll::install(&db)?;
         string_functions::install(&db)?;
         json_mutation::install(&db)?;
+        json_flatten::install(&db)?;
         type_names::install(&db)?;
         struct_eq::install(&db)?;
         db.execute_batch(include_str!("bignumeric.sql"))?;
@@ -1586,6 +1589,13 @@ impl Engine {
                 prepared_sql = rewritten;
             }
             if !internal
+                && session.is_none()
+                && let Some(rewritten) =
+                    nested_order::rewrite(db, &prepared_sql, self.cancellation.as_deref())?
+            {
+                prepared_sql = rewritten;
+            }
+            if !internal
                 && let Some(rewritten) =
                     union_struct::rewrite(db, &prepared_sql, &values, self.cancellation.as_deref())?
             {
@@ -1707,11 +1717,30 @@ impl Engine {
             } else {
                 None
             };
-            let json_columns: Vec<bool> = (0..stmt.column_count())
+            #[derive(Clone, Copy, PartialEq)]
+            enum JsonColumn {
+                None,
+                Scalar,
+                List,
+            }
+            let json_columns: Vec<JsonColumn> = (0..stmt.column_count())
                 .map(|index| {
-                    stmt.column_logical_type(index)
+                    let typ = stmt.column_logical_type(index);
+                    if typ
                         .get_alias()
                         .is_some_and(|alias| alias.eq_ignore_ascii_case("JSON"))
+                    {
+                        JsonColumn::Scalar
+                    } else if typ.id() == duckdb::core::LogicalTypeId::List
+                        && typ
+                            .child(0)
+                            .get_alias()
+                            .is_some_and(|alias| alias.eq_ignore_ascii_case("JSON"))
+                    {
+                        JsonColumn::List
+                    } else {
+                        JsonColumn::None
+                    }
                 })
                 .collect();
             let batches = stmt
@@ -1720,7 +1749,7 @@ impl Engine {
                     diagnostics::query(e, Some(&original_sql), default_project, default, &location)
                 })?;
             let original_schema = batches.get_schema();
-            let schema = if (!internal || json_columns.iter().any(|json| *json))
+            let schema = if (!internal || json_columns.iter().any(|json| *json != JsonColumn::None))
                 && json_columns.len() == original_schema.fields().len()
             {
                 let names = if internal {
@@ -1739,7 +1768,26 @@ impl Engine {
                     .zip(names)
                     .map(|((field, json), name)| {
                         let mut field = field.as_ref().clone().with_name(name);
-                        if *json
+                        if *json == JsonColumn::List {
+                            use arrow_schema::DataType;
+                            let data_type = match field.data_type() {
+                                DataType::List(child) => Some((child, false)),
+                                DataType::LargeList(child) => Some((child, true)),
+                                _ => None,
+                            };
+                            if let Some((child, large)) = data_type {
+                                let mut metadata = child.metadata().clone();
+                                metadata.insert("bq.logical_type", "JSON");
+                                let child =
+                                    Arc::new(child.as_ref().clone().with_metadata(metadata));
+                                field = field.with_data_type(if large {
+                                    DataType::LargeList(child)
+                                } else {
+                                    DataType::List(child)
+                                });
+                            }
+                        }
+                        if *json == JsonColumn::Scalar
                             || direct_geography
                                 .iter()
                                 .any(|name| name.eq_ignore_ascii_case(field.name()))
@@ -1747,7 +1795,11 @@ impl Engine {
                             let mut metadata = field.metadata().clone();
                             metadata.insert(
                                 "bq.logical_type",
-                                if *json { "JSON" } else { "GEOGRAPHY" },
+                                if *json == JsonColumn::Scalar {
+                                    "JSON"
+                                } else {
+                                    "GEOGRAPHY"
+                                },
                             );
                             field = field.with_metadata(metadata);
                         }
@@ -1771,7 +1823,25 @@ impl Engine {
                     diagnostics::query(e, Some(&original_sql), default_project, default, &location)
                 })?;
                 let batch = if batch.schema() != schema {
-                    arrow_array::RecordBatch::try_new(schema.clone(), batch.columns().to_vec())
+                    let columns = batch
+                        .columns()
+                        .iter()
+                        .zip(schema.fields())
+                        .zip(&json_columns)
+                        .map(|((array, field), json)| -> Result<arrow_array::ArrayRef> {
+                            if *json != JsonColumn::List {
+                                return Ok(array.clone());
+                            }
+                            let data = array
+                                .to_data()
+                                .into_builder()
+                                .data_type(field.data_type().clone())
+                                .build()
+                                .map_err(|_| Error::Internal("Invalid JSON array".into()))?;
+                            Ok(arrow_array::make_array(data))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    arrow_array::RecordBatch::try_new(schema.clone(), columns)
                         .map_err(|e| Error::Internal(e.to_string()))?
                 } else {
                     batch

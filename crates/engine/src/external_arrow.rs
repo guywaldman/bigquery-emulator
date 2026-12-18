@@ -9,6 +9,71 @@ use duckdb::arrow::datatypes::i256;
 
 use crate::{Error, Result, bignumeric::parse_scaled};
 
+fn json_list_extensions_batch(batch: RecordBatch) -> Result<RecordBatch> {
+    let fields = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| {
+            let (child, large) = match field.data_type() {
+                DataType::List(child) => (child, false),
+                DataType::LargeList(child) => (child, true),
+                _ => return field.clone(),
+            };
+            if !child
+                .metadata()
+                .get("bq.logical_type")
+                .is_some_and(|v| v == "JSON")
+            {
+                return field.clone();
+            }
+            let mut metadata = child.metadata().clone();
+            metadata.remove("bq.logical_type");
+            metadata.insert("ARROW:extension:name", "google:sqlType:json");
+            let child = Arc::new(child.as_ref().clone().with_metadata(metadata));
+            Arc::new(field.as_ref().clone().with_data_type(if large {
+                DataType::LargeList(child)
+            } else {
+                DataType::List(child)
+            }))
+        })
+        .collect::<Vec<_>>();
+    if fields
+        .iter()
+        .zip(batch.schema().fields())
+        .all(|(a, b)| a == b)
+    {
+        return Ok(batch);
+    }
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(&fields)
+        .map(|(column, field)| {
+            if column.data_type() == field.data_type() {
+                return Ok(column.clone());
+            }
+            let data = column
+                .to_data()
+                .into_builder()
+                .data_type(field.data_type().clone())
+                .build()
+                .map_err(|_| Error::Internal("Failed to convert JSON array".into()))?;
+            Ok(arrow_array::make_array(data))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let schema = Arc::new(Schema::new_with_metadata(
+        fields,
+        batch.schema().metadata().clone(),
+    ));
+    RecordBatch::try_new_with_options(
+        schema,
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .map_err(|_| Error::Internal("Failed to convert JSON array".into()))
+}
+
 pub fn external_arrow_batch(batch: &RecordBatch) -> Result<RecordBatch> {
     external_arrow_batch_with_precision(batch, false)
 }
@@ -17,7 +82,7 @@ pub fn external_arrow_batch_with_precision(
     batch: &RecordBatch,
     picoseconds: bool,
 ) -> Result<RecordBatch> {
-    let renamed = anonymous_names_batch(batch)?;
+    let renamed = json_list_extensions_batch(anonymous_names_batch(batch)?)?;
     let renamed = if renamed.schema().fields().iter().any(|field| {
         matches!(field.data_type(), DataType::Timestamp(_, None))
             || field
