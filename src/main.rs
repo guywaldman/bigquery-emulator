@@ -59,7 +59,10 @@ async fn run(args: Args) -> std::result::Result<(), &'static str> {
         Err(std::env::VarError::NotPresent) => None,
         _ => return Err("BQ_EMULATOR_TOKEN must contain visible ASCII characters"),
     };
-    let engine = Engine::open(args.database.as_deref()).map_err(|_| "unable to open database")?;
+    let engine = Engine::open(args.database.as_deref()).map_err(|error| match error {
+        bq_engine::Error::Initialization(reason) => reason,
+        _ => "unable to open database or initialize SQL functions",
+    })?;
     #[cfg(not(any(feature = "rest", feature = "grpc")))]
     let _ = engine;
     #[cfg(feature = "rest")]

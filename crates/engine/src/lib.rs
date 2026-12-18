@@ -47,6 +47,7 @@ pub fn is_script_query(sql: &str) -> bool {
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 pub enum Error {
+    Initialization(&'static str),
     Invalid(String),
     InvalidQuery(String),
     NotFound(String),
@@ -56,6 +57,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Initialization(s) => f.write_str(s),
             Self::Invalid(s)
             | Self::InvalidQuery(s)
             | Self::NotFound(s)
@@ -288,9 +290,10 @@ pub fn cacheable_query(sql: &str) -> bool {
 impl Engine {
     pub fn open(path: Option<&Path>) -> Result<Self> {
         let db = match path {
-            Some(p) => Connection::open(p)?,
-            None => Connection::open_in_memory()?,
-        };
+            Some(p) => Connection::open(p),
+            None => Connection::open_in_memory(),
+        }
+        .map_err(|_| Error::Initialization("unable to open database"))?;
         // Builds with ICU inherit the host time zone. Minimal builds already use UTC.
         if db.query_row(
             "SELECT EXISTS(SELECT 1 FROM duckdb_settings() WHERE name = 'TimeZone')",
@@ -316,7 +319,8 @@ impl Engine {
         db.execute_batch(include_str!("numeric_functions.sql"))?;
         db.execute_batch(include_str!("math.sql"))?;
         db.execute_batch(include_str!("json.sql"))?;
-        db.execute_batch(include_str!("ranges.sql"))?;
+        db.execute_batch(include_str!("ranges.sql"))
+            .map_err(|_| Error::Initialization("unable to initialize range functions"))?;
         #[cfg(feature = "geo")]
         geo::install(&db)?;
         #[cfg(not(feature = "geo"))]

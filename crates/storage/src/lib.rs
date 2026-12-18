@@ -108,7 +108,9 @@ fn status(e: bq_engine::Error) -> Status {
         }
         bq_engine::Error::NotFound(s) => Status::not_found(s),
         bq_engine::Error::Conflict(s) => Status::already_exists(s),
-        bq_engine::Error::Internal(_) => Status::internal("Internal error"),
+        bq_engine::Error::Internal(_) | bq_engine::Error::Initialization(_) => {
+            Status::internal("Internal error")
+        }
     }
 }
 fn table(name: &str) -> std::result::Result<(&str, &str, &str), Status> {
