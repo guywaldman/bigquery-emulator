@@ -9,6 +9,9 @@ mod array_struct;
 mod array_zip;
 mod bitwise;
 mod cancellation;
+mod time_zone;
+#[cfg(feature = "std")]
+pub use time_zone::with_time_zone;
 mod coercion;
 mod comparisons;
 mod functions;
@@ -118,6 +121,7 @@ pub fn translate_typed(
     let rewritten = bitwise::rewrite(&rewritten, 0)?;
     let chars: Vec<char> = rewritten.chars().collect();
     let mut out = String::new();
+    let default_time_zone = time_zone::sql();
     let mut params = Vec::new();
     let mut i = 0;
     let mut next_cancel_check = 0;
@@ -252,9 +256,18 @@ pub fn translate_typed(
                 out.push_str("')");
             } else {
                 let decoded = literals::decode_string(&value, c, raw_string)?;
-                out.push('\'');
-                out.push_str(&decoded.replace('\'', "''"));
-                out.push('\'');
+                let literal = format!("'{}'", decoded.replace('\'', "''"));
+                if let Some(zone) = default_time_zone.as_ref()
+                    && out.trim_end().ends_with("TIMESTAMPTZ")
+                {
+                    let end = out.trim_end().len() - "TIMESTAMPTZ".len();
+                    out.truncate(end);
+                    out.push_str(&timestamp_from_micros(&format!(
+                        "bq_parse_timestamp_zone({literal}, {zone})"
+                    )));
+                } else {
+                    out.push_str(&literal);
+                }
             }
             raw_string = false;
             bytes_string = false;
@@ -494,15 +507,34 @@ pub fn translate_typed(
                         out.push_str("TIMESTAMPTZ")
                     }
                     "SAFE_CAST" => out.push_str("TRY_CAST"),
+                    "CURRENT_DATE"
+                        if default_time_zone.is_some()
+                            && chars[i..].iter().find(|c| !c.is_whitespace()) != Some(&'(') =>
+                    {
+                        out.push_str(&format!(
+                            "CAST(make_timestamp(bq_timezone_local(epoch_us(now()), {})) AS DATE)",
+                            default_time_zone.as_ref().unwrap()
+                        ));
+                    }
                     "CURRENT_DATETIME"
                         if chars[i..].iter().find(|c| !c.is_whitespace()) != Some(&'(') =>
                     {
-                        out.push_str("make_timestamp(epoch_us(now()))")
+                        if let Some(zone) = &default_time_zone {
+                            out.push_str(&format!(
+                                "make_timestamp(bq_timezone_local(epoch_us(now()), {zone}))"
+                            ));
+                        } else {
+                            out.push_str("make_timestamp(epoch_us(now()))")
+                        }
                     }
                     "CURRENT_TIME"
                         if chars[i..].iter().find(|c| !c.is_whitespace()) != Some(&'(') =>
                     {
-                        out.push_str("CAST(make_timestamp(epoch_us(now())) AS TIME)")
+                        if let Some(zone) = &default_time_zone {
+                            out.push_str(&format!("CAST(make_timestamp(bq_timezone_local(epoch_us(now()), {zone})) AS TIME)"));
+                        } else {
+                            out.push_str("CAST(make_timestamp(epoch_us(now())) AS TIME)")
+                        }
                     }
                     "COUNTIF" => out.push_str("COUNT_IF"),
                     "GENERATE_ARRAY" => out.push_str("bq_internal.generate_array"),
@@ -1671,6 +1703,67 @@ fn rewrite_functions_mode(
                     i = end;
                     continue;
                 }
+                if matches!(upper.as_str(), "CAST" | "SAFE_CAST")
+                    && let Some(zone) = time_zone::sql()
+                    && let [arg] = args.as_slice()
+                    && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
+                    && ["DATE", "TIME", "DATETIME"]
+                        .iter()
+                        .any(|t| typ.eq_ignore_ascii_case(t))
+                    && let Some((value, keyword)) =
+                        before_type.trim_end().rsplit_once(char::is_whitespace)
+                    && keyword.eq_ignore_ascii_case("AS")
+                {
+                    let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
+                    let binding = names.get(false)?;
+                    let cast = if upper == "SAFE_CAST" {
+                        "TRY_CAST"
+                    } else {
+                        "CAST"
+                    };
+                    out.push_str(&format!("list_extract(list_transform([({value})], lambda {binding}: CASE WHEN typeof({binding}) = 'TIMESTAMP WITH TIME ZONE' THEN {cast}(make_timestamp(bq_timezone_local(epoch_us(TRY_CAST({binding} AS TIMESTAMPTZ)), {zone})) AS {typ}) ELSE {cast}({binding} AS {typ}) END), 1)"));
+                    i = end;
+                    continue;
+                }
+                if matches!(upper.as_str(), "CAST" | "SAFE_CAST")
+                    && let Some(zone) = time_zone::sql()
+                    && let [arg] = args.as_slice()
+                    && let Some((before_type, typ)) = arg.trim().rsplit_once(char::is_whitespace)
+                    && (typ.eq_ignore_ascii_case("TIMESTAMP")
+                        || typ.eq_ignore_ascii_case("TIMESTAMPTZ"))
+                    && let Some((value, keyword)) =
+                        before_type.trim_end().rsplit_once(char::is_whitespace)
+                    && keyword.eq_ignore_ascii_case("AS")
+                {
+                    let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
+                    let binding = names.get(false)?;
+                    let safe = upper == "SAFE_CAST";
+                    let parse = if safe {
+                        "bq_parse_timestamp_zone_safe"
+                    } else {
+                        "bq_parse_timestamp_zone"
+                    };
+                    let utc = if safe {
+                        "bq_timezone_utc_safe"
+                    } else {
+                        "bq_timezone_utc"
+                    };
+                    let cast = if safe { "TRY_CAST" } else { "CAST" };
+                    let parsed = timestamp_from_micros(&format!(
+                        "{parse}(CAST({binding} AS VARCHAR), {zone})"
+                    ));
+                    let civil = timestamp_from_micros(&format!(
+                        "{utc}(epoch_us({cast}({binding} AS DATETIME)), {zone})"
+                    ));
+                    let cast = format!(
+                        "CASE WHEN typeof({binding}) = 'VARCHAR' THEN {parsed} WHEN typeof({binding}) = 'TIMESTAMP WITH TIME ZONE' THEN {cast}({binding} AS TIMESTAMPTZ) ELSE {civil} END"
+                    );
+                    out.push_str(&format!(
+                        "list_extract(list_transform([({value})], lambda {binding}: {cast}), 1)"
+                    ));
+                    i = end;
+                    continue;
+                }
                 if upper == "CAST"
                     && let Some((value, typ)) = clause(&raw_arg, "AS")
                 {
@@ -1766,9 +1859,12 @@ fn rewrite_functions_mode(
                     && value.trim().starts_with('\'')
                 {
                     let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
-                    out.push_str(&timestamp_from_micros(&format!(
-                        "bq_parse_timestamp({value})"
-                    )));
+                    let parsed = if let Some(zone) = time_zone::sql() {
+                        format!("bq_parse_timestamp_zone({value}, {zone})")
+                    } else {
+                        format!("bq_parse_timestamp({value})")
+                    };
+                    out.push_str(&timestamp_from_micros(&parsed));
                     i = end;
                     continue;
                 }
@@ -1797,7 +1893,12 @@ fn rewrite_functions_mode(
                         } else {
                             "string_cast"
                         };
-                        out.push_str(&format!("bq_internal.`{function}`({value})"));
+                        if let Some(zone) = time_zone::sql() {
+                            let binding = names.get(false)?;
+                            out.push_str(&format!("list_extract(list_transform([({value})], lambda {binding}: CASE WHEN typeof({binding}) = 'TIMESTAMP WITH TIME ZONE' THEN bq_format_timestamp_zone(epoch_us(TRY_CAST({binding} AS TIMESTAMPTZ)), {zone}) ELSE bq_internal.`{function}`({binding}) END), 1)"));
+                        } else {
+                            out.push_str(&format!("bq_internal.`{function}`({value})"));
+                        }
                     } else if target == "BIGINT" {
                         let function = if upper == "SAFE_CAST" {
                             "safe_cast_int64"
@@ -2405,6 +2506,18 @@ fn rewrite_functions_mode(
                         let extract = name.replacen("MERGE", "extract", 1).to_ascii_lowercase();
                         format!("bq_kll_{extract}(bq_kll_merge_partial({sketch}), {arg})")
                     }
+                    ("CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_DATETIME", [])
+                        if time_zone::sql().is_some() =>
+                    {
+                        let zone = time_zone::sql().unwrap();
+                        let local =
+                            format!("make_timestamp(bq_timezone_local(epoch_us(now()), {zone}))");
+                        match upper.as_str() {
+                            "CURRENT_DATE" => format!("CAST({local} AS DATE)"),
+                            "CURRENT_TIME" => format!("CAST({local} AS TIME)"),
+                            _ => local,
+                        }
+                    }
                     ("CURRENT_DATE", []) => "CAST(make_timestamp(epoch_us(now())) AS DATE)".into(),
                     ("CURRENT_TIME", []) => "CAST(make_timestamp(epoch_us(now())) AS TIME)".into(),
                     ("CURRENT_DATETIME", []) => "make_timestamp(epoch_us(now()))".into(),
@@ -2418,18 +2531,51 @@ fn rewrite_functions_mode(
                             _ => value,
                         }
                     }
+                    ("DATE", [value]) if time_zone::sql().is_some() => {
+                        let zone = time_zone::sql().unwrap();
+                        format!(
+                            "(SELECT CASE WHEN typeof(v) = 'TIMESTAMP WITH TIME ZONE' THEN CAST(make_timestamp(bq_timezone_local(epoch_us(TRY_CAST(v AS TIMESTAMPTZ)), {zone})) AS DATE) ELSE CAST(v AS DATE) END FROM (SELECT {value} AS v))"
+                        )
+                    }
                     ("DATE", [value]) => format!("CAST({value} AS DATE)"),
+                    ("TIME", [value]) if time_zone::sql().is_some() => {
+                        let zone = time_zone::sql().unwrap();
+                        format!(
+                            "(SELECT CASE WHEN typeof(v) = 'TIMESTAMP WITH TIME ZONE' THEN CAST(make_timestamp(bq_timezone_local(epoch_us(TRY_CAST(v AS TIMESTAMPTZ)), {zone})) AS TIME) ELSE CAST(v AS TIME) END FROM (SELECT {value} AS v))"
+                        )
+                    }
                     ("TIME", [value]) => format!(
                         "(SELECT CASE WHEN typeof(v) = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(v AS DATETIME) AS TIME) ELSE CAST(v AS TIME) END FROM (SELECT {value} AS v))"
                     ),
+                    ("DATETIME", [value]) if time_zone::sql().is_some() => {
+                        let zone = time_zone::sql().unwrap();
+                        format!(
+                            "(SELECT CASE WHEN typeof(v) = 'TIMESTAMP WITH TIME ZONE' THEN make_timestamp(bq_timezone_local(epoch_us(TRY_CAST(v AS TIMESTAMPTZ)), {zone})) ELSE CAST(v AS DATETIME) END FROM (SELECT {value} AS v))"
+                        )
+                    }
                     ("DATETIME", [value]) => format!("CAST({value} AS DATETIME)"),
                     ("TIMESTAMP", [value]) => {
-                        let parsed = timestamp_from_micros(&format!(
-                            "bq_parse_timestamp(CAST({value} AS VARCHAR))"
-                        ));
-                        format!(
-                            "CASE WHEN typeof({value}) = 'VARCHAR' THEN {parsed} ELSE CAST({value} AS TIMESTAMPTZ) END"
-                        )
+                        let parsed = if let Some(zone) = time_zone::sql() {
+                            timestamp_from_micros(&format!(
+                                "bq_parse_timestamp_zone(CAST({value} AS VARCHAR), {zone})"
+                            ))
+                        } else {
+                            timestamp_from_micros(&format!(
+                                "bq_parse_timestamp(CAST({value} AS VARCHAR))"
+                            ))
+                        };
+                        if let Some(zone) = time_zone::sql() {
+                            let civil = timestamp_from_micros(&format!(
+                                "bq_timezone_utc(epoch_us(CAST({value} AS DATETIME)), {zone})"
+                            ));
+                            format!(
+                                "CASE WHEN typeof({value}) = 'VARCHAR' THEN {parsed} WHEN typeof({value}) = 'TIMESTAMP WITH TIME ZONE' THEN CAST({value} AS TIMESTAMPTZ) ELSE {civil} END"
+                            )
+                        } else {
+                            format!(
+                                "CASE WHEN typeof({value}) = 'VARCHAR' THEN {parsed} ELSE CAST({value} AS TIMESTAMPTZ) END"
+                            )
+                        }
                     }
                     ("DATE", [year, month, day]) => format!("make_date({year}, {month}, {day})"),
                     ("TIME", [hour, minute, second]) => {
@@ -2771,7 +2917,12 @@ fn rewrite_functions_mode(
                     ),
                     ("LAST_DAY", [value]) => format!("last_day({value})"),
                     ("LAST_DAY", [value, part]) => last_day(value, part)?,
-                    ("PARSE_TIMESTAMP", [fmt, value]) => parse_timestamp(fmt, value, "'UTC'", safe),
+                    ("PARSE_TIMESTAMP", [fmt, value]) => parse_timestamp(
+                        fmt,
+                        value,
+                        time_zone::sql().as_deref().unwrap_or("'UTC'"),
+                        safe,
+                    ),
                     ("PARSE_TIMESTAMP", [fmt, value, zone]) => {
                         parse_timestamp(fmt, value, zone, safe)
                     }
@@ -2806,9 +2957,15 @@ fn rewrite_functions_mode(
                         )
                     }
                     ("FORMAT_TIMESTAMP", [fmt, value]) => {
-                        format!(
-                            "strftime(make_timestamp(epoch_us({value})), bq_temporal_format({fmt}))"
-                        )
+                        if let Some(zone) = time_zone::sql() {
+                            format!(
+                                "strftime(make_timestamp(bq_timezone_local(epoch_us({value}), {zone})), bq_temporal_format({fmt}))"
+                            )
+                        } else {
+                            format!(
+                                "strftime(make_timestamp(epoch_us({value})), bq_temporal_format({fmt}))"
+                            )
+                        }
                     }
                     ("FORMAT_TIMESTAMP", [fmt, value, zone]) => {
                         format!(
@@ -3474,7 +3631,11 @@ fn rewrite_functions_mode(
                             format!("CAST(date_trunc('{part}', {value}) AS DATETIME)")
                         }
                     }
-                    ("TIMESTAMP_TRUNC", [value, part]) => timestamp_trunc(value, part, "'UTC'")?,
+                    ("TIMESTAMP_TRUNC", [value, part]) => timestamp_trunc(
+                        value,
+                        part,
+                        time_zone::sql().as_deref().unwrap_or("'UTC'"),
+                    )?,
                     ("TIMESTAMP_TRUNC", [value, part, zone]) => timestamp_trunc(value, part, zone)?,
                     ("DATE_TRUNC", [date, part]) => {
                         if let Some(offset) = week_offset(part) {
@@ -4345,6 +4506,15 @@ fn week_start(value: &str, offset: u8) -> String {
     )
 }
 fn timestamp_trunc(value: &str, part: &str, zone: &str) -> Result<String, &'static str> {
+    let parsed;
+    let value = if value.trim().starts_with('\'') {
+        let default_zone = time_zone::sql().unwrap_or_else(|| "'UTC'".into());
+        parsed =
+            timestamp_from_micros(&format!("bq_parse_timestamp_zone({value}, {default_zone})"));
+        parsed.as_str()
+    } else {
+        value
+    };
     let local = format!("make_timestamp(bq_timezone_local(epoch_us({value}), {zone}))");
     let truncated = if let Some(offset) = week_offset(part) {
         week_start(&local, offset)

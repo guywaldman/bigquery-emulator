@@ -422,6 +422,7 @@ impl Engine {
         db.execute_batch(include_str!("bignumeric.sql"))?;
         generate_array::install(&db)?;
         db.execute_batch(include_str!("operators.sql"))?;
+        db.execute_batch(include_str!("array_search_comparisons.sql"))?;
         db.execute_batch(include_str!("numeric_functions.sql"))?;
         db.execute_batch(include_str!("distance.sql"))?;
         db.execute_batch(include_str!("math.sql"))?;
@@ -2080,11 +2081,31 @@ fn bind_sql(
         googlesql::Parameter::Named(name) => named.get(name.as_str()).copied(),
         googlesql::Parameter::Positional(index) => configured.get(*index),
     };
-    let (sql, params) = googlesql::translate_typed(project, default, sql, &|parameter| {
-        lookup(parameter)
-            .map(|entry| types::parameter_sql_type(&entry["parameterType"], 0))
-            .transpose()
-    })
+    let translate = || {
+        googlesql::translate_typed(project, default, sql, &|parameter| {
+            lookup(parameter)
+                .map(|entry| types::parameter_sql_type(&entry["parameterType"], 0))
+                .transpose()
+        })
+    };
+    let zones: Vec<_> = config["connectionProperties"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|property| property["key"] == "time_zone")
+        .collect();
+    if zones.len() > 1 {
+        return Err(Error::Invalid("duplicate time_zone property".into()));
+    }
+    let (sql, params) = if let Some(property) = zones.first() {
+        let zone = property["value"]
+            .as_str()
+            .filter(|zone| temporal::valid_time_zone(zone))
+            .ok_or_else(|| Error::Invalid("Invalid time zone".into()))?;
+        googlesql::with_time_zone(zone, translate)
+    } else {
+        translate()
+    }
     .map_err(|e| Error::InvalidQuery(e.into()))?;
     let values = params
         .iter()

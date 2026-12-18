@@ -302,3 +302,10 @@ fn array_first_n_boundaries() {
         .is_err()
     );
 }
+
+#[test]
+fn bignumeric_lambda_between_preserves_precision() {
+    let e = bq_engine::Engine::open(None).unwrap();
+    let r = e.query("p", "SELECT ARRAY_OFFSETS(ARRAY<BIGNUMERIC>[0,1,1.00000000000000000000000000000000000001,NULL], e -> e BETWEEN 0 AND 1) AS x, ARRAY_OFFSETS([CAST('NaN' AS FLOAT64),1.0,NULL], e -> e BETWEEN 0 AND 1) AS y", &serde_json::json!({})).unwrap();
+    assert_eq!(r.rows, vec![serde_json::json!({"x":[0,1],"y":[1]})]);
+}

@@ -37,7 +37,28 @@ pub(super) fn wrap(spec: &str) -> Result<(String, String), &'static str> {
     if !pattern.starts_with('(') || !pattern.ends_with(')') {
         return Err("invalid MATCH_RECOGNIZE pattern");
     }
-    let symbols: Vec<&str> = pattern[1..pattern.len() - 1].split_whitespace().collect();
+    let raw_symbols: Vec<&str> = pattern[1..pattern.len() - 1].split_whitespace().collect();
+    let pair_repeated = raw_symbols.len() == 2 && raw_symbols.iter().all(|s| s.ends_with('+'));
+    let quantifier = if raw_symbols.len() == 1 {
+        raw_symbols[0]
+            .chars()
+            .last()
+            .filter(|c| matches!(c, '+' | '*' | '?'))
+    } else {
+        None
+    };
+    let repeated = matches!(quantifier, Some('+' | '*'));
+    let nullable = matches!(quantifier, Some('*' | '?'));
+    let symbols: Vec<&str> = raw_symbols
+        .iter()
+        .map(|s| {
+            if quantifier.is_some() || pair_repeated {
+                &s[..s.len() - 1]
+            } else {
+                *s
+            }
+        })
+        .collect();
     if symbols.is_empty() || symbols.len() > 2 || !symbols.iter().all(|s| identifier(s)) {
         return Err("unsupported MATCH_RECOGNIZE pattern");
     }
@@ -75,6 +96,9 @@ pub(super) fn wrap(spec: &str) -> Result<(String, String), &'static str> {
     } else {
         return Err("unsupported MATCH_RECOGNIZE skip");
     };
+    if (repeated || pair_repeated) && overlap {
+        return Err("overlapping quantified MATCH_RECOGNIZE is unsupported");
+    }
     let (partition, order) =
         super::clause(head, "ORDER BY").ok_or("MATCH_RECOGNIZE requires ORDER BY")?;
     if order.is_empty() {
@@ -136,6 +160,37 @@ pub(super) fn wrap(spec: &str) -> Result<(String, String), &'static str> {
             return Err("unsupported MATCH_RECOGNIZE measure");
         }
         projected.push(m.clone());
+    }
+    if nullable {
+        for measure in &mut projected {
+            if measure.starts_with("c.__bq_mr_match ") {
+                continue;
+            }
+            let (expr, alias) =
+                super::clause(measure, "AS").ok_or("invalid MATCH_RECOGNIZE measure")?;
+            let expr = expr.trim();
+            let open = expr
+                .find('(')
+                .ok_or("unsupported MATCH_RECOGNIZE measure")?;
+            let chars: Vec<char> = expr.chars().collect();
+            if !expr.is_ascii() || parenthesis_end(&chars, open)? != chars.len() {
+                return Err("unsupported nullable MATCH_RECOGNIZE measure");
+            }
+            let name = &expr[..open];
+            let value = &expr[open + 1..expr.len() - 1];
+            if name.eq_ignore_ascii_case("ARRAY_AGG") {
+                *measure = format!("{expr} FILTER (WHERE r.__bq_mr_i IS NOT NULL) AS {alias}");
+            } else if name.eq_ignore_ascii_case("COUNT") && value.trim() == "*" {
+                *measure = format!("COUNT(r.__bq_mr_i) AS {alias}");
+            } else {
+                if value.trim().to_ascii_uppercase().starts_with("DISTINCT ") {
+                    return Err("unsupported nullable MATCH_RECOGNIZE measure");
+                }
+                *measure = format!(
+                    "{name}(CASE WHEN r.__bq_mr_i IS NOT NULL THEN {value} END) AS {alias}"
+                );
+            }
+        }
     }
     let p_window = if partition.is_empty() {
         String::new()
@@ -203,6 +258,45 @@ pub(super) fn wrap(spec: &str) -> Result<(String, String), &'static str> {
     };
     let number_group = if number { ", c.__bq_mr_match" } else { "" };
     let prefix = "WITH __bq_mr_input AS (".to_string();
+    if pair_repeated {
+        let pair_groups = format!("{p_run}__bq_mr_d0, __bq_mr_d1, __bq_mr_run");
+        let suffix = format!(
+            "), __bq_mr_checked AS (SELECT * FROM __bq_mr_input WHERE CASE WHEN contains(lower(pg_typeof(struct_pack(*COLUMNS(*)))), '__bq_mr_') THEN error('reserved MATCH_RECOGNIZE input column') ELSE TRUE END), __bq_mr_rows AS (SELECT *, row_number() OVER ({p_window}ORDER BY {order}) AS __bq_mr_i{p_project}, coalesce(({}), FALSE) AS __bq_mr_d0, coalesce(({}), FALSE) AS __bq_mr_d1 FROM __bq_mr_checked), __bq_mr_disjoint AS (SELECT * FROM __bq_mr_rows WHERE CASE WHEN __bq_mr_d0 AND __bq_mr_d1 THEN error('overlapping MATCH_RECOGNIZE predicates are unsupported') ELSE TRUE END), __bq_mr_runs AS (SELECT *, subtract(__bq_mr_i, row_number() OVER (PARTITION BY {p_run}__bq_mr_d0, __bq_mr_d1 ORDER BY __bq_mr_i)) AS __bq_mr_run FROM __bq_mr_disjoint), __bq_mr_marked AS (SELECT *, min(__bq_mr_i) OVER (PARTITION BY {pair_groups}) AS __bq_mr_start FROM __bq_mr_runs), __bq_mr_groups AS (SELECT DISTINCT __bq_mr_start, __bq_mr_d0, __bq_mr_d1{chosen_cols} FROM __bq_mr_marked), __bq_mr_neighbors AS (SELECT *, lead(__bq_mr_start) OVER ({p_window_alias}ORDER BY __bq_mr_start) AS __bq_mr_next, lead(__bq_mr_d1) OVER ({p_window_alias}ORDER BY __bq_mr_start) AS __bq_mr_next_d1 FROM __bq_mr_groups), __bq_mr_chosen AS (SELECT __bq_mr_start AS __bq_mr_i, __bq_mr_next{chosen_cols} FROM __bq_mr_neighbors WHERE __bq_mr_d0 AND __bq_mr_next_d1) SELECT {p_select}{} FROM (SELECT *, unnest([__bq_mr_i, __bq_mr_next]) AS __bq_mr_j FROM (SELECT *{number_column} FROM __bq_mr_chosen)) c JOIN __bq_mr_marked r ON r.__bq_mr_start IS NOT DISTINCT FROM c.__bq_mr_j{p_join} GROUP BY c.__bq_mr_i{p_group}{number_group}",
+            predicates[0],
+            predicates[1],
+            projected.join(", ")
+        );
+        return Ok((prefix, suffix));
+    }
+    if quantifier == Some('?') {
+        let suffix = format!(
+            "), __bq_mr_checked AS (SELECT * FROM __bq_mr_input WHERE CASE WHEN contains(lower(pg_typeof(struct_pack(*COLUMNS(*)))), '__bq_mr_') THEN error('reserved MATCH_RECOGNIZE input column') ELSE TRUE END), __bq_mr_rows AS (SELECT *, row_number() OVER ({p_window}ORDER BY {order}) AS __bq_mr_i{p_project}, ({}) AS __bq_mr_d0 FROM __bq_mr_checked), __bq_mr_chosen AS (SELECT __bq_mr_i{chosen_cols} FROM __bq_mr_rows) SELECT {p_select}{} FROM (SELECT *{number_column} FROM __bq_mr_chosen) c LEFT JOIN __bq_mr_rows r ON r.__bq_mr_i IS NOT DISTINCT FROM c.__bq_mr_i AND r.__bq_mr_d0{p_join} GROUP BY c.__bq_mr_i{p_group}{number_group}",
+            predicates[0],
+            projected.join(", ")
+        );
+        return Ok((prefix, suffix));
+    }
+    if repeated {
+        let groups = if p_alias.is_empty() {
+            "__bq_mr_run".to_string()
+        } else {
+            format!("{}, __bq_mr_run", p_alias.join(", "))
+        };
+        let empty_matches = if nullable {
+            format!(
+                " UNION ALL SELECT __bq_mr_i, CAST(NULL AS BIGINT) AS __bq_mr_run{chosen_cols} FROM __bq_mr_rows WHERE NOT coalesce(__bq_mr_d0, FALSE)"
+            )
+        } else {
+            String::new()
+        };
+        let join_kind = if nullable { "LEFT JOIN" } else { "JOIN" };
+        let suffix = format!(
+            "), __bq_mr_checked AS (SELECT * FROM __bq_mr_input WHERE CASE WHEN contains(lower(pg_typeof(struct_pack(*COLUMNS(*)))), '__bq_mr_') THEN error('reserved MATCH_RECOGNIZE input column') ELSE TRUE END), __bq_mr_rows AS (SELECT *, row_number() OVER ({p_window}ORDER BY {order}) AS __bq_mr_i{p_project}, ({}) AS __bq_mr_d0 FROM __bq_mr_checked), __bq_mr_candidates AS (SELECT *, subtract(__bq_mr_i, row_number() OVER ({p_window_alias}ORDER BY __bq_mr_i)) AS __bq_mr_run FROM __bq_mr_rows WHERE __bq_mr_d0), __bq_mr_chosen AS (SELECT min(__bq_mr_i) AS __bq_mr_i, __bq_mr_run{chosen_cols} FROM __bq_mr_candidates GROUP BY {groups}{empty_matches}) SELECT {p_select}{} FROM (SELECT *{number_column} FROM __bq_mr_chosen) c {join_kind} __bq_mr_candidates r ON r.__bq_mr_run IS NOT DISTINCT FROM c.__bq_mr_run{p_join} GROUP BY c.__bq_mr_i{p_group}{number_group}",
+            predicates[0],
+            projected.join(", ")
+        );
+        return Ok((prefix, suffix));
+    }
     let suffix = format!(
         "), __bq_mr_checked AS (SELECT * FROM __bq_mr_input WHERE CASE WHEN contains(lower(pg_typeof(struct_pack(*COLUMNS(*)))), '__bq_mr_') THEN error('reserved MATCH_RECOGNIZE input column') ELSE TRUE END), __bq_mr_rows AS (SELECT *, row_number() OVER ({p_window}ORDER BY {order}) AS __bq_mr_i{p_project}, ({}) AS __bq_mr_d0{d1} FROM __bq_mr_checked), __bq_mr_flags AS (SELECT *, (__bq_mr_d0{second}) AS __bq_mr_ok FROM __bq_mr_rows WINDOW __bq_mr_w AS ({p_window_alias}ORDER BY __bq_mr_i)), __bq_mr_candidates AS (SELECT *, subtract(__bq_mr_i, row_number() OVER ({p_window_alias}ORDER BY __bq_mr_i)) AS __bq_mr_run FROM __bq_mr_flags WHERE __bq_mr_ok), __bq_mr_chosen AS (SELECT __bq_mr_i{chosen_cols} FROM __bq_mr_candidates {filter}) SELECT {p_select}{} FROM (SELECT *, unnest([{indices}]) AS __bq_mr_j FROM (SELECT *{number_column} FROM __bq_mr_chosen)) c JOIN __bq_mr_rows r ON r.__bq_mr_i IS NOT DISTINCT FROM c.__bq_mr_j{p_join} GROUP BY c.__bq_mr_i{p_group}{number_group}",
         predicates[0],

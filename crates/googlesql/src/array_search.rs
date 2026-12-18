@@ -75,7 +75,9 @@ pub(super) fn render(name: &str, args: &[String]) -> Result<String, &'static str
     {
         return Err("invalid array search lambda");
     }
-    let predicate = crate::comparisons::rewrite(bytes_literals(predicate)?)?;
+    let predicate = bytes_literals(predicate)?;
+    let predicate = crate::comparisons::lower_lambda_between(&predicate, variable)
+        .map_or_else(|| crate::comparisons::rewrite(predicate), Ok)?;
     let lambda = format!("lambda {variable}: CASE WHEN {predicate} THEN true ELSE false END");
     let offsets = format!(
         "list_filter(list_transform(__bq_search_value, lambda {variable}, __bq_search_index: CASE WHEN {predicate} THEN __bq_search_index - 1 ELSE NULL END), lambda __bq_search_offset: __bq_search_offset IS NOT NULL)"

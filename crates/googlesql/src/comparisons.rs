@@ -872,6 +872,24 @@ fn compare_case(case: &str, column: &str) -> Option<String> {
     ))
 }
 
+pub(super) fn lower_lambda_between(predicate: &str, variable: &str) -> Option<String> {
+    let (left, bounds) = crate::clause(predicate, "BETWEEN")?;
+    if !left.trim().eq_ignore_ascii_case(variable) {
+        return None;
+    }
+    let (low, high) = crate::clause(bounds, "AND")?;
+    let atom = |value: &str| {
+        let chars: Vec<char> = value.trim().chars().collect();
+        operand_end(&chars, 0) == Some(chars.len())
+    };
+    if !atom(low) || !atom(high) {
+        return None;
+    }
+    Some(format!(
+        "(bq_internal.`array_search_ge`({variable}, {low}) AND bq_internal.`array_search_le`({variable}, {high}))"
+    ))
+}
+
 fn operand_end(chars: &[char], start: usize) -> Option<usize> {
     let c = *chars.get(start)?;
     if matches!(c, '\'' | '"') {

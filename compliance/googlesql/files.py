@@ -50,15 +50,18 @@ if not files:
     raise SystemExit("No GoogleSQL compliance files found")
 name_re = re.compile(r"^\[name=([^\]]+)\]", re.M)
 active_session = None
+active_time_zone = None
 
 
 def req(url, body):
     try:
+        properties = list(body.get("connectionProperties", []))
         if active_session and not body.get("createSession"):
-            body = {
-                **body,
-                "connectionProperties": [{"key": "session_id", "value": active_session}],
-            }
+            properties.append({"key": "session_id", "value": active_session})
+        if active_time_zone:
+            properties.append({"key": "time_zone", "value": active_time_zone})
+        if properties:
+            body = {**body, "connectionProperties": properties}
         q = urllib.request.Request(
             url, json.dumps(body).encode(), {"Content-Type": "application/json"}
         )
@@ -278,6 +281,7 @@ try:
     with open(base / "final-cases.jsonl", "w") as out:
         for idx, f in enumerate(files):
             active_session = None
+            active_time_zone = None
             ds = "f" + str(idx)
             c = collections.Counter()
             fixture = []
@@ -298,6 +302,8 @@ try:
                 setup_ok = setup_ok and active_session is not None
             blocks = re.split(r"^==\s*$", contents, flags=re.M)
             for block in blocks:
+                for match in re.finditer(r"^\[default_time_zone=([^\]]+)\]", block, re.M):
+                    active_time_zone = match[1]
                 dirs, sql, ex = parse(block)
                 prep = any(d.startswith("[prepare_database]") for d in dirs)
                 n = name_re.search(block)

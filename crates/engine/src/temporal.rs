@@ -197,6 +197,14 @@ pub(crate) fn microsecond_precision(value: &str) -> bool {
 }
 
 pub(crate) fn parse_timestamp(value: &str) -> Option<i64> {
+    parse_timestamp_in_zone(value, "UTC")
+}
+
+pub(crate) fn valid_time_zone(zone: &str) -> bool {
+    Zone::parse(zone).is_ok()
+}
+
+fn parse_timestamp_in_zone<'a>(value: &'a str, default_zone: &'a str) -> Option<i64> {
     if !microsecond_precision(value) {
         return None;
     }
@@ -215,7 +223,7 @@ pub(crate) fn parse_timestamp(value: &str) -> Option<i64> {
     {
         (value[..index].trim_end(), &value[index..])
     } else {
-        (value, "UTC")
+        (value, default_zone)
     };
     let local = NaiveDateTime::parse_from_str(datetime, "%Y-%m-%d %H:%M:%S%.f")
         .or_else(|_| NaiveDateTime::parse_from_str(datetime, "%Y-%m-%dT%H:%M:%S%.f"))
@@ -344,6 +352,121 @@ impl VArrowScalar for Parse {
             });
         }
         Ok(Arc::new(Int64Array::from(result)))
+    }
+}
+
+struct ParseZone;
+struct SafeParseZone;
+fn parse_zone_values(input: RecordBatch, safe: bool) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+    let values = input
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let zones = input
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let mut result = Vec::with_capacity(input.num_rows());
+    for i in 0..input.num_rows() {
+        let value = if values.is_null(i) || zones.is_null(i) {
+            None
+        } else {
+            let parsed = parse_timestamp_in_zone(values.value(i), zones.value(i));
+            if !safe && parsed.is_none() {
+                return Err("Invalid TIMESTAMP value".into());
+            }
+            parsed
+        };
+        result.push(value);
+    }
+    Ok(Arc::new(Int64Array::from(result)))
+}
+impl VArrowScalar for ParseZone {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8, DataType::Utf8],
+            DataType::Int64,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        parse_zone_values(input, false)
+    }
+}
+impl VArrowScalar for SafeParseZone {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        ParseZone::signatures()
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        parse_zone_values(input, true)
+    }
+}
+
+struct FormatZone;
+impl VArrowScalar for FormatZone {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Int64, DataType::Utf8],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let zones = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let mut result = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if values.is_null(i) || zones.is_null(i) {
+                result.push(None);
+                continue;
+            }
+            let utc = DateTime::from_timestamp_micros(values.value(i))
+                .ok_or("Invalid TIMESTAMP value")?;
+            let zone = Zone::parse(zones.value(i))?;
+            let local = zone.local(utc);
+            let offset = match zone {
+                Zone::Fixed(z) => z.local_minus_utc(),
+                Zone::Named(z) => utc.with_timezone(&z).offset().fix().local_minus_utc(),
+            };
+            let fraction = values.value(i).rem_euclid(1_000_000);
+            let fraction = if fraction == 0 {
+                String::new()
+            } else if fraction % 1000 == 0 {
+                format!(".{:03}", fraction / 1000)
+            } else {
+                format!(".{fraction:06}")
+            };
+            let sign = if offset < 0 { '-' } else { '+' };
+            let offset = offset.unsigned_abs();
+            let suffix = if offset % 3600 == 0 {
+                format!("{sign}{:02}", offset / 3600)
+            } else if offset % 60 == 0 {
+                format!("{sign}{:02}:{:02}", offset / 3600, offset / 60 % 60)
+            } else {
+                format!(
+                    "{sign}{:02}:{:02}:{:02}",
+                    offset / 3600,
+                    offset / 60 % 60,
+                    offset % 60
+                )
+            };
+            result.push(Some(format!(
+                "{}{fraction}{suffix}",
+                local.format("%Y-%m-%d %H:%M:%S")
+            )));
+        }
+        Ok(Arc::new(StringArray::from(result)))
     }
 }
 
@@ -621,6 +744,9 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<JustifyDays>("bq_justify_days")?;
     db.register_scalar_function::<JustifyInterval>("bq_justify_interval")?;
     db.register_scalar_function::<Parse>("bq_parse_timestamp")?;
+    db.register_scalar_function::<ParseZone>("bq_parse_timestamp_zone")?;
+    db.register_scalar_function::<SafeParseZone>("bq_parse_timestamp_zone_safe")?;
+    db.register_scalar_function::<FormatZone>("bq_format_timestamp_zone")?;
     db.register_scalar_function::<ParsePicos>("bq_parse_pico_timestamp")?;
     db.register_scalar_function::<Format>("bq_temporal_format")?;
     db.register_scalar_function::<Local>("bq_timezone_local")?;
