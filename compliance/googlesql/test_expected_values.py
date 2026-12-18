@@ -5,6 +5,8 @@ from expected_values import (
     compare_response,
     parse_dml_expected,
     parse_expected,
+    parse_null_array_expected,
+    schema_matches,
 )
 
 
@@ -18,6 +20,17 @@ def response(fields, rows):
 
 
 class ExpectedValuesTest(unittest.TestCase):
+    def test_null_array_expected_type(self):
+        expected = parse_null_array_expected(
+            "ARRAY<STRUCT<ARRAY<>>>[{ARRAY<INT64>(NULL)}]"
+        )
+        self.assertTrue(
+            schema_matches(expected, {"type": "INTEGER", "mode": "REPEATED"})
+        )
+        self.assertFalse(
+            schema_matches(expected, {"type": "STRING", "mode": "REPEATED"})
+        )
+
     def test_json_null_is_distinct_from_sql_null(self):
         parsed = parse_expected("ARRAY<STRUCT<JSON, JSON>>[{null, NULL}]")
         actual = response(

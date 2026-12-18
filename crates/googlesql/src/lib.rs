@@ -1572,6 +1572,11 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         | "ELEMENTWISE_SUM"
                         | "ELEMENTWISE_AVG"
                         | "ARRAY_ZIP"
+                        | "IFERROR"
+                        | "NULLIFERROR"
+                        | "ARRAY_INCLUDES"
+                        | "ARRAY_INCLUDES_ANY"
+                        | "ARRAY_INCLUDES_ALL"
                         | "ARRAY_REDUCE"
                         | "ARRAY_FIND"
                         | "ARRAY_FIND_ALL"
@@ -1598,14 +1603,30 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         | "JSON_ARRAY_APPEND"
                         | "JSON_ARRAY_INSERT"
                         | "JSON_VALUE_ARRAY"
+                        | "JSON_EXTRACT_ARRAY"
+                        | "JSON_EXTRACT_STRING_ARRAY"
                         | "LAX_BOOL"
                         | "LAX_STRING"
+                        | "LAX_INT32"
+                        | "LAX_UINT32"
+                        | "LAX_UINT64"
+                        | "LAX_FLOAT"
+                        | "LAX_DOUBLE"
+                        | "LAX_BOOL_ARRAY"
+                        | "LAX_STRING_ARRAY"
+                        | "LAX_INT32_ARRAY"
+                        | "LAX_INT64_ARRAY"
+                        | "LAX_UINT32_ARRAY"
+                        | "LAX_UINT64_ARRAY"
+                        | "LAX_FLOAT_ARRAY"
+                        | "LAX_DOUBLE_ARRAY"
                         | "PARSE_JSON"
                         | "INT64"
                         | "BOOL"
                         | "STRING"
                         | "JSON_VALUE"
                         | "JSON_QUERY"
+                        | "JSON_EXTRACT"
                         | "LAX_INT64"
                         | "JSON_QUERY_ARRAY"
                         | "JSON_TYPE"
@@ -1707,7 +1728,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     .enumerate()
                     .map(|(index, s)| {
                         if upper == "ARRAY_REDUCE"
-                            && index == 2
+                            && (index == 1 || index == 2)
                             && let Some((parameters, body)) = s.split_once("->")
                         {
                             return Ok(format!(
@@ -2064,7 +2085,11 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     }
                     ("SAFE_CONVERT_BYTES_TO_STRING", [value]) => format!("bq_safe_utf8({value})"),
                     ("REPLACE", [value, pattern, replacement]) => {
-                        format!("bq_replace({value}, {pattern}, {replacement})")
+                        if let Some(collated) = functions::collated_affix("REPLACE", &args) {
+                            collated?
+                        } else {
+                            format!("bq_replace({value}, {pattern}, {replacement})")
+                        }
                     }
                     ("TRIM", [value, characters]) => format!("bq_trim({value}, {characters})"),
                     ("LTRIM", [value, characters]) => format!("bq_ltrim({value}, {characters})"),
@@ -2072,10 +2097,13 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     ("TRIM" | "LTRIM" | "RTRIM", [value]) => {
                         format!("bq_{}({value})", upper.to_ascii_lowercase())
                     }
-                    ("STARTS_WITH", [value, pattern]) => {
-                        format!("bq_starts_with({value}, {pattern})")
+                    (function @ ("STARTS_WITH" | "ENDS_WITH"), [value, pattern]) => {
+                        if let Some(collated) = functions::collated_affix(function, &args) {
+                            collated?
+                        } else {
+                            format!("bq_{}({value}, {pattern})", function.to_ascii_lowercase())
+                        }
                     }
-                    ("ENDS_WITH", [value, pattern]) => format!("bq_ends_with({value}, {pattern})"),
                     ("STRPOS", [value, pattern]) => format!("bq_instr({value}, {pattern}, 1, 1)"),
                     ("LEFT", [value, length]) => format!("bq_substr({value}, 1, {length})"),
                     ("RIGHT", [value, length]) => {
@@ -2190,6 +2218,49 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         }
                     }
                     ("ARRAY_ZIP", _) => array_zip::render(&args, safe)?,
+                    ("IFERROR", [value, fallback]) => format!(
+                        "(SELECT CASE WHEN __bq_try_result IS NULL THEN {fallback} ELSE __bq_try_result.value END FROM (SELECT TRY(struct_pack(value := {value})) AS __bq_try_result))"
+                    ),
+                    ("NULLIFERROR", [value]) => format!("TRY({value})"),
+                    ("ARRAY_INCLUDES", [_, target])
+                        if target.split_once("->").is_some_and(|(name, _)| {
+                            let name = name.trim();
+                            !name.is_empty()
+                                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        }) =>
+                    {
+                        let selected = array_search::render("ARRAY_FIND_ALL", &args)?;
+                        format!("(len({selected}) > 0)")
+                    }
+                    ("ARRAY_INCLUDES", [array, target]) => {
+                        format!("list_contains({array}, {target})")
+                    }
+                    ("ARRAY_INCLUDES_ANY" | "ARRAY_INCLUDES_ALL", [array, target]) => {
+                        let condition = if upper == "ARRAY_INCLUDES_ANY" {
+                            "len(list_filter(__bq_targets, lambda __bq_element: coalesce(list_contains(__bq_array, __bq_element), false))) > 0"
+                        } else {
+                            "len(list_filter(__bq_targets, lambda __bq_element: NOT coalesce(list_contains(__bq_array, __bq_element), false))) = 0"
+                        };
+                        format!(
+                            "(SELECT CASE WHEN __bq_array IS NULL OR __bq_targets IS NULL THEN NULL ELSE {condition} END FROM (SELECT {array} AS __bq_array, {target} AS __bq_targets))"
+                        )
+                    }
+                    ("ARRAY_REDUCE", [array, lambda]) => {
+                        let (parameters, expression) = lambda
+                            .split_once("->")
+                            .ok_or("expected array reduce lambda")?;
+                        let parameters = parameters
+                            .trim()
+                            .strip_prefix('(')
+                            .and_then(|s| s.strip_suffix(')'))
+                            .ok_or("expected array reduce parameters")?;
+                        if parameters.split(',').count() != 2 {
+                            return Err("unsupported array reduce lambda");
+                        }
+                        format!(
+                            "(SELECT CASE WHEN starts_with(typeof(list_extract(__bq_reduce_array, 1)), 'STRUCT') THEN error('unsupported array reduce accumulator type') WHEN __bq_reduce_array IS NULL OR len(__bq_reduce_array) = 0 THEN list_extract(__bq_reduce_array, 1) ELSE list_reduce(__bq_reduce_array, lambda {parameters}: CASE WHEN typeof(({expression})) <> typeof(list_extract(__bq_reduce_array, 1)) THEN error('invalid array reduce result type') ELSE ({expression}) END) END FROM (SELECT {array} AS __bq_reduce_array))"
+                        )
+                    }
                     ("ARRAY_REDUCE", [array, initial, lambda]) => {
                         let (parameters, expression) = lambda
                             .split_once("->")
@@ -2375,7 +2446,9 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     ("JSON_VALUE" | "JSON_EXTRACT_SCALAR", [value]) => {
                         format!("bq_internal.`json_value`({value}, '$')")
                     }
-                    ("JSON_QUERY", [value]) => format!("bq_internal.`json_query`({value}, '$')"),
+                    ("JSON_QUERY" | "JSON_EXTRACT", [value]) => {
+                        format!("bq_internal.`json_query`({value}, '$')")
+                    }
                     ("JSON_ARRAY_APPEND" | "JSON_ARRAY_INSERT", [value, rest @ ..])
                         if rest.len() >= 2 =>
                     {
@@ -2408,14 +2481,29 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         }
                         result
                     }
-                    ("JSON_VALUE_ARRAY", [value]) => {
+                    ("JSON_VALUE_ARRAY" | "JSON_EXTRACT_STRING_ARRAY", [value]) => {
                         format!("bq_internal.`json_value_array`({value}, '$')")
                     }
-                    ("JSON_VALUE_ARRAY", [value, path]) => {
+                    ("JSON_VALUE_ARRAY" | "JSON_EXTRACT_STRING_ARRAY", [value, path]) => {
                         format!("bq_internal.`json_value_array`({value}, {path})")
                     }
-                    ("LAX_BOOL" | "LAX_STRING", [value]) => {
+                    (
+                        "LAX_BOOL" | "LAX_STRING" | "LAX_INT32" | "LAX_UINT32" | "LAX_UINT64"
+                        | "LAX_FLOAT" | "LAX_DOUBLE",
+                        [value],
+                    ) => {
                         format!("bq_internal.`{}`({value})", upper.to_ascii_lowercase())
+                    }
+                    (
+                        "LAX_BOOL_ARRAY" | "LAX_STRING_ARRAY" | "LAX_INT32_ARRAY"
+                        | "LAX_INT64_ARRAY" | "LAX_UINT32_ARRAY" | "LAX_UINT64_ARRAY"
+                        | "LAX_FLOAT_ARRAY" | "LAX_DOUBLE_ARRAY",
+                        [value],
+                    ) => {
+                        let scalar = upper.strip_suffix("_ARRAY").unwrap().to_ascii_lowercase();
+                        format!(
+                            "(SELECT CASE WHEN json_type(__bq_json_array) = 'ARRAY' THEN list_transform(CAST(__bq_json_array AS JSON[]), lambda __bq_json_item: bq_internal.`{scalar}`(__bq_json_item)) END FROM (SELECT {value} AS __bq_json_array))"
+                        )
                     }
                     ("INT64" | "BOOL" | "STRING", [value]) => {
                         format!(
@@ -2430,15 +2518,15 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     ("JSON_VALUE" | "JSON_EXTRACT_SCALAR", [value, path]) => {
                         format!("bq_internal.`json_value`({value}, {path})")
                     }
-                    ("JSON_QUERY", [value, path]) => {
+                    ("JSON_QUERY" | "JSON_EXTRACT", [value, path]) => {
                         format!("bq_internal.`json_query`({value}, {path})")
                     }
                     ("LAX_INT64", [value]) => format!("bq_internal.`lax_int64`({value})"),
                     ("JSON_TYPE", [value]) => format!("bq_internal.`json_kind`({value})"),
-                    ("JSON_QUERY_ARRAY", [value]) => {
+                    ("JSON_QUERY_ARRAY" | "JSON_EXTRACT_ARRAY", [value]) => {
                         format!("bq_internal.`json_query_array`({value}, '$')")
                     }
-                    ("JSON_QUERY_ARRAY", [value, path]) => {
+                    ("JSON_QUERY_ARRAY" | "JSON_EXTRACT_ARRAY", [value, path]) => {
                         format!("bq_internal.`json_query_array`({value}, {path})")
                     }
                     ("EXTRACT", [arg]) => {
@@ -2452,6 +2540,10 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                             "ISOWEEK" => format!("week({value})"),
                             "DAYOFWEEK" => format!("(dayofweek({value}) + 1)"),
                             "WEEK" => format!("CAST(strftime({value}, '%U') AS BIGINT)"),
+                            "MICROSECOND" => {
+                                format!("(EXTRACT(MICROSECOND FROM {value}) % 1000000)")
+                            }
+                            "MILLISECOND" => format!("(EXTRACT(MILLISECOND FROM {value}) % 1000)"),
                             "DATE" | "TIME" | "DATETIME" => format!("CAST({value} AS {part})"),
                             _ => format!("EXTRACT({part} FROM {value})"),
                         }

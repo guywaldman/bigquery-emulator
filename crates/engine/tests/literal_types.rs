@@ -169,6 +169,19 @@ fn composite_interval_literal_uses_parameter_validation() {
     let e = bq_engine::Engine::open(None).unwrap();
     let result = e.query("p", "SELECT EXTRACT(MONTH FROM INTERVAL '1-2 3 4:5:6.789012' YEAR TO SECOND) AS m, EXTRACT(DAY FROM INTERVAL '1-2 3 4:5:6.789012' YEAR TO SECOND) AS d", &serde_json::json!({})).unwrap();
     assert_eq!(result.rows[0], serde_json::json!({"m":2,"d":3}));
+    let result = e
+        .query(
+            "p",
+            "SELECT EXTRACT(MICROSECOND FROM INTERVAL '1-2 3 4:5:6.789012' YEAR TO SECOND) AS us",
+            &serde_json::json!({}),
+        )
+        .unwrap();
+    assert_eq!(result.rows[0]["us"], 789_012);
+    let result = e.query("p", "SELECT EXTRACT(MILLISECOND FROM INTERVAL '-1-2 -3 -4:5:6.789012' YEAR TO SECOND) AS ms, EXTRACT(MICROSECOND FROM INTERVAL '-1-2 -3 -4:5:6.789012' YEAR TO SECOND) AS us, EXTRACT(MILLISECOND FROM TIME '12:34:56.789012') AS time_ms, EXTRACT(MICROSECOND FROM TIMESTAMP '2020-01-01 00:00:56.789012 UTC') AS ts_us", &serde_json::json!({})).unwrap();
+    assert_eq!(
+        result.rows[0],
+        serde_json::json!({"ms":-789,"us":-789012,"time_ms":789,"ts_us":789012})
+    );
     assert!(
         e.query(
             "p",

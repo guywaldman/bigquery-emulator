@@ -4,10 +4,23 @@ CREATE OR REPLACE MACRO bq_internal.json_value(value, path) AS (
     SELECT CASE WHEN json_valid(v) THEN CASE WHEN json_type(v, p) IN ('OBJECT', 'ARRAY', 'NULL') THEN NULL ELSE json_extract_string(v, p) END ELSE NULL END
     FROM (SELECT value AS v, path AS p)
 );
-CREATE OR REPLACE MACRO bq_internal.lax_int64(value) AS (
-    SELECT CASE WHEN TRY(json_type(v)) = 'BOOLEAN' THEN CASE WHEN TRY(json_extract_string(v, '$')) = 'true' THEN 1 ELSE 0 END ELSE TRY_CAST(TRY(json_extract_string(v, '$')) AS BIGINT) END
-    FROM (SELECT value AS v)
-);
+CREATE OR REPLACE MACRO bq_internal.lax_int64(v) AS
+    CASE WHEN TRY(json_type(v)) = 'BOOLEAN' THEN CASE WHEN TRY(json_extract_string(v, '$')) = 'true' THEN 1 ELSE 0 END
+    ELSE TRY_CAST(TRY(json_extract_string(v, '$')) AS BIGINT) END;
+CREATE OR REPLACE MACRO bq_internal.lax_int32(v) AS
+    CASE WHEN json_type(v) = 'BOOLEAN' THEN CASE WHEN json_extract_string(v, '$') = 'true' THEN 1::INTEGER ELSE 0::INTEGER END
+    WHEN json_type(v) IN ('BIGINT', 'UBIGINT', 'DOUBLE', 'VARCHAR') THEN TRY_CAST(json_extract_string(v, '$') AS INTEGER) END;
+CREATE OR REPLACE MACRO bq_internal.lax_uint32(v) AS
+    CASE WHEN json_type(v) = 'BOOLEAN' THEN CASE WHEN json_extract_string(v, '$') = 'true' THEN 1::UINTEGER ELSE 0::UINTEGER END
+    WHEN json_type(v) IN ('BIGINT', 'UBIGINT', 'DOUBLE', 'VARCHAR') THEN COALESCE(TRY_CAST(json_extract_string(v, '$') AS UINTEGER), CASE WHEN TRY_CAST(json_extract_string(v, '$') AS DOUBLE) > -0.5 AND TRY_CAST(json_extract_string(v, '$') AS DOUBLE) <= 0 THEN 0::UINTEGER END) END;
+CREATE OR REPLACE MACRO bq_internal.lax_uint64(v) AS
+    CASE WHEN json_type(v) = 'BOOLEAN' THEN CASE WHEN json_extract_string(v, '$') = 'true' THEN 1::UBIGINT ELSE 0::UBIGINT END
+    WHEN json_type(v) IN ('BIGINT', 'UBIGINT', 'DOUBLE', 'VARCHAR') THEN COALESCE(TRY_CAST(json_extract_string(v, '$') AS UBIGINT), CASE WHEN TRY_CAST(json_extract_string(v, '$') AS DOUBLE) > -0.5 AND TRY_CAST(json_extract_string(v, '$') AS DOUBLE) <= 0 THEN 0::UBIGINT END) END;
+CREATE OR REPLACE MACRO bq_internal.lax_float(v) AS
+    CASE WHEN json_type(v) = 'VARCHAR' THEN TRY_CAST(json_extract_string(v, '$') AS FLOAT)
+    WHEN json_type(v) IN ('BIGINT', 'UBIGINT', 'DOUBLE') AND isfinite(TRY_CAST(json_extract_string(v, '$') AS FLOAT)) THEN TRY_CAST(json_extract_string(v, '$') AS FLOAT) END;
+CREATE OR REPLACE MACRO bq_internal.lax_double(v) AS
+    CASE WHEN json_type(v) IN ('BIGINT', 'UBIGINT', 'DOUBLE', 'VARCHAR') THEN TRY_CAST(json_extract_string(v, '$') AS DOUBLE) END;
 CREATE OR REPLACE MACRO bq_internal.json_kind(v) AS
     CASE json_type(v)
         WHEN 'VARCHAR' THEN 'string'

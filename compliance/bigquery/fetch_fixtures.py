@@ -58,6 +58,10 @@ def main():
     fetch("https://www.openintro.org/data/csv/ncbirths.csv", target / "ncbirths.csv")
     fetch("https://www.openintro.org/data/csv/births14.csv", target / "births14.csv")
     fetch(
+        "https://api.stackexchange.com/2.3/questions?order=desc&sort=votes&tagged=google-bigquery&site=stackoverflow&pagesize=100",
+        target / "stackoverflow-questions.json",
+    )
+    fetch(
         "https://www.ncei.noaa.gov/data/global-summary-of-the-day/access/2004/72306013722.csv",
         target / "gsod.csv",
     )

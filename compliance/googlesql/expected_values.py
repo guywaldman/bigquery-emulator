@@ -246,6 +246,16 @@ def parse_dml_expected(text):
     return int(values[0]), (rows.element_type, rows)
 
 
+def parse_null_array_expected(text):
+    match = re.fullmatch(
+        r"\s*ARRAY<STRUCT<ARRAY<>>>\s*\[\s*\{\s*ARRAY<([A-Za-z0-9_]+)>\(NULL\)\s*\}\s*\]\s*",
+        text,
+    )
+    if not match:
+        raise Unsupported("null array result envelope")
+    return Type("ARRAY", (parse_type(match[1]),))
+
+
 def parse_expected(text):
     text = text.strip()
     if "\nERROR:" in text:

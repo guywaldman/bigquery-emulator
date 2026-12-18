@@ -15,6 +15,8 @@ from expected_values import (
     compare_response,
     parse_dml_expected,
     parse_expected,
+    parse_null_array_expected,
+    schema_matches,
     type_mapped,
 )
 
@@ -385,10 +387,29 @@ try:
                     continue
                 c["executed"] += 1
                 counts["executed"] += 1
+                null_array_type = None
+                query = sql
+                if "(NULL)" in ex:
+                    try:
+                        null_array_type = parse_null_array_expected(ex)
+                        expression = re.fullmatch(
+                            r"\s*SELECT\s+(LAX_[A-Z0-9_]+_ARRAY\s*\(\s*(?:NULL|JSON\s*'[^']*')\s*\))\s*;?\s*",
+                            sql,
+                            re.I,
+                        )
+                        if expression:
+                            query = (
+                                "SELECT __bq_null_array IS NULL AS __bq_is_null, __bq_null_array "
+                                "FROM (SELECT " + expression[1] + " AS __bq_null_array)"
+                            )
+                        else:
+                            null_array_type = None
+                    except Unsupported:
+                        pass
                 status, j = req(
                     url,
                     {
-                        "query": sql,
+                        "query": query,
                         "useLegacySql": False,
                         "defaultDataset": {"projectId": "p", "datasetId": ds},
                         "timeoutMs": 2000,
@@ -418,6 +439,23 @@ try:
                     record("failure_query_error", str((status, j))[:300])
                     continue
                 try:
+                    if null_array_type is not None:
+                        fields = j.get("schema", {}).get("fields", [])
+                        rows = j.get("rows", [])
+                        matches = (
+                            j.get("jobComplete", True)
+                            and int(j.get("totalRows", len(rows))) == 1
+                            and len(fields) == 2
+                            and fields[0].get("type") in ("BOOLEAN", "BOOL")
+                            and schema_matches(null_array_type, fields[1])
+                            and len(rows) == 1
+                            and len(rows[0].get("f", [])) == 2
+                            and str(rows[0]["f"][0].get("v")).lower() == "true"
+                            and rows[0]["f"][1].get("v") in (None, [])
+                        )
+                        flags["mapped_numeric_type"] = type_mapped(null_array_type, ())
+                        record("pass" if matches else "failure_result", str(j)[:300])
+                        continue
                     if re.match(r"\s*STRUCT\s*<\s*num_rows_modified\b", ex, re.I):
                         affected, parsed = parse_dml_expected(ex)
                         target = re.match(

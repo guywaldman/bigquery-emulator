@@ -76,6 +76,10 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
             wrappers.push((format!("SELECT {rest}\nFROM ("), String::new()));
         } else if kind.eq_ignore_ascii_case("EXTEND") {
             wrappers.push((format!("SELECT *, {rest}\nFROM ("), String::new()));
+        } else if kind.eq_ignore_ascii_case("DROP") {
+            wrappers.push((format!("SELECT * EXCLUDE ({rest}\n) FROM ("), String::new()));
+        } else if kind.eq_ignore_ascii_case("RENAME") {
+            wrappers.push((format!("SELECT * RENAME ({rest}\n) FROM ("), String::new()));
         } else if kind.eq_ignore_ascii_case("WHERE") {
             wrappers.push((String::from("SELECT * FROM ("), format!(" WHERE {rest}\n")));
         } else if kind.eq_ignore_ascii_case("ORDER") || kind.eq_ignore_ascii_case("LIMIT") {

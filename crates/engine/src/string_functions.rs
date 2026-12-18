@@ -461,6 +461,126 @@ trim_impl!(Trim, true, true);
 trim_impl!(Ltrim, true, false);
 trim_impl!(Rtrim, false, true);
 
+struct CollatedStartsWith;
+struct CollatedEndsWith;
+fn collated_affix(input: RecordBatch, prefix: bool) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+    let values = input
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let patterns = input
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let specs = input
+        .column(2)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let mut output = Vec::with_capacity(input.num_rows());
+    for i in 0..input.num_rows() {
+        if values.is_null(i) || patterns.is_null(i) || specs.is_null(i) {
+            output.push(None);
+            continue;
+        }
+        let (value, pattern, spec) = (values.value(i), patterns.value(i), specs.value(i));
+        let result = if spec.is_empty() || spec == "binary" {
+            if prefix {
+                value.starts_with(pattern)
+            } else {
+                value.ends_with(pattern)
+            }
+        } else {
+            let direction = if prefix {
+                crate::collation::Direction::First
+            } else {
+                crate::collation::Direction::Last
+            };
+            let matched = crate::collation::find(value, pattern, spec, direction)?;
+            if prefix {
+                matched.is_some_and(|(start, _)| start == 0)
+            } else {
+                matched.is_some_and(|(_, end)| end == value.encode_utf16().count())
+            }
+        };
+        output.push(Some(result));
+    }
+    Ok(Arc::new(BooleanArray::from(output)))
+}
+macro_rules! collated_affix_impl {
+    ($name:ident, $prefix:expr) => {
+        impl VArrowScalar for $name {
+            type State = ();
+            fn signatures() -> Vec<ArrowFunctionSignature> {
+                vec![ArrowFunctionSignature::exact(
+                    vec![DataType::Utf8, DataType::Utf8, DataType::Utf8],
+                    DataType::Boolean,
+                )]
+            }
+            fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+                collated_affix(input, $prefix)
+            }
+        }
+    };
+}
+collated_affix_impl!(CollatedStartsWith, true);
+collated_affix_impl!(CollatedEndsWith, false);
+
+struct CollatedReplace;
+impl VArrowScalar for CollatedReplace {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8; 4],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let columns: Vec<_> = input
+            .columns()
+            .iter()
+            .map(|column| column.as_any().downcast_ref::<StringArray>().unwrap())
+            .collect();
+        let mut output = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if columns.iter().any(|column| column.is_null(i)) {
+                output.push(None);
+                continue;
+            }
+            let (value, pattern, replacement, spec) = (
+                columns[0].value(i),
+                columns[1].value(i),
+                columns[2].value(i),
+                columns[3].value(i),
+            );
+            let result = if spec.is_empty() || spec == "binary" {
+                if pattern.is_empty() {
+                    value.to_owned()
+                } else {
+                    let count = value.matches(pattern).count();
+                    let length = value
+                        .len()
+                        .saturating_sub(count.saturating_mul(pattern.len()))
+                        .saturating_add(count.saturating_mul(replacement.len()));
+                    if length > 10 * 1024 * 1024 {
+                        return Err("REPLACE result too large".into());
+                    }
+                    value.replace(pattern, replacement)
+                }
+            } else {
+                crate::collation::replace(value, pattern, replacement, spec)?
+            };
+            if result.len() > 10 * 1024 * 1024 {
+                return Err("REPLACE result too large".into());
+            }
+            output.push(Some(result));
+        }
+        Ok(Arc::new(StringArray::from(output)))
+    }
+}
+
 struct StartsWith;
 struct EndsWith;
 fn prefix_suffix(input: RecordBatch, prefix: bool) -> Result<Arc<dyn Array>, Box<dyn Error>> {
@@ -1560,58 +1680,6 @@ impl VArrowScalar for BitCastInt64 {
     }
 }
 
-struct ScalarSec;
-struct ScalarCsc;
-struct ScalarSech;
-struct ScalarCsch;
-struct ScalarCoth;
-fn reciprocal_trig(
-    input: RecordBatch,
-    function: fn(f64) -> f64,
-    name: &str,
-) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-    let values = input
-        .column(0)
-        .as_any()
-        .downcast_ref::<Float64Array>()
-        .unwrap();
-    let mut out = Vec::with_capacity(values.len());
-    for i in 0..values.len() {
-        if values.is_null(i) {
-            out.push(None);
-            continue;
-        }
-        let value = values.value(i);
-        let divisor = function(value);
-        if divisor == 0.0 || (value.is_infinite() && matches!(name, "SEC" | "CSC")) {
-            return Err(format!("{name} domain error").into());
-        }
-        out.push(Some(1.0 / divisor));
-    }
-    Ok(Arc::new(Float64Array::from(out)))
-}
-macro_rules! reciprocal_trig_impl {
-    ($name:ident, $method:ident, $label:literal) => {
-        impl VArrowScalar for $name {
-            type State = ();
-            fn signatures() -> Vec<ArrowFunctionSignature> {
-                vec![ArrowFunctionSignature::exact(
-                    vec![DataType::Float64],
-                    DataType::Float64,
-                )]
-            }
-            fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-                reciprocal_trig(input, f64::$method, $label)
-            }
-        }
-    };
-}
-reciprocal_trig_impl!(ScalarSec, cos, "SEC");
-reciprocal_trig_impl!(ScalarCsc, sin, "CSC");
-reciprocal_trig_impl!(ScalarSech, cosh, "SECH");
-reciprocal_trig_impl!(ScalarCsch, sinh, "CSCH");
-reciprocal_trig_impl!(ScalarCoth, tanh, "COTH");
-
 struct ScalarLpad;
 struct ScalarRpad;
 fn pad_signatures() -> Vec<ArrowFunctionSignature> {
@@ -1912,11 +1980,6 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<JsonPretty>("bq_json_pretty")?;
     db.register_scalar_function::<FromProtoPrimitive>("bq_from_proto_primitive")?;
     db.register_scalar_function::<BitCastInt64>("bq_bit_cast_int64")?;
-    db.register_scalar_function::<ScalarSec>("bq_scalar_sec")?;
-    db.register_scalar_function::<ScalarCsc>("bq_scalar_csc")?;
-    db.register_scalar_function::<ScalarSech>("bq_scalar_sech")?;
-    db.register_scalar_function::<ScalarCsch>("bq_scalar_csch")?;
-    db.register_scalar_function::<ScalarCoth>("bq_scalar_coth")?;
     db.register_scalar_function::<ScalarLpad>("bq_scalar_lpad")?;
     db.register_scalar_function::<ScalarRpad>("bq_scalar_rpad")?;
     db.register_scalar_function::<ScalarUnicode>("bq_scalar_unicode")?;
@@ -1932,6 +1995,9 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<Trim>("bq_trim")?;
     db.register_scalar_function::<Ltrim>("bq_ltrim")?;
     db.register_scalar_function::<Rtrim>("bq_rtrim")?;
+    db.register_scalar_function::<CollatedStartsWith>("bq_collated_starts_with")?;
+    db.register_scalar_function::<CollatedEndsWith>("bq_collated_ends_with")?;
+    db.register_scalar_function::<CollatedReplace>("bq_collated_replace")?;
     db.register_scalar_function::<StartsWith>("bq_starts_with")?;
     db.register_scalar_function::<EndsWith>("bq_ends_with")?;
     db.register_scalar_function::<EditDistance>("bq_edit_distance")?;

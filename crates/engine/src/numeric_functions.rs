@@ -1,7 +1,7 @@
 use duckdb::{
     Connection,
     arrow::{
-        array::{Array, Int64Array, RecordBatch, StringArray},
+        array::{Array, Float64Array, Int64Array, RecordBatch, StringArray},
         datatypes::DataType,
     },
     vscalar::arrow::{ArrowFunctionSignature, VArrowScalar},
@@ -84,7 +84,142 @@ impl VArrowScalar for Round {
         Ok(Arc::new(StringArray::from(result)))
     }
 }
+struct RoundFloat;
+impl VArrowScalar for RoundFloat {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Float64, DataType::Int64],
+            DataType::Float64,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let places = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let mut output = Vec::with_capacity(values.len());
+        for i in 0..values.len() {
+            if values.is_null(i) || places.is_null(i) {
+                output.push(None);
+                continue;
+            }
+            let value = values.value(i);
+            let digits = places.value(i);
+            if !value.is_finite() || value == 0.0 || digits > 323 {
+                output.push(Some(value));
+                continue;
+            }
+            if digits < -308 {
+                output.push(Some(0.0_f64.copysign(value)));
+                continue;
+            }
+            if digits < 0 {
+                let factor = 10.0_f64.powf((-digits) as f64);
+                let scaled = value / factor;
+                let error = (-scaled).mul_add(factor, value);
+                let rounded = if scaled.fract().abs() == 0.5 && error * scaled.signum() < 0.0 {
+                    scaled.trunc()
+                } else {
+                    scaled.round()
+                };
+                let result = rounded * factor;
+                if !result.is_finite() {
+                    return Err("ROUND result out of range".into());
+                }
+                output.push(Some(result));
+                continue;
+            }
+            let factor = 10.0_f64.powf(digits.min(308) as f64);
+            let extra = 10.0_f64.powi((digits - digits.min(308)) as i32);
+            let intermediate = value * factor;
+            let scaled = intermediate * extra;
+            if !scaled.is_finite() {
+                output.push(Some(value));
+                continue;
+            }
+            let error =
+                intermediate.mul_add(extra, -scaled) + value.mul_add(factor, -intermediate) * extra;
+            let rounded = if scaled.fract().abs() == 0.5 && error * scaled.signum() < 0.0 {
+                scaled.trunc()
+            } else {
+                scaled.round()
+            };
+            let result = (rounded / extra) / factor;
+            if !result.is_finite() {
+                return Err("ROUND result out of range".into());
+            }
+            output.push(Some(result));
+        }
+        Ok(Arc::new(Float64Array::from(output)))
+    }
+}
+
+struct ScalarSec;
+struct ScalarCsc;
+struct ScalarSech;
+struct ScalarCsch;
+struct ScalarCoth;
+fn reciprocal_trig(
+    input: RecordBatch,
+    function: fn(f64) -> f64,
+    name: &str,
+) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+    let values = input
+        .column(0)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    let mut out = Vec::with_capacity(values.len());
+    for i in 0..values.len() {
+        if values.is_null(i) {
+            out.push(None);
+            continue;
+        }
+        let value = values.value(i);
+        let divisor = function(value);
+        if divisor == 0.0 || (value.is_infinite() && matches!(name, "SEC" | "CSC")) {
+            return Err(format!("{name} domain error").into());
+        }
+        out.push(Some(1.0 / divisor));
+    }
+    Ok(Arc::new(Float64Array::from(out)))
+}
+macro_rules! reciprocal_trig_impl {
+    ($name:ident, $method:ident, $label:literal) => {
+        impl VArrowScalar for $name {
+            type State = ();
+            fn signatures() -> Vec<ArrowFunctionSignature> {
+                vec![ArrowFunctionSignature::exact(
+                    vec![DataType::Float64],
+                    DataType::Float64,
+                )]
+            }
+            fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+                reciprocal_trig(input, f64::$method, $label)
+            }
+        }
+    };
+}
+reciprocal_trig_impl!(ScalarSec, cos, "SEC");
+reciprocal_trig_impl!(ScalarCsc, sin, "CSC");
+reciprocal_trig_impl!(ScalarSech, cosh, "SECH");
+reciprocal_trig_impl!(ScalarCsch, sinh, "CSCH");
+reciprocal_trig_impl!(ScalarCoth, tanh, "COTH");
+
 pub fn install(db: &Connection) -> duckdb::Result<()> {
+    db.register_scalar_function::<RoundFloat>("bq_round_float")?;
+    db.register_scalar_function::<ScalarSec>("bq_scalar_sec")?;
+    db.register_scalar_function::<ScalarCsc>("bq_scalar_csc")?;
+    db.register_scalar_function::<ScalarSech>("bq_scalar_sech")?;
+    db.register_scalar_function::<ScalarCsch>("bq_scalar_csch")?;
+    db.register_scalar_function::<ScalarCoth>("bq_scalar_coth")?;
     db.register_scalar_function::<Round>("bq_big_round")?;
     db.register_scalar_function::<Average>("bq_big_average")
 }

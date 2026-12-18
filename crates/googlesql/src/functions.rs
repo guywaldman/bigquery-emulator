@@ -296,3 +296,45 @@ pub(crate) fn text_format(args: &[String]) -> Option<String> {
     }
     Some(result)
 }
+
+pub(crate) fn collated_affix(
+    function: &str,
+    args: &[String],
+) -> Option<Result<String, &'static str>> {
+    fn unwrap(value: &str) -> Option<(String, String)> {
+        let value = value.trim();
+        if !value.get(..7)?.eq_ignore_ascii_case("COLLATE") {
+            return None;
+        }
+        let chars: alloc::vec::Vec<char> = value.chars().collect();
+        let open = chars.iter().position(|c| !c.is_whitespace() && *c == '(')?;
+        let (args, end) = crate::lexer::function_args(&chars, open).ok()?;
+        if end != chars.len() || args.len() != 2 {
+            return None;
+        }
+        Some((args[0].clone(), args[1].clone()))
+    }
+    let (left, right, replacement) = match args {
+        [left, right] => (left, right, None),
+        [left, right, replacement] => (left, right, Some(replacement)),
+        _ => return None,
+    };
+    let first = unwrap(left);
+    let second = unwrap(right);
+    if first.is_none() && second.is_none() {
+        return None;
+    }
+    if let (Some((_, a)), Some((_, b))) = (&first, &second)
+        && !a.eq_ignore_ascii_case(b)
+    {
+        return Some(Err("Conflicting collations"));
+    }
+    let spec = first.as_ref().or(second.as_ref()).unwrap().1.clone();
+    let a = first.map_or_else(|| left.clone(), |(value, _)| value);
+    let b = second.map_or_else(|| right.clone(), |(value, _)| value);
+    let extra = replacement.map_or_else(String::new, |value| format!(", {value}"));
+    Some(Ok(format!(
+        "bq_collated_{}({a}, {b}{extra}, {spec})",
+        function.to_ascii_lowercase()
+    )))
+}

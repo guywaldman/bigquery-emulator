@@ -649,6 +649,55 @@ async fn job_references_preserve_location_and_reject_invalid_ids_before_executio
 }
 
 #[tokio::test]
+async fn jobs_infer_and_enforce_dataset_locations() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset(
+            "p",
+            json!({"datasetReference":{"datasetId":"eu"},"location":"EU"}),
+        )
+        .unwrap();
+    engine.create_table("p", "eu", json!({"tableReference":{"tableId":"source"},"schema":{"fields":[{"name":"x","type":"INTEGER"}]}})).unwrap();
+    let app = bq_rest::router(
+        engine,
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let base = "/bigquery/v2/projects/p";
+    let source = json!({"projectId":"p","datasetId":"eu","tableId":"source"});
+    for config in [
+        json!({"copy":{"sourceTable":source,"destinationTable":{"projectId":"p","datasetId":"eu","tableId":"copy"}}}),
+        json!({"extract":{"sourceTable":source,"destinationUris":["gs://bucket/out.csv"]}}),
+    ] {
+        let (_, job) = call(
+            &app,
+            "POST",
+            &format!("{base}/jobs"),
+            json!({"configuration":config}),
+        )
+        .await;
+        assert_eq!(job["jobReference"]["location"], "EU");
+        assert!(job["status"]["errorResult"].is_null(), "{job}");
+        let (_, job) = call(
+            &app,
+            "POST",
+            &format!("{base}/jobs"),
+            json!({"jobReference":{"location":"US"},"configuration":config}),
+        )
+        .await;
+        assert_eq!(job["status"]["errorResult"]["reason"], "notFound");
+    }
+    let (status, _) = call(
+        &app,
+        "POST",
+        &format!("{base}/queries"),
+        json!({"query":"SELECT * FROM eu.source","dryRun":true,"location":"US"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn dry_run_binds_queries_without_execution_or_cached_jobs() {
     let root = tempfile::tempdir().unwrap();
     let app = bq_rest::router(

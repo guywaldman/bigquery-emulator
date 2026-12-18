@@ -32,4 +32,12 @@ fn basic_pipe_stages() {
     assert_eq!(result.rows, vec![json!({"x":1})]);
     let long_query = format!("SELECT 1 AS x {}", "|> SELECT x ".repeat(65));
     assert!(engine.query("p", &long_query, &json!({})).is_err());
+    let result = engine
+        .query(
+            "p",
+            "SELECT 1 AS a, 2 AS b, 3 AS c |> DROP c |> RENAME a AS b, b AS a",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(result.rows, vec![json!({"a":2,"b":1})]);
 }

@@ -126,6 +126,24 @@ def seed(rest_endpoint):
             [("year", "INTEGER"), ("wban_number", "INTEGER")],
             weather_rows(),
         )
+    questions = source / "stackoverflow-questions.json"
+    if questions.exists():
+        with questions.open() as f:
+            items = json.load(f)["items"]
+        table(
+            "bigquery-public-data",
+            "stackoverflow",
+            "posts_questions",
+            [("id", "INTEGER"), ("view_count", "INTEGER"), ("tags", "STRING")],
+            (
+                {
+                    "id": item["question_id"],
+                    "view_count": item["view_count"],
+                    "tags": "|".join(item["tags"]),
+                }
+                for item in items
+            ),
+        )
     dataset("local-test-project", "public_samples_copy")
     client.query(
         "CREATE TABLE public_samples_copy.shakespeare AS SELECT * FROM `bigquery-public-data.samples.shakespeare`"

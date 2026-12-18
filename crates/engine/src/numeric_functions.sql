@@ -20,7 +20,7 @@ CREATE OR REPLACE MACRO bq_internal.big_round
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.round_big(n, 0, 'ROUND_HALF_AWAY_FROM_ZERO'),
     (n) AS main.round(n),
     (n STRUCT(__bq_bignumeric VARCHAR), places) AS bq_internal.round_big(n, places, 'ROUND_HALF_AWAY_FROM_ZERO'),
-    (n, places) AS main.round(n, CAST(places AS INTEGER)),
+    (n, places) AS CASE WHEN typeof(n) IN ('FLOAT', 'DOUBLE') THEN cast_to_type(bq_round_float(TRY_CAST(n AS DOUBLE), CAST(places AS BIGINT)), n) ELSE main.round(n, CAST(places AS INTEGER)) END,
     (n STRUCT(__bq_bignumeric VARCHAR), places, mode) AS bq_internal.round_big(n, places, mode),
     (n DECIMAL(38,9), places, mode) AS CAST(
         (bq_internal.round_big(bq_internal.big_cast(n, false, false, true), places, mode)).__bq_bignumeric

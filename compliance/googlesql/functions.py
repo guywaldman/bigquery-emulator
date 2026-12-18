@@ -203,6 +203,24 @@ with m.server(log_level="info") as (env, proc):
                 sql_function,
                 ",".join(map(literal, c["args"][1:])),
             )
+        elif (
+            options.upstream_aliases
+            and c["function"]
+            in ("starts_with_collator", "ends_with_collator", "replace_with_collator")
+            and c["args"][0][0] == "STRING"
+        ):
+            sql_function = {
+                "starts_with_collator": "starts_with",
+                "ends_with_collator": "ends_with",
+                "replace_with_collator": "replace",
+            }[c["function"]]
+            c["sql_function"] = sql_function + " (" + c["args"][0][1] + " collation)"
+            c["sql"] = "SELECT %s(COLLATE(%s, %s), %s) AS x" % (
+                sql_function,
+                literal(c["args"][1]),
+                literal(c["args"][0]),
+                ",".join(map(literal, c["args"][2:])),
+            )
         elif options.upstream_aliases and c["function"] == "regexp_match":
             typ = c["args"][1][0]
             pattern = "CONCAT(%s,%s,%s)" % (

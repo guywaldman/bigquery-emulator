@@ -431,6 +431,23 @@ fn statement_type(sql: &str) -> &'static str {
     }
 }
 
+fn validate_dataset_location(
+    engine: &bq_engine::Engine,
+    project: &str,
+    dataset: &str,
+    location: &str,
+) -> bq_engine::Result<()> {
+    if engine.get_dataset(project, dataset)?["location"]
+        .as_str()
+        .is_some_and(|actual| !actual.eq_ignore_ascii_case(location))
+    {
+        return Err(bq_engine::Error::NotFound(format!(
+            "Dataset not found in location {location}"
+        )));
+    }
+    Ok(())
+}
+
 fn execute_query(
     engine: &bq_engine::Engine,
     exports: &bq_export::Destinations,
@@ -442,6 +459,9 @@ fn execute_query(
     let sql = q["query"]
         .as_str()
         .ok_or_else(|| bq_engine::Error::Invalid("query required".into()))?;
+    if let Some(location) = q["location"].as_str() {
+        engine.validate_query_location(project, sql, q, location)?;
+    }
     let statement_type = statement_type(sql);
     if dry_run {
         engine.validate_query(project, sql, q)?;
@@ -564,8 +584,39 @@ pub(super) async fn execute_job(
             .await?
             .unwrap_or_else(|| "US".into())
     } else {
-        "US".into()
+        let table = v["configuration"]["load"]["destinationTable"]
+            .as_object()
+            .map(|_| &v["configuration"]["load"]["destinationTable"])
+            .or_else(|| {
+                v["configuration"]["copy"]["destinationTable"]
+                    .as_object()
+                    .map(|_| &v["configuration"]["copy"]["destinationTable"])
+            })
+            .or_else(|| {
+                v["configuration"]["extract"]["sourceTable"]
+                    .as_object()
+                    .map(|_| &v["configuration"]["extract"]["sourceTable"])
+            });
+        if let Some(dataset) = table.and_then(|table| table["datasetId"].as_str()) {
+            let dataset = dataset.to_owned();
+            let project = table
+                .and_then(|table| table["projectId"].as_str())
+                .unwrap_or(&p)
+                .to_owned();
+            let engine = a.engine.clone();
+            run(move || {
+                Ok(engine
+                    .get_dataset(&project, &dataset)
+                    .ok()
+                    .and_then(|dataset| dataset["location"].as_str().map(str::to_owned)))
+            })
+            .await?
+            .unwrap_or_else(|| "US".into())
+        } else {
+            "US".into()
+        }
     };
+    let job_location = location.clone();
     let reference = json!({"projectId":p,"jobId":id,"location":location});
     let key = format!("{p}:{id}");
     let start_time = timestamp_millis();
@@ -599,6 +650,11 @@ pub(super) async fn execute_job(
     let project = p.clone();
     let result = run(move || {
         if let Some(extract) = config.get("extract") {
+            let table = &extract["sourceTable"];
+            if let Some(dataset) = table["datasetId"].as_str() {
+                let source_project = table["projectId"].as_str().unwrap_or(&project);
+                validate_dataset_location(&engine, source_project, dataset, &job_location)?;
+            }
             let count = exports.extract(&engine, &project, extract)?;
             Ok((
                 json!({"jobComplete":true}),
@@ -606,6 +662,11 @@ pub(super) async fn execute_job(
                 vec![],
             ))
         } else if let Some(load_config) = config.get("load") {
+            let table = &load_config["destinationTable"];
+            if let Some(dataset) = table["datasetId"].as_str() {
+                let destination_project = table["projectId"].as_str().unwrap_or(&project);
+                validate_dataset_location(&engine, destination_project, dataset, &job_location)?;
+            }
             let stats = crate::load::load(&engine, &exports, &project, load_config, upload)?;
             Ok((json!({"jobComplete":true}), json!({"load":stats}), vec![]))
         } else if let Some(copy) = config.get("copy") {
@@ -640,6 +701,10 @@ pub(super) async fn execute_job(
                     ))
                 })
                 .collect::<bq_engine::Result<Vec<_>>>()?;
+            for &(source_project, dataset, _) in &sources {
+                validate_dataset_location(&engine, source_project, dataset, &job_location)?;
+            }
+            validate_dataset_location(&engine, dp, dd, &job_location)?;
             engine.copy_job_tables(&sources, (dp, dd, dt), copy)?;
             Ok((json!({"jobComplete":true}), json!({"copy":{}}), vec![]))
         } else {

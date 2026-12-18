@@ -2,6 +2,26 @@ use bq_engine::Engine;
 use serde_json::json;
 
 #[test]
+fn float_rounding_extremes() {
+    let engine = Engine::open(None).unwrap();
+    for (sql, expected) in [
+        ("SELECT ROUND(1e-310, 308) AS v", 0.0),
+        ("SELECT ROUND(1.2e-310, 310) AS v", 1e-310),
+        ("SELECT ROUND(1e308, -308) AS v", 1e308),
+        ("SELECT ROUND(1e308, -309) AS v", 0.0),
+    ] {
+        let result = engine.query("p", sql, &json!({})).unwrap();
+        assert_eq!(result.rows[0]["v"].as_f64().unwrap(), expected, "{sql}");
+    }
+    for sql in [
+        "SELECT ROUND(1.6e308, -308)",
+        "SELECT ROUND(-1.6e308, -308)",
+    ] {
+        assert!(engine.query("p", sql, &json!({})).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn bignumeric_abs_and_sign() {
     let engine = Engine::open(None).unwrap();
     let result = engine.query("p", "SELECT ABS(BIGNUMERIC '-1.00000000000000000000000000000000000001') AS a, SIGN(BIGNUMERIC '-0.00000000000000000000000000000000000001') AS s, ABS(-3) AS native", &json!({})).unwrap();

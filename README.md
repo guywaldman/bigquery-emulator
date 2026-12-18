@@ -83,7 +83,9 @@ provider "google" {
 
 ## Build and test
 
-All API and export features are enabled by default. Select a subset with `--no-default-features --features bundled,rest,csv,gzip`. Available features are `rest`, `grpc`, `storage-compression`, `csv`, `json`, `avro`, `parquet`, `gzip`, `gcs` and `geo`. For dynamic linking, omit `bundled` from your feature list and point `DUCKDB_LIB_DIR` and `DUCKDB_INCLUDE_DIR` at DuckDB 2.0.0.
+All API and export features are enabled by default. Select a subset with `--no-default-features --features bundled,rest,csv,gzip`. Available features are `rest`, `grpc`, `storage-compression`, `csv`, `json`, `avro`, `parquet`, `gzip`, `gcs`, `geo` and `collation`. For dynamic linking, omit `bundled` from your feature list and point `DUCKDB_LIB_DIR` and `DUCKDB_INCLUDE_DIR` at DuckDB 2.0.0.
+
+Nonbinary collation requires the `collation` feature and an ICU library at runtime. The loader searches standard system library paths on Linux and Homebrew or system paths on macOS. Other platforms and installations without ICU report collation as unavailable.
 
 ```sh
 cargo test --locked --workspace

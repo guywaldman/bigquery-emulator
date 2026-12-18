@@ -3,6 +3,7 @@ mod external_arrow;
 pub use external_arrow::{external_arrow_batch, external_arrow_batch_with_precision};
 pub use temporal::{format_pico_timestamp, parse_pico_timestamp};
 mod catalog;
+mod collation;
 mod ddl;
 mod diagnostics;
 #[cfg(feature = "geo")]
@@ -681,38 +682,54 @@ impl Engine {
             .sum();
         Ok((json!({"fields":fields}), rows.saturating_mul(width)))
     }
-    pub fn infer_query_location(&self, p: &str, sql: &str, config: &Value) -> Option<String> {
+    fn query_locations(&self, p: &str, sql: &str, config: &Value) -> Vec<String> {
         let default = config["defaultDataset"]["datasetId"].as_str();
         let project = config["defaultDataset"]["projectId"].as_str().unwrap_or(p);
         let tokens = lex::tokens(sql, true);
-        let mut location = None;
-        for (i, token) in tokens.iter().enumerate() {
-            if token.quoted
-                || !(token.text.eq_ignore_ascii_case("FROM")
-                    || token.text.eq_ignore_ascii_case("JOIN"))
-            {
-                continue;
-            }
-            let Some(((p, d, _), _)) = lex::table_reference(&tokens, i + 1, project, default)
-            else {
-                continue;
-            };
-            let Some(found) = self
-                .get_dataset(p, d)
-                .ok()
-                .and_then(|d| d["location"].as_str().map(str::to_owned))
-            else {
-                continue;
-            };
-            if location
-                .as_ref()
-                .is_some_and(|previous: &String| !previous.eq_ignore_ascii_case(&found))
-            {
-                return None;
-            }
-            location = Some(found);
+        tokens
+            .iter()
+            .enumerate()
+            .filter_map(|(i, token)| {
+                if token.quoted
+                    || !(token.text.eq_ignore_ascii_case("FROM")
+                        || token.text.eq_ignore_ascii_case("JOIN"))
+                {
+                    return None;
+                }
+                let ((p, d, _), _) = lex::table_reference(&tokens, i + 1, project, default)?;
+                self.get_dataset(p, d)
+                    .ok()?
+                    .get("location")?
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+    pub fn infer_query_location(&self, p: &str, sql: &str, config: &Value) -> Option<String> {
+        let locations = self.query_locations(p, sql, config);
+        let first = locations.first()?;
+        locations
+            .iter()
+            .all(|location| location.eq_ignore_ascii_case(first))
+            .then(|| first.clone())
+    }
+    pub fn validate_query_location(
+        &self,
+        p: &str,
+        sql: &str,
+        config: &Value,
+        requested: &str,
+    ) -> Result<()> {
+        if self
+            .query_locations(p, sql, config)
+            .iter()
+            .any(|location| !location.eq_ignore_ascii_case(requested))
+        {
+            return Err(Error::NotFound(format!(
+                "Dataset not found in location {requested}"
+            )));
         }
-        location
+        Ok(())
     }
     fn history_scope(&self, scope: history::Scope) -> Result<history::MutationGuard> {
         if self

@@ -9,6 +9,9 @@ import shutil
 import subprocess
 import sys
 import threading
+import tempfile
+
+import buckets
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -81,7 +84,12 @@ def main():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     with ExitStack() as stack:
-        env, server = stack.enter_context(module.server(log_level="info"))
+        objects = stack.enter_context(tempfile.TemporaryDirectory())
+        bucket_endpoint = stack.enter_context(buckets.serve(objects))
+        env, server = stack.enter_context(
+            module.server(export_dir=objects, log_level="info")
+        )
+        env["STORAGE_EMULATOR_HOST"] = bucket_endpoint
         if args.abort_append_after is not None:
             env["BIGQUERY_STORAGE_WRITE_ENDPOINT"] = stack.enter_context(
                 fault_proxy_process(

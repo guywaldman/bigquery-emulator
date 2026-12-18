@@ -5,6 +5,7 @@ edition = "2024"
 
 [features]
 geo = []
+collation = ["dep:libloading"]
 bundled = ["duckdb/bundled", "duckdb/json"]
 
 [dependencies]
@@ -26,6 +27,7 @@ sha2 = "0.11"
 farmhash = "1.1.5"
 regex = "1"
 unicode-normalization = "0.1"
+libloading = { version = "0.8", optional = true }
 
 [dev-dependencies]
 proptest = "1"

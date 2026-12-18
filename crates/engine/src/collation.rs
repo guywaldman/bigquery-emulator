@@ -1,0 +1,363 @@
+#[derive(Clone, Copy)]
+pub(crate) enum Direction {
+    First,
+    Last,
+}
+
+#[cfg(not(feature = "collation"))]
+pub(crate) fn find(
+    _: &str,
+    _: &str,
+    _: &str,
+    _: Direction,
+) -> Result<Option<(usize, usize)>, &'static str> {
+    Err("ICU collation support is unavailable")
+}
+
+#[cfg(not(feature = "collation"))]
+pub(crate) fn replace(_: &str, _: &str, _: &str, _: &str) -> Result<String, &'static str> {
+    Err("ICU collation support is unavailable")
+}
+
+#[cfg(feature = "collation")]
+mod icu {
+    use super::Direction;
+    use libloading::Library;
+    use std::{
+        ffi::{CString, c_char, c_void},
+        sync::OnceLock,
+    };
+
+    type Open = unsafe extern "C" fn(*const c_char, *mut i32) -> *mut c_void;
+    type Close = unsafe extern "C" fn(*mut c_void);
+    type Strength = unsafe extern "C" fn(*mut c_void, i32);
+    type SearchOpen = unsafe extern "C" fn(
+        *const u16,
+        i32,
+        *const u16,
+        i32,
+        *mut c_void,
+        *mut c_void,
+        *mut i32,
+    ) -> *mut c_void;
+    type SearchMove = unsafe extern "C" fn(*mut c_void, *mut i32) -> i32;
+    type SearchLength = unsafe extern "C" fn(*const c_void) -> i32;
+    struct Icu {
+        _library: Library,
+        open: Open,
+        close: Close,
+        strength: Strength,
+        search_open: SearchOpen,
+        search_close: Close,
+        first: SearchMove,
+        last: SearchMove,
+        next: SearchMove,
+        length: SearchLength,
+    }
+
+    fn api() -> Result<&'static Icu, &'static str> {
+        static ICU: OnceLock<Option<Icu>> = OnceLock::new();
+        ICU.get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            let paths: Vec<String> = [
+                "/opt/homebrew/opt/icu4c/lib/libicui18n.dylib",
+                "/usr/local/opt/icu4c/lib/libicui18n.dylib",
+                "/usr/lib/libicucore.A.dylib",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            #[cfg(target_os = "linux")]
+            let paths: Vec<String> = [
+                "/usr/lib/x86_64-linux-gnu",
+                "/usr/lib/aarch64-linux-gnu",
+                "/usr/lib64",
+                "/usr/lib",
+            ]
+            .into_iter()
+            .flat_map(|dir| {
+                std::iter::once(format!("{dir}/libicui18n.so")).chain(
+                    (50..=99)
+                        .rev()
+                        .map(move |v| format!("{dir}/libicui18n.so.{v}")),
+                )
+            })
+            .collect();
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let paths: Vec<String> = Vec::new();
+            for path in paths {
+                // Only trusted absolute system paths are considered. The library is retained for all function-pointer calls.
+                let Ok(library) = (unsafe { Library::new(path) }) else {
+                    continue;
+                };
+                let suffix = std::iter::once(String::new())
+                    .chain((50..=99).rev().map(|v| format!("_{v}")))
+                    .find(|suffix| unsafe {
+                        library
+                            .get::<Open>(format!("ucol_open{suffix}").as_bytes())
+                            .is_ok()
+                    });
+                let Some(suffix) = suffix else {
+                    continue;
+                };
+                unsafe fn symbol<T: Copy>(
+                    library: &Library,
+                    name: &str,
+                    suffix: &str,
+                ) -> Option<T> {
+                    unsafe {
+                        library
+                            .get::<T>(format!("{name}{suffix}").as_bytes())
+                            .ok()
+                            .map(|symbol| *symbol)
+                    }
+                }
+                // Each symbol uses ICU's stable C ABI and the same detected major-version suffix.
+                let loaded = unsafe {
+                    (|| {
+                        Some(Icu {
+                            open: symbol(&library, "ucol_open", &suffix)?,
+                            close: symbol(&library, "ucol_close", &suffix)?,
+                            strength: symbol(&library, "ucol_setStrength", &suffix)?,
+                            search_open: symbol(&library, "usearch_openFromCollator", &suffix)?,
+                            search_close: symbol(&library, "usearch_close", &suffix)?,
+                            first: symbol(&library, "usearch_first", &suffix)?,
+                            last: symbol(&library, "usearch_last", &suffix)?,
+                            next: symbol(&library, "usearch_next", &suffix)?,
+                            length: symbol(&library, "usearch_getMatchedLength", &suffix)?,
+                            _library: library,
+                        })
+                    })()
+                };
+                if loaded.is_some() {
+                    return loaded;
+                }
+            }
+            None
+        })
+        .as_ref()
+        .ok_or("ICU collation support is unavailable")
+    }
+
+    fn search<T>(
+        text: &str,
+        pattern: &str,
+        spec: &str,
+        run: impl FnOnce(&Icu, *mut c_void, &[u16], &mut i32) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        let (locale, insensitive) = spec
+            .strip_suffix(":ci")
+            .map_or((spec, false), |s| (s, true));
+        if locale.is_empty()
+            || locale.len() > 64
+            || !locale
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        {
+            return Err("Unsupported collation");
+        }
+        let locale = CString::new(locale).map_err(|_| "Unsupported collation")?;
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let pattern: Vec<u16> = pattern.encode_utf16().collect();
+        let text_len = i32::try_from(text.len()).map_err(|_| "Collation input too large")?;
+        let pattern_len = i32::try_from(pattern.len()).map_err(|_| "Collation input too large")?;
+        let api = api()?;
+        let mut status = 0;
+        // ICU borrows the UTF-16 buffers until both search and collator are closed.
+        unsafe {
+            let collator = (api.open)(locale.as_ptr(), &mut status);
+            if collator.is_null() || status > 0 {
+                return Err("Unable to initialize ICU collation");
+            }
+            if status == -127 && locale.as_bytes() != b"und" {
+                (api.close)(collator);
+                return Err("Unsupported collation");
+            }
+            if insensitive {
+                (api.strength)(collator, 1);
+            }
+            let search = (api.search_open)(
+                pattern.as_ptr(),
+                pattern_len,
+                text.as_ptr(),
+                text_len,
+                collator,
+                std::ptr::null_mut(),
+                &mut status,
+            );
+            if search.is_null() || status > 0 {
+                (api.close)(collator);
+                return Err("Unable to initialize ICU search");
+            }
+            let result = run(api, search, &text, &mut status);
+            (api.search_close)(search);
+            (api.close)(collator);
+            if status > 0 {
+                return Err("ICU collation search failed");
+            }
+            result
+        }
+    }
+    pub(crate) fn find(
+        text: &str,
+        pattern: &str,
+        spec: &str,
+        direction: Direction,
+    ) -> Result<Option<(usize, usize)>, &'static str> {
+        if text.is_empty() || pattern.is_empty() {
+            return Ok(None);
+        }
+        search(text, pattern, spec, |api, search, _, status| unsafe {
+            let position = match direction {
+                Direction::First => (api.first)(search, status),
+                Direction::Last => (api.last)(search, status),
+            };
+            let length = if position >= 0 {
+                (api.length)(search)
+            } else {
+                0
+            };
+            Ok((position >= 0 && length > 0)
+                .then_some((position as usize, (position + length) as usize)))
+        })
+    }
+    pub(crate) fn replace(
+        text: &str,
+        pattern: &str,
+        replacement: &str,
+        spec: &str,
+    ) -> Result<String, &'static str> {
+        if text.is_empty() || pattern.is_empty() {
+            return Ok(text.to_owned());
+        }
+        search(text, pattern, spec, |api, search, text, status| unsafe {
+            let replacement: Vec<u16> = replacement.encode_utf16().collect();
+            let mut result = Vec::new();
+            let mut previous = 0;
+            let mut position = (api.first)(search, status);
+            while position >= 0 && *status <= 0 {
+                let start = position as usize;
+                let end = start + (api.length)(search) as usize;
+                if end <= start || start < previous || end > text.len() {
+                    return Err("Invalid ICU match");
+                }
+                if result
+                    .len()
+                    .saturating_add(start - previous)
+                    .saturating_add(replacement.len())
+                    > 10 * 1024 * 1024
+                {
+                    return Err("REPLACE result too large");
+                }
+                result.extend_from_slice(&text[previous..start]);
+                result.extend_from_slice(&replacement);
+                previous = end;
+                position = (api.next)(search, status);
+            }
+            if result.len().saturating_add(text.len() - previous) > 10 * 1024 * 1024 {
+                return Err("REPLACE result too large");
+            }
+            result.extend_from_slice(&text[previous..]);
+            let result = String::from_utf16(&result).map_err(|_| "Invalid ICU match")?;
+            if result.len() > 10 * 1024 * 1024 {
+                return Err("REPLACE result too large");
+            }
+            Ok(result)
+        })
+    }
+}
+#[cfg(feature = "collation")]
+pub(crate) use icu::{find, replace};
+
+#[cfg(test)]
+mod tests {
+    use super::{Direction, find};
+
+    #[cfg(feature = "collation")]
+    use serde_json::json;
+
+    #[test]
+    #[cfg(feature = "collation")]
+    fn collation_affixes_use_icu_search() {
+        if matches!(
+            find("a", "a", "und:ci", Direction::First),
+            Err("ICU collation support is unavailable")
+        ) {
+            return;
+        }
+        let engine = crate::Engine::open(None).unwrap();
+        for (sql, expected) in [
+            (
+                "SELECT STARTS_WITH(COLLATE('AbC', 'und:ci'), 'a') AS v",
+                true,
+            ),
+            (
+                "SELECT ENDS_WITH(COLLATE('aБВ', 'und:ci'), 'бв') AS v",
+                true,
+            ),
+            (
+                "SELECT STARTS_WITH(COLLATE('AbC', 'und:ci'), '') AS v",
+                false,
+            ),
+            (
+                "SELECT STARTS_WITH(COLLATE('AbC', 'binary'), 'a') AS v",
+                false,
+            ),
+            (
+                "SELECT STARTS_WITH(COLLATE('chlieb', 'sk'), 'c') AS v",
+                false,
+            ),
+            (
+                "SELECT STARTS_WITH(COLLATE('chlieb', 'sk'), 'ch') AS v",
+                true,
+            ),
+        ] {
+            let result = match engine.query("p", sql, &json!({})) {
+                Ok(result) => result,
+                Err(error) => panic!("{sql}: {error:?}"),
+            };
+            assert_eq!(result.rows[0]["v"], expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn availability_and_search() {
+        let result = find("AbC", "a", "und:ci", Direction::First);
+        #[cfg(feature = "collation")]
+        assert!(matches!(
+            result,
+            Ok(Some((0, 1))) | Err("ICU collation support is unavailable")
+        ));
+        #[cfg(not(feature = "collation"))]
+        assert_eq!(result, Err("ICU collation support is unavailable"));
+    }
+
+    #[test]
+    #[cfg(feature = "collation")]
+    fn replacement_uses_collation_matches() {
+        if matches!(
+            find("a", "a", "und:ci", Direction::First),
+            Err("ICU collation support is unavailable")
+        ) {
+            return;
+        }
+        let engine = crate::Engine::open(None).unwrap();
+        for (sql, expected) in [
+            (
+                "SELECT REPLACE(COLLATE('chlieb CHLIEB', 'sk:ci'), 'ch', 'X') AS v",
+                "Xlieb XLIEB",
+            ),
+            (
+                "SELECT REPLACE(COLLATE('chlieb', 'sk'), 'c', 'X') AS v",
+                "chlieb",
+            ),
+            (
+                "SELECT REPLACE(COLLATE('abc', 'binary'), '', 'X') AS v",
+                "abc",
+            ),
+        ] {
+            let result = engine.query("p", sql, &json!({})).unwrap();
+            assert_eq!(result.rows[0]["v"], expected, "{sql}");
+        }
+    }
+}

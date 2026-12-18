@@ -80,6 +80,19 @@ fn gap(chars: &[char], a: &Token, b: &Token) -> bool {
     }
     true
 }
+
+fn skip_trivia(chars: &[char], mut cursor: usize) -> Result<usize, &'static str> {
+    while cursor < chars.len() {
+        if chars[cursor].is_whitespace() {
+            cursor += 1;
+        } else if let Some(end) = skip_comment(chars, cursor)? {
+            cursor = end;
+        } else {
+            break;
+        }
+    }
+    Ok(cursor)
+}
 fn identifier(value: &str) -> Option<String> {
     let v = value.trim();
     let quoted = v.starts_with('`') && v.ends_with('`');
@@ -441,18 +454,12 @@ fn parse(sql: &str, depth: usize) -> Result<Option<Relation>, &'static str> {
             else {
                 return Ok(None);
             };
-            let mut open = as_word.end;
-            while chars.get(open).is_some_and(|c| c.is_whitespace()) {
-                open += 1;
-            }
+            let open = skip_trivia(&chars, as_word.end)?;
             if chars.get(open) != Some(&'(') {
                 return Ok(None);
             }
             let (_, end) = function_args(&chars, open)?;
-            cursor = end;
-            while chars.get(cursor).is_some_and(|c| c.is_whitespace()) {
-                cursor += 1;
-            }
+            cursor = skip_trivia(&chars, end)?;
             if chars.get(cursor) != Some(&',') {
                 break;
             }

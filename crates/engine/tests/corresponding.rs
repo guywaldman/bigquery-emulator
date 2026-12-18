@@ -124,4 +124,10 @@ fn corresponding_with_cte_and_except() {
         result.rows,
         vec![json!({"a":1,"b":1,"c":null}), json!({"a":null,"b":1,"c":1})]
     );
+    let sql = "WITH t AS /* first */ (SELECT 1 AS a), u AS (SELECT 2 AS b) /* body */ SELECT a FROM t FULL UNION ALL CORRESPONDING SELECT b FROM u";
+    let result = engine.query("p", sql, &json!({})).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![json!({"a":1,"b":null}), json!({"a":null,"b":2})]
+    );
 }

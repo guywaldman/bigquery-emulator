@@ -32,6 +32,11 @@ Pass `--fixtures /path/to/fixture-data` to seed the locally supplied public
 fixtures before either suite. See [FIXTURES.md](FIXTURES.md) for sources and fetch instructions. No
 fixture download is performed during the sandboxed run.
 
+The runner starts an ephemeral loopback bucket service sharing the emulator's
+temporary object directory. It supports bucket creation and deletion and object
+upload, listing, download, and deletion; single uploads are limited to 64 MiB.
+It implements the operations used by these tests, not the full GCS API.
+
 ```sh
 BQ_COMPLIANCE_SANDBOX=1 sandbox-exec -f compliance/bigquery/loopback.sb /tmp/bq-compliance-venv/bin/python compliance/bigquery/run.py /tmp/google-cloud-python --fixtures /path/to/fixture-data --output /tmp/bq-compliance-results
 BQ_COMPLIANCE_SANDBOX=1 sandbox-exec -f compliance/bigquery/loopback.sb /tmp/bq-compliance-venv/bin/python compliance/bigquery/run.py /tmp/google-cloud-python --suite storage --fixtures /path/to/fixture-data --output /tmp/bq-storage-results
