@@ -616,6 +616,7 @@ pub(super) fn execute(
         native.insert_str(close, &format!(", {}", constraints.join(", ")));
     }
     let mut insert = None;
+    let mut deferred_query = None;
     if let Some(start) = query_start {
         let end = tokens
             .last()
@@ -623,16 +624,30 @@ pub(super) fn execute(
             .map_or(sql.len(), |t| t.start);
         let (query, params) = bind_sql(project, default, &sql[start..end], config)?;
         if typed_ctas.is_some() && partition.is_none() && fields.is_empty() {
-            insert = Some((format!("INSERT INTO {} {query}", tbl(p, d, t)), params));
+            insert = Some((query, params));
         } else {
             // Sort after LIMIT so row-group pruning doesn't change which rows are materialized.
             keys.extend(fields.iter().map(|name| googlesql::ident(name)));
             let order = keys.join(", ");
-            native.push_str(&format!("\nAS SELECT * FROM ({query}\n) ORDER BY {order}"));
-            values.extend(params);
+            deferred_query = Some((query, params, order));
         }
     }
     let db = engine.lock()?;
+    if let Some((query, params, order)) = deferred_query {
+        let query =
+            crate::union_struct::rewrite(&db, &query, &params, engine.cancellation.as_deref())?
+                .unwrap_or(query);
+        native.push_str(&format!("\nAS SELECT * FROM ({query}\n) ORDER BY {order}"));
+        values.extend(params);
+    }
+    if let Some((query, params)) = &mut insert {
+        if let Some(rewritten) =
+            crate::union_struct::rewrite(&db, query, params, engine.cancellation.as_deref())?
+        {
+            *query = rewritten;
+        }
+        *query = format!("INSERT INTO {} {query}", tbl(p, d, t));
+    }
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema=? AND table_name=?)", duckdb::params![ns(p,d),t], |r| r.get(0))?;
     if exists && if_not_exists {
         return Ok(true);

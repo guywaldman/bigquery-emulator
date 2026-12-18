@@ -2030,6 +2030,10 @@ fn rewrite_functions_mode(
                         | "JSON_QUERY_ARRAY"
                         | "JSON_TYPE"
                         | "EXTRACT"
+                        | "EXTRACT_INT64"
+                        | "EXTRACT_FLOAT64"
+                        | "EXTRACT_POINT_INT64"
+                        | "EXTRACT_POINT_FLOAT64"
                         | "ANY_VALUE"
                         | "PERCENTILE_CONT"
                         | "PERCENTILE_DISC"
@@ -2158,7 +2162,29 @@ fn rewrite_functions_mode(
                 if safe {
                     out.truncate(out.len() - 5);
                 }
+                let namespace = match upper.as_str() {
+                    "EXTRACT" => Some("HLL_COUNT"),
+                    "EXTRACT_INT64"
+                    | "EXTRACT_FLOAT64"
+                    | "EXTRACT_POINT_INT64"
+                    | "EXTRACT_POINT_FLOAT64" => Some("KLL_QUANTILES"),
+                    _ => None,
+                };
+                let qualified =
+                    namespace.is_some_and(|name| take_function_namespace(&mut out, name));
                 let value = match (upper.as_str(), args.as_slice()) {
+                    ("EXTRACT", [arg]) if qualified => {
+                        format!("coalesce(bq_hll_extract({arg}), CAST(0 AS BIGINT))")
+                    }
+                    (
+                        name @ ("EXTRACT_INT64"
+                        | "EXTRACT_FLOAT64"
+                        | "EXTRACT_POINT_INT64"
+                        | "EXTRACT_POINT_FLOAT64"),
+                        [sketch, arg],
+                    ) if qualified => {
+                        format!("bq_kll_{}({sketch}, {arg})", name.to_ascii_lowercase())
+                    }
                     ("CURRENT_DATE", []) => "CAST(make_timestamp(epoch_us(now())) AS DATE)".into(),
                     ("CURRENT_TIME", []) => "CAST(make_timestamp(epoch_us(now())) AS TIME)".into(),
                     ("CURRENT_DATETIME", []) => "make_timestamp(epoch_us(now()))".into(),
@@ -3460,8 +3486,15 @@ fn rewrite_functions_mode(
                         {
                             return Err("invalid window aggregate clauses");
                         }
-                        if upper == "STRING_AGG" && limit.is_none() {
+                        if upper == "STRING_AGG" && window {
                             format!("STRING_AGG({joined})")
+                        } else if upper == "STRING_AGG"
+                            && args.len() == 1
+                            && limit.is_none()
+                            && order.is_none()
+                            && !starts_distinct(body)
+                        {
+                            format!("bq_internal.`string_agg_native`({body})")
                         } else {
                             let (values, ordering) = order
                                 .map_or((body, String::new()), |(v, o)| {
@@ -3497,8 +3530,9 @@ fn rewrite_functions_mode(
                             if upper == "ARRAY_CONCAT_AGG" {
                                 format!("flatten({list})")
                             } else {
-                                let delimiter = rest.first().map_or("','", String::as_str);
-                                format!("array_to_string({list}, {delimiter})")
+                                let delimiter =
+                                    rest.first().map_or(String::new(), |v| format!(", COALESCE({v}, error('Illegal NULL separator in STRING_AGG'))"));
+                                format!("bq_aggregate_strings({list}{delimiter})")
                             }
                         }
                     }
@@ -3645,6 +3679,30 @@ fn last_day(value: &str, part: &str) -> Result<String, &'static str> {
         "CAST(date_trunc('{part}', {value}) + INTERVAL '1 {part}' - INTERVAL '1 day' AS DATE)"
     ))
 }
+fn take_function_namespace(out: &mut String, name: &str) -> bool {
+    let start = out
+        .trim_end()
+        .strip_suffix('.')
+        .map(str::trim_end)
+        .and_then(|prefix| {
+            prefix
+                .get(prefix.len().saturating_sub(name.len())..)
+                .filter(|suffix| suffix.eq_ignore_ascii_case(name))
+                .map(|_| prefix.len() - name.len())
+        })
+        .filter(|start| {
+            out.get(..*start)
+                .and_then(|prefix| prefix.chars().next_back())
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+        });
+    if let Some(start) = start {
+        out.truncate(start);
+        true
+    } else {
+        false
+    }
+}
+
 fn temporal_parse(fmt: &str, value: &str, default_year: bool, safe: bool) -> String {
     let function = if safe { "try_strptime" } else { "strptime" };
     let trimmed = fmt.trim();

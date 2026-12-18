@@ -189,6 +189,109 @@ impl VArrowScalar for ToCodePoints {
 }
 struct CodePointsToString;
 struct CodePointsToBytes;
+struct AggregateStrings;
+impl VArrowScalar for AggregateStrings {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        [DataType::Utf8, DataType::Binary]
+            .into_iter()
+            .flat_map(|typ| {
+                let list = DataType::List(Arc::new(Field::new("item", typ.clone(), true)));
+                [
+                    ArrowFunctionSignature::exact(vec![list.clone()], typ.clone()),
+                    ArrowFunctionSignature::exact(vec![list, typ.clone()], typ),
+                ]
+            })
+            .collect()
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let lists = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .ok_or("invalid aggregate input")?;
+        let binary = matches!(lists.value_type(), DataType::Binary);
+        let mut bytes = BinaryBuilder::new();
+        let mut strings = StringBuilder::new();
+        for i in 0..lists.len() {
+            if lists.is_null(i) || (input.num_columns() > 1 && input.column(1).is_null(i)) {
+                if binary {
+                    bytes.append_null()
+                } else {
+                    strings.append_null()
+                }
+                continue;
+            }
+            let list = lists.value(i);
+            if list.is_empty() {
+                if binary {
+                    bytes.append_null()
+                } else {
+                    strings.append_null()
+                }
+                continue;
+            }
+            let delimiter: &[u8] = if input.num_columns() == 1 {
+                b","
+            } else if binary {
+                input
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<BinaryArray>()
+                    .ok_or("invalid delimiter")?
+                    .value(i)
+            } else {
+                input
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or("invalid delimiter")?
+                    .value(i)
+                    .as_bytes()
+            };
+            let binary_values = list.as_any().downcast_ref::<BinaryArray>();
+            let string_values = list.as_any().downcast_ref::<StringArray>();
+            let value = |j| -> Result<&[u8], Box<dyn Error>> {
+                if let Some(values) = binary_values {
+                    Ok(values.value(j))
+                } else if let Some(values) = string_values {
+                    Ok(values.value(j).as_bytes())
+                } else {
+                    Err("invalid aggregate value".into())
+                }
+            };
+            let mut size = delimiter
+                .len()
+                .checked_mul(list.len() - 1)
+                .ok_or("aggregate output too large")?;
+            for j in 0..list.len() {
+                size = size
+                    .checked_add(value(j)?.len())
+                    .ok_or("aggregate output too large")?;
+            }
+            if size > 10 * 1024 * 1024 {
+                return Err("aggregate output too large".into());
+            }
+            let mut out = Vec::with_capacity(size);
+            for j in 0..list.len() {
+                if j != 0 {
+                    out.extend_from_slice(delimiter);
+                }
+                out.extend_from_slice(value(j)?);
+            }
+            if binary {
+                bytes.append_value(out)
+            } else {
+                strings.append_value(std::str::from_utf8(&out)?)
+            }
+        }
+        if binary {
+            Ok(Arc::new(bytes.finish()))
+        } else {
+            Ok(Arc::new(strings.finish()))
+        }
+    }
+}
 fn code_points(input: RecordBatch, bytes: bool) -> Result<Arc<dyn Array>, Box<dyn Error>> {
     let lists = input
         .column(0)
@@ -2827,6 +2930,8 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<ToCodePoints>("bq_to_code_points")?;
     db.register_scalar_function::<CodePointsToString>("bq_code_points_to_string")?;
     db.register_scalar_function::<CodePointsToBytes>("bq_code_points_to_bytes")?;
+    db.register_scalar_function::<AggregateStrings>("bq_aggregate_strings")?;
+    db.execute_batch("CREATE OR REPLACE MACRO bq_internal.string_agg_native (v BLOB) AS unhex(string_agg(hex(v), '2C')), (v) AS string_agg(v)")?;
     db.register_scalar_function::<NormalizeCasefold>("bq_normalize_casefold")?;
     db.register_scalar_function::<Like>("bq_like")?;
     db.register_scalar_function::<SplitBytes>("bq_split_bytes")?;

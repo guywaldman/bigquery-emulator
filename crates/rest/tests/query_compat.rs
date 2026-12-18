@@ -353,6 +353,30 @@ async fn local_limits_apply_after_null_filtering_distinctness_and_ordering() {
 }
 
 #[tokio::test]
+async fn string_agg_preserves_binary_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(&app, "SELECT STRING_AGG(DISTINCT x, b'\\x00' ORDER BY x DESC LIMIT 2) AS v FROM UNNEST([b'a', NULL, b'\\xff', b'a', b'b']) x").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["schema"]["fields"][0]["type"], "BYTES");
+    assert_eq!(body["rows"][0]["f"][0]["v"], "/wBi");
+    for sql in [
+        "SELECT STRING_AGG(b'a', CAST(NULL AS BYTES))",
+        "SELECT STRING_AGG('a', CAST(NULL AS STRING))",
+    ] {
+        let (status, body) = query(&app, sql).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{sql}: {body}");
+        assert_eq!(
+            body["error"]["message"],
+            "Illegal NULL separator in STRING_AGG"
+        );
+    }
+}
+
+#[tokio::test]
 async fn aggregate_result_types() {
     let dir = tempfile::tempdir().unwrap();
     let app = bq_rest::router(
@@ -668,4 +692,27 @@ async fn update_json_object_fields_preserves_atomicity() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["schema"]["fields"][0]["type"], "JSON");
     assert_eq!(body["rows"], json!([{"f":[{"v":"{\"a\":{\"b\":7}}"}]}]));
+}
+
+#[tokio::test]
+async fn union_struct_fields_are_matched_by_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(
+        &app,
+        "SELECT STRUCT(11 AS x, 22 AS y) AS s UNION ALL SELECT STRUCT(33 AS y, 44 AS x) AS s",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["schema"]["fields"][0]["fields"][0]["name"], "x");
+    assert_eq!(
+        body["rows"],
+        json!([
+            {"f":[{"v":{"f":[{"v":"11"},{"v":"22"}]}}]},
+            {"f":[{"v":{"f":[{"v":"33"},{"v":"44"}]}}]}
+        ])
+    );
 }

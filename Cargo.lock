@@ -701,6 +701,7 @@ dependencies = [
  "tracing",
  "unicase",
  "unicode-normalization",
+ "zetasketch",
 ]
 
 [[package]]
@@ -3791,6 +3792,12 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "zetasketch"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05837c4c789ddc7cf489bf4cdcda5be4a6283471edde24e23cd8abead7e63d5f"
 
 [[package]]
 name = "zlib-rs"

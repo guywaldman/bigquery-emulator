@@ -14,8 +14,10 @@ mod geo;
 mod geo_info;
 mod hashes;
 mod history;
+mod hll;
 mod jobs;
 mod json_mutation;
+mod kll;
 mod lex;
 mod numeric_functions;
 mod partition;
@@ -27,6 +29,7 @@ mod string_functions;
 mod struct_eq;
 mod temporal;
 mod type_names;
+mod union_struct;
 mod update_fields;
 pub use jobs::schema_from_arrow;
 mod types;
@@ -389,6 +392,8 @@ impl Engine {
         regex_extract::install(&db)?;
         hashes::install(&db)?;
         temporal::install(&db)?;
+        hll::install(&db)?;
+        kll::install(&db)?;
         string_functions::install(&db)?;
         json_mutation::install(&db)?;
         type_names::install(&db)?;
@@ -1289,7 +1294,11 @@ impl Engine {
                     None
                 };
                 update_fields::rewrite(
-                    self, default_project, default, sql, numbered.as_deref().unwrap_or(&translated),
+                    self,
+                    default_project,
+                    default,
+                    sql,
+                    numbered.as_deref().unwrap_or(&translated),
                 )?
             } else {
                 None
@@ -1507,6 +1516,12 @@ impl Engine {
             if !internal
                 && lex::has_lateral_array_subquery(&prepared_sql)
                 && let Some(rewritten) = lex::retry_scalar_projection(&prepared_sql)
+            {
+                prepared_sql = rewritten;
+            }
+            if !internal
+                && let Some(rewritten) =
+                    union_struct::rewrite(db, &prepared_sql, &values, self.cancellation.as_deref())?
             {
                 prepared_sql = rewritten;
             }

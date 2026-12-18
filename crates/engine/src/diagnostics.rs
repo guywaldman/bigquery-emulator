@@ -108,6 +108,8 @@ pub(crate) fn query(
         "Mathematical function domain error".into()
     } else if text.starts_with("Invalid Input Error: floating point overflow") {
         "Floating point overflow".into()
+    } else if text.starts_with("Invalid Input Error: Illegal NULL separator in STRING_AGG") {
+        "Illegal NULL separator in STRING_AGG".into()
     } else if text.starts_with("Invalid Input Error: empty array") {
         "Cannot access an element of an empty array".into()
     } else if text.starts_with("Out of Range Error:")
