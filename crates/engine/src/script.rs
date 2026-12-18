@@ -764,6 +764,248 @@ impl Runner<'_> {
             .execute_batch(&format!("DROP TABLE {}", googlesql::ident(&temp)))?;
         result
     }
+    fn create_temp_function(&self, sql: &str, tokens: &[lex::Token]) -> Result<()> {
+        let is = |i: usize, word: &str| {
+            tokens
+                .get(i)
+                .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
+        };
+        let name = tokens
+            .get(3)
+            .ok_or_else(|| Error::InvalidQuery("Missing function name".into()))?;
+        if !is(4, "(") {
+            return Err(Error::InvalidQuery("Invalid function arguments".into()));
+        }
+        let mut index = 5;
+        let mut arguments: Vec<(String, Option<String>)> = Vec::new();
+        while !is(index, ")") {
+            let argument = tokens
+                .get(index)
+                .ok_or_else(|| Error::InvalidQuery("Invalid function argument".into()))?;
+            if argument.quoted {
+                return Err(Error::InvalidQuery("Invalid function argument".into()));
+            }
+            let name = googlesql::ident(&argument.text);
+            index += 1;
+            let start = index;
+            let mut depth = 0usize;
+            while let Some(token) = tokens.get(index) {
+                if !token.quoted && depth == 0 && (token.text == "," || token.text == ")") {
+                    break;
+                }
+                if !token.quoted && (token.text == "<" || token.text == "(") {
+                    depth += 1;
+                }
+                if !token.quoted && (token.text == ">" || token.text == ")") {
+                    depth = depth.checked_sub(1).ok_or_else(|| {
+                        Error::InvalidQuery("Invalid function argument type".into())
+                    })?;
+                }
+                index += 1;
+            }
+            if depth != 0 || index == start {
+                return Err(Error::InvalidQuery("Missing function argument type".into()));
+            }
+            let typ = sql[tokens[start].start..tokens[index - 1].end].trim();
+            let typ = if typ.eq_ignore_ascii_case("ANY TYPE") {
+                None
+            } else {
+                Some(typ.to_owned())
+            };
+            if arguments
+                .iter()
+                .any(|(existing, _)| existing.eq_ignore_ascii_case(&name))
+            {
+                return Err(Error::InvalidQuery("Duplicate function argument".into()));
+            }
+            arguments.push((name, typ));
+            if is(index, ",") {
+                index += 1;
+            } else if !is(index, ")") {
+                return Err(Error::InvalidQuery("Invalid function arguments".into()));
+            }
+        }
+        index += 1;
+        let return_type = if is(index, "RETURNS") {
+            index += 1;
+            let start = index;
+            while index < tokens.len() && !is(index, "AS") {
+                index += 1;
+            }
+            if start == index {
+                return Err(Error::InvalidQuery("Missing function return type".into()));
+            }
+            Some(sql[tokens[start].start..tokens[index - 1].end].trim())
+        } else {
+            None
+        };
+        if !is(index, "AS")
+            || !is(index + 1, "(")
+            || !tokens.last().is_some_and(|t| !t.quoted && t.text == ")")
+        {
+            return Err(Error::InvalidQuery("Invalid function body".into()));
+        }
+        let mut body = sql[tokens[index + 1].end..tokens.last().unwrap().start].to_owned();
+        let body_tokens = lex::tokens(&body, true);
+        let has_subquery = body_tokens
+            .iter()
+            .any(|t| !t.quoted && t.text.eq_ignore_ascii_case("SELECT"));
+        let mut ranges = Vec::new();
+        let mut stack = Vec::new();
+        let mut scopes = Vec::new();
+        let mut depths = Vec::with_capacity(body_tokens.len());
+        for (i, token) in body_tokens.iter().enumerate() {
+            depths.push(stack.len());
+            if !token.quoted && token.text == "(" {
+                stack.push(i);
+            }
+            if !token.quoted
+                && token.text == ")"
+                && let Some(start) = stack.pop()
+            {
+                scopes.push((start, i));
+            }
+        }
+        let mut replacements = Vec::new();
+        for (i, pair) in body_tokens.windows(2).enumerate() {
+            if pair[0].quoted
+                || !pair[0].text.eq_ignore_ascii_case("AS")
+                || !arguments.iter().any(|(argument, _)| {
+                    argument
+                        .trim_matches('"')
+                        .eq_ignore_ascii_case(&pair[1].text)
+                })
+            {
+                continue;
+            }
+            if let Some(&(start, end)) = scopes
+                .iter()
+                .filter(|&&(start, end)| {
+                    start < i
+                        && i < end
+                        && depths[i] == depths[start] + 1
+                        && body_tokens
+                            .get(start + 1)
+                            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("SELECT"))
+                        && body_tokens[start + 1..i]
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find(|(offset, t)| {
+                                !t.quoted
+                                    && depths[start + 1 + offset] == depths[i]
+                                    && ["FROM", "JOIN", "WHERE", "GROUP", "HAVING", "ORDER"]
+                                        .iter()
+                                        .any(|word| t.text.eq_ignore_ascii_case(word))
+                            })
+                            .is_some_and(|(_, token)| {
+                                token.text.eq_ignore_ascii_case("FROM")
+                                    || token.text.eq_ignore_ascii_case("JOIN")
+                            })
+                })
+                .max_by_key(|&&(start, _)| start)
+            {
+                let alias = format!("__bq_udf_alias_{}_{}", self.script_id, i);
+                replacements.push((pair[1].start, pair[1].end, format!("`{alias}`")));
+                ranges.push((start, end, pair[1].text.to_ascii_lowercase(), alias));
+            }
+        }
+        for (i, window) in body_tokens.windows(3).enumerate() {
+            if window[1].text != "."
+                || window[0].quoted
+                || body_tokens
+                    .get(i.wrapping_sub(1))
+                    .is_some_and(|token| token.text == ".")
+            {
+                continue;
+            }
+            if let Some((_, _, _, alias)) = ranges
+                .iter()
+                .filter(|(start, end, name, _)| {
+                    *start < i && i < *end && name.eq_ignore_ascii_case(&window[0].text)
+                })
+                .max_by_key(|(start, _, _, _)| *start)
+            {
+                replacements.push((window[0].start, window[0].end, format!("`{alias}`")));
+            } else if arguments.iter().any(|(argument, _)| {
+                argument
+                    .trim_matches('"')
+                    .eq_ignore_ascii_case(&window[0].text)
+            }) {
+                replacements.push((
+                    window[0].start,
+                    window[2].end,
+                    format!(
+                        "struct_extract(`{}`, '{}')",
+                        window[0].text.replace('`', "\\`"),
+                        window[2].text.replace('\'', "''")
+                    ),
+                ));
+            }
+        }
+        replacements.sort_unstable_by_key(|(start, _, _)| *start);
+        for (start, end, replacement) in replacements.into_iter().rev() {
+            body.replace_range(start..end, &replacement);
+        }
+        let (mut body, values) = bind_sql(self.project, None, &body, &json!({}))?;
+        if !values.is_empty() {
+            return Err(Error::InvalidQuery(
+                "Temporary function parameters are unsupported".into(),
+            ));
+        }
+        if let Some(typ) = return_type {
+            let value = self.udf_cast("__bq_udf_result", typ, "return")?;
+            body = if has_subquery {
+                format!("(SELECT {value} FROM (SELECT {body} AS __bq_udf_result))")
+            } else {
+                format!(
+                    "list_extract(list_transform([{body}], lambda __bq_udf_result: {value}), 1)"
+                )
+            };
+        }
+        for (argument, typ) in arguments.iter().rev() {
+            let value = if let Some(typ) = typ {
+                self.udf_cast(argument, typ, "argument")?
+            } else {
+                argument.clone()
+            };
+            body = if has_subquery {
+                format!("(SELECT {body} FROM (SELECT {value} AS {argument}))")
+            } else {
+                format!("list_extract(list_transform([{value}], lambda {argument}: {body}), 1)")
+            };
+        }
+        let names = arguments
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        self.db.execute_batch(&format!(
+            "CREATE TEMP MACRO {}({names}) AS ({body})",
+            googlesql::ident(&name.text)
+        ))?;
+        Ok(())
+    }
+    fn udf_cast(&self, argument: &str, typ: &str, kind: &str) -> Result<String> {
+        let (cast, values) = bind_sql(
+            self.project,
+            None,
+            &format!(
+                "SELECT CAST(`{}` AS {typ})",
+                argument.trim_matches('"').replace('`', "\\`")
+            ),
+            &json!({}),
+        )?;
+        if !values.is_empty() {
+            return Err(Error::InvalidQuery(format!("Invalid function {kind} type")));
+        }
+        let cast = cast
+            .strip_prefix("SELECT ")
+            .ok_or_else(|| Error::Internal("Invalid translated cast".into()))?;
+        Ok(format!(
+            "CASE WHEN {argument} IS NULL OR can_cast_implicitly({argument}, {cast}) THEN {cast} ELSE error('Invalid function {kind} type') END"
+        ))
+    }
     fn tick(&mut self) -> Result<()> {
         if let Some(control) = self.cancellation {
             control.check()?;
@@ -936,57 +1178,7 @@ impl Runner<'_> {
                     };
                     if is(0, "CREATE") && (is(1, "TEMP") || is(1, "TEMPORARY")) && is(2, "FUNCTION")
                     {
-                        let name = tokens
-                            .get(3)
-                            .ok_or_else(|| Error::InvalidQuery("Missing function name".into()))?;
-                        if !is(4, "(") {
-                            return Err(Error::InvalidQuery("Invalid function arguments".into()));
-                        }
-                        let mut index = 5;
-                        let mut arguments = Vec::new();
-                        while !is(index, ")") {
-                            let argument = tokens.get(index).ok_or_else(|| {
-                                Error::InvalidQuery("Invalid function argument".into())
-                            })?;
-                            if argument.quoted || !is(index + 1, "ANY") || !is(index + 2, "TYPE") {
-                                return Err(Error::InvalidQuery(
-                                    "Only ANY TYPE temporary function arguments are supported"
-                                        .into(),
-                                ));
-                            }
-                            arguments.push(googlesql::ident(&argument.text));
-                            index += 3;
-                            if is(index, ",") {
-                                index += 1;
-                            } else if !is(index, ")") {
-                                return Err(Error::InvalidQuery(
-                                    "Invalid function arguments".into(),
-                                ));
-                            }
-                        }
-                        if !is(index + 1, "AS")
-                            || !is(index + 2, "(")
-                            || !tokens.last().is_some_and(|t| !t.quoted && t.text == ")")
-                        {
-                            return Err(Error::InvalidQuery("Invalid function body".into()));
-                        }
-                        let body = &sql[tokens[index + 2].end..tokens.last().unwrap().start];
-                        let (mut body, values) = bind_sql(self.project, None, body, &json!({}))?;
-                        if !values.is_empty() {
-                            return Err(Error::InvalidQuery(
-                                "Temporary function parameters are unsupported".into(),
-                            ));
-                        }
-                        for argument in arguments.iter().rev() {
-                            body = format!(
-                                "list_extract(list_transform([{argument}], lambda {argument}: {body}), 1)"
-                            );
-                        }
-                        self.db.execute_batch(&format!(
-                            "CREATE TEMP MACRO {}({}) AS ({body})",
-                            googlesql::ident(&name.text),
-                            arguments.join(",")
-                        ))?;
+                        self.create_temp_function(sql, &tokens)?;
                     } else if matches!(
                         googlesql::first_keyword(sql).to_ascii_uppercase().as_str(),
                         "SELECT" | "WITH"

@@ -150,3 +150,41 @@ async fn persistent_script_statements_survive_later_failure() {
         .unwrap();
     assert_eq!(rows.rows, vec![json!({"id":42})]);
 }
+
+#[tokio::test]
+async fn typed_and_templated_temp_functions_preserve_schema() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    for (sql, expected, kind) in [
+        (
+            "CREATE TEMP FUNCTION f(x ANY TYPE) AS (x.a); SELECT f(STRUCT(42 AS a)) AS v;",
+            "42",
+            "INTEGER",
+        ),
+        (
+            "CREATE TEMP FUNCTION f(x NUMERIC) RETURNS NUMERIC AS (x); SELECT f(NUMERIC '123456789.123456789') AS v;",
+            "123456789.123456789",
+            "NUMERIC",
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/bigquery/v2/projects/p/queries")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"query":sql}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap())
+                .unwrap();
+        assert_eq!(body["rows"][0]["f"][0]["v"], expected);
+        assert_eq!(body["schema"]["fields"][0]["type"], kind);
+    }
+}

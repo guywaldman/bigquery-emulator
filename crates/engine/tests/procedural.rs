@@ -63,3 +63,92 @@ fn script_persistent_ddl_and_dml_survive_later_failure() {
         .unwrap();
     assert_eq!(rows.rows, vec![json!({"id":42})]);
 }
+
+#[test]
+fn temp_udf_templated_struct() {
+    let engine = Engine::open(None).unwrap();
+    let r = engine
+        .query(
+            "p",
+            "CREATE TEMP FUNCTION f(x ANY TYPE) AS (x.a); SELECT f(STRUCT(42 AS a)) AS v;",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows[0]["v"], 42);
+    let r = engine.query("p", "CREATE TEMP FUNCTION f(x ANY TYPE, a ANY TYPE) AS (x.a.x + a); SELECT f(STRUCT(STRUCT(40 AS x) AS a), 2) AS v;", &json!({})).unwrap();
+    assert_eq!(r.rows[0]["v"], 42);
+    let r = engine.query("p", "CREATE TEMP FUNCTION f(x ANY TYPE) AS (CONCAT('x.x.x', CAST(x.a AS STRING))); SELECT f(STRUCT(42 AS a)) AS v;", &json!({})).unwrap();
+    assert_eq!(r.rows[0]["v"], "x.x.x42");
+    let r = engine.query("p", "CREATE TEMP FUNCTION f(x ANY TYPE) AS ((SELECT x.a FROM UNNEST([STRUCT(42 AS a)]) AS x)); SELECT f(1) AS v;", &json!({})).unwrap();
+    assert_eq!(r.rows[0]["v"], 42);
+}
+
+#[test]
+fn temp_udf_typed_parameters_and_returns() {
+    let engine = Engine::open(None).unwrap();
+    for (sql, expected) in [
+        (
+            "CREATE TEMP FUNCTION f(x INT64) AS (x+1); SELECT f(41) AS v;",
+            json!(42),
+        ),
+        (
+            "CREATE TEMP FUNCTION f(x FLOAT64) RETURNS FLOAT64 AS (x/2); SELECT f(4) AS v;",
+            json!(2.0),
+        ),
+        (
+            "CREATE TEMP FUNCTION f(x ARRAY<INT64>) AS (ARRAY_LENGTH(x)); SELECT f([1,2,3]) AS v;",
+            json!(3),
+        ),
+        (
+            "CREATE TEMP FUNCTION f(x STRUCT<a INT64>) AS (x.a); SELECT f(STRUCT(42 AS a)) AS v;",
+            json!(42),
+        ),
+    ] {
+        let r = engine
+            .query("p", sql, &json!({}))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(r.rows[0]["v"], expected, "{sql}");
+    }
+    assert!(
+        engine
+            .query(
+                "p",
+                "CREATE TEMP FUNCTION f(x INT64) AS (x); SELECT f('bad');",
+                &json!({})
+            )
+            .is_err()
+    );
+    assert!(
+        engine
+            .query(
+                "p",
+                "CREATE TEMP FUNCTION f(x INT64) AS (x); SELECT f('41');",
+                &json!({})
+            )
+            .is_err()
+    );
+    assert!(
+        engine
+            .query(
+                "p",
+                "CREATE TEMP FUNCTION f(x ANY TYPE) AS (x.a); SELECT f(STRUCT(1 AS b));",
+                &json!({})
+            )
+            .is_err()
+    );
+    for sql in [
+        "CREATE TEMP FUNCTION f(x INT64) AS (x+1); SELECT f(SUM(x)) AS v FROM UNNEST([20,21]) x;",
+        "CREATE TEMP FUNCTION f(x INT64) AS (x+1); SELECT f((SELECT 41)) AS v;",
+        "CREATE TEMP FUNCTION f(x INT64) RETURNS INT64 AS ((SELECT x+1)); SELECT f(41) AS v;",
+        "CREATE TEMP FUNCTION f(x INT64) AS (x+1); SELECT f(SUM(x) OVER ()) AS v FROM UNNEST([41]) x;",
+        "CREATE TEMP FUNCTION f(x ANY TYPE) AS (x.a); SELECT f(STRUCT(42 AS a)) AS v UNION ALL SELECT f(STRUCT(42 AS a, 'x' AS b));",
+    ] {
+        let r = engine
+            .query("p", sql, &json!({}))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(r.rows.iter().all(|row| row["v"] == 42));
+    }
+    let r = engine.query("p", "CREATE TEMP FUNCTION f(x NUMERIC) RETURNS NUMERIC AS (x); SELECT f(NUMERIC '123456789.123456789') AS v;", &json!({})).unwrap();
+    assert_eq!(r.schema["fields"][0]["type"], "NUMERIC");
+    assert_eq!(r.rows[0]["v"], "123456789.123456789");
+}
