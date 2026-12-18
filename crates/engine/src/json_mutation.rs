@@ -12,6 +12,7 @@ use unicode_normalization::UnicodeNormalization;
 
 struct JsonArrayMutation;
 struct JsonSet;
+struct JsonDmlSet;
 struct JsonParse;
 struct JsonStringify;
 #[cfg(feature = "geo")]
@@ -802,6 +803,80 @@ fn strip_nulls(value: &mut Value, arrays: bool, empty: bool) -> bool {
         _ => false,
     }
 }
+impl VArrowScalar for JsonDmlSet {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8, DataType::Utf8, DataType::Utf8],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let column = |i| {
+            input
+                .column(i)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+        };
+        let (roots, paths, values) = (column(0), column(1), column(2));
+        let mut output = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            let root = if roots.is_null(i) {
+                "__bq_sql_null__"
+            } else {
+                roots.value(i)
+            };
+            let path: Vec<String> = serde_json::from_str(paths.value(i))?;
+            let value = if values.is_null(i) || values.value(i) == "__bq_sql_null__" {
+                None
+            } else {
+                Some(values.value(i))
+            };
+            if root == "__bq_sql_null__" && value.is_none() {
+                output.push(Some(root.to_owned()));
+            } else {
+                let root = if root == "__bq_sql_null__" {
+                    "null"
+                } else {
+                    root
+                };
+                output.push(Some(update_json_object(root, &path, value)?));
+            }
+        }
+        Ok(Arc::new(StringArray::from(output)))
+    }
+}
+
+fn update_json_object(
+    root: &str,
+    path: &[String],
+    value: Option<&str>,
+) -> Result<String, Box<dyn Error>> {
+    use serde_json::value::RawValue;
+    let Some((key, tail)) = path.split_first() else {
+        return Ok(value.unwrap_or("null").to_owned());
+    };
+    let mut object: std::collections::BTreeMap<String, Box<RawValue>> = if root.trim() == "null" {
+        if value.is_none() {
+            return Ok(root.to_owned());
+        }
+        Default::default()
+    } else {
+        serde_json::from_str(root).map_err(|_| "Cannot SET field of non-object JSON value")?
+    };
+    if tail.is_empty() && value.is_none() {
+        object.remove(key);
+    } else if let Some(existing) = object.get(key) {
+        let updated = update_json_object(existing.get(), tail, value)?;
+        object.insert(key.clone(), RawValue::from_string(updated)?);
+    } else if value.is_some() {
+        let updated = update_json_object("null", tail, value)?;
+        object.insert(key.clone(), RawValue::from_string(updated)?);
+    }
+    Ok(serde_json::to_string(&object)?)
+}
+
 impl VArrowScalar for JsonSet {
     type State = ();
     fn signatures() -> Vec<ArrowFunctionSignature> {
@@ -1068,6 +1143,7 @@ fn parse_path(path: &str) -> Option<Vec<Path>> {
 pub(crate) fn install(db: &Connection) -> Result<(), duckdb::Error> {
     db.register_scalar_function::<JsonArrayMutation>("bq_json_array_mutation")?;
     db.register_scalar_function::<JsonSet>("bq_json_set")?;
+    db.register_scalar_function::<JsonDmlSet>("bq_json_dml_set")?;
     db.register_scalar_function::<JsonRemove>("bq_json_remove")?;
     db.register_scalar_function::<JsonStrip>("bq_json_strip")?;
     db.register_scalar_function::<JsonParse>("bq_parse_json")?;

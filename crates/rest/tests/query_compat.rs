@@ -612,3 +612,60 @@ async fn binary_split_and_regex_preserve_bytes() {
     assert_eq!(result["schema"]["fields"][1]["type"], "BYTES");
     assert_eq!(result["schema"]["fields"][2]["type"], "BOOLEAN");
 }
+
+#[tokio::test]
+async fn update_nested_struct_fields_preserves_atomicity() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    let app = bq_rest::router(
+        engine,
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    for sql in [
+        "CREATE TABLE `p.d.t` (id INT64, s STRUCT<a INT64, b INT64>)",
+        "INSERT INTO `p.d.t` VALUES (1, STRUCT(1 AS a, 2 AS b)), (2, NULL)",
+        "UPDATE `p.d.t` SET s.a = s.b, s.b = s.a WHERE id = 1",
+    ] {
+        let (status, _) = query(&app, sql).await;
+        assert_eq!(status, StatusCode::OK, "{sql}");
+    }
+    let (status, _) = query(&app, "UPDATE `p.d.t` SET s.a = 9 WHERE TRUE").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = query(&app, "SELECT s.a, s.b FROM `p.d.t` WHERE id = 1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
+    assert_eq!(body["rows"], json!([{"f":[{"v":"2"},{"v":"1"}]}]));
+}
+
+#[tokio::test]
+async fn update_json_object_fields_preserves_atomicity() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    let app = bq_rest::router(
+        engine,
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    for sql in [
+        "CREATE TABLE `p.d.j` (id INT64, j JSON)",
+        "INSERT INTO `p.d.j` VALUES (1, JSON '{}'), (2, JSON '{\"a\":1}')",
+        "UPDATE `p.d.j` SET j.a.b = 7 WHERE id = 1",
+    ] {
+        assert_eq!(query(&app, sql).await.0, StatusCode::OK, "{sql}");
+    }
+    assert_eq!(
+        query(&app, "UPDATE `p.d.j` SET j.a.b = 8 WHERE TRUE")
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, body) = query(&app, "SELECT j FROM `p.d.j` WHERE id = 1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["schema"]["fields"][0]["type"], "JSON");
+    assert_eq!(body["rows"], json!([{"f":[{"v":"{\"a\":{\"b\":7}}"}]}]));
+}

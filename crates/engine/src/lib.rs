@@ -27,6 +27,7 @@ mod string_functions;
 mod struct_eq;
 mod temporal;
 mod type_names;
+mod update_fields;
 pub use jobs::schema_from_arrow;
 mod types;
 mod wildcard;
@@ -1272,7 +1273,28 @@ impl Engine {
         let (sql, values) = if internal {
             (sql.to_owned(), Vec::new())
         } else {
-            bind_sql(default_project, default, sql, config)?
+            let (translated, values) = bind_sql(default_project, default, sql, config)?;
+            let rewritten = if keyword == "UPDATE" {
+                let numbered = if translated.contains('?') {
+                    let mut numbered = translated.clone();
+                    let placeholders: Vec<_> = lex::tokens(&translated, false)
+                        .into_iter()
+                        .filter(|t| !t.quoted && t.text == "?")
+                        .collect();
+                    for (i, token) in placeholders.iter().enumerate().rev() {
+                        numbered.replace_range(token.start..token.end, &format!("${}", i + 1));
+                    }
+                    Some(numbered)
+                } else {
+                    None
+                };
+                update_fields::rewrite(
+                    self, default_project, default, sql, numbered.as_deref().unwrap_or(&translated),
+                )?
+            } else {
+                None
+            };
+            (rewritten.unwrap_or(translated), values)
         };
         if let Some(control) = &self.cancellation {
             control.check()?;

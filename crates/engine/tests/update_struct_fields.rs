@@ -1,0 +1,284 @@
+use bq_engine::Engine;
+use serde_json::json;
+
+#[test]
+fn updates_struct_fields_atomically() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.query(
+        "p",
+        "CREATE TABLE `p.d.t` (id INT64, s STRUCT<a INT64, b INT64, n STRUCT<x INT64, y INT64>>)",
+        &json!({}),
+    )
+    .unwrap();
+    e.query("p", "INSERT INTO `p.d.t` VALUES (1, STRUCT(1 AS a, 2 AS b, STRUCT(3 AS x, 4 AS y) AS n)), (2, NULL)", &json!({})).unwrap();
+    e.query(
+        "p",
+        "UPDATE `p.d.t` SET s.a = s.b, s.b = s.a, s.n.x = 8 WHERE id = 1",
+        &json!({}),
+    )
+    .unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT s.a, s.b, s.n.x, s.n.y FROM `p.d.t` WHERE id = 1",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows[0], json!({"a":2,"b":1,"x":8,"y":4}));
+    assert!(
+        e.query("p", "UPDATE `p.d.t` SET s.a = 9 WHERE TRUE", &json!({}))
+            .is_err()
+    );
+    assert!(
+        e.query(
+            "p",
+            "UPDATE `p.d.t` SET s.missing = 9 WHERE id = 1",
+            &json!({})
+        )
+        .is_err()
+    );
+    assert!(
+        e.query(
+            "p",
+            "UPDATE `p.d.t` SET s.n = NULL, s.n.x = 9 WHERE id = 1",
+            &json!({})
+        )
+        .is_err()
+    );
+    let r = e
+        .query("p", "SELECT s.a FROM `p.d.t` WHERE id = 1", &json!({}))
+        .unwrap();
+    assert_eq!(r.rows[0], json!({"a":2}));
+    assert!(
+        e.query(
+            "p",
+            "UPDATE `p.d.t` SET s.a = '123' WHERE id = 1",
+            &json!({})
+        )
+        .is_err()
+    );
+    assert!(
+        e.query(
+            "p",
+            "UPDATE `p.d.t` SET s.n = STRUCT(100 AS x, 200 AS other) WHERE id = 1",
+            &json!({})
+        )
+        .is_err()
+    );
+    e.query(
+        "p",
+        "UPDATE `p.d.t` SET s.a = NULL WHERE id = 1",
+        &json!({}),
+    )
+    .unwrap();
+    let r = e
+        .query("p", "SELECT s.a FROM `p.d.t` WHERE id = 1", &json!({}))
+        .unwrap();
+    assert_eq!(r.rows[0], json!({"a":null}));
+    let params = json!({"queryParameters":[
+        {"parameterType":{"type":"INT64"},"parameterValue":{"value":"11"}},
+        {"parameterType":{"type":"INT64"},"parameterValue":{"value":"12"}},
+        {"parameterType":{"type":"INT64"},"parameterValue":{"value":"13"}}
+    ]});
+    e.query(
+        "p",
+        "UPDATE `p.d.t` SET s.b = ?, id = ?, s.a = ? WHERE id = 1",
+        &params,
+    )
+    .unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT id, s.a, s.b FROM `p.d.t` WHERE id = 12",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows[0], json!({"id":12,"a":13,"b":11}));
+    e.query(
+        "p",
+        "UPDATE `p.d.t` SET s.n = NULL WHERE id = 12",
+        &json!({}),
+    )
+    .unwrap();
+    let r = e
+        .query("p", "SELECT s FROM `p.d.t` WHERE id = 12", &json!({}))
+        .unwrap();
+    assert_eq!(r.rows[0], json!({"s":{"a":13,"b":11,"n":null}}));
+}
+
+#[test]
+fn updates_json_fields_and_rejects_incompatible_paths() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.query("p", "CREATE TABLE `p.d.j` (id INT64, j JSON)", &json!({}))
+        .unwrap();
+    e.query(
+        "p",
+        "INSERT INTO `p.d.j` VALUES (1, JSON '{}'), (2, JSON '{\"a\":1}'), (3, NULL)",
+        &json!({}),
+    )
+    .unwrap();
+    e.query(
+        "p",
+        "UPDATE `p.d.j` SET j.a.b = 7, j.x = JSON 'true' WHERE id = 1",
+        &json!({}),
+    )
+    .unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT TO_JSON_STRING(j) AS v FROM `p.d.j` WHERE id = 1",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows[0], json!({"v":"{\"a\":{\"b\":7},\"x\":true}"}));
+    assert!(
+        e.query(
+            "p",
+            "UPDATE `p.d.j` SET j.a.b = 8 WHERE id IN (1,2)",
+            &json!({})
+        )
+        .is_err()
+    );
+    let r = e
+        .query(
+            "p",
+            "SELECT TO_JSON_STRING(j) AS v FROM `p.d.j` WHERE id = 1",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows[0], json!({"v":"{\"a\":{\"b\":7},\"x\":true}"}));
+    e.query(
+        "p",
+        "UPDATE `p.d.j` SET j.A = 1, j.a.c = 2 WHERE id = 1",
+        &json!({}),
+    )
+    .unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT TO_JSON_STRING(j) AS v FROM `p.d.j` WHERE id = 1",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(
+        r.rows[0],
+        json!({"v":"{\"A\":1,\"a\":{\"b\":7,\"c\":2},\"x\":true}"})
+    );
+    e.query("p", "INSERT INTO `p.d.j` VALUES (4, JSON '{\"large\":9007199254740993,\"fraction\":1.234567890123456789}')", &json!({})).unwrap();
+    e.query(
+        "p",
+        "UPDATE `p.d.j` SET j.flag = TRUE WHERE id = 4",
+        &json!({}),
+    )
+    .unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT CAST(j AS STRING) AS v FROM `p.d.j` WHERE id = 4",
+            &json!({}),
+        )
+        .unwrap();
+    assert!(
+        r.rows[0]["v"]
+            .as_str()
+            .unwrap()
+            .contains("9007199254740993")
+    );
+    assert!(
+        r.rows[0]["v"]
+            .as_str()
+            .unwrap()
+            .contains("1.234567890123456789")
+    );
+    e.query(
+        "p",
+        "UPDATE `p.d.j` SET j.a.b = NULL WHERE id = 1",
+        &json!({}),
+    )
+    .unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT TO_JSON_STRING(j) AS v FROM `p.d.j` WHERE id = 1",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(
+        r.rows[0],
+        json!({"v":"{\"A\":1,\"a\":{\"c\":2},\"x\":true}"})
+    );
+    e.query(
+        "p",
+        "UPDATE `p.d.j` SET j.a.b = JSON 'null' WHERE id = 1",
+        &json!({}),
+    )
+    .unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT TO_JSON_STRING(j) AS v FROM `p.d.j` WHERE id = 1",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(
+        r.rows[0],
+        json!({"v":"{\"A\":1,\"a\":{\"b\":null,\"c\":2},\"x\":true}"})
+    );
+    e.query(
+        "p",
+        "UPDATE `p.d.j` SET j.absent = NULL WHERE id = 3",
+        &json!({}),
+    )
+    .unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT j IS NULL AS is_null FROM `p.d.j` WHERE id = 3",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows[0], json!({"is_null":true}));
+    e.query("p", "UPDATE `p.d.j` SET j.a = 9 WHERE id = 3", &json!({}))
+        .unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT TO_JSON_STRING(j) AS v FROM `p.d.j` WHERE id = 3",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows[0], json!({"v":"{\"a\":9}"}));
+}
+
+#[test]
+fn mixed_scalar_default_and_struct_assignment() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.query(
+        "p",
+        "CREATE TABLE `p.d.t` (id INT64 DEFAULT 7, s STRUCT<a INT64>)",
+        &json!({}),
+    )
+    .unwrap();
+    e.query(
+        "p",
+        "INSERT INTO `p.d.t` VALUES (1, STRUCT(1 AS a))",
+        &json!({}),
+    )
+    .unwrap();
+    e.query(
+        "p",
+        "UPDATE `p.d.t` SET id = DEFAULT, s.a = 2 WHERE id = 1",
+        &json!({}),
+    )
+    .unwrap();
+    let r = e
+        .query("p", "SELECT id, s.a FROM `p.d.t`", &json!({}))
+        .unwrap();
+    assert_eq!(r.rows[0], json!({"id":7,"a":2}));
+}
