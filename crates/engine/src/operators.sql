@@ -47,24 +47,28 @@ CREATE OR REPLACE MACRO bq_internal.orderable
     (a BIGINT, b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_scaled(a),
     (a, b) AS CASE WHEN typeof(a) = 'JSON' OR starts_with(typeof(a), 'STRUCT(') THEN error('type is not orderable') ELSE a END;
 CREATE OR REPLACE MACRO bq_internal.lt
+    (a BIGINT, b BIGINT) AS a < b,
     (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CAST(a.__bq_bignumeric AS DOUBLE) < b,
     (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS a < CAST(b.__bq_bignumeric AS DOUBLE),
     (a STRUCT(__bq_bignumeric VARCHAR), b DECIMAL(38,9)) AS bq_internal.big_scaled(a) < bq_internal.big_scaled(b),
     (a DECIMAL(38,9), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_scaled(a) < bq_internal.big_scaled(b),
     (a,b) AS bq_internal.orderable(a,b) < bq_internal.orderable(b,a);
 CREATE OR REPLACE MACRO bq_internal.le
+    (a BIGINT, b BIGINT) AS a <= b,
     (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CAST(a.__bq_bignumeric AS DOUBLE) <= b,
     (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS a <= CAST(b.__bq_bignumeric AS DOUBLE),
     (a STRUCT(__bq_bignumeric VARCHAR), b DECIMAL(38,9)) AS bq_internal.big_scaled(a) <= bq_internal.big_scaled(b),
     (a DECIMAL(38,9), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_scaled(a) <= bq_internal.big_scaled(b),
     (a,b) AS bq_internal.orderable(a,b) <= bq_internal.orderable(b,a);
 CREATE OR REPLACE MACRO bq_internal.gt
+    (a BIGINT, b BIGINT) AS a > b,
     (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CAST(a.__bq_bignumeric AS DOUBLE) > b,
     (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS a > CAST(b.__bq_bignumeric AS DOUBLE),
     (a STRUCT(__bq_bignumeric VARCHAR), b DECIMAL(38,9)) AS bq_internal.big_scaled(a) > bq_internal.big_scaled(b),
     (a DECIMAL(38,9), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_scaled(a) > bq_internal.big_scaled(b),
     (a,b) AS bq_internal.orderable(a,b) > bq_internal.orderable(b,a);
 CREATE OR REPLACE MACRO bq_internal.ge
+    (a BIGINT, b BIGINT) AS a >= b,
     (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CAST(a.__bq_bignumeric AS DOUBLE) >= b,
     (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS a >= CAST(b.__bq_bignumeric AS DOUBLE),
     (a STRUCT(__bq_bignumeric VARCHAR), b DECIMAL(38,9)) AS bq_internal.big_scaled(a) >= bq_internal.big_scaled(b),
