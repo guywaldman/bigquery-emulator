@@ -17,6 +17,8 @@ from expected_values import (
     compare_null_array_response,
     explicit_aliases,
     parse_dml_expected,
+    dml_state_projection,
+    dml_affected_rows_match,
     parse_expected,
     parse_null_array_expected,
     parameter_from_field,
@@ -478,14 +480,14 @@ try:
                             sql,
                             re.I,
                         )
-                        if not target or "numDmlAffectedRows" not in j:
-                            raise Unsupported(
-                                "DML target or affected count unavailable"
-                            )
+                        if not target:
+                            raise Unsupported("DML target unavailable")
+                        checks, parsed = dml_state_projection(parsed)
+                        projection = "*" + (", " + ", ".join(checks) if checks else "")
                         state_status, state = req(
                             url,
                             {
-                                "query": "SELECT * FROM `" + target[1] + "`",
+                                "query": "SELECT " + projection + " FROM `" + target[1] + "`",
                                 "useLegacySql": False,
                                 "defaultDataset": {"projectId": "p", "datasetId": ds},
                                 "timeoutMs": 2000,
@@ -494,9 +496,7 @@ try:
                         )
                         if state_status != 200 or state.get("errors"):
                             raise Unsupported("DML state query failed")
-                        matches = int(
-                            j["numDmlAffectedRows"]
-                        ) == affected and compare_response(
+                        matches = dml_affected_rows_match(j, affected) and compare_response(
                             fetch_pages(url, state), parsed
                         )
                         if returning is not None:

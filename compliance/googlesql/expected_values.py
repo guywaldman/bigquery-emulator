@@ -25,6 +25,16 @@ class Sequence:
 
 
 @dataclass(frozen=True)
+class NullArray:
+    element_type: Type
+
+
+@dataclass(frozen=True)
+class VerifiedNullArray(NullArray):
+    pass
+
+
+@dataclass(frozen=True)
 class RangeValue:
     start: str | None
     end: str | None
@@ -177,41 +187,76 @@ def verified_error(expected, status, response):
 
 
 def parameter_from_field(field, cell, directive):
-    aliases = {"INTEGER": "INT64", "FLOAT": "FLOAT64", "BOOLEAN": "BOOL"}
-    kind = aliases.get(field.get("type"), field.get("type"))
-    if kind not in {
+    aliases = {"INTEGER": "INT64", "FLOAT": "FLOAT64", "BOOLEAN": "BOOL", "RECORD": "STRUCT"}
+    scalars = {
         "INT64", "FLOAT64", "BOOL", "STRING", "BYTES", "NUMERIC", "BIGNUMERIC",
         "DATE", "TIME", "DATETIME", "TIMESTAMP",
-    }:
-        raise Unsupported("parameter type")
-    typ = {"type": kind}
-    value = cell.get("v")
-    if field.get("mode") == "REPEATED":
-        if not isinstance(value, list) or any(
-            not isinstance(item, dict) or "v" not in item for item in value
-        ):
-            raise Unsupported("array parameter value")
-        typ = {"type": "ARRAY", "arrayType": typ}
-        if not value:
-            name = re.escape(field.get("name", ""))
-            alias = r"\s+AS\s+`?" + name + r"`?\s*$"
-            candidate = next(
-                (part for part in split_items(directive) if re.search(alias, part, re.I)),
-                None,
-            )
-            if candidate is None:
-                raise Unsupported("ambiguous empty array parameter")
-            expr = re.sub(alias, "", candidate, flags=re.I).strip()
-            if re.fullmatch(r"CAST\s*\(\s*NULL\s+AS\s+ARRAY\s*<[^<>]+>\s*\)", expr, re.I):
-                return {"name": field["name"], "parameterType": typ, "parameterValue": {"value": None}}
-            if not re.fullmatch(r"(?:ARRAY\s*<[^<>]+>\s*)?\[\s*\]", expr, re.I):
-                raise Unsupported("ambiguous empty array parameter")
-        return {
-            "name": field["name"],
-            "parameterType": typ,
-            "parameterValue": {"arrayValues": [{"value": item["v"]} for item in value]},
-        }
-    return {"name": field["name"], "parameterType": typ, "parameterValue": {"value": value}}
+    }
+
+    def parameter_type(field, depth=0):
+        if depth > 32:
+            raise Unsupported("parameter nesting limit")
+        if field.get("mode") == "REPEATED":
+            inner = {**field, "mode": "NULLABLE"}
+            return {"type": "ARRAY", "arrayType": parameter_type(inner, depth + 1)}
+        kind = aliases.get(field.get("type"), field.get("type"))
+        if kind == "STRUCT":
+            children = field.get("fields")
+            if not isinstance(children, list) or not children:
+                raise Unsupported("struct parameter type")
+            names = [child.get("name") for child in children]
+            if any(not isinstance(name, str) or not name for name in names) or len(set(names)) != len(names):
+                raise Unsupported("struct parameter field names")
+            return {"type": "STRUCT", "structTypes": [
+                {"name": child["name"], "type": parameter_type(child, depth + 1)}
+                for child in children
+            ]}
+        if kind not in scalars:
+            raise Unsupported("parameter type")
+        return {"type": kind}
+
+    def parameter_value(field, cell, depth=0):
+        if depth > 32 or not isinstance(cell, dict) or "v" not in cell:
+            raise Unsupported("parameter value")
+        value = cell["v"]
+        if field.get("mode") == "REPEATED":
+            if not isinstance(value, list):
+                raise Unsupported("array parameter value")
+            if not value:
+                if depth:
+                    raise Unsupported("ambiguous nested empty array parameter")
+                name = re.escape(field.get("name", ""))
+                alias = r"\s+(?:AS\s+)?`?" + name + r"`?\s*$"
+                candidate = next((part for part in split_items(directive) if re.search(alias, part, re.I)), None)
+                if candidate is None:
+                    raise Unsupported("ambiguous empty array parameter")
+                expr = re.sub(alias, "", candidate, flags=re.I).strip()
+                if re.fullmatch(r"CAST\s*\(\s*NULL\s+AS\s+ARRAY\s*<.+>\s*\)", expr, re.I | re.S):
+                    return {"value": None}
+                if not re.fullmatch(r"(?:ARRAY\s*<.+>\s*)?\[\s*\]", expr, re.I | re.S):
+                    raise Unsupported("ambiguous empty array parameter")
+            inner = {**field, "mode": "NULLABLE"}
+            return {"arrayValues": [parameter_value(inner, item, depth + 1) for item in value]}
+        if value is None:
+            return {"value": None}
+        if aliases.get(field.get("type"), field.get("type")) == "STRUCT":
+            children = field.get("fields", [])
+            cells = value.get("f") if isinstance(value, dict) else None
+            if not isinstance(cells, list) or len(cells) != len(children):
+                raise Unsupported("struct parameter value")
+            return {"structValues": {
+                child["name"]: parameter_value(child, item, depth + 1)
+                for child, item in zip(children, cells)
+            }}
+        if isinstance(value, (list, dict)):
+            raise Unsupported("scalar parameter value")
+        return {"value": value}
+
+    return {
+        "name": field["name"],
+        "parameterType": parameter_type(field),
+        "parameterValue": parameter_value(field, cell),
+    }
 
 
 def parse_json(text):
@@ -384,7 +429,7 @@ def parse_scalar(text, typ):
     raise Unsupported("scalar")
 
 
-def parse_value(text, typ):
+def parse_value(text, typ, allow_null_arrays=False):
     text = text.strip()
     if text == "NULL":
         return None
@@ -408,11 +453,10 @@ def parse_value(text, typ):
         cells = split_items(text[1:-1])
         if len(cells) != len(typ.children):
             raise Unsupported("struct arity")
-        return tuple(parse_value(v, t) for v, t in zip(cells, typ.children))
+        return tuple(parse_value(v, t, allow_null_arrays) for v, t in zip(cells, typ.children))
     if typ.kind == "ARRAY":
         m = re.fullmatch(r"ARRAY<(.*?)>\s*(\[.*\]|\(NULL\))", text, re.S)
-        if not m or m[2] == "(NULL)":
-            # REST normalizes null arrays; they cannot be distinguished reliably.
+        if not m:
             raise Unsupported("null or untyped array")
         actual_type = (
             parse_type(m[1])
@@ -421,6 +465,10 @@ def parse_value(text, typ):
         )
         if actual_type is None:
             raise Unsupported("unknown array type")
+        if m[2] == "(NULL)":
+            if not allow_null_arrays:
+                raise Unsupported("null or untyped array")
+            return NullArray(actual_type)
         body = m[2][1:-1].strip()
         unordered = body.startswith("unknown order:")
         for prefix in ("unknown order:", "known order:"):
@@ -428,7 +476,7 @@ def parse_value(text, typ):
                 body = body[len(prefix) :].strip()
                 break
         return Sequence(
-            tuple(parse_value(v, actual_type) for v in split_items(body)),
+            tuple(parse_value(v, actual_type, allow_null_arrays) for v in split_items(body)),
             unordered,
             actual_type,
         )
@@ -454,7 +502,7 @@ def parse_dml_expected(text):
         raise Unsupported("DML result values")
     parsed = []
     for value in values[1:]:
-        rows = parse_value(value, Type("ARRAY"))
+        rows = parse_value(value, Type("ARRAY"), allow_null_arrays=True)
         if not isinstance(rows, Sequence) or rows.element_type is None:
             raise Unsupported("DML row type")
         if rows.element_type.kind != "STRUCT":
@@ -464,6 +512,52 @@ def parse_dml_expected(text):
             row_type = rows.element_type
         parsed.append((row_type, rows))
     return int(values[0]), parsed[0], parsed[1] if len(parsed) == 2 else None
+
+
+def dml_affected_rows_match(response, expected):
+    value = response.get("numDmlAffectedRows")
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return False
+    text = str(value)
+    return bool(re.fullmatch(r"[0-9]+", text)) and int(text) == expected
+
+
+def dml_state_projection(parsed):
+    row_type, rows = parsed
+    fields = list(row_type.children)
+    values = [list(row) for row in rows.values]
+    checks = []
+    names = {field.name.casefold() for field in fields if field.name}
+    for index, field in enumerate(fields):
+        if field.kind != "ARRAY":
+            continue
+        if not field.name or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", field.name):
+            raise Unsupported("DML array field name")
+        types = {
+            row[index].element_type
+            for row in values
+            if isinstance(row[index], (Sequence, NullArray))
+        }
+        if field.children:
+            types.add(field.children[0])
+        if len(types) != 1:
+            raise Unsupported("DML array element type")
+        element = types.pop()
+        fields[index] = Type("ARRAY", (element,), field.name)
+        marker = f"__bq_array_null_{index}"
+        if marker.casefold() in names:
+            raise Unsupported("DML array marker collision")
+        checks.append(f"`{field.name}` IS NULL AS `{marker}`")
+        for row in values:
+            is_null = row[index] is None or isinstance(row[index], NullArray)
+            if is_null:
+                row[index] = VerifiedNullArray(element)
+            row.append(is_null)
+        fields.append(Type("BOOL", name=marker))
+    return checks, (
+        Type("STRUCT", tuple(fields), row_type.name),
+        Sequence(tuple(tuple(row) for row in values), rows.unordered),
+    )
 
 
 def parse_null_array_expected(text):
@@ -598,7 +692,13 @@ def schema_matches(typ, field):
 def value_matches(actual, expected, typ, field):
     if not schema_matches(typ, field):
         return False
+    if isinstance(expected, VerifiedNullArray):
+        return actual is None or actual == []
+    if isinstance(expected, NullArray):
+        raise Unsupported("null array requires a null marker")
     if expected is None:
+        if typ.kind == "ARRAY":
+            raise Unsupported("null array requires a null marker")
         return actual is None
     if actual is None:
         return False

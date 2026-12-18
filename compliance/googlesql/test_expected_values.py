@@ -3,6 +3,8 @@ import unittest
 from expected_values import (
     Unsupported,
     compare_response,
+    dml_state_projection,
+    dml_affected_rows_match,
     compare_null_array_response,
     explicit_aliases,
     parse_dml_expected,
@@ -153,6 +155,106 @@ class ExpectedValuesTest(unittest.TestCase):
             parse_dml_expected(
                 "STRUCT<num_rows_modified INT64, all_rows ARRAY<>>{0, NULL}"
             )
+
+    def test_dml_affected_rows_are_required_and_exact(self):
+        self.assertTrue(dml_affected_rows_match({"numDmlAffectedRows": "2"}, 2))
+        for value in (None, "1", "2.0", "-2", True, []):
+            self.assertFalse(dml_affected_rows_match({"numDmlAffectedRows": value}, 2))
+        self.assertFalse(dml_affected_rows_match({}, 2))
+
+    def test_dml_state_distinguishes_null_and_empty_arrays(self):
+        count, parsed, _ = parse_dml_expected(
+            "STRUCT<num_rows_modified INT64, all_rows ARRAY<>>{1, "
+            "ARRAY<STRUCT<id INT64, a ARRAY<>>>[unknown order: "
+            "{1, ARRAY<INT64>(NULL)}, {2, ARRAY<INT64>[]}, {3, ARRAY<INT64>[4, 5]}]}"
+        )
+        self.assertEqual(count, 1)
+        checks, parsed = dml_state_projection(parsed)
+        self.assertEqual(checks, ["`a` IS NULL AS `__bq_array_null_1`"])
+        actual = response(
+            [
+                {"name": "id", "type": "INTEGER"},
+                {"name": "a", "type": "INTEGER", "mode": "REPEATED"},
+                {"name": "__bq_array_null_1", "type": "BOOLEAN"},
+            ],
+            [
+                {"f": [{"v": "1"}, {"v": []}, {"v": "true"}]},
+                {"f": [{"v": "2"}, {"v": []}, {"v": "false"}]},
+                {"f": [{"v": "3"}, {"v": [{"v": "4"}, {"v": "5"}]}, {"v": "false"}]},
+            ],
+        )
+        self.assertTrue(compare_response(actual, parsed))
+        actual["rows"][0]["f"][2]["v"] = "false"
+        self.assertFalse(compare_response(actual, parsed))
+        actual["rows"][0]["f"][2]["v"] = "true"
+        actual["rows"][2]["f"][1]["v"][1]["v"] = "6"
+        self.assertFalse(compare_response(actual, parsed))
+        actual["rows"][2]["f"][1]["v"][1]["v"] = "5"
+        actual["schema"]["fields"][1]["type"] = "STRING"
+        self.assertFalse(compare_response(actual, parsed))
+        with self.assertRaises(Unsupported):
+            dml_state_projection(
+                parse_dml_expected(
+                    "STRUCT<num_rows_modified INT64, all_rows ARRAY<>>"
+                    "{0, ARRAY<STRUCT<a ARRAY<>>>[]}"
+                )[1]
+            )
+
+    def test_dml_null_arrays_without_markers_are_unverified(self):
+        _, _, returning = parse_dml_expected(
+            "STRUCT<num_rows_modified INT64, all_rows ARRAY<>, returning_rows ARRAY<>>"
+            "{1, ARRAY<STRUCT<id INT64>>[{1}], "
+            "ARRAY<STRUCT<a ARRAY<INT64>>>[{ARRAY<INT64>(NULL)}]}"
+        )
+        actual = response(
+            [{"name": "a", "type": "INTEGER", "mode": "REPEATED"}],
+            [{"f": [{"v": []}]}],
+        )
+        with self.assertRaises(Unsupported):
+            compare_response(actual, returning)
+        _, parsed, _ = parse_dml_expected(
+            "STRUCT<num_rows_modified INT64, all_rows ARRAY<>>{1, "
+            "ARRAY<STRUCT<s STRUCT<a ARRAY<INT64>>>>[{{ARRAY<INT64>(NULL)}}]}"
+        )
+        _, parsed = dml_state_projection(parsed)
+        actual = response(
+            [{"name": "s", "type": "RECORD", "fields": [
+                {"name": "a", "type": "INTEGER", "mode": "REPEATED"}
+            ]}],
+            [{"f": [{"v": {"f": [{"v": []}]}}]}],
+        )
+        with self.assertRaises(Unsupported):
+            compare_response(actual, parsed)
+
+    def test_nested_struct_array_parameters(self):
+        field = {
+            "name": "items", "type": "RECORD", "mode": "REPEATED",
+            "fields": [
+                {"name": "id", "type": "INTEGER"},
+                {"name": "nested", "type": "RECORD", "fields": [
+                    {"name": "label", "type": "STRING"},
+                    {"name": "values", "type": "INTEGER", "mode": "REPEATED"},
+                ]},
+            ],
+        }
+        cell = {"v": [
+            {"v": {"f": [{"v": "1"}, {"v": {"f": [
+                {"v": "ok"}, {"v": [{"v": "2"}, {"v": None}]},
+            ]}}]}},
+            {"v": None},
+        ]}
+        parameter = parameter_from_field(field, cell, "unused")
+        self.assertEqual(parameter["parameterType"]["arrayType"]["type"], "STRUCT")
+        rows = parameter["parameterValue"]["arrayValues"]
+        self.assertEqual(rows[0]["structValues"]["id"], {"value": "1"})
+        self.assertEqual(rows[0]["structValues"]["nested"]["structValues"]["values"],
+                         {"arrayValues": [{"value": "2"}, {"value": None}]})
+        self.assertEqual(rows[1], {"value": None})
+        self.assertEqual(parameter_from_field(field, {"v": []}, "ARRAY<STRUCT<id INT64>>[] items")["parameterValue"], {"arrayValues": []})
+        self.assertEqual(parameter_from_field(field, {"v": []}, "CAST(NULL AS ARRAY<STRUCT<id INT64>>) items")["parameterValue"], {"value": None})
+        cell["v"][0]["v"]["f"][1]["v"]["f"][1]["v"] = []
+        with self.assertRaises(Unsupported):
+            parameter_from_field(field, cell, "unused")
 
     def test_scalar_and_type(self):
         parsed = parse_expected('ARRAY<STRUCT<INT64, STRING>>[{2, "a"}]')

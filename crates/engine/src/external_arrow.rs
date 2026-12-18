@@ -14,29 +14,7 @@ fn json_list_extensions_batch(batch: RecordBatch) -> Result<RecordBatch> {
         .schema()
         .fields()
         .iter()
-        .map(|field| {
-            let (child, large) = match field.data_type() {
-                DataType::List(child) => (child, false),
-                DataType::LargeList(child) => (child, true),
-                _ => return field.clone(),
-            };
-            if !child
-                .metadata()
-                .get("bq.logical_type")
-                .is_some_and(|v| v == "JSON")
-            {
-                return field.clone();
-            }
-            let mut metadata = child.metadata().clone();
-            metadata.remove("bq.logical_type");
-            metadata.insert("ARROW:extension:name", "google:sqlType:json");
-            let child = Arc::new(child.as_ref().clone().with_metadata(metadata));
-            Arc::new(field.as_ref().clone().with_data_type(if large {
-                DataType::LargeList(child)
-            } else {
-                DataType::List(child)
-            }))
-        })
+        .map(crate::json_schema::extension)
         .collect::<Vec<_>>();
     if fields
         .iter()
@@ -53,13 +31,7 @@ fn json_list_extensions_batch(batch: RecordBatch) -> Result<RecordBatch> {
             if column.data_type() == field.data_type() {
                 return Ok(column.clone());
             }
-            let data = column
-                .to_data()
-                .into_builder()
-                .data_type(field.data_type().clone())
-                .build()
-                .map_err(|_| Error::Internal("Failed to convert JSON array".into()))?;
-            Ok(arrow_array::make_array(data))
+            crate::json_schema::retype(column, field.data_type())
         })
         .collect::<Result<Vec<_>>>()?;
     let schema = Arc::new(Schema::new_with_metadata(

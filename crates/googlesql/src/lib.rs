@@ -4863,6 +4863,7 @@ fn struct_scalar_type(ty: &str) -> Option<&'static str> {
         "STRING" | "VARCHAR" => Some("VARCHAR"),
         "BOOL" | "BOOLEAN" => Some("BOOLEAN"),
         "BYTES" | "BLOB" => Some("BLOB"),
+        "JSON" => Some("JSON"),
         "NUMERIC" => Some("DECIMAL(38,9)"),
         "BIGNUMERIC" => Some("STRUCT(__bq_bignumeric VARCHAR)"),
         "DATE" => Some("DATE"),
