@@ -23,12 +23,14 @@ def seed(rest_endpoint):
     def dataset(project, name):
         client.create_dataset(bigquery.Dataset(f"{project}.{name}"), exists_ok=True)
 
-    def table(project, dataset_name, name, schema, rows):
+    def table(project, dataset_name, name, schema, rows, partition_field=None):
         dataset(project, dataset_name)
         target = bigquery.Table(
             f"{project}.{dataset_name}.{name}",
             schema=[bigquery.SchemaField(*field) for field in schema],
         )
+        if partition_field:
+            target.time_partitioning = bigquery.TimePartitioning(field=partition_field)
         client.create_table(target, exists_ok=True)
         batch = []
         for row in rows:
@@ -42,6 +44,18 @@ def seed(rest_endpoint):
             errors = client.insert_rows_json(target, batch)
             if errors:
                 raise RuntimeError(f"Fixture insert failed: {errors}")
+
+    blocks = source / "ethereum-blocks.csv"
+    if blocks.exists():
+        if hashlib.sha256(blocks.read_bytes()).hexdigest() != "ef6a014a40f3a8f195f8b4fcacfca1a94214a951bbb6269f9713e873779ee5d5":
+            raise ValueError("Unexpected Ethereum fixture checksum")
+        with blocks.open(newline="") as f:
+            table(
+                "bigquery-public-data", "ethereum_blockchain", "blocks",
+                [("block_number", "INTEGER"), ("block_timestamp", "TIMESTAMP")],
+                ({"block_number": int(r["block_number"]), "block_timestamp": r["block_timestamp"]} for r in csv.DictReader(f)),
+                partition_field="block_timestamp",
+            )
 
     shakespeare = source / "shakespeare.csv"
     if (

@@ -164,7 +164,7 @@ pub(super) async fn table(
                 return Ok(json!({"kind":"bigquery#table", "id":format!("{p}:{d}.{t}"), "type":"TABLE", "tableReference":{"projectId":p,"datasetId":d,"tableId":t}, "schema":snapshot.schema, "numRows":snapshot.total_rows.to_string()}));
             }
             let mut table = a.engine.get_table(&p, &d, &t)?;
-            if table["type"] == "TABLE" {
+            if table["type"] == "TABLE" && !t.ends_with("$__PARTITIONS_SUMMARY__") {
                 table["numRows"] = json!(a.engine.table_row_count(&p, &d, &t)?.to_string());
             }
             Ok(table)

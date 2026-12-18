@@ -9,10 +9,12 @@ pub use temporal::{format_pico_timestamp, parse_pico_timestamp};
 mod catalog;
 pub use catalog::validate_external_config;
 mod collation;
+mod count_having;
 mod ddl;
 mod diagnostics;
 mod distance;
 mod dml_returning;
+mod generate_array;
 #[cfg(feature = "geo")]
 mod geo;
 #[cfg(feature = "geo")]
@@ -384,6 +386,7 @@ impl Engine {
     pub fn open(path: Option<&Path>) -> Result<Self> {
         let db = connection::EngineConnection::open(path)?;
         db.register_aggregates(|raw| unsafe {
+            count_having::install(raw)?;
             hll::install_aggregates(raw)?;
             kll_local::install(raw)
         })?;
@@ -412,6 +415,7 @@ impl Engine {
         type_names::install(&db)?;
         struct_eq::install(&db)?;
         db.execute_batch(include_str!("bignumeric.sql"))?;
+        generate_array::install(&db)?;
         db.execute_batch(include_str!("operators.sql"))?;
         db.execute_batch(include_str!("numeric_functions.sql"))?;
         db.execute_batch(include_str!("distance.sql"))?;
@@ -479,6 +483,9 @@ impl Engine {
         t: &str,
         rows: impl IntoIterator<Item = &'a Value>,
     ) -> Result<()> {
+        if t.ends_with("$__PARTITIONS_SUMMARY__") {
+            return Err(Error::Invalid("Partition summaries are read-only".into()));
+        }
         let meta = self.get_table(p, d, t)?;
         let fields = meta["schema"]["fields"].as_array().unwrap();
         let _history_mutation = self.history_table_mutation(p, d, t)?;
@@ -534,6 +541,10 @@ impl Engine {
         let repeated = fields.iter().any(rows::has_repeated);
         let nested_bytes = fields.iter().any(rows::has_nested_bytes);
         let pico_timestamps = fields.iter().any(rows::has_pico_timestamp);
+        let nested_timestamps: Vec<_> = fields
+            .iter()
+            .filter(|field| rows::has_nested_timestamp(field))
+            .collect();
         let bignumeric_fields: Vec<bool> = fields.iter().map(rows::has_bignumeric).collect();
         #[cfg(feature = "geo")]
         let geography = fields.iter().any(geo::contains_geography);
@@ -546,7 +557,12 @@ impl Engine {
             if batch.is_empty() {
                 break;
             }
-            let normalized = if repeated || geography || nested_bytes || pico_timestamps {
+            let normalized = if repeated
+                || geography
+                || nested_bytes
+                || pico_timestamps
+                || !nested_timestamps.is_empty()
+            {
                 let mut normalized: Vec<Value> = batch.iter().map(|row| (*row).clone()).collect();
                 if repeated {
                     rows::normalize_repeated(&mut normalized, fields)?;
@@ -576,6 +592,21 @@ impl Engine {
                                 field["name"].as_str().and_then(|name| row.get_mut(name))
                             {
                                 rows::normalize_pico_timestamp(
+                                    value,
+                                    field,
+                                    field["mode"] == "REPEATED",
+                                )?;
+                            }
+                        }
+                    }
+                }
+                if !nested_timestamps.is_empty() {
+                    for row in &mut normalized {
+                        for field in &nested_timestamps {
+                            if let Some(value) =
+                                field["name"].as_str().and_then(|name| row.get_mut(name))
+                            {
+                                rows::normalize_nested_timestamp(
                                     value,
                                     field,
                                     field["mode"] == "REPEATED",
@@ -623,19 +654,10 @@ impl Engine {
                                     )
                                 }
                                 Value::Bool(x) => (*x).into(),
-                                Value::Number(x) if field["type"] == "TIMESTAMP" => {
-                                    let micros = x.as_f64().unwrap() * 1_000_000.0;
-                                    if !micros.is_finite()
-                                        || micros < i64::MIN as f64
-                                        || micros >= i64::MAX as f64
-                                    {
-                                        return Err(Error::Invalid(
-                                            "Invalid timestamp value".into(),
-                                        ));
-                                    }
+                                Value::Number(_) if field["type"] == "TIMESTAMP" => {
                                     duckdb::types::Value::Timestamp(
                                         duckdb::types::TimeUnit::Microsecond,
-                                        micros.round() as i64,
+                                        rows::timestamp_micros(value.as_ref())?,
                                     )
                                 }
                                 Value::Number(x) => {
@@ -662,6 +684,13 @@ impl Engine {
                                                 "Invalid base64 value for field {n}"
                                             ))
                                         })?,
+                                    )
+                                }
+                                Value::String(_) if field["type"] == "TIMESTAMP" => {
+                                    let micros = rows::timestamp_micros(value.as_ref())?;
+                                    duckdb::types::Value::Timestamp(
+                                        duckdb::types::TimeUnit::Microsecond,
+                                        micros,
                                     )
                                 }
                                 Value::Object(object) if rows::is_pico_timestamp(field) => {
@@ -1961,6 +1990,9 @@ impl Engine {
         offset: u64,
         limit: usize,
     ) -> Result<QueryResult> {
+        if let Some(base) = t.strip_suffix("$__PARTITIONS_SUMMARY__") {
+            return self.read_partition_summary(p, d, base, offset, limit);
+        }
         let metadata = self.get_table(p, d, t)?;
         if metadata["type"] == "EXTERNAL" {
             return Err(Error::Invalid(

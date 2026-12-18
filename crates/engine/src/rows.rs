@@ -79,6 +79,67 @@ pub(crate) fn has_pico_timestamp(field: &Value) -> bool {
             .is_some_and(|fields| fields.iter().any(has_pico_timestamp))
 }
 
+pub(crate) fn has_nested_timestamp(field: &Value) -> bool {
+    (repeated(field) && field["type"] == "TIMESTAMP" && !is_pico_timestamp(field))
+        || field["fields"].as_array().is_some_and(|fields| {
+            fields.iter().any(|child| {
+                (child["type"] == "TIMESTAMP" && !is_pico_timestamp(child))
+                    || has_nested_timestamp(child)
+            })
+        })
+}
+
+pub(crate) fn timestamp_micros(value: &Value) -> Result<i64> {
+    let seconds = match value {
+        Value::String(text) => {
+            if let Some(micros) = crate::temporal::parse_timestamp(text) {
+                return Ok(micros);
+            }
+            text.parse::<f64>().ok()
+        }
+        Value::Number(number) => number.as_f64(),
+        _ => return Err(Error::Invalid("Invalid timestamp value".into())),
+    };
+    let micros = seconds.unwrap_or(f64::NAN) * 1_000_000.0;
+    if !micros.is_finite() || micros < i64::MIN as f64 || micros >= i64::MAX as f64 {
+        return Err(Error::Invalid("Invalid timestamp value".into()));
+    }
+    Ok(micros.round() as i64)
+}
+
+pub(crate) fn normalize_nested_timestamp(
+    value: &mut Value,
+    field: &Value,
+    repeated: bool,
+) -> Result<()> {
+    if value.is_null() {
+        return Ok(());
+    }
+    if repeated {
+        for item in value
+            .as_array_mut()
+            .ok_or_else(|| Error::Invalid("expected array".into()))?
+        {
+            normalize_nested_timestamp(item, field, false)?;
+        }
+    } else if field["type"] == "TIMESTAMP" && !is_pico_timestamp(field) {
+        let micros = timestamp_micros(value)?;
+        let timestamp = chrono::DateTime::from_timestamp_micros(micros)
+            .ok_or_else(|| Error::Invalid("Invalid timestamp value".into()))?;
+        *value = Value::String(timestamp.format("%Y-%m-%d %H:%M:%S%.6f").to_string());
+    } else if let Some(fields) = field["fields"].as_array() {
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| Error::Invalid("expected record".into()))?;
+        for child in fields {
+            if let Some(value) = child["name"].as_str().and_then(|name| object.get_mut(name)) {
+                normalize_nested_timestamp(value, child, self::repeated(child))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn normalize_pico_timestamp(
     value: &mut Value,
     field: &Value,

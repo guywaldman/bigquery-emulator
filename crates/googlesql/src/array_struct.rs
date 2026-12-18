@@ -121,6 +121,35 @@ fn nested_arrays(values: &[String], depth: usize) -> Result<Option<Vec<String>>,
     Ok(Some(result))
 }
 
+fn typed_null_struct_fields(value: &str) -> Option<Vec<String>> {
+    let value = value.trim();
+    if !value.get(..4)?.eq_ignore_ascii_case("CAST") {
+        return None;
+    }
+    let chars: Vec<char> = value.chars().collect();
+    if chars.get(4) != Some(&'(') {
+        return None;
+    }
+    let (args, end) = crate::function_args(&chars, 4).ok()?;
+    if end != chars.len() || args.len() != 1 {
+        return None;
+    }
+    let (value, typ) = crate::clause(&args[0], "AS")?;
+    let typ = typ.trim();
+    if !value.trim().eq_ignore_ascii_case("NULL") || !typ.get(..7)?.eq_ignore_ascii_case("STRUCT<")
+    {
+        return None;
+    }
+    let inner = typ.get(7..)?.strip_suffix('>')?;
+    Some(
+        crate::struct_type_fields(inner, 0)
+            .ok()?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect(),
+    )
+}
+
 pub(super) fn normalize(
     items: &[String],
     depth: usize,
@@ -130,11 +159,15 @@ pub(super) fn normalize(
         return Err("struct array nesting limit exceeded");
     }
     let mut parsed = Vec::with_capacity(items.len());
+    let mut typed_null_names = Vec::new();
     for (index, item) in items.iter().enumerate() {
         if index % 256 == 0 {
             crate::cancellation::check()?;
         }
         if item.trim().eq_ignore_ascii_case("NULL") {
+            parsed.push(None);
+        } else if let Some(names) = typed_null_struct_fields(item) {
+            typed_null_names.push(names);
             parsed.push(None);
         } else if let Some(value) = fields(item)? {
             parsed.push(Some(value));
@@ -146,6 +179,15 @@ pub(super) fn normalize(
         return Ok(None);
     };
     let names: Vec<String> = first.iter().map(|(name, _)| name.clone()).collect();
+    if typed_null_names.iter().any(|typed| {
+        typed.len() != names.len()
+            || typed
+                .iter()
+                .zip(&names)
+                .any(|(a, b)| !a.eq_ignore_ascii_case(b))
+    }) {
+        return Ok(None);
+    }
     if parsed.iter().flatten().any(|row| row.len() != names.len()) {
         return Err("struct array field count mismatch");
     }
@@ -166,7 +208,7 @@ pub(super) fn normalize(
     let mut output = Vec::with_capacity(items.len());
     for (row_index, row) in parsed.iter().enumerate() {
         let Some(row) = row else {
-            output.push("NULL".to_string());
+            output.push(crate::rewrite_functions(&items[row_index], depth + 1)?);
             continue;
         };
         let mut values = Vec::with_capacity(row.len());

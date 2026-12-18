@@ -13,6 +13,33 @@ fn ident(value: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn arithmetic_projection(value: &str) -> bool {
+    let mut expect_operand = true;
+    let mut saw_operator = false;
+    let mut i = 0;
+    let bytes = value.as_bytes();
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if expect_operand && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.'))
+            {
+                i += 1;
+            }
+            expect_operand = false;
+        } else if !expect_operand && matches!(bytes[i], b'+' | b'-' | b'*' | b'/') {
+            saw_operator = true;
+            expect_operand = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i == bytes.len() && saw_operator && !expect_operand
+}
+
 fn projection(value: &str) -> Option<String> {
     let value = value.trim();
     if let Some((expr, alias)) = super::clause(value, "AS")
@@ -21,6 +48,9 @@ fn projection(value: &str) -> Option<String> {
         return projection(expr);
     }
     if ident(value) {
+        return Some(value.to_string());
+    }
+    if arithmetic_projection(value) {
         return Some(value.to_string());
     }
     for function in ["UPPER", "LOWER", "ABS"] {
@@ -41,6 +71,7 @@ fn projection(value: &str) -> Option<String> {
 fn list(
     value: &str,
     projections: &[Option<String>],
+    aliases: &[(String, String)],
     unresolved: &mut bool,
     depth: usize,
 ) -> Result<Option<String>, &'static str> {
@@ -61,6 +92,11 @@ fn list(
                 .cloned();
             *unresolved |= resolved.is_none();
             resolved
+        } else if let Some((_, expression)) = aliases
+            .iter()
+            .find(|(alias, _)| alias.eq_ignore_ascii_case(trimmed))
+        {
+            Some(expression.clone())
         } else {
             let (prefix, rest) = ["ROLLUP", "CUBE"]
                 .iter()
@@ -75,7 +111,8 @@ fn list(
                 let chars: Vec<char> = rest.chars().collect();
                 super::lexer::parenthesis_end(&chars, 0).ok() == Some(chars.len())
             } {
-                list(rest, projections, unresolved, depth + 1)?.map(|s| format!("{prefix}{s}"))
+                list(rest, projections, aliases, unresolved, depth + 1)?
+                    .map(|s| format!("{prefix}{s}"))
             } else {
                 None
             }
@@ -135,13 +172,41 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     let chars: Vec<char> = format!("({projection_text})").chars().collect();
     let (items, _) = super::function_args(&chars, 0)?;
     let projections: Vec<_> = items.iter().map(|item| projection(item)).collect();
+    let aliases: Vec<_> = items
+        .iter()
+        .zip(&projections)
+        .filter_map(|(item, expression)| {
+            let (expr, alias) = super::clause(item, "AS")?;
+            let alias = alias.trim();
+            if !ident(alias) || !expr.chars().any(|c| matches!(c, '+' | '-' | '*' | '/')) {
+                return None;
+            }
+            Some((alias.to_string(), expression.as_ref()?.clone()))
+        })
+        .collect();
+    if projections
+        .iter()
+        .flatten()
+        .any(|p| p.len().saturating_mul(rest.len()) > 1_048_576)
+    {
+        return Ok(Cow::Borrowed(sql));
+    }
     let mut unresolved = false;
-    let Some(rewritten) = list(rest, &projections, &mut unresolved, 0)? else {
+    let Some(rewritten) = list(rest, &projections, &[], &mut unresolved, 0)? else {
         return Ok(Cow::Borrowed(sql));
     };
     if unresolved {
         return Ok(Cow::Borrowed(sql));
     }
+    if aliases.iter().enumerate().any(|(i, (name, _))| {
+        aliases[..i]
+            .iter()
+            .any(|(other, _)| other.eq_ignore_ascii_case(name))
+    }) {
+        return Ok(Cow::Borrowed(sql));
+    }
+    let rewritten =
+        list(&rewritten, &projections, &aliases, &mut unresolved, 0)?.unwrap_or(rewritten);
     Ok(Cow::Owned(format!(
         "{prefix} SELECT {projection_text} FROM {source} GROUP BY {word}{rewritten}"
     )))
@@ -153,8 +218,23 @@ mod tests {
 
     #[test]
     fn unresolved_ordinals_do_not_partially_rewrite() {
-        let sql = "SELECT a + 1 AS b, a FROM t GROUP BY GROUPING SETS(1, 2)";
+        let sql = "SELECT COALESCE(a, 1) AS b, a FROM t GROUP BY GROUPING SETS(1, 2)";
         assert_eq!(rewrite(sql).unwrap(), sql);
+    }
+
+    #[test]
+    fn arithmetic_projection_is_resolved_in_grouping_sets() {
+        let sql = "SELECT a + 1 AS next FROM t GROUP BY GROUPING SETS(1, a + 1)";
+        let out = rewrite(sql).unwrap();
+        assert!(out.contains("GROUPING SETS(a + 1,  a + 1)"), "{out}");
+    }
+
+    #[test]
+    fn unsupported_projection_does_not_rewrite() {
+        for expression in ["a + 1 b", "a--b", "a/*b*/c", "a + CASE WHEN b THEN c END"] {
+            let sql = alloc::format!("SELECT {expression} FROM t GROUP BY GROUPING SETS(1)");
+            assert_eq!(rewrite(&sql).unwrap(), sql);
+        }
     }
 
     #[test]

@@ -503,7 +503,7 @@ pub fn translate_typed(
                         out.push_str("CAST(make_timestamp(epoch_us(now())) AS TIME)")
                     }
                     "COUNTIF" => out.push_str("COUNT_IF"),
-                    "GENERATE_ARRAY" => out.push_str("GENERATE_SERIES"),
+                    "GENERATE_ARRAY" => out.push_str("bq_internal.generate_array"),
                     "EXCEPT" if out.trim_end().ends_with('*') => out.push_str("EXCLUDE"),
                     _ => out.push_str(&word),
                 };
@@ -1505,6 +1505,44 @@ fn rewrite_functions_mode(
                     out.push_str(&format!(
                         "COUNT(DISTINCT bq_collation_key({value}, {spec}))"
                     ));
+                    i = end;
+                    continue;
+                }
+                if let [arg] = args.as_slice()
+                    && let Some((value, key, extremum)) = clause(arg, "HAVING MIN")
+                        .map(|(v, k)| (v, k, "min"))
+                        .or_else(|| clause(arg, "HAVING MAX").map(|(v, k)| (v, k, "max")))
+                {
+                    let tail = recursive_sets::skip_trivia(&chars, end)?;
+                    if chars.get(tail..tail + 4).is_some_and(|word| {
+                        word.iter()
+                            .zip("OVER".chars())
+                            .all(|(a, b)| a.eq_ignore_ascii_case(&b))
+                    }) && chars
+                        .get(tail + 4)
+                        .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != '_')
+                    {
+                        return Err("HAVING modifier is not allowed with OVER");
+                    }
+                    let (value, key) = (value.trim(), key.trim());
+                    let simple = |text: &str| {
+                        text.split('.').all(|part| {
+                            let mut chars = part.chars();
+                            chars
+                                .next()
+                                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        })
+                    };
+                    if !simple(key) || !(value == "*" || simple(value)) {
+                        return Err("unsupported COUNT HAVING expression");
+                    }
+                    let included = if value == "*" {
+                        "1".to_string()
+                    } else {
+                        format!("CAST({value} IS NOT NULL AS BIGINT)")
+                    };
+                    out.push_str(&format!("bq_count_having_{extremum}(CASE WHEN {key} IS NULL THEN NULL ELSE create_sort_key(bq_internal.`orderable`({key}, {key}), 'ASC NULLS LAST') END, {included}, CAST(CASE WHEN typeof({key}) IN ('FLOAT', 'DOUBLE') THEN coalesce(isnan(TRY_CAST({key} AS DOUBLE)), FALSE) ELSE FALSE END AS BIGINT))"));
                     i = end;
                     continue;
                 }

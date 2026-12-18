@@ -530,3 +530,85 @@ fn nested_delete_filters_arrays_atomically() {
             .is_err()
     );
 }
+
+#[test]
+fn nested_scalar_update_is_atomic() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.query("p", "CREATE TABLE `p.d.t` AS SELECT 1 AS id, [1,2,3] AS a UNION ALL SELECT 2, CAST(NULL AS ARRAY<INT64>)", &json!({})).unwrap();
+    let result = e
+        .query(
+            "p",
+            "UPDATE `p.d.t` SET (UPDATE a SET a = a + 10 WHERE a > 1) WHERE id = 1",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(result.dml_affected_rows, Some(1));
+    assert_eq!(
+        e.query("p", "SELECT a FROM `p.d.t` WHERE id=1", &json!({}))
+            .unwrap()
+            .rows[0]["a"],
+        json!([1, 12, 13])
+    );
+    assert!(
+        e.query(
+            "p",
+            "UPDATE `p.d.t` SET (UPDATE a SET a = 0 WHERE TRUE)",
+            &json!({})
+        )
+        .is_err()
+    );
+    assert_eq!(
+        e.query("p", "SELECT a FROM `p.d.t` WHERE id=1", &json!({}))
+            .unwrap()
+            .rows[0]["a"],
+        json!([1, 12, 13])
+    );
+}
+
+#[test]
+fn nested_scalar_insert_appends_in_order_and_is_atomic() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.query("p", "CREATE TABLE `p.d.t` AS SELECT 1 AS id, [1,2] AS a UNION ALL SELECT 2, CAST([] AS ARRAY<INT64>) UNION ALL SELECT 3, CAST(NULL AS ARRAY<INT64>)", &json!({})).unwrap();
+    let result = e
+        .query(
+            "p",
+            "UPDATE `p.d.t` SET (INSERT a VALUES (10), (20)) WHERE id < 3",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(result.dml_affected_rows, Some(2));
+    let rows = e
+        .query(
+            "p",
+            "SELECT id,a FROM `p.d.t` WHERE id < 3 ORDER BY id",
+            &json!({}),
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        vec![json!({"id":1,"a":[1,2,10,20]}), json!({"id":2,"a":[10,20]})]
+    );
+    assert!(
+        e.query("p", "UPDATE `p.d.t` SET (INSERT a VALUES (30))", &json!({}))
+            .is_err()
+    );
+    assert_eq!(
+        e.query("p", "SELECT a FROM `p.d.t` WHERE id=1", &json!({}))
+            .unwrap()
+            .rows[0]["a"],
+        json!([1, 2, 10, 20])
+    );
+    assert!(
+        e.query(
+            "p",
+            "UPDATE `p.d.t` SET (INSERT a VALUES (1,2)) WHERE id=1",
+            &json!({})
+        )
+        .is_err()
+    );
+}

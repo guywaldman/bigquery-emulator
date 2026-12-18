@@ -86,6 +86,11 @@ pub(crate) fn query(
     } else if text.starts_with("Parser Error:") {
         "Syntax error in query".into()
     } else if let Some(message) = [
+        "Sequence step cannot be 0",
+        "Sequence arguments cannot be NaN",
+        "Sequence step cannot be infinite",
+        "Generated array exceeds size limit",
+        "Generated arrays exceed batch size limit",
         "Invalid UTF-8 bytes",
         "Invalid ASCII input",
         "Invalid regular expression",

@@ -91,7 +91,7 @@ fn kind(value: &str) -> Option<Kind> {
     None
 }
 
-fn promote(values: &mut [String]) -> Result<(), &'static str> {
+fn promote(values: &mut [String], union: bool) -> Result<(), &'static str> {
     let Some(kinds): Option<Vec<_>> = values.iter().map(|v| kind(v)).collect() else {
         return Ok(());
     };
@@ -134,10 +134,9 @@ fn promote(values: &mut [String]) -> Result<(), &'static str> {
         }
         return Ok(());
     }
-    let float = values
-        .iter()
-        .zip(&kinds)
-        .any(|(value, kind)| *kind == Kind::Float && value.trim().parse::<f64>().is_err());
+    let float = values.iter().zip(&kinds).any(|(value, kind)| {
+        *kind == Kind::Float && (!union || value.trim().parse::<f64>().is_err())
+    });
     for (value, kind) in values.iter_mut().zip(kinds) {
         if !float && kind == Kind::Float {
             *value = format!("CAST('{}' AS BIGNUMERIC)", value.trim());
@@ -333,9 +332,9 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                         .map(|a| inner(a, depth + 1))
                         .collect::<Result<Vec<_>, _>>()?;
                     if conditional && args.len() == 3 {
-                        promote(&mut args[1..])?;
+                        promote(&mut args[1..], false)?;
                     } else if !conditional {
-                        promote(&mut args)?;
+                        promote(&mut args, false)?;
                     }
                     out.push_str(&format!("{word}({})", args.join(", ")));
                     i = end;
@@ -361,7 +360,7 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                         .iter()
                         .map(|a| inner(a, depth + 1))
                         .collect::<Result<Vec<_>, _>>()?;
-                    promote(&mut values)?;
+                    promote(&mut values, false)?;
                     out.push('[');
                     out.push_str(&values.join(", "));
                     out.push(']');
@@ -497,7 +496,7 @@ fn simple_union(sql: &mut String, unions: &[core::ops::Range<usize>]) -> Result<
     }
     for column in 0..rows[0].len() {
         let mut values: Vec<String> = rows.iter().map(|row| row[column].0.clone()).collect();
-        promote(&mut values)?;
+        promote(&mut values, true)?;
         if values
             .iter()
             .any(|v| v.trim().to_ascii_uppercase().ends_with(" AS UINT64)"))

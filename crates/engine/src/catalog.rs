@@ -275,6 +275,9 @@ impl Engine {
             .and_then(Value::as_str)
             .ok_or_else(|| Error::Invalid("missing tableId".into()))?
             .to_owned();
+        if t.ends_with("$__PARTITIONS_SUMMARY__") {
+            return Err(Error::Invalid("Partition summaries are read-only".into()));
+        }
         let _creation_guard = self.table_creation_lock(p, d, &t)?;
         let view = v.get("view").filter(|v| !v.is_null()).is_some();
         let external = !v["externalDataConfiguration"].is_null();
@@ -378,6 +381,13 @@ impl Engine {
         Ok(v)
     }
     pub fn get_table(&self, p: &str, d: &str, t: &str) -> Result<Value> {
+        if let Some(base) = t.strip_suffix("$__PARTITIONS_SUMMARY__") {
+            if base.is_empty() || base.contains('$') {
+                return Err(Error::Invalid("Invalid partition summary table".into()));
+            }
+            let (resource, _) = self.partition_summary(p, d, base)?;
+            return Ok(resource);
+        }
         let insensitive = self.get_dataset(p, d)?["isCaseInsensitive"]
             .as_bool()
             .unwrap_or(false);
@@ -458,7 +468,105 @@ impl Engine {
         resource["schema"] = json!({"fields":fields});
         Ok(resource)
     }
+    pub(crate) fn partition_summary(
+        &self,
+        p: &str,
+        d: &str,
+        table: &str,
+    ) -> Result<(Value, String)> {
+        if table.is_empty() || table.contains('$') {
+            return Err(Error::Invalid("Invalid partition summary table".into()));
+        }
+        let base = self.get_table(p, d, table)?;
+        let partition = &base["timePartitioning"];
+        let field = partition["field"].as_str().ok_or_else(|| {
+            Error::Invalid("Partition summary requires a time-partitioned field".into())
+        })?;
+        let format = match partition["type"].as_str().unwrap_or("DAY") {
+            "DAY" => "%Y%m%d",
+            "HOUR" => "%Y%m%d%H",
+            "MONTH" => "%Y%m",
+            "YEAR" => "%Y",
+            _ => return Err(Error::Invalid("Unsupported partition granularity".into())),
+        };
+        let fields = base["schema"]["fields"]
+            .as_array()
+            .ok_or_else(|| Error::Invalid("Table has no schema".into()))?;
+        let partition_field = fields
+            .iter()
+            .find(|candidate| {
+                candidate["name"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(field))
+            })
+            .ok_or_else(|| Error::Invalid("Partition field not found".into()))?;
+        if partition_field["mode"] == "REPEATED"
+            || !matches!(
+                partition_field["type"].as_str(),
+                Some("DATE" | "TIMESTAMP" | "DATETIME")
+            )
+        {
+            return Err(Error::Invalid("Invalid partition field".into()));
+        }
+        let field = ident(partition_field["name"].as_str().unwrap_or_default());
+        let actual = base["tableReference"]["tableId"]
+            .as_str()
+            .ok_or_else(|| Error::Internal("Missing table reference".into()))?;
+        let name = format!("{actual}$__PARTITIONS_SUMMARY__");
+        let resource = json!({"kind":"bigquery#table", "id":format!("{p}:{d}.{name}"), "type":"TABLE", "tableReference":{"projectId":p,"datasetId":d,"tableId":name}, "schema":{"fields":[{"name":"partition_id","type":"STRING","mode":"NULLABLE"}]}});
+        let sql = format!(
+            "SELECT DISTINCT COALESCE(strftime(CAST({field} AS TIMESTAMP), '{format}'), '__NULL__') AS partition_id FROM {}",
+            tbl(p, d, actual)
+        );
+        Ok((resource, sql))
+    }
+
+    pub(crate) fn read_partition_summary(
+        &self,
+        p: &str,
+        d: &str,
+        table: &str,
+        offset: u64,
+        limit: usize,
+    ) -> Result<crate::QueryResult> {
+        let (resource, sql) = self.partition_summary(p, d, table)?;
+        let mut result = self.query_mode(
+            p,
+            &format!("SELECT partition_id, count(*) OVER () AS __bq_total FROM ({sql}) ORDER BY partition_id LIMIT {limit} OFFSET {offset}"),
+            &json!({}),
+            crate::QueryMode::Native,
+        )?;
+        let total = if let Some(row) = result.rows.first() {
+            row["__bq_total"]
+                .as_u64()
+                .ok_or_else(|| Error::Internal("Invalid partition count".into()))?
+        } else if offset == 0 && limit != 0 {
+            0
+        } else {
+            let count = self.query_mode(
+                p,
+                &format!("SELECT count(*) AS n FROM ({sql})"),
+                &json!({}),
+                crate::QueryMode::Native,
+            )?;
+            count.rows[0]["n"]
+                .as_u64()
+                .ok_or_else(|| Error::Internal("Invalid partition count".into()))?
+        };
+        for row in &mut result.rows {
+            if let Some(object) = row.as_object_mut() {
+                object.remove("__bq_total");
+            }
+        }
+        result.total_rows = total;
+        result.schema = resource["schema"].clone();
+        Ok(result)
+    }
+
     pub fn table_row_count(&self, p: &str, d: &str, t: &str) -> Result<u64> {
+        if let Some(base) = t.strip_suffix("$__PARTITIONS_SUMMARY__") {
+            return Ok(self.read_partition_summary(p, d, base, 0, 0)?.total_rows);
+        }
         let db = self.lock()?;
         let metadata: Option<String> = db.query_row("SELECT json_extract_string(e.resource,'$.type') FROM bq_empty_tables e JOIN bq_datasets d ON e.project=d.project AND e.dataset=d.name WHERE e.project=? AND e.dataset=? AND (e.name=? OR (coalesce(json_extract_string(d.resource,'$.isCaseInsensitive')='true',false) AND lower(e.name)=lower(?)))", params![p,d,t,t], |row| row.get(0)).optional()?;
         if metadata.as_deref() == Some("EXTERNAL") {
@@ -484,6 +592,9 @@ impl Engine {
         patch: Value,
         replace: bool,
     ) -> Result<Value> {
+        if t.ends_with("$__PARTITIONS_SUMMARY__") {
+            return Err(Error::Invalid("Partition summaries are read-only".into()));
+        }
         let current = self.get_table(p, d, t)?;
         let _history_mutation = self.history_table_mutation(p, d, t)?;
         let t = current["tableReference"]["tableId"]
@@ -666,6 +777,9 @@ impl Engine {
         Ok(tables)
     }
     pub fn delete_table(&self, p: &str, d: &str, t: &str) -> Result<()> {
+        if t.ends_with("$__PARTITIONS_SUMMARY__") {
+            return Err(Error::Invalid("Partition summaries are read-only".into()));
+        }
         let _history_mutation = self.history_table_mutation(p, d, t)?;
         let table = self.get_table(p, d, t)?;
         let db = self.lock()?;

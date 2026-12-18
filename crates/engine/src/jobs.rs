@@ -12,6 +12,9 @@ impl Engine {
         rows: &[Value],
         config: &Value,
     ) -> Result<()> {
+        if t.ends_with("$__PARTITIONS_SUMMARY__") {
+            return Err(Error::Invalid("Partition summaries are read-only".into()));
+        }
         let (t, decorator) = t
             .split_once('$')
             .map_or((t, None), |(base, day)| (base, Some(day)));

@@ -100,6 +100,8 @@ def verified_error(expected, status, response):
         re.I,
     ):
         return message == "JSON input is not an integer"
+    if re.fullmatch(r"ERROR:\s*generic::out_of_range:\s*Sequence step cannot be 0\.\s*", expected):
+        return message == "Sequence step cannot be 0"
     json_int_error = re.fullmatch(
         r"ERROR:\s*generic::out_of_range:\s*The provided JSON number:\s*([^\s]+)\s+cannot be converted to an? (int32|int64|uint32|uint64)\s*",
         expected,

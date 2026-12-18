@@ -380,6 +380,10 @@ class ExpectedValuesTest(unittest.TestCase):
         self.assertFalse(verified_error(cast_range, 400, error("INT32 cast out of range: -1")))
         self.assertFalse(verified_error(cast_range, 400, error("Invalid query")))
         self.assertFalse(verified_error(cast_range, 500, error("UINT32 cast out of range: -1")))
+        zero_step = "ERROR: generic::out_of_range: Sequence step cannot be 0."
+        self.assertTrue(verified_error(zero_step, 400, error("Sequence step cannot be 0")))
+        self.assertFalse(verified_error(zero_step, 400, error("Invalid query")))
+        self.assertFalse(verified_error(zero_step, 500, error("Sequence step cannot be 0")))
         nonfinite = "ERROR: generic::out_of_range: NaN is not a valid JSON number"
         self.assertTrue(verified_error(nonfinite, 400, error("NaN is not a valid JSON number")))
         self.assertFalse(verified_error(nonfinite, 400, error("Infinity is not a valid JSON number")))
