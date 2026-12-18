@@ -18,6 +18,7 @@ mod grouping_ordinals;
 mod grouping_projection;
 mod lexer;
 mod literals;
+mod match_recognize;
 mod offset_ident;
 mod pipe;
 mod pipe_if;
@@ -96,6 +97,7 @@ pub fn translate_typed(
     let sql = group_all::rewrite(&sql)?;
     let sql = gap_fill::rewrite(&sql)?;
     let sql = range_sessionize::rewrite(&sql)?;
+    let sql = match_recognize::rewrite(&sql)?;
     let sql = pipe::rewrite(&sql)?;
     let sql = offset_ident::rewrite(&sql)?;
     let sql = pivot_names::rewrite(&sql)?;

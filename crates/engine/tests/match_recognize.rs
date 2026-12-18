@@ -1,0 +1,122 @@
+use serde_json::json;
+
+#[test]
+fn fixed_patterns() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    for (stage, expected) in [
+        (
+            "",
+            vec![
+                json!({"start":1,"finish":2,"cnt":2}),
+                json!({"start":3,"finish":4,"cnt":2}),
+            ],
+        ),
+        (
+            "AFTER MATCH SKIP TO NEXT ROW",
+            vec![
+                json!({"start":1,"finish":2,"cnt":2}),
+                json!({"start":2,"finish":3,"cnt":2}),
+                json!({"start":3,"finish":4,"cnt":2}),
+            ],
+        ),
+    ] {
+        let spec = format!(
+            "ORDER BY x MEASURES MIN(x) AS start, MAX(x) AS finish, COUNT(*) AS cnt {stage} PATTERN (a b) DEFINE a AS x > 0, b AS x > 0"
+        );
+        let sql = format!(
+            "WITH t AS (SELECT x FROM UNNEST([1,2,3,4]) x) SELECT * FROM t MATCH_RECOGNIZE({spec}) ORDER BY start"
+        );
+        let result = engine
+            .query("p", &sql, &json!({}))
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(result.rows, expected, "{sql}");
+        let sql = format!(
+            "FROM (SELECT x FROM UNNEST([1,2,3,4]) x) |> MATCH_RECOGNIZE({spec}) |> ORDER BY start"
+        );
+        let result = engine
+            .query("p", &sql, &json!({}))
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(result.rows, expected, "{sql}");
+    }
+}
+
+#[test]
+fn partition_single_and_rejection() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let sql = "WITH t AS (SELECT 1 AS k, 1 AS x UNION ALL SELECT 1, 2 UNION ALL SELECT 2, 1 UNION ALL SELECT 2, 3) SELECT * FROM t MATCH_RECOGNIZE(PARTITION BY k ORDER BY x MEASURES SUM(x) AS total PATTERN (a) DEFINE a AS x > 1) ORDER BY k";
+    assert_eq!(
+        engine.query("p", sql, &json!({})).unwrap().rows,
+        vec![json!({"k":1,"total":2}), json!({"k":2,"total":3})]
+    );
+    let sql = "WITH t AS (SELECT 1 AS x) SELECT * FROM t MATCH_RECOGNIZE(ORDER BY x MEASURES COUNT(*) AS n PATTERN (a+) DEFINE a AS TRUE)";
+    assert!(engine.query("p", sql, &json!({})).is_err());
+    assert_eq!(
+        engine
+            .query("p", "SELECT 1 AS match_recognize", &json!({}))
+            .unwrap()
+            .rows,
+        vec![json!({"match_recognize":1})]
+    );
+    assert_eq!(
+        engine
+            .query("p", "SELECT 'MATCH_RECOGNIZE(foo)' AS s", &json!({}))
+            .unwrap()
+            .rows,
+        vec![json!({"s":"MATCH_RECOGNIZE(foo)"})]
+    );
+}
+
+#[test]
+fn gaps_restart_greedy_selection() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let sql = "WITH t AS (SELECT x FROM UNNEST([1,2,3,4,5,6,7]) x) SELECT * FROM t MATCH_RECOGNIZE(ORDER BY x MEASURES MIN(x) AS start, SUM(x) AS total PATTERN (a b) DEFINE a AS x != 3, b AS x != 3) ORDER BY start";
+    assert_eq!(
+        engine.query("p", sql, &json!({})).unwrap().rows,
+        vec![
+            json!({"start":1,"total":3}),
+            json!({"start":4,"total":9}),
+            json!({"start":6,"total":13})
+        ]
+    );
+    let sql = "WITH t AS (SELECT 1 AS x) SELECT * FROM t MATCH_RECOGNIZE(ORDER BY x MEASURES COUNT(*) AS n PATTERN (a) DEFINE a AS FALSE)";
+    assert!(engine.query("p", sql, &json!({})).unwrap().rows.is_empty());
+}
+
+#[test]
+fn pinned_fixed_pattern() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let input = "SELECT 1 AS rowid, 100 AS y, 1000 AS z UNION ALL SELECT 2,100,1000 UNION ALL SELECT 3,100,1001 UNION ALL SELECT 4,100,1002 UNION ALL SELECT 5,100,1003 UNION ALL SELECT 6,100,1004 UNION ALL SELECT 7,101,1000 UNION ALL SELECT 8,101,1001 UNION ALL SELECT 9,101,1002 UNION ALL SELECT 10,100,1000 UNION ALL SELECT 11,101,1001 UNION ALL SELECT 12,102,1002";
+    let spec = "ORDER BY rowid + rowid MEASURES max(z+z) AS m PATTERN ( a b ) DEFINE a AS y = 100, b AS y = 101";
+    for sql in [
+        format!("WITH t1 AS ({input}) SELECT * FROM t1 MATCH_RECOGNIZE({spec}) ORDER BY m"),
+        format!("WITH t1 AS ({input}) FROM t1 |> MATCH_RECOGNIZE({spec}) |> ORDER BY m"),
+    ] {
+        assert_eq!(
+            engine
+                .query("p", &sql, &json!({}))
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+                .rows,
+            vec![json!({"m":2002}), json!({"m":2008})]
+        );
+    }
+}
+
+#[test]
+fn match_number_and_ordered_arrays() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let sql = "WITH t AS (SELECT x FROM UNNEST([4,1,3,2]) x) SELECT * FROM t MATCH_RECOGNIZE(ORDER BY x MEASURES MATCH_NUMBER() AS n, ARRAY_AGG(x) AS xs PATTERN (a b) DEFINE a AS TRUE, b AS TRUE) ORDER BY n";
+    assert_eq!(
+        engine
+            .query("p", sql, &json!({}))
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .rows,
+        vec![json!({"n":1,"xs":[1,2]}), json!({"n":2,"xs":[3,4]})]
+    );
+}
+
+#[test]
+fn rejects_reserved_source_column() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let sql = "WITH t AS (SELECT 1 AS x, 9 AS __bq_mr_i) SELECT * FROM t MATCH_RECOGNIZE(ORDER BY x MEASURES SUM(x) AS total PATTERN (a) DEFINE a AS TRUE)";
+    assert!(engine.query("p", sql, &json!({})).is_err());
+}

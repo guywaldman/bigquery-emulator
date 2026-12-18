@@ -309,6 +309,13 @@ async fn insert_all_rejects_null_array_elements_without_partial_writes() {
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
     assert!(body["insertErrors"].is_array(), "{body}");
+    assert_eq!(body["insertErrors"][0]["errors"][0]["reason"], "stopped");
+    assert_eq!(body["insertErrors"][1]["index"], 1);
+    assert_eq!(body["insertErrors"][1]["errors"][0]["reason"], "invalid");
+    assert_eq!(
+        body["insertErrors"][1]["errors"][0]["message"],
+        "Array field j cannot contain null elements"
+    );
     assert_eq!(engine.table_row_count("p", "d", "t").unwrap(), 0);
     assert!(
         engine
@@ -316,6 +323,14 @@ async fn insert_all_rejects_null_array_elements_without_partial_writes() {
             .is_err()
     );
     engine
-        .insert("p", "d", "t", &[json!({"j":[],"r":null})])
+        .insert("p", "d", "t", &[json!({"j":["null"],"r":null})])
         .unwrap();
+    let row = engine
+        .query(
+            "p",
+            "SELECT JSON_TYPE(j[OFFSET(0)]) AS kind FROM `p.d.t`",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(row.rows[0]["kind"], "null");
 }

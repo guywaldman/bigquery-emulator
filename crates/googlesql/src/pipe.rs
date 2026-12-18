@@ -62,6 +62,10 @@ fn nested(sql: &str, depth: usize) -> Result<Cow<'_, str>, &'static str> {
     }
 }
 
+fn wrapper(prefix: String, suffix: String) -> (String, String) {
+    (prefix, format!("\n) AS __bq_pipe{suffix}"))
+}
+
 fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     crate::cancellation::check()?;
     if !sql.contains("|>") {
@@ -129,11 +133,28 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     let mut wrappers = Vec::new();
     for part in &parts[1..] {
         let stage = part.trim();
+        const MATCH_RECOGNIZE: &str = "MATCH_RECOGNIZE";
+        let keyword_len = MATCH_RECOGNIZE.len();
+        if stage
+            .get(..keyword_len)
+            .is_some_and(|s| s.eq_ignore_ascii_case(MATCH_RECOGNIZE))
+            && stage
+                .as_bytes()
+                .get(keyword_len)
+                .is_none_or(|c| *c == b'(' || c.is_ascii_whitespace())
+        {
+            let (prefix, suffix) = super::match_recognize::wrap(&stage[keyword_len..])?;
+            wrappers.push((prefix, suffix));
+            continue;
+        }
         let end = stage.find(char::is_whitespace).unwrap_or(stage.len());
         let (kind, rest) = stage.split_at(end);
         let rest = rest.trim();
         if kind.eq_ignore_ascii_case("DISTINCT") && rest.is_empty() {
-            wrappers.push((String::from("SELECT DISTINCT * FROM ("), String::new()));
+            wrappers.push(wrapper(
+                String::from("SELECT DISTINCT * FROM ("),
+                String::new(),
+            ));
             continue;
         }
         if rest.is_empty() {
@@ -182,7 +203,7 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                     suffix.push_str(&format!(" ORDER BY {}", ordering.join(", ")));
                 }
             }
-            wrappers.push((format!("SELECT {projection} FROM ("), suffix));
+            wrappers.push(wrapper(format!("SELECT {projection} FROM ("), suffix));
         } else if kind.eq_ignore_ascii_case("SET") {
             let chars: Vec<char> = format!("({rest})").chars().collect();
             let (assignments, _) = crate::lexer::function_args(&chars, 0)?;
@@ -203,7 +224,7 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                 }
                 replacements.push(format!("{expression} AS {name}"));
             }
-            wrappers.push((
+            wrappers.push(wrapper(
                 format!("SELECT * REPLACE ({}) FROM (", replacements.join(", ")),
                 String::new(),
             ));
@@ -255,9 +276,9 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
             if suffix.is_empty() {
                 return Ok(Cow::Borrowed(sql));
             }
-            wrappers.push((String::from("SELECT * FROM ("), suffix));
+            wrappers.push(wrapper(String::from("SELECT * FROM ("), suffix));
         } else if kind.eq_ignore_ascii_case("WINDOW") {
-            wrappers.push((format!("SELECT *, {rest} FROM ("), String::new()));
+            wrappers.push(wrapper(format!("SELECT *, {rest} FROM ("), String::new()));
         } else if kind.eq_ignore_ascii_case("SELECT") || kind.eq_ignore_ascii_case("EXTEND") {
             let (projection, window) = super::clause(rest, "WINDOW")
                 .map_or((rest, String::new()), |(projection, window)| {
@@ -268,13 +289,25 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
             } else {
                 ""
             };
-            wrappers.push((format!("SELECT {prefix}{projection}\nFROM ("), window));
+            wrappers.push(wrapper(
+                format!("SELECT {prefix}{projection}\nFROM ("),
+                window,
+            ));
         } else if kind.eq_ignore_ascii_case("DROP") {
-            wrappers.push((format!("SELECT * EXCLUDE ({rest}\n) FROM ("), String::new()));
+            wrappers.push(wrapper(
+                format!("SELECT * EXCLUDE ({rest}\n) FROM ("),
+                String::new(),
+            ));
         } else if kind.eq_ignore_ascii_case("RENAME") {
-            wrappers.push((format!("SELECT * RENAME ({rest}\n) FROM ("), String::new()));
+            wrappers.push(wrapper(
+                format!("SELECT * RENAME ({rest}\n) FROM ("),
+                String::new(),
+            ));
         } else if kind.eq_ignore_ascii_case("WHERE") {
-            wrappers.push((String::from("SELECT * FROM ("), format!(" WHERE {rest}\n")));
+            wrappers.push(wrapper(
+                String::from("SELECT * FROM ("),
+                format!(" WHERE {rest}\n"),
+            ));
         } else if kind.eq_ignore_ascii_case("JOIN")
             || kind.eq_ignore_ascii_case("ORDER")
             || kind.eq_ignore_ascii_case("LIMIT")
@@ -286,7 +319,10 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                     .get(..4)
                     .is_some_and(|s| s.eq_ignore_ascii_case("JOIN")))
         {
-            wrappers.push((String::from("SELECT * FROM ("), format!(" {stage}\n")));
+            wrappers.push(wrapper(
+                String::from("SELECT * FROM ("),
+                format!(" {stage}\n"),
+            ));
         } else {
             return Ok(Cow::Borrowed(sql));
         }
@@ -297,7 +333,6 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     }
     output.push_str(&query);
     for (_, suffix) in wrappers {
-        output.push_str("\n) AS __bq_pipe");
         output.push_str(&suffix);
     }
     Ok(Cow::Owned(output))

@@ -1,0 +1,66 @@
+use axum::{
+    body::{Body, to_bytes},
+    http::Request,
+};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+#[tokio::test]
+async fn fixed_pattern_results_and_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    for query in [
+        "WITH t AS (SELECT x FROM UNNEST([1,2,3,4]) x) SELECT * FROM t MATCH_RECOGNIZE(ORDER BY x MEASURES MIN(x) AS start, SUM(x) AS total PATTERN (a b) DEFINE a AS x > 0, b AS x > 0) ORDER BY start",
+        "FROM (SELECT x FROM UNNEST([1,2,3,4]) x) |> MATCH_RECOGNIZE(ORDER BY x MEASURES MIN(x) AS start, SUM(x) AS total PATTERN (a b) DEFINE a AS x > 0, b AS x > 0) |> ORDER BY start",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/bigquery/v2/projects/p/queries")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"query":query,"useLegacySql":false}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap())
+                .unwrap();
+        assert!(status.is_success(), "{body}");
+        assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
+        assert_eq!(body["schema"]["fields"][1]["type"], "INTEGER");
+        assert_eq!(
+            body["rows"],
+            json!([{"f":[{"v":"1"},{"v":"3"}]},{"f":[{"v":"3"},{"v":"7"}]}])
+        );
+    }
+    let query = "WITH t AS (SELECT x FROM UNNEST([4,1,3,2]) x) SELECT * FROM t MATCH_RECOGNIZE(ORDER BY x MEASURES MATCH_NUMBER() AS n, ARRAY_AGG(x) AS xs PATTERN (a b) DEFINE a AS TRUE, b AS TRUE) ORDER BY n";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":query,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert!(status.is_success(), "{body}");
+    assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
+    assert_eq!(body["schema"]["fields"][1]["type"], "INTEGER");
+    assert_eq!(body["schema"]["fields"][1]["mode"], "REPEATED");
+    assert_eq!(
+        body["rows"],
+        json!([{"f":[{"v":"1"},{"v":[{"v":"1"},{"v":"2"}]}]},{"f":[{"v":"2"},{"v":[{"v":"3"},{"v":"4"}]}]}])
+    );
+}
