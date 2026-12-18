@@ -265,15 +265,29 @@ fn operators(chars: &[char]) -> Result<Vec<Op>, &'static str> {
         let mut mode = mode_word.map_or("".to_string(), |p| p.word.clone());
         let mut corresponding = false;
         let mut names = None;
+        let mut next_index = i + 2;
+        let mut previous = q;
+        if let Some(after) = words.get(next_index).filter(|w| {
+            w.depth == 0
+                && gap(chars, q, w)
+                && matches!(w.word.as_str(), "STRICT" | "INNER" | "LEFT" | "FULL")
+        }) {
+            if !mode.is_empty() {
+                return Err("duplicate set operation mode");
+            }
+            mode = after.word.clone();
+            previous = after;
+            next_index += 1;
+        }
         if let Some(next) = words
-            .get(i + 2)
-            .filter(|w| w.depth == 0 && gap(chars, q, w))
+            .get(next_index)
+            .filter(|w| w.depth == 0 && gap(chars, previous, w))
         {
             if next.word == "CORRESPONDING" {
                 corresponding = true;
                 end = next.end;
                 if let Some(by) = words
-                    .get(i + 3)
+                    .get(next_index + 1)
                     .filter(|w| w.depth == 0 && w.word == "BY" && gap(chars, next, w))
                 {
                     let mut open = by.end;
@@ -302,7 +316,7 @@ fn operators(chars: &[char]) -> Result<Vec<Op>, &'static str> {
                 }
             } else if next.word == "BY"
                 && let Some(name) = words
-                    .get(i + 3)
+                    .get(next_index + 1)
                     .filter(|w| w.depth == 0 && w.word == "NAME" && gap(chars, next, w))
             {
                 corresponding = true;
@@ -311,7 +325,7 @@ fn operators(chars: &[char]) -> Result<Vec<Op>, &'static str> {
                     mode = "STRICT".into();
                 }
                 if let Some(on) = words
-                    .get(i + 4)
+                    .get(next_index + 2)
                     .filter(|w| w.depth == 0 && w.word == "ON" && gap(chars, name, w))
                 {
                     let mut open = on.end;

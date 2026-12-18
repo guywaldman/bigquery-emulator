@@ -30,14 +30,31 @@ CREATE OR REPLACE MACRO bq_internal.range_intersect(a, b, safe := false) AS
              __bq_range_end := CASE WHEN a.__bq_range_end IS NULL THEN b.__bq_range_end
                                     WHEN b.__bq_range_end IS NULL THEN a.__bq_range_end
                                     ELSE least(a.__bq_range_end, b.__bq_range_end) END) END;
+CREATE OR REPLACE MACRO bq_internal.month_bucket(v, width INTERVAL, origin) AS
+    list_extract(list_transform([struct_pack(
+        v := v, origin := origin,
+        months := date_part('year', width) * 12 + date_part('month', width),
+        n := CAST(floor(date_diff('month', origin, v) /
+             (date_part('year', width) * 12 + date_part('month', width))) AS BIGINT)
+    )], lambda q: cast_to_type(
+        CASE WHEN main."+"(q.origin, to_months(q.n * q.months)) > q.v
+             THEN main."+"(q.origin, to_months((q.n - 1) * q.months))
+             ELSE main."+"(q.origin, to_months(q.n * q.months)) END, q.v)), 1);
 CREATE OR REPLACE MACRO bq_internal.date_bucket(v DATE, width INTERVAL, origin DATE := DATE '1950-01-01') AS
     CASE WHEN v IS NULL OR width IS NULL OR origin IS NULL THEN NULL
          WHEN width <= INTERVAL '0' SECOND THEN error('bucket width must be positive')
          WHEN date_part('hour', width) <> 0 OR date_part('minute', width) <> 0 OR date_part('microsecond', width) <> 0 THEN error('invalid DATE bucket width')
+         WHEN date_part('year', width) <> 0 OR date_part('month', width) <> 0 THEN
+             CASE WHEN date_part('day', width) <> 0 THEN error('invalid DATE bucket width')
+                  ELSE bq_internal.month_bucket(v, width, origin) END
          ELSE time_bucket(width, v, origin) END;
 CREATE OR REPLACE MACRO bq_internal.datetime_bucket(v TIMESTAMP, width INTERVAL, origin TIMESTAMP := TIMESTAMP '1950-01-01 00:00:00') AS
     CASE WHEN v IS NULL OR width IS NULL OR origin IS NULL THEN NULL
          WHEN width <= INTERVAL '0' SECOND THEN error('bucket width must be positive')
+         WHEN date_part('year', width) <> 0 OR date_part('month', width) <> 0 THEN
+             CASE WHEN date_part('day', width) <> 0 OR date_part('hour', width) <> 0 OR date_part('minute', width) <> 0 OR date_part('microsecond', width) <> 0
+                  THEN error('invalid DATETIME bucket width')
+                  ELSE bq_internal.month_bucket(v, width, origin) END
          ELSE time_bucket(width, v, origin) END;
 CREATE OR REPLACE MACRO bq_internal.timestamp_bucket(v TIMESTAMPTZ, width INTERVAL, origin TIMESTAMPTZ := TIMESTAMPTZ '1950-01-01 00:00:00+00') AS
     CASE WHEN v IS NULL OR width IS NULL OR origin IS NULL THEN NULL

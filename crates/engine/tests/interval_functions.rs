@@ -213,3 +213,168 @@ fn sessionize_timestamp_and_datetime_ranges() {
         assert_eq!(result.schema["fields"][1]["rangeElementType"]["type"], kind);
     }
 }
+
+#[test]
+fn gap_fill_partitioned_linear_and_locf() {
+    let e = Engine::open(None).unwrap();
+    let q = "WITH t AS (SELECT DATETIME '2024-01-01 00:00:00' AS ts, 'a' AS p, 10 AS v, 'x' AS s UNION ALL SELECT DATETIME '2024-01-01 00:02:00','a',20,'y' UNION ALL SELECT DATETIME '2024-01-01 00:01:00','b',30,'z') SELECT * FROM GAP_FILL(TABLE t, ts_column => 'ts', bucket_width => INTERVAL 1 MINUTE, partitioning_columns => ['p'], value_columns => [('v','linear'),('s','locf')]) ORDER BY p,ts";
+    let result = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![
+            json!({"ts":"2024-01-01T00:00:00","p":"a","v":10,"s":"x"}),
+            json!({"ts":"2024-01-01T00:01:00","p":"a","v":15,"s":"x"}),
+            json!({"ts":"2024-01-01T00:02:00","p":"a","v":20,"s":"y"}),
+            json!({"ts":"2024-01-01T00:01:00","p":"b","v":30,"s":"z"})
+        ]
+    );
+}
+
+#[test]
+fn gap_fill_nulls_and_temporal_types() {
+    let e = Engine::open(None).unwrap();
+    let q = "WITH t AS (SELECT DATE '2024-01-01' ts, 1 v UNION ALL SELECT DATE '2024-01-03', NULL UNION ALL SELECT DATE '2024-01-05', 5) SELECT * FROM GAP_FILL(TABLE t, ts_column => 'ts', bucket_width => INTERVAL 1 DAY, value_columns => [('v','locf')], ignore_null_values => FALSE) ORDER BY ts";
+    let r = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            json!({"ts":"2024-01-01","v":1}),
+            json!({"ts":"2024-01-02","v":1}),
+            json!({"ts":"2024-01-03","v":null}),
+            json!({"ts":"2024-01-04","v":null}),
+            json!({"ts":"2024-01-05","v":5})
+        ]
+    );
+    assert_eq!(r.schema["fields"][0]["type"], "DATE");
+    let q = "WITH t AS (SELECT TIMESTAMP '1970-01-01 00:00:00+00' ts, 0 v UNION ALL SELECT TIMESTAMP '1970-01-01 00:01:00+00', 6) SELECT * FROM GAP_FILL(TABLE t, ts_column => 'ts', bucket_width => INTERVAL 30 SECOND, value_columns => [('v','linear')], origin => TIMESTAMP '1970-01-01 00:00:00+00') ORDER BY ts";
+    let r = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(r.rows[1], json!({"ts":"30.000000000","v":3}));
+    assert_eq!(r.schema["fields"][0]["type"], "TIMESTAMP");
+}
+
+#[test]
+fn gap_fill_default_columns() {
+    let e = Engine::open(None).unwrap();
+    let q = "WITH t AS (SELECT 1 v, DATE '2024-01-01' ts, 'x' label UNION ALL SELECT 3, DATE '2024-01-03', 'z') SELECT * FROM GAP_FILL(TABLE t, ts_column => 'ts', bucket_width => INTERVAL 1 DAY) ORDER BY ts";
+    let r = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(r.schema["fields"][0]["name"], "ts");
+    assert_eq!(r.schema["fields"][1]["name"], "v");
+    assert_eq!(
+        r.rows,
+        vec![
+            json!({"ts":"2024-01-01","v":1,"label":"x"}),
+            json!({"ts":"2024-01-02","v":null,"label":null}),
+            json!({"ts":"2024-01-03","v":3,"label":"z"})
+        ]
+    );
+}
+
+#[test]
+fn gap_fill_partitioned_defaults_and_bounds() {
+    let e = Engine::open(None).unwrap();
+    let q = "WITH t AS (SELECT DATE '2024-01-01' ts, CAST(NULL AS STRING) p, 1 v UNION ALL SELECT DATE '2024-01-03',NULL,3) SELECT * FROM GAP_FILL(TABLE t, ts_column => 'ts', bucket_width => INTERVAL 1 DAY, partitioning_columns => ['p']) ORDER BY ts";
+    let r = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            json!({"ts":"2024-01-01","p":null,"v":1}),
+            json!({"ts":"2024-01-02","p":null,"v":null}),
+            json!({"ts":"2024-01-03","p":null,"v":3})
+        ]
+    );
+    for q in [
+        "WITH t AS (SELECT DATE '2024-01-01' ts,1 v UNION ALL SELECT DATE '9999-01-01',2) SELECT * FROM GAP_FILL(TABLE t, ts_column=>'ts', bucket_width=>INTERVAL 1 DAY, value_columns=>[('v','locf')])",
+        "WITH t AS (SELECT DATE '2024-01-01' ts,1 v) SELECT * FROM GAP_FILL(TABLE t, ts_column=>'ts', bucket_width=>INTERVAL 0 DAY, value_columns=>[('v','locf')])",
+    ] {
+        assert!(e.query("p", q, &json!({})).is_err());
+    }
+}
+
+#[test]
+fn gap_fill_off_grid_and_validation() {
+    let e = Engine::open(None).unwrap();
+    let q = "WITH t AS (SELECT DATETIME '2023-11-01 09:34:01' ts, 74 v UNION ALL SELECT DATETIME '2023-11-01 09:36:00', 77 UNION ALL SELECT DATETIME '2023-11-01 09:38:01', 80) SELECT * FROM GAP_FILL(TABLE t, ts_column=>'ts', bucket_width=>INTERVAL 1 MINUTE, value_columns=>[('v','linear')]) ORDER BY ts";
+    let r = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            json!({"ts":"2023-11-01T09:35:00","v":75}),
+            json!({"ts":"2023-11-01T09:36:00","v":77}),
+            json!({"ts":"2023-11-01T09:37:00","v":78}),
+            json!({"ts":"2023-11-01T09:38:00","v":80})
+        ]
+    );
+    let duplicate = "WITH t AS (SELECT DATE '2024-01-01' ts,1 v UNION ALL SELECT DATE '2024-01-01',2) SELECT * FROM GAP_FILL(TABLE t, ts_column=>'ts', bucket_width=>INTERVAL 1 DAY, value_columns=>[('v','locf')])";
+    assert!(e.query("p", duplicate, &json!({})).is_err());
+}
+
+#[test]
+fn gap_fill_null_policy_and_null_method() {
+    let e = Engine::open(None).unwrap();
+    let base = "WITH t AS (SELECT DATE '2024-01-01' ts, 1 v UNION ALL SELECT DATE '2024-01-03', NULL UNION ALL SELECT DATE '2024-01-05', 5)";
+    let sql = format!(
+        "{base} SELECT * FROM GAP_FILL(TABLE t, ts_column=>'ts', bucket_width=>INTERVAL 1 DAY, value_columns=>[('v','linear')]) ORDER BY ts"
+    );
+    let r = e.query("p", &sql, &json!({})).unwrap();
+    assert_eq!(
+        r.rows
+            .iter()
+            .map(|row| row["v"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!(1), json!(2), json!(3), json!(4), json!(5)]
+    );
+    let sql = format!(
+        "{base} SELECT * FROM GAP_FILL(TABLE t, ts_column=>'ts', bucket_width=>INTERVAL 1 DAY, value_columns=>[('v','linear')], ignore_null_values=>FALSE) ORDER BY ts"
+    );
+    let r = e.query("p", &sql, &json!({})).unwrap();
+    assert_eq!(
+        r.rows
+            .iter()
+            .map(|row| row["v"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!(1), json!(null), json!(null), json!(null), json!(5)]
+    );
+    let sql = format!(
+        "{base} SELECT * FROM GAP_FILL(TABLE t, ts_column=>'ts', bucket_width=>INTERVAL 1 DAY, value_columns=>[('v','null')]) ORDER BY ts"
+    );
+    let r = e.query("p", &sql, &json!({})).unwrap();
+    assert_eq!(
+        r.rows
+            .iter()
+            .map(|row| row["v"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!(1), json!(null), json!(null), json!(null), json!(5)]
+    );
+}
+
+#[test]
+fn month_buckets_respect_origin_day_and_time() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT DATE_BUCKET(DATE '2026-11-23', INTERVAL 1 MONTH, DATE '2026-01-15') AS a, DATE_BUCKET(DATE '2024-03-30', INTERVAL 1 MONTH, DATE '2024-01-31') AS b, DATE_BUCKET(DATE '2023-12-30', INTERVAL 1 MONTH, DATE '2024-01-31') AS c, DATETIME_BUCKET(DATETIME '2024-03-15 11:59:59', INTERVAL 1 MONTH, DATETIME '2024-01-15 12:00:00') AS d";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![json!({"a":"2026-11-15","b":"2024-02-29","c":"2023-11-30","d":"2024-02-15T12:00:00"})]
+    );
+}
+
+#[test]
+fn gap_fill_physical_and_subquery_sources() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.query("p","CREATE TABLE `p.d.ts` AS SELECT DATE '2024-01-01' ts,1 v UNION ALL SELECT DATE '2024-01-03',3",&json!({})).unwrap();
+    for source in ["TABLE `p.d.ts`", "(SELECT * FROM `p.d.ts`)"] {
+        let q = format!(
+            "SELECT * FROM GAP_FILL({source}, ts_column=>'ts', bucket_width=>INTERVAL 1 DAY, value_columns=>[('v','linear')]) ORDER BY ts"
+        );
+        assert_eq!(
+            e.query("p", &q, &json!({})).unwrap().rows,
+            vec![
+                json!({"ts":"2024-01-01","v":1}),
+                json!({"ts":"2024-01-02","v":2}),
+                json!({"ts":"2024-01-03","v":3})
+            ]
+        );
+    }
+}

@@ -106,3 +106,70 @@ async fn sessionize_returns_original_rows_and_range_type() {
     assert_eq!(body["rows"][1]["f"][0]["v"], "2");
     assert_eq!(body["rows"][0]["f"][1]["v"], body["rows"][1]["f"][1]["v"]);
 }
+
+#[tokio::test]
+async fn month_bucket_keeps_custom_origin() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let sql = "SELECT DATE_BUCKET(DATE '2026-11-23', INTERVAL 1 MONTH, DATE '2026-01-15') AS d, DATETIME_BUCKET(DATETIME '2024-03-15 11:59:59', INTERVAL 1 MONTH, DATETIME '2024-01-15 12:00:00') AS dt";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["rows"][0]["f"],
+        json!([{"v":"2026-11-15"},{"v":"2024-02-15T12:00:00"}])
+    );
+    assert_eq!(body["schema"]["fields"][0]["type"], "DATE");
+    assert_eq!(body["schema"]["fields"][1]["type"], "DATETIME");
+}
+
+#[tokio::test]
+async fn gap_fill_values_types_and_partition() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let sql = "WITH t AS (SELECT DATETIME '2024-01-01 00:00:00' AS ts, 'a' AS p, 10 AS v, 'x' AS s UNION ALL SELECT DATETIME '2024-01-01 00:02:00','a',20,'y') SELECT * FROM GAP_FILL(TABLE t, ts_column=>'ts', bucket_width=>INTERVAL 1 MINUTE, partitioning_columns=>['p'], value_columns=>[('v','linear'),('s','locf')]) ORDER BY ts";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["rows"][1]["f"],
+        json!([{"v":"2024-01-01T00:01:00"},{"v":"a"},{"v":"15"},{"v":"x"}])
+    );
+    let types: Vec<_> = body["schema"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(types, ["DATETIME", "STRING", "INTEGER", "STRING"]);
+}

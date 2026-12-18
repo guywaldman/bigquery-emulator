@@ -1,7 +1,86 @@
 use crate::lexer::{skip_comment, skip_quoted};
-use alloc::{borrow::Cow, format, string::String, vec::Vec};
+use alloc::{
+    borrow::Cow,
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
 
 pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
+    nested(sql, 0)
+}
+
+fn nested(sql: &str, depth: usize) -> Result<Cow<'_, str>, &'static str> {
+    if !sql.contains("|>") {
+        return Ok(Cow::Borrowed(sql));
+    }
+    if depth >= 64 {
+        return Err("pipe nesting limit exceeded");
+    }
+    let chars: Vec<char> = sql.chars().collect();
+    let mut output = String::new();
+    let mut last = 0;
+    let mut i = 0;
+    let mut changed = false;
+    let mut next_cancel_check = 0;
+    while i < chars.len() {
+        if i >= next_cancel_check {
+            crate::cancellation::check()?;
+            next_cancel_check = i.saturating_add(1024);
+        }
+        if matches!(chars[i], '\'' | '"' | '`') {
+            i = skip_quoted(&chars, i).ok_or("unterminated quote")?;
+        } else if let Some(end) = skip_comment(&chars, i)? {
+            i = end;
+        } else if chars[i] == '(' {
+            let start = i;
+            let mut level = 1usize;
+            i += 1;
+            while i < chars.len() && level > 0 {
+                if i >= next_cancel_check {
+                    crate::cancellation::check()?;
+                    next_cancel_check = i.saturating_add(1024);
+                }
+                if matches!(chars[i], '\'' | '"' | '`') {
+                    i = skip_quoted(&chars, i).ok_or("unterminated quote")?;
+                } else if let Some(end) = skip_comment(&chars, i)? {
+                    i = end;
+                } else {
+                    if chars[i] == '(' {
+                        level += 1;
+                    } else if chars[i] == ')' {
+                        level -= 1;
+                    }
+                    i += 1;
+                }
+            }
+            if level != 0 {
+                return Err("unclosed parenthesis");
+            }
+            if chars[start + 1..i - 1].windows(2).any(|p| p == ['|', '>']) {
+                let inner: String = chars[start + 1..i - 1].iter().collect();
+                let rewritten = nested(&inner, depth + 1)?;
+                if rewritten != inner {
+                    output.extend(chars[last..start + 1].iter());
+                    output.push_str(&rewritten);
+                    output.push(')');
+                    last = i;
+                    changed = true;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if changed {
+        output.extend(chars[last..].iter());
+        Ok(Cow::Owned(rewrite_top(&output)?.into_owned()))
+    } else {
+        rewrite_top(sql)
+    }
+}
+
+fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     crate::cancellation::check()?;
     if !sql.contains("|>") {
         return Ok(Cow::Borrowed(sql));
@@ -78,7 +157,51 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
         if rest.is_empty() {
             return Ok(Cow::Borrowed(sql));
         }
-        if kind.eq_ignore_ascii_case("SELECT") {
+        if kind.eq_ignore_ascii_case("AGGREGATE") {
+            let ordered = super::clause(rest, "GROUP AND ORDER BY");
+            let grouped = ordered.or_else(|| super::clause(rest, "GROUP BY"));
+            let (aggregates, groups) = grouped.unwrap_or((rest, ""));
+            let mut keys = Vec::new();
+            let mut ordering = Vec::new();
+            if !groups.is_empty() {
+                let chars: Vec<char> = format!("({groups})").chars().collect();
+                let (items, _) = crate::lexer::function_args(&chars, 0)?;
+                for (i, item) in items.iter().enumerate() {
+                    let upper = item.to_ascii_uppercase();
+                    let (key, direction) = if upper.ends_with(" DESC") {
+                        (item[..item.len() - 5].trim_end(), " DESC")
+                    } else if upper.ends_with(" ASC") {
+                        (item[..item.len() - 4].trim_end(), " ASC")
+                    } else {
+                        (item.as_str(), "")
+                    };
+                    if key.is_empty() {
+                        return Err("invalid pipe grouping");
+                    }
+                    keys.push(key.to_string());
+                    ordering.push(format!("{}{direction}", i + 1));
+                }
+            }
+            let mut projection = keys.join(", ");
+            if !aggregates.is_empty() {
+                if !projection.is_empty() {
+                    projection.push_str(", ");
+                }
+                projection.push_str(aggregates);
+            }
+            if projection.is_empty() {
+                return Err("empty pipe aggregate");
+            }
+            let mut suffix = String::new();
+            if !keys.is_empty() {
+                let positions: Vec<String> = (1..=keys.len()).map(|i| format!("{i}")).collect();
+                suffix = format!(" GROUP BY {}", positions.join(", "));
+                if ordered.is_some() {
+                    suffix.push_str(&format!(" ORDER BY {}", ordering.join(", ")));
+                }
+            }
+            wrappers.push((format!("SELECT {projection} FROM ("), suffix));
+        } else if kind.eq_ignore_ascii_case("SELECT") {
             wrappers.push((format!("SELECT {rest}\nFROM ("), String::new()));
         } else if kind.eq_ignore_ascii_case("EXTEND") {
             wrappers.push((format!("SELECT *, {rest}\nFROM ("), String::new()));
