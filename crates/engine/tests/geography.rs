@@ -259,3 +259,46 @@ fn geography_point_topology_and_polygon_boundary() {
         vec![json!({"e":true,"dj":true,"cv":true,"wi":true,"cb":false})]
     );
 }
+
+#[test]
+fn geography_point_set_operations() {
+    let e = Engine::open(None).unwrap();
+    let q = "SELECT ST_ASTEXT(ST_UNION(ST_GEOGPOINT(0,0),ST_GEOGPOINT(1,1))) u, ST_ASTEXT(ST_INTERSECTION(ST_GEOGPOINT(0,0),ST_GEOGPOINT(1,1))) i, ST_ASTEXT(ST_DIFFERENCE(ST_GEOGPOINT(0,0),ST_GEOGPOINT(1,1))) d, ST_ASTEXT(ST_CENTROID(ST_GEOGPOINT(1,2))) c";
+    let r = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(r.rows[0]["i"], "GEOMETRYCOLLECTION EMPTY");
+    assert_eq!(r.rows[0]["d"], "POINT(0 0)");
+    assert_eq!(r.rows[0]["c"], "POINT(1 2)");
+    assert_eq!(r.rows[0]["u"], "MULTIPOINT(0 0, 1 1)");
+    let q = "SELECT ST_X(ST_INTERSECTION(ST_GEOGFROMTEXT('POLYGON((0 0,4 0,4 4,0 4,0 0))'),ST_GEOGPOINT(1,1))) x";
+    assert_eq!(
+        e.query("p", q, &json!({})).unwrap().rows,
+        vec![json!({"x":1.0})]
+    );
+}
+
+#[test]
+fn geography_point_operations_on_rows() {
+    let e = Engine::open(None).unwrap();
+    let q = "SELECT x, ST_ASTEXT(ST_UNION(ST_GEOGPOINT(x,0),ST_GEOGPOINT(x+1,0))) AS u, ST_ASTEXT(ST_DIFFERENCE(ST_GEOGPOINT(x,0),ST_GEOGPOINT(0,0))) AS d FROM UNNEST([0,1]) x ORDER BY x";
+    let r = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            json!({"x":0,"u":"MULTIPOINT(0 0, 1 0)","d":"GEOMETRYCOLLECTION EMPTY"}),
+            json!({"x":1,"u":"MULTIPOINT(1 0, 2 0)","d":"POINT(1 0)"})
+        ]
+    );
+}
+
+#[test]
+fn geography_point_operations_propagate_null_and_empty() {
+    let e = Engine::open(None).unwrap();
+    let q = "SELECT ST_ASTEXT(ST_UNION(CAST(NULL AS GEOGRAPHY),ST_GEOGPOINT(0,0))) n, ST_ASTEXT(ST_UNION(ST_GEOGFROMTEXT('POINT EMPTY'),ST_GEOGPOINT(1,2))) u, ST_ASTEXT(ST_INTERSECTION(ST_GEOGFROMTEXT('POINT EMPTY'),ST_GEOGPOINT(1,2))) i, ST_ASTEXT(ST_CENTROID(ST_GEOGFROMTEXT('POINT EMPTY'))) c";
+    let r = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            json!({"n":null,"u":"POINT(1 2)","i":"GEOMETRYCOLLECTION EMPTY","c":"GEOMETRYCOLLECTION EMPTY"})
+        ]
+    );
+}

@@ -319,24 +319,37 @@ pub(super) fn tokens(sql: &str, google_sql: bool) -> Vec<Token> {
 
 pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Option<String> {
     use duckdb::core::LogicalTypeId;
-    let big: Vec<bool> = (0..stmt.column_count())
+    #[derive(Clone, Copy, PartialEq)]
+    enum OrderingKind {
+        Other,
+        Big,
+        Float,
+        Range,
+    }
+    let kinds: Vec<_> = (0..stmt.column_count())
         .map(|i| {
             let ty = stmt.column_logical_type(i);
-            ty.id() == LogicalTypeId::Struct
-                && ty.num_children() == 1
-                && ty.child_name(0) == "__bq_bignumeric"
-                && ty.child(0).id() == LogicalTypeId::Varchar
+            match ty.id() {
+                LogicalTypeId::Struct
+                    if ty.num_children() == 1
+                        && ty.child_name(0) == "__bq_bignumeric"
+                        && ty.child(0).id() == LogicalTypeId::Varchar =>
+                {
+                    OrderingKind::Big
+                }
+                LogicalTypeId::Struct
+                    if ty.num_children() == 2
+                        && ty.child_name(0) == "__bq_range_start"
+                        && ty.child_name(1) == "__bq_range_end" =>
+                {
+                    OrderingKind::Range
+                }
+                LogicalTypeId::Float | LogicalTypeId::Double => OrderingKind::Float,
+                _ => OrderingKind::Other,
+            }
         })
         .collect();
-    let float: Vec<bool> = (0..stmt.column_count())
-        .map(|i| {
-            matches!(
-                stmt.column_logical_type(i).id(),
-                LogicalTypeId::Float | LogicalTypeId::Double
-            )
-        })
-        .collect();
-    if !big.iter().any(|v| *v) && !float.iter().any(|v| *v) {
+    if kinds.iter().all(|kind| *kind == OrderingKind::Other) {
         return None;
     }
     let tokens = tokens(sql, false);
@@ -382,7 +395,7 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
             _ => return None,
         }
     }
-    if names.len() != big.len() {
+    if names.len() != kinds.len() {
         return None;
     }
     let mut depth = 0usize;
@@ -423,9 +436,45 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
             .filter(|(_, name)| name.eq_ignore_ascii_case(&key.text))
             .map(|(i, _)| i)
             .collect::<Vec<_>>();
-        if matches.len() == 1 && (big[matches[0]] || float[matches[0]]) {
+        if matches.len() == 1 && kinds[matches[0]] != OrderingKind::Other {
             let source = sources[matches[0]];
-            let replacement = if big[matches[0]] {
+            let mut end = key.end;
+            let replacement = if kinds[matches[0]] == OrderingKind::Range {
+                let desc = tokens
+                    .get(i + 1)
+                    .is_some_and(|t| t.text.eq_ignore_ascii_case("DESC"));
+                if tokens.get(i + 1).is_some_and(|t| {
+                    t.text.eq_ignore_ascii_case("ASC") || t.text.eq_ignore_ascii_case("DESC")
+                }) {
+                    end = tokens[i + 1].end;
+                }
+                let direction = if desc { "DESC" } else { "ASC" };
+                let lower_nulls = if desc { "LAST" } else { "FIRST" };
+                let upper_nulls = if desc { "FIRST" } else { "LAST" };
+                let null_index = if end == key.end { i + 1 } else { i + 2 };
+                let whole_nulls = if tokens
+                    .get(null_index)
+                    .is_some_and(|t| t.text.eq_ignore_ascii_case("NULLS"))
+                {
+                    let value = tokens.get(null_index + 1)?;
+                    if !value.text.eq_ignore_ascii_case("FIRST")
+                        && !value.text.eq_ignore_ascii_case("LAST")
+                    {
+                        return None;
+                    }
+                    end = value.end;
+                    if value.text.eq_ignore_ascii_case("FIRST") {
+                        "FIRST"
+                    } else {
+                        "LAST"
+                    }
+                } else {
+                    lower_nulls
+                };
+                format!(
+                    "CASE WHEN {source} IS NULL THEN NULL ELSE 1 END {direction} NULLS {whole_nulls}, ({source}).__bq_range_start {direction} NULLS {lower_nulls}, ({source}).__bq_range_end {direction} NULLS {upper_nulls}"
+                )
+            } else if kinds[matches[0]] == OrderingKind::Big {
                 format!("bq_internal.big_scaled({source})")
             } else {
                 let direction = if tokens
@@ -441,13 +490,29 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
                     "CASE WHEN {source} IS NULL THEN NULL WHEN isnan({source}) THEN 0 ELSE 1 END {direction} NULLS {nulls}, {source}"
                 )
             };
-            replacements.push((key.start, key.end, replacement));
+            replacements.push((key.start, end, replacement));
         }
         i += 1;
         if tokens.get(i).is_some_and(|t| {
             !t.quoted && (t.text.eq_ignore_ascii_case("ASC") || t.text.eq_ignore_ascii_case("DESC"))
         }) {
             i += 1;
+        }
+        if tokens
+            .get(i)
+            .is_some_and(|t| t.text.eq_ignore_ascii_case("NULLS"))
+        {
+            if matches.len() == 1
+                && matches!(kinds[matches[0]], OrderingKind::Big | OrderingKind::Float)
+            {
+                return None;
+            }
+            if !tokens.get(i + 1).is_some_and(|t| {
+                t.text.eq_ignore_ascii_case("FIRST") || t.text.eq_ignore_ascii_case("LAST")
+            }) {
+                return None;
+            }
+            i += 2;
         }
         match tokens.get(i) {
             None => break,

@@ -339,6 +339,23 @@ fn simple_union(sql: &mut String, unions: &[core::ops::Range<usize>]) -> Result<
         start = union.end;
     }
     parts.push(&sql[start..]);
+    let mut ctas_prefix = None;
+    let first = parts[0].trim_start();
+    if ["CREATE TABLE ", "CREATE OR REPLACE TABLE "]
+        .iter()
+        .any(|prefix| {
+            first
+                .get(..prefix.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        })
+        && let Some((prefix, select)) = super::clause(first, "AS")
+        && select
+            .get(..6)
+            .is_some_and(|s| s.eq_ignore_ascii_case("SELECT"))
+    {
+        ctas_prefix = Some(prefix);
+        parts[0] = select;
+    }
     let mut rows = Vec::with_capacity(parts.len());
     for part in &parts {
         let part = part.trim();
@@ -398,6 +415,10 @@ fn simple_union(sql: &mut String, unions: &[core::ops::Range<usize>]) -> Result<
         }
     }
     let mut result = String::with_capacity(sql.len());
+    if let Some(prefix) = ctas_prefix {
+        result.push_str(prefix);
+        result.push_str(" AS ");
+    }
     for (i, row) in rows.iter().enumerate() {
         if i > 0 {
             result.push(' ');
