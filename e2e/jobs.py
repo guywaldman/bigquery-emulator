@@ -1,8 +1,13 @@
 # /// script
-# dependencies = ["google-cloud-bigquery", "google-auth", "pandas", "pyarrow"]
+# dependencies = ["google-cloud-bigquery", "google-auth", "pandas", "pyarrow", "requests"]
 # ///
 import io
 import os
+import socket
+import struct
+import time
+from urllib.parse import urlsplit
+import requests
 import uuid
 from google.api_core.client_options import ClientOptions
 from google.auth.credentials import AnonymousCredentials
@@ -69,5 +74,35 @@ try:
     except Exception as error:
         assert "bad load succeeded" not in str(error)
     assert [row.name for row in client.list_rows(table)] == ["new"]
+
+    # Drop the connection immediately after the final upload body; probing or retrying must not append twice.
+    upload_table = table + "_lost_ack"
+    upload_id = "lost_ack_" + uuid.uuid4().hex
+    metadata = {"jobReference": {"projectId": project, "jobId": upload_id}, "configuration": {"load": {"destinationTable": {"projectId": project, "datasetId": dataset.dataset_id, "tableId": "loaded_lost_ack"}, "schema": {"fields": [{"name": "name", "type": "STRING"}]}, "sourceFormat": "CSV"}}}
+    endpoint = os.environ.get("BIGQUERY_ENDPOINT", "http://127.0.0.1:9050")
+    start = requests.post(f"{endpoint}/upload/bigquery/v2/projects/{project}/jobs?uploadType=resumable", json=metadata, timeout=5)
+    assert start.status_code == 200, start.text
+    location = start.headers["Location"]
+    parsed = urlsplit(location)
+    with socket.create_connection((parsed.hostname, parsed.port), timeout=5) as conn:
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        conn.sendall(f"PUT {parsed.path} HTTP/1.1\r\nHost: {parsed.netloc}\r\nContent-Length: 6\r\nContent-Range: bytes 0-5/6\r\n\r\nonce!\n".encode())
+    deadline = time.monotonic() + 10
+    while True:
+        probe = requests.put(location, headers={"Content-Range": "bytes */6"}, data=b"", timeout=10, allow_redirects=False)
+        if probe.status_code == 200:
+            break
+        assert probe.status_code == 308, probe.text
+        if "Range" not in probe.headers:
+            probe = requests.put(location, headers={"Content-Range": "bytes 0-5/6"}, data=b"once!\n", timeout=10, allow_redirects=False)
+            if probe.status_code == 200:
+                break
+            assert probe.status_code == 308, probe.text
+        assert time.monotonic() < deadline, "upload did not finish"
+        time.sleep(0.05)
+    assert probe.json()["jobReference"]["jobId"] == upload_id, probe.text
+    retry = requests.put(location, headers={"Content-Range": "bytes 0-5/6"}, data=b"once!\n", timeout=10, allow_redirects=False)
+    assert retry.status_code == 200 and retry.json() == probe.json(), retry.text
+    assert [row.name for row in client.list_rows(upload_table)] == ["once!"]
 finally:
     client.delete_dataset(dataset, delete_contents=True, not_found_ok=True)

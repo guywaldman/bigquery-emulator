@@ -8,6 +8,7 @@ use axum::{
 };
 use serde_json::json;
 
+#[derive(Clone)]
 struct ApiError {
     status: StatusCode,
     reason: &'static str,
@@ -138,6 +139,9 @@ pub fn router(engine: bq_engine::Engine, exports: bq_export::Destinations) -> Ro
         uploads: Default::default(),
     };
     Router::new()
+        .route("/$discovery/rest", get(discovery))
+        .route("/bigquery/v2/$discovery/rest", get(discovery))
+        .route("/discovery/v1/apis/bigquery/v2/rest", get(discovery))
         .route(
             &route_path("bigquery.datasets.list"),
             get(catalog::datasets).post(catalog::create_dataset),
@@ -198,11 +202,66 @@ pub fn router(engine: bq_engine::Engine, exports: bq_export::Destinations) -> Ro
             post(jobs::upload_start),
         )
         .route(
+            "/resumable/upload/bigquery/v2/projects/{projectId}/jobs",
+            post(jobs::upload_start),
+        )
+        .route(
             "/upload/bigquery/v2/projects/{projectId}/jobs/{uploadId}",
             axum::routing::put(jobs::upload_chunk),
         )
         .layer(axum::extract::DefaultBodyLimit::max(65 * 1024 * 1024))
         .with_state(app)
+}
+
+fn origin(uri: &axum::http::Uri, headers: &axum::http::HeaderMap) -> Result<String, ApiError> {
+    use axum::http::{header, uri::Authority};
+    let host = uri
+        .authority()
+        .cloned()
+        .or_else(|| {
+            headers
+                .get(header::HOST)?
+                .to_str()
+                .ok()?
+                .parse::<Authority>()
+                .ok()
+        })
+        .filter(|host| !host.as_str().contains('@'))
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid", "invalid host"))?;
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .unwrap_or("http");
+    if !matches!(scheme, "http" | "https") {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "invalid forwarded protocol",
+        ));
+    }
+    Ok(format!("{scheme}://{host}/"))
+}
+
+async fn discovery(
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    use axum::http::header;
+    if query.get("version").is_some_and(|v| v != "v2") {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "notFound",
+            "unknown version",
+        ));
+    }
+    let base = origin(&uri, &headers)?;
+    let body = bq_api::rest::DISCOVERY
+        .replace("https://bigquery.googleapis.com/", &base)
+        .replace("https://bigquery.mtls.googleapis.com/", &base);
+    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
 fn route_path(id: &str) -> String {
@@ -333,9 +392,6 @@ async fn insert(
     Ok(Json(response))
 }
 fn cell(v: &Value, field: &Value) -> Value {
-    if v.is_null() {
-        return Value::Null;
-    }
     if field["mode"] == "REPEATED" {
         return Value::Array(
             v.as_array()
@@ -345,6 +401,9 @@ fn cell(v: &Value, field: &Value) -> Value {
                 .collect(),
         );
     }
+    if v.is_null() {
+        return Value::Null;
+    }
     cell_scalar(v, field)
 }
 fn cell_scalar(v: &Value, field: &Value) -> Value {
@@ -353,6 +412,19 @@ fn cell_scalar(v: &Value, field: &Value) -> Value {
     }
     if let Some(fields) = field["fields"].as_array() {
         return json!({"f": fields.iter().map(|f| json!({"v":cell(&v[f["name"].as_str().unwrap_or("")],f)})).collect::<Vec<_>>()});
+    }
+    if field["type"] == "TIMESTAMP"
+        && let Some(value) = v.as_str()
+        && value.contains('T')
+        && let Some(micros) = timestamp_micros(value).and_then(|v| v.parse::<i128>().ok())
+    {
+        let absolute = micros.abs();
+        return json!(format!(
+            "{}{}.{:06}",
+            if micros < 0 { "-" } else { "" },
+            absolute / 1_000_000,
+            absolute % 1_000_000
+        ));
     }
     match v {
         Value::String(_) => v.clone(),
@@ -370,6 +442,11 @@ fn result_json(r: bq_engine::QueryResult) -> Value {
     value
 }
 fn timestamp_micros(value: &str) -> Option<String> {
+    if value.contains('T') {
+        return chrono::DateTime::parse_from_rfc3339(value)
+            .ok()
+            .map(|time| time.timestamp_micros().to_string());
+    }
     let negative = value.starts_with('-');
     let value = value.strip_prefix('-').unwrap_or(value);
     let (seconds, fraction) = value.split_once('.').unwrap_or((value, ""));
@@ -393,17 +470,37 @@ fn use_int64_timestamps(result: &mut Value) {
         .unwrap_or_default();
     if let Some(rows) = result["rows"].as_array_mut() {
         for row in rows {
-            for (field, cell) in fields
-                .iter()
-                .zip(row["f"].as_array_mut().into_iter().flatten())
-            {
-                if field["type"] == "TIMESTAMP"
-                    && let Some(value) = cell["v"].as_str()
-                    && let Some(micros) = timestamp_micros(value)
-                {
-                    cell["v"] = json!(micros);
+            if let Some(cells) = row["f"].as_array_mut() {
+                for (field, cell) in fields.iter().zip(cells) {
+                    convert_timestamp_cell(&mut cell["v"], field);
                 }
             }
+        }
+    }
+}
+fn convert_timestamp_cell(value: &mut Value, field: &Value) {
+    if field["mode"] == "REPEATED" {
+        if let Some(values) = value.as_array_mut() {
+            for value in values {
+                convert_timestamp_scalar(&mut value["v"], field);
+            }
+        }
+    } else {
+        convert_timestamp_scalar(value, field);
+    }
+}
+fn convert_timestamp_scalar(value: &mut Value, field: &Value) {
+    if field["type"] == "TIMESTAMP"
+        && let Some(text) = value.as_str()
+        && let Some(micros) = timestamp_micros(text)
+    {
+        *value = json!(micros);
+    }
+    if let Some(fields) = field.get("fields").and_then(Value::as_array)
+        && let Some(cells) = value.get_mut("f").and_then(Value::as_array_mut)
+    {
+        for (field, cell) in fields.iter().zip(cells) {
+            convert_timestamp_cell(&mut cell["v"], field);
         }
     }
 }

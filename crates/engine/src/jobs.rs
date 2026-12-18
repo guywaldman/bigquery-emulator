@@ -1,9 +1,6 @@
 use super::{Engine, Error, Result};
-use bq_sql::tbl;
+use bq_sql::{ns, tbl};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 
 impl Engine {
     pub fn write_job_rows(
@@ -31,18 +28,38 @@ impl Engine {
                 .map(|v| &v["schema"])
                 .ok_or_else(|| Error::Invalid("schema required".into()))?
         };
-        let stage = format!("_bq_stage_{}", NEXT_STAGE.fetch_add(1, Ordering::Relaxed));
-        self.create_table(
-            p,
-            d,
-            json!({"tableReference":{"tableId":stage},"schema":schema}),
-        )?;
-        let result = (|| {
-            self.insert(p, d, &stage, rows)?;
-            self.copy_job_table((p, d, &stage), (p, d, t), config)
-        })();
-        let _ = self.delete_table(p, d, &stage);
-        result
+        let dataset = self.get_dataset(p, d)?;
+        let fields = schema["fields"]
+            .as_array()
+            .ok_or_else(|| Error::Invalid("schema fields required".into()))?;
+        if let Some(dest) = &existing
+            && !same_fields(&schema["fields"], &dest["schema"]["fields"])
+        {
+            return Err(Error::Invalid(
+                "source and destination schemas differ".into(),
+            ));
+        }
+        let columns = fields
+            .iter()
+            .map(super::catalog::column_definition)
+            .collect::<Result<Vec<_>>>()?;
+        let disposition = write_disposition(config)?;
+        let db = self.lock()?;
+        transaction(&db, || {
+            if existing.is_some() {
+                prepare_existing(&db, &tbl(p, d, t), disposition)?;
+            } else {
+                db.execute_batch(&format!(
+                    "CREATE TABLE {} ({})",
+                    tbl(p, d, t),
+                    columns.join(",")
+                ))?;
+                let time = super::catalog::now_ms();
+                let resource = json!({"kind":"bigquery#table", "id":format!("{p}:{d}.{t}"), "selfLink":format!("https://www.googleapis.com/bigquery/v2/projects/{p}/datasets/{d}/tables/{t}"), "tableReference":{"projectId":p,"datasetId":d,"tableId":t}, "type":"TABLE", "location":dataset["location"], "creationTime":time, "lastModifiedTime":time, "schema":schema});
+                super::catalog::set_resource(&db, p, d, t, false, &resource)?;
+            }
+            Self::append_rows(&db, &ns(p, d), t, fields, rows.iter())
+        })
     }
     pub fn copy_job_table(
         &self,
@@ -99,42 +116,52 @@ impl Engine {
             .map(|(sp, sd, st)| format!("SELECT * FROM {}", tbl(sp, sd, st)))
             .collect::<Vec<_>>()
             .join(" UNION ALL ");
-        let disposition = config["writeDisposition"].as_str().unwrap_or("WRITE_EMPTY");
-        if !matches!(
-            disposition,
-            "WRITE_EMPTY" | "WRITE_TRUNCATE" | "WRITE_APPEND"
-        ) {
-            return Err(Error::Invalid("invalid writeDisposition".into()));
-        }
+        let disposition = write_disposition(config)?;
         let db = self.lock()?;
-        db.execute_batch("BEGIN")?;
-        let result = (|| -> Result<()> {
+        transaction(&db, || {
             if existing.is_some() {
-                if disposition == "WRITE_EMPTY" {
-                    let count: i64 =
-                        db.query_row(&format!("SELECT count(*) FROM {}", tbl(p, d, t)), [], |r| {
-                            r.get(0)
-                        })?;
-                    if count > 0 {
-                        return Err(Error::Conflict("destination table is not empty".into()));
-                    }
-                }
-                if disposition == "WRITE_TRUNCATE" {
-                    db.execute_batch(&format!("DELETE FROM {}", tbl(p, d, t)))?;
-                }
+                prepare_existing(&db, &tbl(p, d, t), disposition)?;
                 db.execute_batch(&format!("INSERT INTO {} {}", tbl(p, d, t), select))?;
             } else {
                 db.execute_batch(&format!("CREATE TABLE {} AS {}", tbl(p, d, t), select))?;
             }
             Ok(())
-        })();
-        if result.is_ok() {
-            db.execute_batch("COMMIT")?;
-        } else {
-            db.execute_batch("ROLLBACK")?;
-        }
-        result
+        })
     }
+}
+
+fn write_disposition(config: &Value) -> Result<&str> {
+    let disposition = config["writeDisposition"].as_str().unwrap_or("WRITE_EMPTY");
+    if matches!(
+        disposition,
+        "WRITE_EMPTY" | "WRITE_TRUNCATE" | "WRITE_APPEND"
+    ) {
+        Ok(disposition)
+    } else {
+        Err(Error::Invalid("invalid writeDisposition".into()))
+    }
+}
+fn prepare_existing(db: &duckdb::Connection, table: &str, disposition: &str) -> Result<()> {
+    if disposition == "WRITE_EMPTY" {
+        let count: i64 =
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+        if count > 0 {
+            return Err(Error::Conflict("destination table is not empty".into()));
+        }
+    } else if disposition == "WRITE_TRUNCATE" {
+        db.execute_batch(&format!("DELETE FROM {table}"))?;
+    }
+    Ok(())
+}
+fn transaction(db: &duckdb::Connection, operation: impl FnOnce() -> Result<()>) -> Result<()> {
+    db.execute_batch("BEGIN")?;
+    let result = operation();
+    if result.is_ok() {
+        db.execute_batch("COMMIT")?;
+    } else {
+        db.execute_batch("ROLLBACK")?;
+    }
+    result
 }
 
 fn same_fields(a: &Value, b: &Value) -> bool {
@@ -145,7 +172,10 @@ fn same_fields(a: &Value, b: &Value) -> bool {
                 && a.iter().zip(b).all(|(a, b)| {
                     a["name"] == b["name"]
                         && a["type"] == b["type"]
-                        && a["mode"] == b["mode"]
+                        && a["mode"]
+                            .as_str()
+                            .unwrap_or("NULLABLE")
+                            .eq_ignore_ascii_case(b["mode"].as_str().unwrap_or("NULLABLE"))
                         && same_fields(&a["fields"], &b["fields"])
                 })
         }

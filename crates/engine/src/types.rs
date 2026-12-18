@@ -64,25 +64,34 @@ pub(crate) fn arrow_field(field: &arrow_schema::Field) -> Value {
         DataType::List(child) | DataType::LargeList(child) => (child.data_type(), "REPEATED"),
         other => (other, "NULLABLE"),
     };
-    let name = match typ {
-        DataType::Boolean => "BOOLEAN",
-        DataType::Int8
-        | DataType::Int16
-        | DataType::Int32
-        | DataType::Int64
-        | DataType::UInt8
-        | DataType::UInt16
-        | DataType::UInt32
-        | DataType::UInt64 => "INTEGER",
-        DataType::Float16 | DataType::Float32 | DataType::Float64 => "FLOAT",
-        DataType::Date32 | DataType::Date64 => "DATE",
-        DataType::Time32(_) | DataType::Time64(_) => "TIME",
-        DataType::Timestamp(_, Some(_)) => "TIMESTAMP",
-        DataType::Timestamp(_, None) => "DATETIME",
-        DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => "NUMERIC",
-        DataType::Binary | DataType::LargeBinary => "BYTES",
-        DataType::Struct(_) => "RECORD",
-        _ => "STRING",
+    let name = if field
+        .metadata()
+        .get("bq.logical_type")
+        .is_some_and(|name| name == "JSON")
+    {
+        "JSON"
+    } else {
+        match typ {
+            DataType::Boolean => "BOOLEAN",
+            DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64 => "INTEGER",
+            DataType::Float16 | DataType::Float32 | DataType::Float64 => "FLOAT",
+            DataType::Date32 | DataType::Date64 => "DATE",
+            DataType::Time32(_) | DataType::Time64(_) => "TIME",
+            DataType::Timestamp(_, Some(_)) => "TIMESTAMP",
+            DataType::Timestamp(_, None) => "DATETIME",
+            DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => "NUMERIC",
+            DataType::Interval(arrow_schema::IntervalUnit::MonthDayNano) => "INTERVAL",
+            DataType::Binary | DataType::LargeBinary => "BYTES",
+            DataType::Struct(_) => "RECORD",
+            _ => "STRING",
+        }
     };
     let mut result = serde_json::json!({"name":field.name(),"type":name,"mode":mode});
     if let DataType::Struct(fields) = typ {

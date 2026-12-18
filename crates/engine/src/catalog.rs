@@ -447,22 +447,39 @@ impl Engine {
                 let new = updated["schema"]["fields"]
                     .as_array()
                     .ok_or_else(|| Error::Invalid("missing schema".into()))?;
-                if new.len() < old.len() {
-                    return Err(Error::Invalid("cannot remove fields".into()));
-                }
-                for (a, b) in old.iter().zip(new) {
-                    if a["name"] != b["name"] || a["type"] != b["type"] || a["mode"] != b["mode"] {
-                        return Err(Error::Invalid("cannot change existing fields".into()));
+                validate_fields(old, new, false)?;
+                for (before, after) in old.iter().zip(new) {
+                    let old_children = before["fields"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    let new_children = after["fields"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    if layout_changed(old_children, new_children) {
+                        let name = before["name"]
+                            .as_str()
+                            .ok_or_else(|| Error::Invalid("missing field name".into()))?;
+                        db.execute_batch(&format!(
+                            "ALTER TABLE {} ALTER COLUMN {} TYPE {}",
+                            tbl(p, d, t),
+                            ident(name),
+                            crate::types::sql_type(after)?
+                        ))?;
                     }
                 }
                 for field in &new[old.len()..] {
-                    if field["mode"] == "REQUIRED" {
-                        return Err(Error::Invalid("new fields must be nullable".into()));
-                    }
+                    let default = if field_mode(field) == "REPEATED" {
+                        " DEFAULT []"
+                    } else {
+                        ""
+                    };
                     db.execute_batch(&format!(
-                        "ALTER TABLE {} ADD COLUMN {}",
+                        "ALTER TABLE {} ADD COLUMN {}{}",
                         tbl(p, d, t),
-                        column_definition(field)?
+                        column_definition(field)?,
+                        default
                     ))?;
                 }
             }
@@ -512,7 +529,7 @@ impl Engine {
     }
 }
 
-fn now_ms() -> String {
+pub(super) fn now_ms() -> String {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -537,7 +554,7 @@ fn merge(target: &mut Value, patch: Value) -> Result<()> {
     }
     Ok(())
 }
-fn column_definition(field: &Value) -> Result<String> {
+pub(super) fn column_definition(field: &Value) -> Result<String> {
     let name = field["name"]
         .as_str()
         .ok_or_else(|| Error::Invalid("missing field name".into()))?;
@@ -593,7 +610,7 @@ fn routine_sql(p: &str, d: &str, name: &str, value: &Value, replace: bool) -> Re
     ))
 }
 
-fn set_resource(
+pub(super) fn set_resource(
     db: &duckdb::Connection,
     p: &str,
     d: &str,
@@ -707,4 +724,77 @@ impl Engine {
         }
         Ok(policy)
     }
+}
+
+fn field_mode(field: &Value) -> String {
+    field["mode"]
+        .as_str()
+        .unwrap_or("NULLABLE")
+        .to_ascii_uppercase()
+}
+fn field_type(field: &Value) -> String {
+    match field["type"]
+        .as_str()
+        .unwrap_or("STRING")
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "INT64" => "INTEGER".into(),
+        "FLOAT64" => "FLOAT".into(),
+        "BOOL" => "BOOLEAN".into(),
+        "STRUCT" => "RECORD".into(),
+        "DECIMAL" => "NUMERIC".into(),
+        other => other.into(),
+    }
+}
+fn validate_fields(old: &[Value], new: &[Value], nested: bool) -> Result<()> {
+    if new.len() < old.len() {
+        return Err(Error::Invalid("cannot remove fields".into()));
+    }
+    for (before, after) in old.iter().zip(new) {
+        if before["name"] != after["name"]
+            || field_type(before) != field_type(after)
+            || field_mode(before) != field_mode(after)
+        {
+            return Err(Error::Invalid("cannot change existing fields".into()));
+        }
+        let before = before["fields"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let after = after["fields"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        validate_fields(before, after, true)?;
+    }
+    for field in &new[old.len()..] {
+        if field_mode(field) == "REQUIRED" {
+            return Err(Error::Invalid(
+                "new fields must be nullable or repeated".into(),
+            ));
+        }
+        if nested && field_mode(field) == "REPEATED" {
+            return Err(Error::Invalid(
+                "adding repeated fields inside records is unsupported".into(),
+            ));
+        }
+        column_definition(field)?;
+    }
+    Ok(())
+}
+fn layout_changed(old: &[Value], new: &[Value]) -> bool {
+    old.len() != new.len()
+        || old.iter().zip(new).any(|(a, b)| {
+            layout_changed(
+                a["fields"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+                b["fields"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+            )
+        })
 }

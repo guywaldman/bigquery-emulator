@@ -8,6 +8,8 @@ cargo run --locked --release -- --database local.duckdb
 
 Omit `--database` for in-memory state. The default build compiles DuckDB from source and needs a C++ compiler.
 
+The server exposes the vendored discovery document at `/$discovery/rest?version=v2` and `/discovery/v1/apis/bigquery/v2/rest`. For example, run `bq --api=http://127.0.0.1:9050 --project_id=demo query --use_legacy_sql=false 'SELECT 42 AS answer'` with a local test credential.
+
 Use trusted clients and SQL. Both listeners use plaintext and accept anonymous requests by default. Set `BQ_EMULATOR_TOKEN` to require `Authorization: Bearer <token>` on both. Use a local test token. There is no OAuth verification or IAM enforcement.
 
 ```sh
@@ -22,7 +24,9 @@ docker run --rm -p 127.0.0.1:9050:9050 -p 127.0.0.1:9060:9060 bigquery-emulator
 - Query with GoogleSQL table references, typed parameters, arrays, structs, CTEs, joins, window functions and common DDL and DML including `MERGE`. Selected `INFORMATION_SCHEMA` columns are available for `TABLES`, `COLUMNS`, `SCHEMATA` and `INDEXES`.
 - Storage v1 supports Arrow and Avro reads with projection, filters, offsets and stream splitting. Sessions that fit the shared 64 MiB snapshot budget support up to 32 parallel streams. Larger reads fall back to one stream over current data. Write protobuf or Arrow batches to default, committed, pending or buffered streams.
 
-GoogleSQL translation is partial. Parameters support common scalars, arrays and structs. `BIGNUMERIC`, `RANGE` and `INTERVAL` parameters are unsupported. The translator limits each query to 1,024 CTEs and 512 levels of parenthesis nesting.
+GoogleSQL translation is partial. Parameters support common scalars, arrays and structs. `BIGNUMERIC`, `RANGE` and `INTERVAL` parameters are unsupported. Use `OFFSET` or `ORDINAL` for array columns and parameters. Bare subscripts, comparisons of structs containing nulls and JSON comparisons can follow DuckDB semantics. The translator limits each query to 1,024 CTEs and 512 levels of parenthesis nesting.
+
+Discovery lists the full upstream API. Dataset undelete, models, row access policies, service account lookup and IAM permission checks are unsupported. Adding a repeated field inside an existing record is unsupported.
 
 Jobs execute synchronously. Job history and stream state are in memory. Cancellation of running jobs is unsupported. For Storage reads of query results, specify a destination table. JSON query results are limited to 10 MiB before REST encoding. Loads are limited to 64 MiB and 100,000 rows.
 
@@ -76,5 +80,7 @@ python3 e2e/run.py
 ```
 
 The SDK suite starts isolated servers and runs [Python](e2e/python.py), [Go](e2e/go/e2e_test.go) and [Rust](e2e/rust/src/main.rs) clients. It requires uv, Go and Cargo. With Terraform on PATH, use `python3 e2e/run.py --terraform` to also test create, update, no-change plans and destroy against a token-protected endpoint.
+
+The suite includes interrupted uploads, stream retries, crash recovery and a short concurrent workload. Use `python3 e2e/run.py --heavy` for 500,000 rows with eight workers. To tune the workload against a running local server, run `python3 e2e/stress.py --help`.
 
 Run `scripts/sync-apis.sh` to refresh the [REST discovery document](https://bigquery.googleapis.com/$discovery/rest?version=v2) and [Storage v1 protos](https://github.com/googleapis/googleapis/tree/master/google/cloud/bigquery/storage/v1). Cargo generates REST route metadata and gRPC bindings from the vendored files.

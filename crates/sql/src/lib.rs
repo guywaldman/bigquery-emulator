@@ -41,6 +41,7 @@ pub fn translate_typed(
         return Ok((index, Vec::new()));
     }
     let rewritten = rewrite_functions(sql, 0)?;
+    let rewritten = rewrite_bitwise(&rewritten, 0)?;
     let chars: Vec<char> = rewritten.chars().collect();
     let mut out = String::new();
     let mut params = Vec::new();
@@ -88,6 +89,11 @@ pub fn translate_typed(
             if !closed {
                 return Err("unterminated comment");
             }
+            continue;
+        }
+        if (c == 'b' || c == 'B') && matches!(chars.get(i + 1), Some('\'') | Some('"')) {
+            out.push_str("BLOB ");
+            i += 1;
             continue;
         }
         if (c == 'r' || c == 'R') && matches!(chars.get(i + 1), Some('\'') | Some('"')) {
@@ -236,9 +242,15 @@ pub fn translate_typed(
             }
             if unnest_alias && upper != "AS" {
                 out.push_str(&word);
-                out.push('(');
-                out.push_str(&ident(&word));
-                out.push(')');
+                let mut next = i;
+                while chars.get(next).is_some_and(|c| c.is_whitespace()) {
+                    next += 1;
+                }
+                if chars.get(next) != Some(&'(') {
+                    out.push('(');
+                    out.push_str(&ident(&word));
+                    out.push(')');
+                }
                 unnest_alias = false;
                 continue;
             }
@@ -281,13 +293,15 @@ pub fn translate_typed(
                 match upper.as_str() {
                     "INT64" => out.push_str("BIGINT"),
                     "FLOAT64" => out.push_str("DOUBLE"),
+                    "TIMESTAMP" => out.push_str("TIMESTAMPTZ"),
                     "SAFE_CAST" => out.push_str("TRY_CAST"),
                     "COUNTIF" => out.push_str("COUNT_IF"),
                     "GENERATE_ARRAY" => out.push_str("GENERATE_SERIES"),
                     "EXCEPT" if out.trim_end().ends_with('*') => out.push_str("EXCLUDE"),
                     _ => out.push_str(&word),
                 };
-                table = matches!(upper.as_str(), "FROM" | "JOIN" | "INTO" | "TABLE")
+                table = (upper == "FROM" && prior != "DISTINCT")
+                    || matches!(upper.as_str(), "JOIN" | "INTO" | "TABLE" | "VIEW")
                     || (upper == "UPDATE" && prior != "THEN")
                     || (upper == "USING" && merge);
                 if upper == "WITH" {
@@ -432,9 +446,106 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
     }
     let chars: Vec<char> = sql.chars().collect();
     let mut out = String::new();
+    let max_output = sql
+        .len()
+        .saturating_mul(16)
+        .saturating_add(4096)
+        .min(16 * 1024 * 1024);
     let mut i = 0;
     while i < chars.len() {
+        if out.len() > max_output {
+            return Err("SQL rewrite expansion limit exceeded");
+        }
         let c = chars[i];
+        if c == '['
+            && i > 0
+            && !chars[i - 1].is_whitespace()
+            && let Some(literal_start) = simple_operand_start(&out)
+            && let Some(prefix) = out[..literal_start]
+                .trim_end()
+                .strip_suffix("JSON")
+                .or_else(|| out[..literal_start].trim_end().strip_suffix("json"))
+            && (prefix.is_empty()
+                || prefix.ends_with(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
+            && let Some((index, end)) = subscript_content(&chars, i)
+        {
+            let json_start = prefix.len();
+            let value = out[json_start..].trim().to_string();
+            out.truncate(json_start);
+            let index = rewrite_functions(&index, depth + 1)?;
+            out.push_str(&format!("bq_internal.`json_subscript`({value}, {index})"));
+            i = end;
+            continue;
+        }
+        if c == '['
+            && i > 0
+            && !chars[i - 1].is_whitespace()
+            && let Some((start, array_literal)) = subscript_operand(&out)
+            && let Some((index, end)) = subscript_content(&chars, i)
+        {
+            let trimmed = index.trim();
+            let mut method = None;
+            let mut argument = trimmed;
+            for name in ["SAFE_OFFSET", "SAFE_ORDINAL", "OFFSET", "ORDINAL"] {
+                if trimmed
+                    .get(..name.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
+                    && trimmed
+                        .get(name.len()..)
+                        .is_some_and(|suffix| suffix.starts_with('('))
+                    && trimmed.ends_with(')')
+                {
+                    method = Some(name.to_ascii_lowercase());
+                    argument = &trimmed[name.len() + 1..trimmed.len() - 1];
+                    break;
+                }
+            }
+            let operand = &out[start..];
+            if operand.starts_with("struct_pack(") && operand.ends_with(')') {
+                if method
+                    .as_deref()
+                    .is_some_and(|method| method.starts_with("safe_"))
+                {
+                    return Err("SAFE struct subscripts are unsupported");
+                }
+                let index: usize = argument
+                    .trim()
+                    .parse()
+                    .map_err(|_| "struct index must be a constant")?;
+                let ordinal = if method.as_deref() == Some("ordinal") {
+                    index.checked_sub(1).ok_or("struct index out of bounds")?
+                } else {
+                    index
+                };
+                let chars: Vec<char> = operand.chars().collect();
+                let (fields, _) = function_args(&chars, "struct_pack".len())?;
+                let field = fields.get(ordinal).ok_or("struct index out of bounds")?;
+                let name = field
+                    .split_once(":=")
+                    .ok_or("invalid struct field")?
+                    .0
+                    .trim();
+                let value = operand.to_string();
+                out.truncate(start);
+                out.push_str(&format!(
+                    "struct_extract({value}, '{}')",
+                    name.replace('\'', "''")
+                ));
+                i = end;
+                continue;
+            }
+            if method.is_none() && array_literal && trimmed.parse::<i64>().is_ok() {
+                method = Some("offset".into());
+            }
+            if let Some(method) = method {
+                let array = out[start..].to_string();
+                out.truncate(start);
+                let index = rewrite_functions(argument, depth + 1)?;
+                out.push_str(&format!("bq_internal.`array_{method}`({array}, {index})"));
+                i = end;
+                continue;
+            }
+        }
         if c == '\'' || c == '"' || c == '`' {
             let start = i;
             i += 1;
@@ -489,6 +600,99 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
             while chars.get(open).is_some_and(|c| c.is_whitespace()) {
                 open += 1;
             }
+            if upper == "LIKE" {
+                let quant_start = open;
+                while chars.get(open).is_some_and(|c| c.is_ascii_alphabetic()) {
+                    open += 1;
+                }
+                let quantifier: String = chars[quant_start..open].iter().collect();
+                if matches!(
+                    quantifier.to_ascii_uppercase().as_str(),
+                    "ANY" | "SOME" | "ALL"
+                ) {
+                    while chars.get(open).is_some_and(|c| c.is_whitespace()) {
+                        open += 1;
+                    }
+                    let unnest = chars.get(open..open + 6).is_some_and(|part| {
+                        part.iter()
+                            .collect::<String>()
+                            .eq_ignore_ascii_case("UNNEST")
+                    });
+                    if unnest {
+                        open += 6;
+                        while chars.get(open).is_some_and(|c| c.is_whitespace()) {
+                            open += 1;
+                        }
+                    }
+                    if chars.get(open) != Some(&'(') {
+                        return Err("invalid quantified LIKE patterns");
+                    }
+                    let (args, end) = function_args(&chars, open)?;
+                    if unnest && args.len() != 1 {
+                        return Err("invalid quantified LIKE patterns");
+                    }
+                    let patterns = if unnest {
+                        rewrite_functions(&args[0], depth + 1)?
+                    } else {
+                        format!(
+                            "[{}]",
+                            args.iter()
+                                .map(|a| rewrite_functions(a, depth + 1))
+                                .collect::<Result<Vec<_>, _>>()?
+                                .join(",")
+                        )
+                    };
+                    let trimmed = out.trim_end();
+                    let (before, negated) = if trimmed.len() >= 3
+                        && trimmed
+                            .get(trimmed.len() - 3..)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("NOT"))
+                        && trimmed
+                            .get(..trimmed.len() - 3)
+                            .is_some_and(|s| s.ends_with(char::is_whitespace))
+                    {
+                        (trimmed[..trimmed.len() - 3].trim_end(), true)
+                    } else {
+                        (trimmed, false)
+                    };
+                    let start = simple_operand_start(before)
+                        .ok_or("unsupported quantified LIKE expression")?;
+                    if before[..start]
+                        .trim_end()
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| matches!(c, '+' | '-' | '*' | '/' | '%' | '|' | '&' | '^'))
+                    {
+                        return Err("unsupported quantified LIKE expression");
+                    }
+                    let value = before[start..].to_string();
+                    out.truncate(start);
+                    let comparison = if negated { "NOT LIKE" } else { "LIKE" };
+                    let all = quantifier.eq_ignore_ascii_case("ALL");
+                    let decisive = if all { "FALSE" } else { "TRUE" };
+                    let fallback = if all { "TRUE" } else { "FALSE" };
+                    out.push_str(&format!("(SELECT CASE WHEN count(*)=0 THEN {fallback} WHEN count_if(m IS {decisive})>0 THEN {decisive} WHEN count_if(m IS NULL)>0 THEN NULL ELSE {fallback} END FROM (SELECT {value} {comparison} pattern AS m FROM UNNEST({patterns}) AS bq_patterns(pattern)))"));
+                    i = end;
+                    continue;
+                }
+            }
+            if upper == "UNNEST"
+                && chars.get(open) == Some(&'(')
+                && out
+                    .trim_end()
+                    .split(|c: char| !c.is_ascii_alphabetic())
+                    .next_back()
+                    .is_some_and(|word| word.eq_ignore_ascii_case("IN"))
+            {
+                let (args, end) = function_args(&chars, open)?;
+                if args.len() != 1 {
+                    return Err("invalid UNNEST arguments");
+                }
+                let arg = rewrite_functions(&args[0], depth + 1)?;
+                out.push_str(&format!("(SELECT UNNEST({arg}))"));
+                i = end;
+                continue;
+            }
             if chars.get(open) == Some(&'(')
                 && matches!(
                     upper.as_str(),
@@ -500,6 +704,10 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                         | "FORMAT_DATE"
                         | "UNIX_SECONDS"
                         | "JSON_VALUE"
+                        | "JSON_QUERY"
+                        | "LAX_INT64"
+                        | "ARRAY_AGG"
+                        | "STRING_AGG"
                         | "DATE_ADD"
                         | "DATE_SUB"
                         | "DATE_TRUNC"
@@ -536,12 +744,22 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                 }
                 let (args, end) = function_args(&chars, open)?;
                 i = end;
+                let mut next = end;
+                while chars.get(next).is_some_and(|c| c.is_whitespace()) {
+                    next += 1;
+                }
+                let window = chars
+                    .get(next..next + 4)
+                    .is_some_and(|c| c.iter().collect::<String>().eq_ignore_ascii_case("OVER"))
+                    && chars
+                        .get(next + 4)
+                        .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != '_');
                 let args: Vec<String> = args
                     .iter()
                     .map(|s| rewrite_functions(s, depth + 1))
                     .collect::<Result<_, _>>()?;
                 let value = match (upper.as_str(), args.as_slice()) {
-                    ("SAFE_DIVIDE", [a, b]) => format!("TRY({a} / NULLIF({b}, 0))"),
+                    ("SAFE_DIVIDE", [a, b]) => format!("TRY(main.`/`({a}, NULLIF({b}, 0)))"),
                     ("ST_ASGEOJSON", [value]) => format!("CAST(ST_ASGEOJSON({value}) AS VARCHAR)"),
                     ("SAFE_ADD", [a, b]) => format!("TRY({a} + {b})"),
                     ("SAFE_SUBTRACT", [a, b]) => format!("TRY({a} - {b})"),
@@ -565,24 +783,46 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                     }
                     ("UNIX_MILLIS", [value]) => format!("epoch_ms({value})"),
                     ("UNIX_MICROS", [value]) => format!("epoch_us({value})"),
-                    ("TIMESTAMP_SECONDS", [value]) => {
-                        format!("make_timestamp(CAST({value} AS BIGINT) * 1000000)")
+                    (
+                        unit @ ("TIMESTAMP_SECONDS" | "TIMESTAMP_MILLIS" | "TIMESTAMP_MICROS"),
+                        [value],
+                    ) => {
+                        let scale = match unit {
+                            "TIMESTAMP_SECONDS" => 1_000_000,
+                            "TIMESTAMP_MILLIS" => 1_000,
+                            _ => 1,
+                        };
+                        format!(
+                            "CAST(CAST(make_timestamp(CAST({value} AS BIGINT) * {scale}) AS VARCHAR) || '+00' AS TIMESTAMPTZ)"
+                        )
                     }
-                    ("TIMESTAMP_MILLIS", [value]) => format!("epoch_ms({value})"),
-                    ("TIMESTAMP_MICROS", [value]) => format!("make_timestamp({value})"),
-                    ("FORMAT_TIMESTAMP", [fmt, value]) => format!("strftime({value}, {fmt})"),
+                    ("FORMAT_TIMESTAMP", [fmt, value]) => {
+                        format!("strftime(make_timestamp(epoch_us({value})), {fmt})")
+                    }
                     ("TO_JSON_STRING", [value]) => format!("CAST(to_json({value}) AS VARCHAR)"),
                     ("REGEXP_CONTAINS", [a, b]) => format!("regexp_matches({a}, {b})"),
                     ("FORMAT_DATE", [fmt, date]) => format!("strftime({date}, {fmt})"),
-                    ("DATE_DIFF" | "TIMESTAMP_DIFF", [end, start, part]) => {
-                        if !part
-                            .trim()
-                            .chars()
-                            .all(|c| c.is_ascii_alphabetic() || c == '_')
-                        {
-                            return Err("unsupported DATE_DIFF part");
+                    ("DATE_DIFF", [end, start, part]) => {
+                        if let Some(offset) = week_offset(part) {
+                            let start = week_start(start, offset);
+                            let end = week_start(end, offset);
+                            format!("(date_diff('day', {start}, {end}) // 7)")
+                        } else {
+                            let part = date_part(part)?;
+                            format!("date_diff('{part}', {start}, {end})")
                         }
-                        format!("date_diff('{}', {start}, {end})", part.trim())
+                    }
+                    ("TIMESTAMP_DIFF", [end, start, part]) => {
+                        let divisor = match part.trim().to_ascii_uppercase().as_str() {
+                            "MICROSECOND" => 1_i64,
+                            "MILLISECOND" => 1_000,
+                            "SECOND" => 1_000_000,
+                            "MINUTE" => 60_000_000,
+                            "HOUR" => 3_600_000_000,
+                            "DAY" => 86_400_000_000,
+                            _ => return Err("unsupported TIMESTAMP_DIFF part"),
+                        };
+                        format!("((epoch_us({end}) - epoch_us({start})) // {divisor})")
                     }
                     ("DATE_ADD", [date, interval]) => {
                         format!("CAST(({date} + {interval}) AS DATE)")
@@ -591,18 +831,55 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
                         format!("CAST(({date} - {interval}) AS DATE)")
                     }
                     ("DATE_TRUNC", [date, part]) => {
-                        if !part
-                            .trim()
-                            .chars()
-                            .all(|c| c.is_ascii_alphabetic() || c == '_')
-                        {
-                            return Err("unsupported DATE_TRUNC part");
+                        if let Some(offset) = week_offset(part) {
+                            week_start(date, offset)
+                        } else {
+                            let part = date_part(part)?;
+                            format!("CAST(date_trunc('{part}', {date}) AS DATE)")
                         }
-                        format!("CAST(date_trunc('{}', {date}) AS DATE)", part.trim())
                     }
-                    ("UNIX_SECONDS", [value]) => format!("CAST(floor(epoch({value})) AS BIGINT)"),
+                    ("UNIX_SECONDS", [value]) => format!(
+                        "((epoch_us({value}) // 1000000) - CASE WHEN epoch_us({value}) < 0 AND epoch_us({value}) % 1000000 <> 0 THEN 1 ELSE 0 END)"
+                    ),
                     ("JSON_VALUE" | "JSON_EXTRACT_SCALAR", [value, path]) => {
-                        format!("json_extract_string({value}, {path})")
+                        format!("bq_internal.`json_value`({value}, {path})")
+                    }
+                    ("JSON_QUERY", [value, path]) => {
+                        format!("bq_internal.`json_query`({value}, {path})")
+                    }
+                    ("LAX_INT64", [value]) => format!("bq_internal.`lax_int64`({value})"),
+                    ("ARRAY_AGG", [arg]) => {
+                        let ignore = ignore_nulls(arg);
+                        if window
+                            && (ignore.is_some()
+                                || starts_distinct(arg)
+                                || arg.to_ascii_uppercase().contains(" ORDER BY "))
+                        {
+                            return Err("aggregate clauses are unsupported in window ARRAY_AGG");
+                        }
+                        if let Some((start, end)) = ignore {
+                            let expression = arg[..start].trim();
+                            let value = if starts_distinct(expression) {
+                                expression[8..].trim_start()
+                            } else {
+                                expression
+                            };
+                            if value.is_empty() {
+                                return Err("invalid ARRAY_AGG expression");
+                            }
+                            format!(
+                                "list({expression} {}) FILTER (WHERE {value} IS NOT NULL)",
+                                &arg[end..]
+                            )
+                        } else {
+                            format!("list({arg})")
+                        }
+                    }
+                    ("STRING_AGG", args) => {
+                        if window && args.first().is_some_and(|arg| starts_distinct(arg)) {
+                            return Err("DISTINCT is unsupported in window STRING_AGG");
+                        }
+                        format!("STRING_AGG({})", args.join(","))
                     }
                     ("STRUCT", fields) if !fields.is_empty() => {
                         let mut result = Vec::new();
@@ -630,7 +907,472 @@ fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
         out.push(c);
         i += 1;
     }
+    if out.len() > max_output {
+        return Err("SQL rewrite expansion limit exceeded");
+    }
     Ok(out)
+}
+
+fn date_part(part: &str) -> Result<&str, &'static str> {
+    let part = part.trim();
+    if part.is_empty() || !part.chars().all(|c| c.is_ascii_alphabetic() || c == '_') {
+        return Err("unsupported date part");
+    }
+    Ok(part)
+}
+fn week_offset(part: &str) -> Option<u8> {
+    let part = part.trim().to_ascii_uppercase();
+    let day = match part.as_str() {
+        "WEEK" => "SUNDAY",
+        "ISOWEEK" => "MONDAY",
+        _ => part.strip_prefix("WEEK(")?.strip_suffix(')')?.trim(),
+    };
+    match day {
+        "MONDAY" => Some(0),
+        "TUESDAY" => Some(1),
+        "WEDNESDAY" => Some(2),
+        "THURSDAY" => Some(3),
+        "FRIDAY" => Some(4),
+        "SATURDAY" => Some(5),
+        "SUNDAY" => Some(6),
+        _ => None,
+    }
+}
+fn week_start(value: &str, offset: u8) -> String {
+    format!(
+        "CAST(date_trunc('week', CAST({value} AS DATE) - INTERVAL '{offset} days') + INTERVAL '{offset} days' AS DATE)"
+    )
+}
+fn starts_distinct(value: &str) -> bool {
+    let value = value.trim_start();
+    value
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("DISTINCT"))
+        && value
+            .get(8..)
+            .is_some_and(|s| s.starts_with(char::is_whitespace))
+}
+fn ignore_nulls(input: &str) -> Option<(usize, usize)> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' || c == '"' || c == '`' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i += 2;
+                } else if chars[i] == c {
+                    i += 1;
+                    if chars.get(i) == Some(&c) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if c == '(' || c == '[' {
+            depth += 1;
+        } else if c == ')' || c == ']' {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0
+            && (i == 0 || chars[i - 1].is_whitespace())
+            && chars
+                .get(i..i + 6)
+                .is_some_and(|s| s.iter().collect::<String>().eq_ignore_ascii_case("IGNORE"))
+        {
+            let mut end = i + 6;
+            if !chars.get(end).is_some_and(|c| c.is_whitespace()) {
+                i += 1;
+                continue;
+            }
+            while chars.get(end).is_some_and(|c| c.is_whitespace()) {
+                end += 1;
+            }
+            if chars
+                .get(end..end + 5)
+                .is_some_and(|s| s.iter().collect::<String>().eq_ignore_ascii_case("NULLS"))
+                && chars
+                    .get(end + 5)
+                    .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != '_')
+            {
+                return Some((
+                    chars[..i].iter().map(|c| c.len_utf8()).sum(),
+                    chars[..end + 5].iter().map(|c| c.len_utf8()).sum(),
+                ));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn simple_operand_start(out: &str) -> Option<usize> {
+    let bytes = out.as_bytes();
+    let quote = *bytes.last()?;
+    if matches!(quote, b'\'' | b'"' | b'`') {
+        let mut i = bytes.len() - 1;
+        while i > 0 {
+            i -= 1;
+            if bytes[i] != quote {
+                continue;
+            }
+            if i > 0 && bytes[i - 1] == quote {
+                i -= 1;
+                continue;
+            }
+            let mut slash = i;
+            while slash > 0 && bytes[slash - 1] == b'\\' {
+                slash -= 1;
+            }
+            if (i - slash).is_multiple_of(2) {
+                return Some(i);
+            }
+        }
+        return None;
+    }
+    subscript_operand(out).map(|v| v.0)
+}
+fn subscript_operand(out: &str) -> Option<(usize, bool)> {
+    let end = out.len();
+    let last = out.chars().next_back()?;
+    if last == ']' || last == ')' {
+        let open = if last == ']' { '[' } else { '(' };
+        let mut depth = 0usize;
+        for (pos, c) in out.char_indices().rev() {
+            if c == last {
+                depth += 1;
+            } else if c == open {
+                depth -= 1;
+                if depth == 0 {
+                    if last == ']' {
+                        return Some((pos, true));
+                    }
+                    let mut start = pos;
+                    while start > 0 {
+                        let (p, c) = out[..start].char_indices().next_back().unwrap();
+                        if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
+                            start = p;
+                        } else {
+                            break;
+                        }
+                    }
+                    return Some((start, false));
+                }
+            }
+        }
+        None
+    } else if last.is_ascii_alphanumeric() || last == '_' {
+        let mut start = end;
+        while start > 0 {
+            let (p, c) = out[..start].char_indices().next_back().unwrap();
+            if c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '@' {
+                start = p;
+            } else {
+                break;
+            }
+        }
+        Some((start, false))
+    } else {
+        None
+    }
+}
+fn subscript_content(chars: &[char], open: usize) -> Option<(String, usize)> {
+    let mut depth = 1;
+    let mut quote = None;
+    let mut i = open + 1;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                if chars.get(i + 1) == Some(&q) {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+        } else if c == '\'' || c == '"' || c == '`' {
+            quote = Some(c);
+        } else if c == '[' {
+            depth += 1;
+        } else if c == ']' {
+            depth -= 1;
+            if depth == 0 {
+                return Some((chars[open + 1..i].iter().collect(), i + 1));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rewrite_bitwise(sql: &str, depth: usize) -> Result<String, &'static str> {
+    if !sql.bytes().any(|b| matches!(b, b'&' | b'|' | b'^')) {
+        return Ok(sql.to_string());
+    }
+    if depth > 128 {
+        return Err("bitwise expression nesting limit exceeded");
+    }
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = String::new();
+    let mut part = String::new();
+    let mut parts = Vec::new();
+    let mut ops = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' || c == '"' || c == '`' {
+            let start = i;
+            i += 1;
+            let mut closed = false;
+            while i < chars.len() {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == c {
+                    i += 1;
+                    if chars.get(i) == Some(&c) {
+                        i += 1;
+                        continue;
+                    }
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("unterminated quoted string or identifier");
+            }
+            part.extend(chars[start..i].iter());
+            continue;
+        }
+        if c == '-' && chars.get(i + 1) == Some(&'-') || c == '#' {
+            let start = i;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            part.extend(chars[start..i].iter());
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            let start = i;
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            if i + 1 >= chars.len() {
+                return Err("unterminated comment");
+            }
+            i += 2;
+            part.extend(chars[start..i].iter());
+            continue;
+        }
+        if c == '(' || c == '[' {
+            let close = if c == '(' { ')' } else { ']' };
+            let start = i + 1;
+            let mut j = start;
+            let mut level = 1usize;
+            let mut quote = None;
+            while j < chars.len() {
+                let ch = chars[j];
+                if let Some(q) = quote {
+                    if ch == '\\' && j + 1 < chars.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if ch == q {
+                        if chars.get(j + 1) == Some(&q) {
+                            j += 2;
+                            continue;
+                        }
+                        quote = None;
+                    }
+                } else if ch == '-' && chars.get(j + 1) == Some(&'-') || ch == '#' {
+                    while j < chars.len() && chars[j] != '\n' {
+                        j += 1;
+                    }
+                    continue;
+                } else if ch == '/' && chars.get(j + 1) == Some(&'*') {
+                    j += 2;
+                    while j + 1 < chars.len() && !(chars[j] == '*' && chars[j + 1] == '/') {
+                        j += 1;
+                    }
+                    if j + 1 >= chars.len() {
+                        return Err("unterminated comment");
+                    }
+                    j += 2;
+                    continue;
+                } else if ch == '\'' || ch == '"' || ch == '`' {
+                    quote = Some(ch);
+                } else if ch == c {
+                    level += 1;
+                } else if ch == close {
+                    level -= 1;
+                    if level == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if level != 0 {
+                return Err("unterminated grouping");
+            }
+            let inner: String = chars[start..j].iter().collect();
+            part.push(c);
+            part.push_str(&rewrite_bitwise(&inner, depth + 1)?);
+            part.push(close);
+            i = j + 1;
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            i += 1;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '.')
+            {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if matches!(
+                word.to_ascii_uppercase().as_str(),
+                "SELECT"
+                    | "FROM"
+                    | "WHERE"
+                    | "AS"
+                    | "AND"
+                    | "OR"
+                    | "NOT"
+                    | "IN"
+                    | "LIKE"
+                    | "BETWEEN"
+                    | "IS"
+                    | "WHEN"
+                    | "THEN"
+                    | "ELSE"
+                    | "END"
+                    | "HAVING"
+                    | "QUALIFY"
+                    | "ON"
+                    | "BY"
+                    | "LIMIT"
+                    | "OFFSET"
+                    | "JOIN"
+                    | "USING"
+                    | "VALUES"
+                    | "SET"
+                    | "RETURNING"
+                    | "UNION"
+            ) {
+                flush_bitwise(&mut out, &mut part, &mut parts, &mut ops)?;
+                out.push_str(&word);
+            } else {
+                part.push_str(&word);
+            }
+            continue;
+        }
+        if c == '|' && chars.get(i + 1) == Some(&'|') {
+            part.push_str("||");
+            i += 2;
+            continue;
+        }
+        if matches!(c, '|' | '^' | '&') {
+            parts.push(core::mem::take(&mut part));
+            ops.push(c);
+            i += 1;
+            continue;
+        }
+        if matches!(c, ',' | ';' | '=' | '!' | '<' | '>') {
+            if (c == '<' || c == '>') && chars.get(i + 1) == Some(&c) {
+                part.push(c);
+                part.push(c);
+                i += 2;
+                continue;
+            }
+            flush_bitwise(&mut out, &mut part, &mut parts, &mut ops)?;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        part.push(c);
+        i += 1;
+    }
+    flush_bitwise(&mut out, &mut part, &mut parts, &mut ops)?;
+    Ok(out)
+}
+fn flush_bitwise(
+    out: &mut String,
+    part: &mut String,
+    parts: &mut Vec<String>,
+    ops: &mut Vec<char>,
+) -> Result<(), &'static str> {
+    if ops.is_empty() {
+        out.push_str(part);
+        part.clear();
+        return Ok(());
+    }
+    parts.push(core::mem::take(part));
+    if parts.iter().any(|p| p.trim().is_empty()) {
+        return Err("invalid bitwise expression");
+    }
+    let mut opens = alloc::vec![0u8; parts.len()];
+    let mut closes = alloc::vec![0u8; parts.len()];
+    let mut i = 0;
+    while i < ops.len() {
+        if ops[i] == '&' {
+            let start = i;
+            while i < ops.len() && ops[i] == '&' {
+                i += 1;
+            }
+            opens[start] += 1;
+            closes[i] += 1;
+        } else {
+            i += 1;
+        }
+    }
+    i = 0;
+    while i < ops.len() {
+        let start = i;
+        let mut has_xor = false;
+        while i < ops.len() && ops[i] != '|' {
+            has_xor |= ops[i] == '^';
+            i += 1;
+        }
+        if has_xor {
+            opens[start] += 1;
+            closes[i] += 1;
+        }
+        if i < ops.len() {
+            i += 1;
+        }
+    }
+    for (i, value) in parts.drain(..).enumerate() {
+        for _ in 0..opens[i] {
+            out.push('(');
+        }
+        out.push('(');
+        out.push_str(&value);
+        out.push(')');
+        for _ in 0..closes[i] {
+            out.push(')');
+        }
+        if let Some(op) = ops.get(i) {
+            out.push(' ');
+            out.push(*op);
+            out.push(' ');
+        }
+    }
+    ops.clear();
+    Ok(())
 }
 fn function_args(chars: &[char], open: usize) -> Result<(Vec<String>, usize), &'static str> {
     let mut args = Vec::new();

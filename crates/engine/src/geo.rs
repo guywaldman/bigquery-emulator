@@ -3,14 +3,16 @@ use duckdb::Connection;
 
 #[cfg(feature = "geo")]
 pub(crate) fn install(db: &Connection) -> Result<()> {
-    db.execute_batch("CREATE SCHEMA IF NOT EXISTS bq_geo; SET search_path='bq_geo,main'")?;
+    db.execute_batch(
+        "CREATE SCHEMA IF NOT EXISTS bq_geo; SET search_path='bq_geo,bq_internal,main'",
+    )?;
     db.execute_batch(include_str!("geo.sql"))?;
     Ok(())
 }
 
 #[cfg(feature = "geo")]
 pub(crate) fn configure(db: &Connection) -> Result<()> {
-    db.execute_batch("SET search_path='bq_geo,main'")?;
+    db.execute_batch("SET search_path='bq_geo,bq_internal,main'")?;
     Ok(())
 }
 

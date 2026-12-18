@@ -12,6 +12,8 @@ pub fn accepts_bearer(expected: &str, authorization: Option<&str>) -> bool {
 
 #[cfg(feature = "rest")]
 pub mod rest {
+    pub const DISCOVERY: &str = include_str!("../../../vendor/discovery/bigquery-v2.json");
+
     pub struct Route {
         pub id: &'static str,
         pub method: &'static str,

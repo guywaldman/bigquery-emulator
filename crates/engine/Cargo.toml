@@ -11,7 +11,7 @@ bundled = ["duckdb/bundled", "duckdb/json"]
 bq-sql = { path = "../sql" }
 duckdb = "=1.20000.1"
 serde_json = "1"
-arrow-array = "60"
+arrow-array = { version = "60", features = ["chrono-tz"] }
 arrow-json = "60"
 arrow-schema = "60"
 base64 = "0.23"

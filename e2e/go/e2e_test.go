@@ -162,4 +162,18 @@ func TestSDK(t *testing.T) {
 	if len(parallel.Streams) != 2 {
 		t.Fatalf("expected two streams, got %d", len(parallel.Streams))
 	}
+	if err = client.EnableStorageReadClient(ctx, option.WithGRPCConn(conn)); err != nil {
+		t.Fatal(err)
+	}
+	accelerated := table.Read(ctx)
+	if !accelerated.IsAccelerated() {
+		t.Fatal("expected Storage Read acceleration")
+	}
+	var acceleratedRow []bigquery.Value
+	if err = accelerated.Next(&acceleratedRow); err != nil {
+		t.Fatal(err)
+	}
+	if len(acceleratedRow) != 2 {
+		t.Fatalf("unexpected accelerated row: %v", acceleratedRow)
+	}
 }

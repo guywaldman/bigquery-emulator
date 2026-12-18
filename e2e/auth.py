@@ -7,7 +7,13 @@ import grpc
 import requests
 
 token = os.environ["BQ_EMULATOR_TOKEN"]
-rest = os.environ["BIGQUERY_ENDPOINT"] + "/bigquery/v2/projects/e2e/datasets"
+endpoint = os.environ["BIGQUERY_ENDPOINT"]
+rest = endpoint + "/bigquery/v2/projects/e2e/datasets"
+for path in ["/$discovery/rest?version=v2", "/discovery/v1/apis/bigquery/v2/rest"]:
+    doc = requests.get(endpoint + path, headers={"Authorization": f"Bearer {token}"}, timeout=5).json()
+    assert doc["baseUrl"] == endpoint + "/bigquery/v2/"
+    assert doc["rootUrl"] == endpoint + "/"
+    assert doc["resources"]["jobs"]["methods"]["query"]["httpMethod"] == "POST"
 with grpc.insecure_channel(os.environ["BIGQUERY_STORAGE_ENDPOINT"]) as channel:
     read = channel.unary_unary("/google.cloud.bigquery.storage.v1.BigQueryRead/CreateReadSession")
     write = channel.unary_unary("/google.cloud.bigquery.storage.v1.BigQueryWrite/CreateWriteStream")

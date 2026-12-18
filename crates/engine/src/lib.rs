@@ -2,6 +2,7 @@ mod catalog;
 #[cfg(feature = "geo")]
 mod geo;
 mod jobs;
+mod rows;
 pub use jobs::schema_from_arrow;
 mod types;
 use arrow_array::{Array, ArrayRef, StringArray};
@@ -58,6 +59,8 @@ impl Engine {
             None => Connection::open_in_memory()?,
         };
         db.execute_batch("SET enable_external_access=false; SET lock_configuration=true; CREATE TABLE IF NOT EXISTS bq_datasets (project VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,name)); CREATE TABLE IF NOT EXISTS bq_routines (project VARCHAR, dataset VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,dataset,name))")?;
+        db.execute_batch(include_str!("operators.sql"))?;
+        db.execute_batch(include_str!("json.sql"))?;
         #[cfg(feature = "geo")]
         geo::install(&db)?;
         Ok(Self {
@@ -79,41 +82,59 @@ impl Engine {
     ) -> Result<()> {
         let meta = self.get_table(p, d, t)?;
         let fields = meta["schema"]["fields"].as_array().unwrap();
-        let names: Vec<&str> = fields.iter().map(|f| f["name"].as_str().unwrap()).collect();
         let db = self.lock()?;
         db.execute_batch("BEGIN")?;
-        let result = (|| -> Result<()> {
-            let mut appender = db.appender_to_db(t, &ns(p, d))?;
-            let mut rows = rows.into_iter();
-            loop {
-                let batch: Vec<&Value> = rows.by_ref().take(256).collect();
-                if batch.is_empty() {
-                    break;
+        let result = Self::append_rows(&db, &ns(p, d), t, fields, rows);
+        if result.is_ok() {
+            db.execute_batch("COMMIT")?
+        } else {
+            db.execute_batch("ROLLBACK")?
+        }
+        result
+    }
+    fn append_rows<'a>(
+        db: &Connection,
+        schema: &str,
+        t: &str,
+        fields: &[Value],
+        rows: impl IntoIterator<Item = &'a Value>,
+    ) -> Result<()> {
+        let names: Vec<&str> = fields.iter().map(|f| f["name"].as_str().unwrap()).collect();
+        let repeated = fields.iter().any(rows::has_repeated);
+        #[cfg(feature = "geo")]
+        let geography = fields.iter().any(geo::contains_geography);
+        #[cfg(not(feature = "geo"))]
+        let geography = false;
+        let mut appender = db.appender_to_db(t, schema)?;
+        let mut rows = rows.into_iter();
+        loop {
+            let batch: Vec<&Value> = rows.by_ref().take(256).collect();
+            if batch.is_empty() {
+                break;
+            }
+            let normalized = if repeated || geography {
+                let mut normalized: Vec<Value> = batch.iter().map(|row| (*row).clone()).collect();
+                if repeated {
+                    rows::normalize_repeated(&mut normalized, fields)?;
                 }
                 #[cfg(feature = "geo")]
-                let normalized = if fields.iter().any(geo::contains_geography) {
-                    let mut normalized: Vec<Value> =
-                        batch.iter().map(|row| (*row).clone()).collect();
-                    geo::normalize_batch(&db, fields, &mut normalized)?;
-                    Some(normalized)
-                } else {
-                    None
-                };
-                for (index, row) in batch.iter().enumerate() {
-                    #[cfg(feature = "geo")]
-                    let row = normalized.as_ref().map_or(*row, |rows| &rows[index]);
-                    #[cfg(not(feature = "geo"))]
-                    let row = {
-                        let _ = index;
-                        *row
-                    };
-                    let object = row
-                        .as_object()
-                        .ok_or_else(|| Error::Invalid("row must be an object".into()))?;
-                    if let Some(name) = object.keys().find(|name| !names.contains(&name.as_str())) {
-                        return Err(Error::Invalid(format!("unknown field {name}")));
-                    }
-                    let vals: Vec<duckdb::types::Value> = names
+                if geography {
+                    geo::normalize_batch(db, fields, &mut normalized)?;
+                }
+                Some(normalized)
+            } else {
+                None
+            };
+            for (index, row) in batch.iter().enumerate() {
+                let row = normalized.as_ref().map_or(*row, |rows| &rows[index]);
+                let object = row
+                    .as_object()
+                    .ok_or_else(|| Error::Invalid("row must be an object".into()))?;
+                if let Some(name) = object.keys().find(|name| !names.contains(&name.as_str())) {
+                    return Err(Error::Invalid(format!("unknown field {name}")));
+                }
+                let vals: Vec<duckdb::types::Value> =
+                    names
                         .iter()
                         .zip(fields)
                         .map(|(n, field)| -> Result<duckdb::types::Value> {
@@ -137,18 +158,11 @@ impl Engine {
                             })
                         })
                         .collect::<Result<_>>()?;
-                    appender.append_row(duckdb::appender_params_from_iter(vals.iter()))?;
-                }
+                appender.append_row(duckdb::appender_params_from_iter(vals.iter()))?;
             }
-            appender.flush()?;
-            Ok(())
-        })();
-        if result.is_ok() {
-            db.execute_batch("COMMIT")?
-        } else {
-            db.execute_batch("ROLLBACK")?
         }
-        result
+        appender.flush()?;
+        Ok(())
     }
     pub fn stream(
         &self,
@@ -224,6 +238,8 @@ impl Engine {
         let db = self.lock()?.try_clone()?;
         #[cfg(feature = "geo")]
         geo::configure(&db)?;
+        #[cfg(not(feature = "geo"))]
+        db.execute_batch("SET search_path='bq_internal,main'")?;
         let large_with = sql.len() > 1024
             && sql
                 .as_bytes()
@@ -240,12 +256,51 @@ impl Engine {
         });
         let mut execute = move || -> Result<()> {
             let mut stmt = db.prepare(&sql)?;
+            let json_columns: Vec<bool> = (0..stmt.column_count())
+                .map(|index| {
+                    stmt.column_logical_type(index)
+                        .get_alias()
+                        .is_some_and(|alias| alias.eq_ignore_ascii_case("JSON"))
+                })
+                .collect();
             let batches = stmt.stream_arrow(duckdb::params_from_iter(values.iter()))?;
-            let schema = batches.get_schema();
+            let original_schema = batches.get_schema();
+            let schema = if json_columns.iter().any(|json| *json)
+                && json_columns.len() == original_schema.fields().len()
+            {
+                let fields: Vec<_> = original_schema
+                    .fields()
+                    .iter()
+                    .zip(&json_columns)
+                    .map(|(field, json)| {
+                        let mut field = field.as_ref().clone();
+                        if *json {
+                            let mut metadata = field.metadata().clone();
+                            metadata.insert("bq.logical_type", "JSON");
+                            field = field.with_metadata(metadata);
+                        }
+                        field
+                    })
+                    .collect();
+                std::sync::Arc::new(arrow_schema::Schema::new_with_metadata(
+                    fields,
+                    original_schema.metadata().clone(),
+                ))
+            } else {
+                original_schema
+            };
+
             let mut any = false;
             for batch in batches {
                 any = true;
-                consume(batch?)?;
+                let batch = batch?;
+                let batch = if batch.schema() != schema {
+                    arrow_array::RecordBatch::try_new(schema.clone(), batch.columns().to_vec())
+                        .map_err(|e| Error::Internal(e.to_string()))?
+                } else {
+                    batch
+                };
+                consume(batch)?;
             }
             if !any {
                 consume(arrow_array::RecordBatch::new_empty(schema))?;
@@ -360,10 +415,11 @@ impl Engine {
 
 fn json_batch(batch: &arrow_array::RecordBatch) -> Result<arrow_array::RecordBatch> {
     use arrow_array::{
-        BinaryArray, Decimal128Array, LargeBinaryArray, TimestampMicrosecondArray,
-        TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
+        BinaryArray, Decimal128Array, IntervalMonthDayNanoArray, LargeBinaryArray,
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray,
     };
-    use arrow_schema::{DataType, TimeUnit};
+    use arrow_schema::{DataType, IntervalUnit, TimeUnit};
     fn seconds(value: i64, divisor: i64) -> String {
         let value = i128::from(value);
         let divisor = i128::from(divisor);
@@ -377,6 +433,22 @@ fn json_batch(batch: &arrow_array::RecordBatch) -> Result<arrow_array::RecordBat
     let mut columns: Vec<(String, ArrayRef)> = Vec::new();
     for (field, array) in batch.schema().fields().iter().zip(batch.columns()) {
         let values: Option<Vec<Option<String>>> = match field.data_type() {
+            DataType::Interval(IntervalUnit::MonthDayNano) => {
+                let a = array
+                    .as_any()
+                    .downcast_ref::<IntervalMonthDayNanoArray>()
+                    .unwrap();
+                Some(
+                    (0..a.len())
+                        .map(|i| {
+                            (!a.is_null(i)).then(|| {
+                                let v = a.value(i);
+                                interval_text(v.months, v.days, i128::from(v.nanoseconds))
+                            })
+                        })
+                        .collect(),
+                )
+            }
             DataType::Decimal128(_, _) => {
                 let a = array.as_any().downcast_ref::<Decimal128Array>().unwrap();
                 Some(
@@ -428,4 +500,27 @@ fn json_batch(batch: &arrow_array::RecordBatch) -> Result<arrow_array::RecordBat
         ));
     }
     arrow_array::RecordBatch::try_from_iter(columns).map_err(|e| Error::Internal(e.to_string()))
+}
+
+fn interval_text(months: i32, days: i32, nanos: i128) -> String {
+    let sign = if months < 0 { "-" } else { "" };
+    let months = i64::from(months).abs();
+    let time_sign = if nanos < 0 { "-" } else { "" };
+    let nanos = nanos.abs();
+    let hours = nanos / 3_600_000_000_000;
+    let minutes = nanos / 60_000_000_000 % 60;
+    let seconds = nanos / 1_000_000_000 % 60;
+    let fraction = nanos % 1_000_000_000;
+    let seconds = if fraction == 0 {
+        seconds.to_string()
+    } else {
+        format!("{seconds}.{:09}", fraction)
+            .trim_end_matches('0')
+            .to_owned()
+    };
+    format!(
+        "{sign}{}-{} {days} {time_sign}{hours}:{minutes}:{seconds}",
+        months / 12,
+        months % 12
+    )
 }

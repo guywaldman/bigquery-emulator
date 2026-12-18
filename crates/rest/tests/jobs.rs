@@ -409,3 +409,290 @@ async fn query_results_support_int64_timestamp_option() {
         "{result}"
     );
 }
+
+#[tokio::test]
+async fn null_repeated_field_is_returned_as_empty_array() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let base = "/bigquery/v2/projects/p";
+    call(
+        &app,
+        "POST",
+        &format!("{base}/datasets"),
+        json!({"datasetReference":{"datasetId":"d"}}),
+    )
+    .await;
+    let (_, created) = call(
+        &app,
+        "POST",
+        &format!("{base}/queries"),
+        json!({"query":"CREATE TABLE `p.d.null_arrays` AS SELECT NULL::BIGINT[] AS items"}),
+    )
+    .await;
+    assert!(created["error"].is_null(), "{created}");
+    let (_, data) = call(
+        &app,
+        "GET",
+        &format!("{base}/datasets/d/tables/null_arrays/data"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(data["rows"][0]["f"][0]["v"], json!([]), "{data}");
+}
+
+#[tokio::test]
+async fn nested_timestamp_encoding_preserves_microseconds() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let base = "/bigquery/v2/projects/p";
+    call(
+        &app,
+        "POST",
+        &format!("{base}/datasets"),
+        json!({"datasetReference":{"datasetId":"d"}}),
+    )
+    .await;
+    let schema = json!({"fields":[{"name":"record","type":"RECORD","fields":[{"name":"at","type":"TIMESTAMP"},{"name":"events","type":"RECORD","mode":"REPEATED","fields":[{"name":"at","type":"TIMESTAMP"}]}]}]});
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("{base}/datasets/d/tables"),
+            json!({"tableReference":{"tableId":"t"},"schema":schema})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (_,insert)=call(&app,"POST",&format!("{base}/datasets/d/tables/t/insertAll"),json!({"rows":[{"json":{"record":{"at":"2024-02-29T12:34:56.123456Z","events":[{"at":"2024-02-29T12:34:56.654321Z"}]}}}]})).await;
+    assert!(insert.get("insertErrors").is_none(), "{insert}");
+    let (_, data) = call(
+        &app,
+        "GET",
+        &format!("{base}/datasets/d/tables/t/data?formatOptions.useInt64Timestamp=True"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        data["rows"][0]["f"][0]["v"]["f"][0]["v"], "1709210096123456",
+        "{data}"
+    );
+    assert_eq!(
+        data["rows"][0]["f"][0]["v"]["f"][1]["v"][0]["v"]["f"][0]["v"], "1709210096654321",
+        "{data}"
+    );
+}
+
+#[tokio::test]
+async fn resumable_location_uses_request_authority() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let job =
+        json!({"configuration":{"load":{"destinationTable":{"datasetId":"d","tableId":"t"}}}});
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/upload/bigquery/v2/projects/p/jobs?uploadType=resumable")
+                .header("host", "public.example:8443")
+                .header("x-forwarded-proto", "https")
+                .header("content-type", "application/json")
+                .body(Body::from(job.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response.headers()["location"]
+            .to_str()
+            .unwrap()
+            .starts_with("https://public.example:8443/upload/bigquery/v2/projects/p/jobs/")
+    );
+}
+
+#[cfg(feature = "csv")]
+#[tokio::test]
+async fn csv_quote_and_irregular_rows_follow_load_options() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("bucket")).unwrap();
+    std::fs::write(
+        root.path().join("bucket/quoted.csv"),
+        "'left|middle'|42\nshort\n'long'|7|ignored\n",
+    )
+    .unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let base = "/bigquery/v2/projects/p";
+    call(
+        &app,
+        "POST",
+        &format!("{base}/datasets"),
+        json!({"datasetReference":{"datasetId":"d"}}),
+    )
+    .await;
+    let job = json!({"configuration":{"load":{"destinationTable":{"datasetId":"d","tableId":"t"},"sourceUris":["gs://bucket/quoted.csv"],"sourceFormat":"CSV","fieldDelimiter":"|","quote":"'","allowJaggedRows":true,"ignoreUnknownValues":true,"schema":{"fields":[{"name":"text","type":"STRING"},{"name":"n","type":"INTEGER"}]}}}});
+    let (_, job) = call(&app, "POST", &format!("{base}/jobs"), job).await;
+    assert!(job["status"].get("errorResult").is_none(), "{job}");
+    let (_, data) = call(
+        &app,
+        "GET",
+        &format!("{base}/datasets/d/tables/t/data"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(data["rows"][0]["f"][0]["v"], "left|middle");
+    assert_eq!(data["rows"][1]["f"][1]["v"], Value::Null);
+    assert_eq!(data["rows"][2]["f"][1]["v"], "7");
+    std::fs::write(
+        root.path().join("bucket/multiline.csv"),
+        "\"first\nsecond\"|1\n",
+    )
+    .unwrap();
+    let mut multiline = json!({"configuration":{"load":{"destinationTable":{"datasetId":"d","tableId":"multi"},"sourceUris":["gs://bucket/multiline.csv"],"sourceFormat":"CSV","fieldDelimiter":"|","schema":{"fields":[{"name":"text","type":"STRING"},{"name":"n","type":"INTEGER"}]}}}});
+    let (_, rejected) = call(&app, "POST", &format!("{base}/jobs"), multiline.clone()).await;
+    assert!(rejected["status"]["errorResult"].is_object());
+    multiline["configuration"]["load"]["allowQuotedNewlines"] = json!(true);
+    let (_, accepted) = call(&app, "POST", &format!("{base}/jobs"), multiline).await;
+    assert!(
+        accepted["status"].get("errorResult").is_none(),
+        "{accepted}"
+    );
+    let (_, data) = call(
+        &app,
+        "GET",
+        &format!("{base}/datasets/d/tables/multi/data"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(data["rows"][0]["f"][0]["v"], "first\nsecond");
+}
+
+#[tokio::test]
+async fn table_patch_preserves_rows_and_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let base = "/bigquery/v2/projects/p/datasets";
+    call(
+        &app,
+        "POST",
+        base,
+        json!({"datasetReference":{"datasetId":"d"}}),
+    )
+    .await;
+    let table = format!("{base}/d/tables/t");
+    let schema = json!({"fields":[{"name":"id","type":"INTEGER"}]});
+    assert_eq!(call(&app,"POST",&format!("{base}/d/tables"),json!({"tableReference":{"tableId":"t"},"description":"original","labels":{"team":"core"},"schema":schema})).await.0,StatusCode::OK);
+    call(
+        &app,
+        "POST",
+        &format!("{table}/insertAll"),
+        json!({"rows":[{"json":{"id":9}}]}),
+    )
+    .await;
+    let (status,patched)=call(&app,"PATCH",&table,json!({"schema":{"fields":[{"name":"id","type":"INTEGER"},{"name":"extra","type":"STRING"}]}})).await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["description"], "original");
+    assert_eq!(patched["labels"]["team"], "core");
+    let (_, data) = call(&app, "GET", &format!("{table}/data"), Value::Null).await;
+    assert_eq!(data["rows"][0]["f"][0]["v"], "9");
+    assert_eq!(data["rows"][0]["f"][1]["v"], Value::Null);
+}
+
+#[cfg(feature = "csv")]
+#[tokio::test]
+async fn completed_resumable_upload_can_be_retried_without_duplicate_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let base = "/bigquery/v2/projects/p";
+    call(
+        &app,
+        "POST",
+        &format!("{base}/datasets"),
+        json!({"datasetReference":{"datasetId":"d"}}),
+    )
+    .await;
+    let metadata = json!({"jobReference":{"jobId":"once"},"configuration":{"load":{"destinationTable":{"datasetId":"d","tableId":"t"},"schema":{"fields":[{"name":"n","type":"INTEGER"}]},"sourceFormat":"CSV"}}});
+    let start = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/upload/bigquery/v2/projects/p/jobs?uploadType=resumable")
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .body(Body::from(metadata.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let location = start.headers()["location"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("http://localhost")
+        .unwrap()
+        .to_owned();
+    let send = |range: &'static str, body: &'static str| {
+        Request::builder()
+            .method("PUT")
+            .uri(&location)
+            .header("content-range", range)
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let first = app
+        .clone()
+        .oneshot(send("bytes 0-1/2", "7\n"))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let first: Value =
+        serde_json::from_slice(&to_bytes(first.into_body(), 1_000_000).await.unwrap()).unwrap();
+    let probe = app.clone().oneshot(send("bytes */2", "")).await.unwrap();
+    assert_eq!(probe.status(), StatusCode::OK);
+    let probe: Value =
+        serde_json::from_slice(&to_bytes(probe.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(probe, first);
+    let retry = app
+        .clone()
+        .oneshot(send("bytes 0-1/2", "7\n"))
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), StatusCode::OK);
+    let retry: Value =
+        serde_json::from_slice(&to_bytes(retry.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(retry, first);
+    let conflict = app
+        .clone()
+        .oneshot(send("bytes 0-1/2", "8\n"))
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::BAD_REQUEST);
+    let wrong_total = app.clone().oneshot(send("bytes */3", "")).await.unwrap();
+    assert_eq!(wrong_total.status(), StatusCode::BAD_REQUEST);
+    let (_, rows) = call(
+        &app,
+        "GET",
+        &format!("{base}/datasets/d/tables/t/data"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(rows["totalRows"], "1");
+}

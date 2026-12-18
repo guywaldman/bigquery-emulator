@@ -408,10 +408,81 @@ pub(super) async fn delete_job(
     Ok(StatusCode::NO_CONTENT)
 }
 
+type UploadResult = Result<Value, ApiError>;
+#[derive(Clone)]
+struct FinalChunk {
+    range: Option<String>,
+    total: usize,
+    digest: [u8; 32],
+}
+impl FinalChunk {
+    fn validate(&self, range: Option<&str>, body: &[u8]) -> Result<(), ApiError> {
+        use sha2::Digest;
+        if let Some(total) = range.and_then(|v| v.strip_prefix("bytes */")) {
+            if !body.is_empty() || (total != "*" && total.parse::<usize>().ok() != Some(self.total))
+            {
+                return Err(invalid_upload("invalid upload status request"));
+            }
+            return Ok(());
+        }
+        let digest: [u8; 32] = sha2::Sha256::digest(body).into();
+        if range != self.range.as_deref() || digest != self.digest {
+            return Err(invalid_upload("conflicting upload retry"));
+        }
+        Ok(())
+    }
+}
+enum UploadState {
+    Receiving {
+        job: Value,
+        data: Vec<u8>,
+        total: Option<usize>,
+    },
+    Running {
+        final_chunk: FinalChunk,
+    },
+    Complete {
+        result: Arc<UploadResult>,
+        final_chunk: FinalChunk,
+    },
+}
 pub(super) struct Upload {
     project: String,
-    job: Value,
-    data: Vec<u8>,
+    state: UploadState,
+    created: std::time::Instant,
+}
+struct Finalizer {
+    uploads: Arc<Mutex<HashMap<String, Upload>>>,
+    id: String,
+    done: bool,
+}
+impl Finalizer {
+    fn finish(&mut self, result: UploadResult) -> Arc<UploadResult> {
+        let result = Arc::new(result);
+        if let Ok(mut uploads) = self.uploads.lock()
+            && let Some(upload) = uploads.get_mut(&self.id)
+            && let UploadState::Running { final_chunk } = &upload.state
+        {
+            upload.state = UploadState::Complete {
+                result: result.clone(),
+                final_chunk: final_chunk.clone(),
+            };
+            upload.created = std::time::Instant::now();
+        }
+        self.done = true;
+        result
+    }
+}
+impl Drop for Finalizer {
+    fn drop(&mut self) {
+        if !self.done {
+            self.finish(Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internalError",
+                "upload finalization stopped",
+            )));
+        }
+    }
 }
 fn invalid_upload(message: &str) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid", message)
@@ -421,20 +492,36 @@ pub(super) async fn upload_start(
     State(a): State<App>,
     Path(p): Path<String>,
     Query(params): Query<HashMap<String, String>>,
+    uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
     match params.get("uploadType").map(String::as_str) {
         Some("resumable") => {
+            if body.len() > 1024 * 1024 {
+                return Err(invalid_upload("upload metadata exceeds 1 MiB"));
+            }
             let job: Value =
                 serde_json::from_slice(&body).map_err(|e| invalid_upload(&e.to_string()))?;
+            if !job.is_object() || !job["configuration"]["load"].is_object() {
+                return Err(invalid_upload("load job configuration required"));
+            }
             let id = new_job_id();
-            let host = headers
-                .get("host")
-                .and_then(|h| h.to_str().ok())
-                .ok_or_else(|| invalid_upload("Host header required"))?;
-            let location = format!("http://{host}/upload/bigquery/v2/projects/{p}/jobs/{id}");
+            let base = super::origin(&uri, &headers)?;
+            let location = format!("{base}upload/bigquery/v2/projects/{p}/jobs/{id}");
             let mut uploads = a.uploads.lock().unwrap();
+            uploads.retain(|_, upload| {
+                upload.created.elapsed() < std::time::Duration::from_secs(3600)
+            });
+            if uploads.len() >= 16
+                && let Some(oldest) = uploads
+                    .iter()
+                    .filter(|(_, upload)| matches!(upload.state, UploadState::Complete { .. }))
+                    .min_by_key(|(_, upload)| upload.created)
+                    .map(|(id, _)| id.clone())
+            {
+                uploads.remove(&oldest);
+            }
             if uploads.len() >= 16 {
                 return Err(ApiError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -446,8 +533,12 @@ pub(super) async fn upload_start(
                 id,
                 Upload {
                     project: p,
-                    job,
-                    data: Vec::new(),
+                    state: UploadState::Receiving {
+                        job,
+                        data: Vec::new(),
+                        total: None,
+                    },
+                    created: std::time::Instant::now(),
                 },
             );
             Ok((StatusCode::OK, [(axum::http::header::LOCATION, location)]).into_response())
@@ -468,38 +559,64 @@ pub(super) async fn upload_start(
             let marker = format!("--{boundary}").into_bytes();
             let find =
                 |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
-            let first = find(&body, &marker)
-                .ok_or_else(|| invalid_upload("invalid multipart body"))?
-                + marker.len();
+            if !body.starts_with(&marker) || !body[marker.len()..].starts_with(b"\r\n") {
+                return Err(invalid_upload("invalid multipart body"));
+            }
+            let first = marker.len() + 2;
             let sep = find(&body[first..], b"\r\n\r\n")
                 .ok_or_else(|| invalid_upload("invalid multipart metadata"))?
                 + first
                 + 4;
-            let end = find(&body[sep..], &marker)
+            let mut delimiter = b"\r\n".to_vec();
+            delimiter.extend_from_slice(&marker);
+            let boundary_pos = |hay: &[u8]| {
+                hay.windows(delimiter.len())
+                    .enumerate()
+                    .find(|(i, w)| {
+                        *w == delimiter
+                            && (hay.get(i + delimiter.len()..i + delimiter.len() + 2)
+                                == Some(&b"\r\n"[..])
+                                || hay.get(i + delimiter.len()..i + delimiter.len() + 2)
+                                    == Some(&b"--"[..]))
+                    })
+                    .map(|(i, _)| i)
+            };
+            let end = boundary_pos(&body[sep..])
                 .ok_or_else(|| invalid_upload("invalid multipart body"))?
                 + sep;
-            if end < sep + 2 {
-                return Err(invalid_upload("invalid multipart metadata"));
+            let job: Value = serde_json::from_slice(&body[sep..end])
+                .map_err(|e| invalid_upload(&e.to_string()))?;
+            let second = end + delimiter.len();
+            if !body[second..].starts_with(b"\r\n") {
+                return Err(invalid_upload("missing multipart media"));
             }
-            let metadata = &body[sep..end - 2];
-            let job: Value =
-                serde_json::from_slice(metadata).map_err(|e| invalid_upload(&e.to_string()))?;
-            let second = end + marker.len();
-            let data_start = find(&body[second..], b"\r\n\r\n")
+            let data_start = find(&body[second + 2..], b"\r\n\r\n")
                 .ok_or_else(|| invalid_upload("invalid multipart media"))?
                 + second
+                + 2
                 + 4;
-            let data_end = find(&body[data_start..], &marker)
+            let data_end = boundary_pos(&body[data_start..])
                 .ok_or_else(|| invalid_upload("invalid multipart media"))?
                 + data_start;
-            if data_end < data_start + 2 {
-                return Err(invalid_upload("invalid multipart media"));
+            if !body[data_end + delimiter.len()..].starts_with(b"--") {
+                return Err(invalid_upload("unexpected multipart part"));
             }
-            let data = body[data_start..data_end - 2].to_vec();
+            let data = body[data_start..data_end].to_vec();
             Ok(execute_job(a, p, job, Some(data)).await?.into_response())
         }
         _ => Err(invalid_upload("unsupported uploadType")),
     }
+}
+
+fn resume_response(size: usize) -> Response {
+    let mut response = StatusCode::PERMANENT_REDIRECT.into_response();
+    if size > 0 {
+        response.headers_mut().insert(
+            axum::http::header::RANGE,
+            format!("bytes=0-{}", size - 1).parse().unwrap(),
+        );
+    }
+    response
 }
 
 pub(super) async fn upload_chunk(
@@ -510,59 +627,175 @@ pub(super) async fn upload_chunk(
 ) -> Result<Response, ApiError> {
     let range = headers
         .get(axum::http::header::CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let session = {
+        .map(|v| {
+            v.to_str()
+                .map_err(|_| invalid_upload("invalid Content-Range"))
+        })
+        .transpose()?;
+    let (job, data) = {
         let mut uploads = a.uploads.lock().unwrap();
+        uploads.retain(|_, upload| upload.created.elapsed() < std::time::Duration::from_secs(3600));
         let session = uploads
             .get_mut(&id)
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "notFound", "upload not found"))?;
         if session.project != p {
             return Err(invalid_upload("upload project mismatch"));
         }
-        let mut complete = true;
-        if let Some(spec) = range.strip_prefix("bytes ") {
-            let (span, total) = spec
-                .split_once('/')
-                .ok_or_else(|| invalid_upload("invalid Content-Range"))?;
-            let (start, end) = span
-                .split_once('-')
-                .ok_or_else(|| invalid_upload("invalid Content-Range"))?;
-            let start: usize = start
-                .parse()
-                .map_err(|_| invalid_upload("invalid Content-Range"))?;
-            let end: usize = end
-                .parse()
-                .map_err(|_| invalid_upload("invalid Content-Range"))?;
-            if start != session.data.len()
-                || end.checked_sub(start).and_then(|n| n.checked_add(1)) != Some(body.len())
-            {
-                return Err(invalid_upload("unexpected upload range"));
+        match &mut session.state {
+            UploadState::Complete {
+                result,
+                final_chunk,
+            } => {
+                final_chunk.validate(range, &body)?;
+                return result.as_ref().clone().map(|v| Json(v).into_response());
             }
-            if total != "*" {
-                let total: usize = total
-                    .parse()
-                    .map_err(|_| invalid_upload("invalid Content-Range"))?;
-                complete = end.checked_add(1) == Some(total);
-            } else {
-                complete = false;
+            UploadState::Running { final_chunk } => {
+                final_chunk.validate(range, &body)?;
+                return Ok(resume_response(final_chunk.total));
+            }
+            UploadState::Receiving {
+                job,
+                data,
+                total: session_total,
+            } => {
+                let mut complete = true;
+                if let Some(range) = range {
+                    let spec = range
+                        .strip_prefix("bytes ")
+                        .ok_or_else(|| invalid_upload("invalid Content-Range"))?;
+                    let (span, total) = spec
+                        .split_once('/')
+                        .ok_or_else(|| invalid_upload("invalid Content-Range"))?;
+                    let total = if total == "*" {
+                        None
+                    } else {
+                        Some(
+                            total
+                                .parse::<usize>()
+                                .map_err(|_| invalid_upload("invalid Content-Range"))?,
+                        )
+                    };
+                    if let (Some(existing), Some(total)) = (*session_total, total)
+                        && existing != total
+                    {
+                        return Err(invalid_upload("upload total changed"));
+                    }
+                    if let Some(total) = total
+                        && (total > 64 * 1024 * 1024 || total < data.len())
+                    {
+                        return Err(invalid_upload("invalid upload total"));
+                    }
+                    if span == "*" {
+                        if !body.is_empty() {
+                            return Err(invalid_upload("status request must be empty"));
+                        }
+                        return Ok(resume_response(data.len()));
+                    }
+                    let (start, end) = span
+                        .split_once('-')
+                        .ok_or_else(|| invalid_upload("invalid Content-Range"))?;
+                    let start: usize = start
+                        .parse()
+                        .map_err(|_| invalid_upload("invalid Content-Range"))?;
+                    let end: usize = end
+                        .parse()
+                        .map_err(|_| invalid_upload("invalid Content-Range"))?;
+                    if end.checked_sub(start).and_then(|n| n.checked_add(1)) != Some(body.len())
+                        || total.is_some_and(|total| end >= total)
+                    {
+                        return Err(invalid_upload("invalid Content-Range"));
+                    }
+                    if start < data.len() {
+                        if end >= data.len() || data[start..=end] != body[..] {
+                            return Err(invalid_upload("conflicting upload retry"));
+                        }
+                        return Ok(resume_response(data.len()));
+                    }
+                    if start != data.len() {
+                        return Err(invalid_upload("unexpected upload range"));
+                    }
+                    *session_total = total.or(*session_total);
+                    complete = total.is_some_and(|total| end + 1 == total);
+                }
+                if data.len().saturating_add(body.len()) > 64 * 1024 * 1024 {
+                    return Err(invalid_upload("upload exceeds 64 MiB"));
+                }
+                data.extend_from_slice(&body);
+                if !complete {
+                    return Ok(resume_response(data.len()));
+                }
+                use sha2::Digest;
+                let final_chunk = FinalChunk {
+                    range: range.map(str::to_owned),
+                    total: data.len(),
+                    digest: sha2::Sha256::digest(&body).into(),
+                };
+                let job = std::mem::take(job);
+                let data = std::mem::take(data);
+                session.state = UploadState::Running { final_chunk };
+                (job, data)
             }
         }
-        if session.data.len().saturating_add(body.len()) > 64 * 1024 * 1024 {
-            return Err(invalid_upload("upload exceeds 64 MiB"));
-        }
-        session.data.extend_from_slice(&body);
-        if !complete {
-            let range = format!("bytes=0-{}", session.data.len().saturating_sub(1));
-            return Ok((
-                StatusCode::PERMANENT_REDIRECT,
-                [(axum::http::header::RANGE, range)],
-            )
-                .into_response());
-        }
-        uploads.remove(&id).unwrap()
     };
-    Ok(execute_job(a, p, session.job, Some(session.data))
-        .await?
-        .into_response())
+    let worker_app = a.clone();
+    let result = tokio::spawn(async move {
+        let mut finalizer = Finalizer {
+            uploads: worker_app.uploads.clone(),
+            id,
+            done: false,
+        };
+        let outcome = execute_job(worker_app, p, job, Some(data))
+            .await
+            .map(|Json(value)| value);
+        finalizer.finish(outcome)
+    })
+    .await
+    .map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internalError",
+            e.to_string(),
+        )
+    })?;
+    result
+        .as_ref()
+        .clone()
+        .map(|value| Json(value).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropped_finalizer_records_a_replayable_failure() {
+        let uploads = Arc::new(Mutex::new(HashMap::new()));
+        uploads.lock().unwrap().insert(
+            "id".into(),
+            Upload {
+                project: "p".into(),
+                created: std::time::Instant::now(),
+                state: UploadState::Running {
+                    final_chunk: FinalChunk {
+                        range: None,
+                        total: 0,
+                        digest: [0; 32],
+                    },
+                },
+            },
+        );
+        drop(Finalizer {
+            uploads: uploads.clone(),
+            id: "id".into(),
+            done: false,
+        });
+        let uploads = uploads.lock().unwrap();
+        match &uploads["id"].state {
+            UploadState::Complete { result, .. } => assert_eq!(
+                result.as_ref().as_ref().unwrap_err().status,
+                StatusCode::INTERNAL_SERVER_ERROR
+            ),
+            _ => panic!("dropped finalizer must record an error"),
+        }
+    }
 }

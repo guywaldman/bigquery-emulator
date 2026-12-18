@@ -115,10 +115,26 @@ pub(super) fn load(
                 if delimiter.len() != 1 || !delimiter.is_ascii() {
                     return Err(Error::Invalid("invalid CSV delimiter".into()));
                 }
-                let mut reader = csv::ReaderBuilder::new()
+                let quote = config["quote"].as_str().unwrap_or("\"");
+                if !quote.is_ascii() || quote.len() > 1 {
+                    return Err(Error::Invalid("invalid CSV quote character".into()));
+                }
+                if !config["allowQuotedNewlines"].as_bool().unwrap_or(false) && !quote.is_empty() {
+                    reject_quoted_newlines(&data, delimiter.as_bytes()[0], quote.as_bytes()[0])?;
+                }
+                let jagged = config["allowJaggedRows"].as_bool().unwrap_or(false);
+                let ignore_extra = config["ignoreUnknownValues"].as_bool().unwrap_or(false);
+                let mut builder = csv::ReaderBuilder::new();
+                builder
                     .has_headers(false)
                     .delimiter(delimiter.as_bytes()[0])
-                    .from_reader(data.as_slice());
+                    .flexible(jagged || ignore_extra);
+                if quote.is_empty() {
+                    builder.quoting(false);
+                } else {
+                    builder.quote(quote.as_bytes()[0]);
+                }
+                let mut reader = builder.from_reader(data.as_slice());
                 let skip = match &config["skipLeadingRows"] {
                     Value::Null => Some(0),
                     Value::Number(n) => n.as_u64(),
@@ -172,7 +188,9 @@ pub(super) fn load(
                     if csv_order.is_none() {
                         csv_order = Some(names.clone());
                     }
-                    if names.len() != record.len() {
+                    if (record.len() < names.len() && !jagged)
+                        || (record.len() > names.len() && !ignore_extra)
+                    {
                         return Err(Error::Invalid(
                             "CSV column count does not match schema".into(),
                         ));
@@ -183,13 +201,18 @@ pub(super) fn load(
                     rows.push(Value::Object(
                         names
                             .into_iter()
-                            .zip(record.iter().map(|s| {
-                                if markers.contains(&s) {
-                                    Value::Null
-                                } else {
-                                    json!(s)
-                                }
-                            }))
+                            .zip(
+                                record
+                                    .iter()
+                                    .map(|s| {
+                                        if markers.contains(&s) {
+                                            Value::Null
+                                        } else {
+                                            json!(s)
+                                        }
+                                    })
+                                    .chain(std::iter::repeat(Value::Null)),
+                            )
                             .collect(),
                     ));
                 }
@@ -400,4 +423,32 @@ fn avro_field(field: &Value) -> Result<Value> {
         );
     }
     Ok(result)
+}
+
+#[cfg(feature = "csv")]
+fn reject_quoted_newlines(data: &[u8], delimiter: u8, quote: u8) -> Result<()> {
+    let mut quoted = false;
+    let mut at_start = true;
+    let mut index = 0;
+    while index < data.len() {
+        let byte = data[index];
+        if quoted {
+            if byte == quote {
+                if data.get(index + 1) == Some(&quote) {
+                    index += 1;
+                } else {
+                    quoted = false;
+                }
+            } else if byte == b'\n' || byte == b'\r' {
+                return Err(Error::Invalid("quoted newlines are not allowed".into()));
+            }
+        } else if at_start && byte == quote {
+            quoted = true;
+            at_start = false;
+        } else {
+            at_start = byte == delimiter || byte == b'\n' || byte == b'\r';
+        }
+        index += 1;
+    }
+    Ok(())
 }
