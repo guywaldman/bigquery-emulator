@@ -89,3 +89,41 @@ async fn group_by_all_excludes_window_projection() {
     assert_eq!(body["rows"][1]["f"], json!([{"v":"2"},{"v":"1"},{"v":"2"}]));
     assert_eq!(body["schema"]["fields"][2]["type"], "INTEGER");
 }
+
+#[tokio::test]
+async fn pipe_aggregate_and_strict_corresponding() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    for (sql, first) in [
+        (
+            "FROM UNNEST([1,1,2]) x |> AGGREGATE COUNT(*) AS n GROUP AND ORDER BY x DESC",
+            json!([{"v":"2"},{"v":"1"}]),
+        ),
+        (
+            "SELECT 1 AS a, 2 AS b UNION ALL STRICT CORRESPONDING SELECT 3 AS b, 4 AS a",
+            json!([{"v":"1"},{"v":"2"}]),
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/bigquery/v2/projects/p/queries")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"query":sql,"useLegacySql":false}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap())
+                .unwrap();
+        assert_eq!(body["rows"][0]["f"], first);
+        assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
+    }
+}

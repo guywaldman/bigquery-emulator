@@ -95,3 +95,145 @@ fn sized_string_and_bytes_schema_and_writes() {
         .is_err()
     );
 }
+
+#[test]
+fn parameterized_numeric_rounding_and_overflow() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.query("p", "CREATE TABLE `p.d.n` (v NUMERIC(5,2))", &json!({}))
+        .unwrap();
+    let schema = e.get_table("p", "d", "n").unwrap()["schema"].clone();
+    assert_eq!(schema["fields"][0]["precision"], "5");
+    assert_eq!(schema["fields"][0]["scale"], "2");
+    e.query(
+        "p",
+        "INSERT INTO `p.d.n` VALUES (1.125), (-1.125)",
+        &json!({}),
+    )
+    .unwrap();
+    let r = e
+        .query("p", "SELECT v FROM `p.d.n` ORDER BY v", &json!({}))
+        .unwrap();
+    assert_eq!(r.rows, vec![json!({"v":"-1.13"}), json!({"v":"1.13"})]);
+    assert!(
+        e.query("p", "INSERT INTO `p.d.n` VALUES (1000)", &json!({}))
+            .is_err()
+    );
+    assert!(
+        e.query("p", "INSERT INTO `p.d.n` VALUES (999.995)", &json!({}))
+            .is_err()
+    );
+    assert_eq!(e.table_row_count("p", "d", "n").unwrap(), 2);
+    e.create_table(
+        "p",
+        "d",
+        json!({"tableReference":{"tableId":"n2"},"schema":schema}),
+    )
+    .unwrap();
+    assert_eq!(e.get_table("p", "d", "n2").unwrap()["schema"], schema);
+    e.write_job_rows(
+        "p",
+        "d",
+        "n2",
+        &schema,
+        &[json!({"v":"1.125"})],
+        &json!({"writeDisposition":"WRITE_APPEND"}),
+    )
+    .unwrap();
+    let r = e.query("p", "SELECT v FROM `p.d.n2`", &json!({})).unwrap();
+    assert_eq!(r.rows[0]["v"], "1.13");
+    assert!(
+        e.write_job_rows(
+            "p",
+            "d",
+            "n2",
+            &schema,
+            &[json!({"v":"9999"})],
+            &json!({"writeDisposition":"WRITE_APPEND"})
+        )
+        .is_err()
+    );
+    assert_eq!(e.table_row_count("p", "d", "n2").unwrap(), 1);
+    assert!(e.create_table("p", "d", json!({"tableReference":{"tableId":"bad"},"schema":{"fields":[{"name":"x","type":"BIGNUMERIC","precision":"38"}]}})).is_err());
+    assert!(
+        e.query(
+            "p",
+            "CREATE TABLE `p.d.bad_sql` (v BIGNUMERIC(38))",
+            &json!({})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn parameterized_numeric_expressions_keep_numeric_semantics() {
+    fn comparable(rows: Vec<serde_json::Value>) -> Vec<String> {
+        rows.into_iter()
+            .map(|row| {
+                let text = row["value"].as_str().unwrap().to_owned();
+                if text.contains('.') && text.parse::<f64>().is_ok() {
+                    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+                } else {
+                    text
+                }
+            })
+            .collect()
+    }
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.query("p", "CREATE TABLE `p.d.n` (v NUMERIC(5,2))", &json!({}))
+        .unwrap();
+    e.query("p", "INSERT INTO `p.d.n` VALUES (1.23), (2.34)", &json!({}))
+        .unwrap();
+    for expression in [
+        "TYPEOF(v)",
+        "v + NUMERIC '0.001'",
+        "v * NUMERIC '2'",
+        "v / NUMERIC '2'",
+        "SUM(v) OVER ()",
+        "AVG(v) OVER ()",
+        "MIN(v) OVER ()",
+        "MAX(v) OVER ()",
+    ] {
+        let parameterized = e
+            .query(
+                "p",
+                &format!("SELECT {expression} AS value FROM `p.d.n` ORDER BY v"),
+                &json!({}),
+            )
+            .unwrap_or_else(|e| panic!("{expression}: {e}"));
+        let plain = e.query("p", &format!("SELECT {expression} AS value FROM UNNEST([NUMERIC '1.23',NUMERIC '2.34']) v ORDER BY v"), &json!({})).unwrap();
+        assert_eq!(
+            comparable(parameterized.rows),
+            comparable(plain.rows),
+            "{expression}"
+        );
+        assert_eq!(parameterized.schema, plain.schema, "{expression}");
+    }
+    for expression in ["SUM(v)", "SUM(DISTINCT v)", "AVG(v)", "MIN(v)", "MAX(v)"] {
+        let parameterized = e
+            .query(
+                "p",
+                &format!("SELECT {expression} AS value FROM `p.d.n`"),
+                &json!({}),
+            )
+            .unwrap_or_else(|e| panic!("{expression}: {e}"));
+        let plain = e
+            .query(
+                "p",
+                &format!(
+                    "SELECT {expression} AS value FROM UNNEST([NUMERIC '1.23',NUMERIC '2.34']) v"
+                ),
+                &json!({}),
+            )
+            .unwrap();
+        assert_eq!(
+            comparable(parameterized.rows),
+            comparable(plain.rows),
+            "{expression}"
+        );
+        assert_eq!(parameterized.schema, plain.schema, "{expression}");
+    }
+}

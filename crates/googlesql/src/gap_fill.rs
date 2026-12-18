@@ -231,7 +231,14 @@ fn render(args: &[String]) -> Result<String, &'static str> {
         format!("{}, ", p_alias.join(", "))
     };
     let guarded_width = format!(
-        "CASE {origin_check} WHEN typeof(bq_lo) NOT IN ('DATE', 'DATETIME', 'TIMESTAMP') THEN error('GAP_FILL timestamp type unsupported') WHEN {months} <> 0 THEN error('GAP_FILL month widths unsupported') WHEN bq_duplicates > 1 THEN error('multiple events in GAP_FILL bucket are unsupported') WHEN {months} < 0 OR {days} < 0 OR {micros} < 0 OR {min_step} <= 0 OR ({months} > 0 AND ({days} > 0 OR {micros} > 0)) THEN error('invalid GAP_FILL width') WHEN typeof(bq_lo) = 'DATE' AND {micros} > 0 THEN error('invalid DATE GAP_FILL width') WHEN typeof(bq_lo) = 'TIMESTAMP' AND {months} > 0 THEN error('invalid TIMESTAMP GAP_FILL width') WHEN (epoch_us(CAST(bq_hi AS DATETIME)) - epoch_us(CAST(bq_lo AS DATETIME))) / {min_step} > 1000000 THEN error('GAP_FILL exceeds limit') ELSE {width} END"
+        "CASE {origin_check}
+            WHEN typeof(bq_lo) NOT IN ('DATE', 'DATETIME', 'TIMESTAMP') THEN error('GAP_FILL timestamp type unsupported')
+            WHEN {months} <> 0 THEN error('GAP_FILL month widths unsupported')
+            WHEN bq_duplicates > 1 THEN error('multiple events in GAP_FILL bucket are unsupported')
+            WHEN {days} < 0 OR {micros} < 0 OR {min_step} <= 0 THEN error('invalid GAP_FILL width')
+            WHEN typeof(bq_lo) = 'DATE' AND {micros} > 0 THEN error('invalid DATE GAP_FILL width')
+            WHEN (epoch_us(CAST(bq_hi AS DATETIME)) - epoch_us(CAST(bq_lo AS DATETIME))) / {min_step} > 1000000 THEN error('GAP_FILL exceeds limit')
+            ELSE {width} END"
     );
     let source_prefix = if default_columns {
         "bq_input AS bq_original, "

@@ -322,7 +322,11 @@ pub(super) fn execute(
         None if tokens.windows(2).any(|tokens| {
             !tokens[0].quoted
                 && (tokens[0].text.eq_ignore_ascii_case("STRING")
-                    || tokens[0].text.eq_ignore_ascii_case("BYTES"))
+                    || tokens[0].text.eq_ignore_ascii_case("BYTES")
+                    || tokens[0].text.eq_ignore_ascii_case("NUMERIC")
+                    || tokens[0].text.eq_ignore_ascii_case("DECIMAL")
+                    || tokens[0].text.eq_ignore_ascii_case("BIGNUMERIC")
+                    || tokens[0].text.eq_ignore_ascii_case("BIGDECIMAL"))
                 && tokens[1].text == "("
         }) && !words.iter().any(|(_, _, kind)| *kind == "AS") =>
         {
@@ -454,6 +458,26 @@ pub(super) fn execute(
                 "maximum length on nested or repeated fields is unsupported",
             ));
         }
+        if !token.quoted
+            && ["NUMERIC", "DECIMAL", "BIGNUMERIC", "BIGDECIMAL"]
+                .iter()
+                .any(|name| token.text.eq_ignore_ascii_case(name))
+            && tokens.get(index + 1).is_some_and(|t| t.text == "(")
+            && (depth > 1
+                || tokens
+                    .get(index.wrapping_sub(1))
+                    .is_some_and(|t| t.text == "<"))
+        {
+            return Err(invalid("parameterized nested decimal is unsupported"));
+        }
+        if depth == 1
+            && !token.quoted
+            && (token.text.eq_ignore_ascii_case("BIGNUMERIC")
+                || token.text.eq_ignore_ascii_case("BIGDECIMAL"))
+            && tokens.get(index + 1).is_some_and(|t| t.text == "(")
+        {
+            return Err(invalid("parameterized BIGNUMERIC is unsupported"));
+        }
         if depth == 1
             && !token.quoted
             && token.text.eq_ignore_ascii_case("GEOGRAPHY")
@@ -464,6 +488,47 @@ pub(super) fn execute(
                 json!({"name": tokens[index - 1].text, "type": "GEOGRAPHY", "mode": "NULLABLE"}),
             );
             replacements.push((token.start, token.end, "STRING".to_owned()));
+        }
+        if depth == 1
+            && !token.quoted
+            && (token.text.eq_ignore_ascii_case("NUMERIC")
+                || token.text.eq_ignore_ascii_case("DECIMAL"))
+            && index >= 2
+            && matches!(tokens[index - 2].text.as_str(), "(" | ",")
+            && tokens.get(index + 1).is_some_and(|t| t.text == "(")
+        {
+            let precision = tokens
+                .get(index + 2)
+                .and_then(|t| t.text.parse::<u64>().ok())
+                .ok_or_else(|| invalid("invalid decimal precision"))?;
+            let (end, scale) = if tokens.get(index + 3).is_some_and(|t| t.text == ",") {
+                let scale = tokens
+                    .get(index + 4)
+                    .and_then(|t| t.text.parse::<u64>().ok())
+                    .ok_or_else(|| invalid("invalid decimal scale"))?;
+                (index + 5, Some(scale))
+            } else {
+                (index + 3, None)
+            };
+            if !tokens.get(end).is_some_and(|t| t.text == ")") {
+                return Err(invalid("invalid decimal type"));
+            }
+            let required = tokens
+                .get(end + 1)
+                .is_some_and(|t| t.text.eq_ignore_ascii_case("NOT"))
+                && tokens
+                    .get(end + 2)
+                    .is_some_and(|t| t.text.eq_ignore_ascii_case("NULL"));
+            let mut field = json!({"name":tokens[index - 1].text,"type":"NUMERIC","mode":if required {"REQUIRED"} else {"NULLABLE"},"precision":precision.to_string()});
+            if let Some(scale) = scale {
+                field["scale"] = json!(scale.to_string());
+            }
+            replacements.push((
+                token.start,
+                tokens[end].end,
+                crate::types::sql_type(&field)?,
+            ));
+            geo_fields.push(field);
         }
         if depth == 1
             && !token.quoted

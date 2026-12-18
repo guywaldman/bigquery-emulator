@@ -220,11 +220,10 @@ fn columns(sql: &str) -> Result<Option<Vec<String>>, &'static str> {
                 None
             }
         };
-        let Some(name) = name else { return Ok(None) };
-        if names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+        if name.is_none() && field.trim() == "*" {
             return Ok(None);
         }
-        names.push(name);
+        names.push(name.unwrap_or_default());
     }
     Ok(Some(names))
 }
@@ -371,6 +370,9 @@ fn quote(name: &str) -> String {
     format!("`{name}`")
 }
 fn lookup<'a>(columns: &'a [String], name: &str) -> Option<&'a String> {
+    if name.is_empty() {
+        return None;
+    }
     columns.iter().find(|v| v.eq_ignore_ascii_case(name))
 }
 fn project(relation: &Relation, names: &[String], pad: bool) -> Option<String> {
@@ -418,11 +420,22 @@ fn combine(left: Relation, right: Relation, op: &Op) -> Result<Option<Relation>,
                 .filter(|n| lookup(&right.columns, n).is_some())
                 .cloned()
                 .collect(),
-            "LEFT" | "STRICT" => left.columns.clone(),
+            "LEFT" => left
+                .columns
+                .iter()
+                .filter(|n| !n.is_empty())
+                .cloned()
+                .collect(),
+            "STRICT" => left.columns.clone(),
             "FULL" => {
-                let mut names = left.columns.clone();
+                let mut names: Vec<String> = left
+                    .columns
+                    .iter()
+                    .filter(|n| !n.is_empty())
+                    .cloned()
+                    .collect();
                 for n in &right.columns {
-                    if lookup(&names, n).is_none() {
+                    if !n.is_empty() && lookup(&names, n).is_none() {
                         names.push(n.clone());
                     }
                 }
@@ -433,6 +446,26 @@ fn combine(left: Relation, right: Relation, op: &Op) -> Result<Option<Relation>,
     };
     if names.is_empty() {
         return Err("CORRESPONDING requires a common column");
+    }
+    if names.iter().any(|name| name.is_empty()) {
+        return Err("CORRESPONDING requires named columns");
+    }
+    for name in &names {
+        if left
+            .columns
+            .iter()
+            .filter(|n| n.eq_ignore_ascii_case(name))
+            .count()
+            > 1
+            || right
+                .columns
+                .iter()
+                .filter(|n| n.eq_ignore_ascii_case(name))
+                .count()
+                > 1
+        {
+            return Err("ambiguous CORRESPONDING column");
+        }
     }
     if names
         .iter()

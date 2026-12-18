@@ -12,6 +12,40 @@ fn sql_type_inner(field: &Value, depth: usize) -> Result<String> {
         .as_str()
         .unwrap_or("STRING")
         .to_ascii_uppercase();
+    let decimal = if !field["precision"].is_null() || !field["scale"].is_null() {
+        if name != "NUMERIC" && name != "DECIMAL" {
+            return Err(Error::Invalid(
+                "parameterized decimal type is unsupported".into(),
+            ));
+        }
+        if depth > 0
+            || field["mode"]
+                .as_str()
+                .is_some_and(|mode| mode.eq_ignore_ascii_case("REPEATED"))
+        {
+            return Err(Error::Invalid(
+                "parameterized nested decimal is unsupported".into(),
+            ));
+        }
+        let parse = |value: &Value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|v| v.parse().ok()))
+        };
+        let precision = parse(&field["precision"])
+            .ok_or_else(|| Error::Invalid("invalid decimal precision".into()))?;
+        let scale = if field["scale"].is_null() {
+            0
+        } else {
+            parse(&field["scale"]).ok_or_else(|| Error::Invalid("invalid decimal scale".into()))?
+        };
+        if scale > 9 || precision < scale.max(1) || precision > scale + 29 {
+            return Err(Error::Invalid("invalid decimal precision or scale".into()));
+        }
+        Some(format!("DECIMAL({precision},{scale})"))
+    } else {
+        None
+    };
     if !field["maxLength"].is_null() {
         if depth > 0
             || field["mode"]
@@ -45,35 +79,39 @@ fn sql_type_inner(field: &Value, depth: usize) -> Result<String> {
             return Err(Error::Invalid("invalid timestamp precision".into()));
         }
     }
-    let typ = match name.as_str() {
-        "TIMESTAMP"
-            if field["timestampPrecision"].as_str() == Some("12")
-                || field["timestampPrecision"] == 12 =>
-        {
-            "STRUCT(__bq_timestamp_picos HUGEINT)".into()
-        }
-        "RANGE" => parameter_sql_type(field, depth).map_err(|e| Error::Invalid(e.into()))?,
-        "RECORD" | "STRUCT" => {
-            let fields = field["fields"]
-                .as_array()
-                .filter(|f| !f.is_empty())
-                .ok_or_else(|| Error::Invalid("record requires fields".into()))?;
-            let mut children = Vec::with_capacity(fields.len());
-            for child in fields {
-                let name = child["name"]
-                    .as_str()
-                    .ok_or_else(|| Error::Invalid("missing field name".into()))?;
-                children.push(format!(
-                    "{} {}",
-                    googlesql::ident(name),
-                    sql_type_inner(child, depth + 1)?
-                ));
+    let typ = if let Some(decimal) = decimal {
+        decimal
+    } else {
+        match name.as_str() {
+            "TIMESTAMP"
+                if field["timestampPrecision"].as_str() == Some("12")
+                    || field["timestampPrecision"] == 12 =>
+            {
+                "STRUCT(__bq_timestamp_picos HUGEINT)".into()
             }
-            format!("STRUCT({})", children.join(", "))
+            "RANGE" => parameter_sql_type(field, depth).map_err(|e| Error::Invalid(e.into()))?,
+            "RECORD" | "STRUCT" => {
+                let fields = field["fields"]
+                    .as_array()
+                    .filter(|f| !f.is_empty())
+                    .ok_or_else(|| Error::Invalid("record requires fields".into()))?;
+                let mut children = Vec::with_capacity(fields.len());
+                for child in fields {
+                    let name = child["name"]
+                        .as_str()
+                        .ok_or_else(|| Error::Invalid("missing field name".into()))?;
+                    children.push(format!(
+                        "{} {}",
+                        googlesql::ident(name),
+                        sql_type_inner(child, depth + 1)?
+                    ));
+                }
+                format!("STRUCT({})", children.join(", "))
+            }
+            _ => scalar_sql_type(&name)
+                .ok_or_else(|| Error::Invalid(format!("unsupported field type {name}")))?
+                .into(),
         }
-        _ => scalar_sql_type(&name)
-            .ok_or_else(|| Error::Invalid(format!("unsupported field type {name}")))?
-            .into(),
     };
     match field["mode"]
         .as_str()

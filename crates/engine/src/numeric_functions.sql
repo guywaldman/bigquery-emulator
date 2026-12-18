@@ -46,6 +46,7 @@ CREATE OR REPLACE MACRO bq_internal.big_ceiling
     (n) AS main.ceiling(n);
 CREATE OR REPLACE MACRO bq_internal.big_sum
     (n BIGINT) AS CAST(main.sum(n) AS BIGINT),
+    (n DECIMAL(38,9)) AS CAST(main.sum(n) AS DECIMAL(38,9)),
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(main.sum(CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM))),
     (n) AS main.sum(n);
 CREATE OR REPLACE MACRO bq_internal.window_min_input
@@ -68,6 +69,7 @@ CREATE OR REPLACE MACRO bq_internal.big_avg
     (n) AS main.avg(n);
 CREATE OR REPLACE MACRO bq_internal.big_sum_distinct
     (n BIGINT) AS CAST(main.sum(DISTINCT n) AS BIGINT),
+    (n DECIMAL(38,9)) AS CAST(main.sum(DISTINCT n) AS DECIMAL(38,9)),
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(main.sum(DISTINCT CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM))),
     (n) AS main.sum(DISTINCT n);
 CREATE OR REPLACE MACRO bq_internal.big_min_distinct
@@ -118,6 +120,7 @@ CREATE OR REPLACE MACRO bq_internal.window_avg_input
     (n) AS n;
 CREATE OR REPLACE MACRO bq_internal.window_numeric_sum
     (n BIGINT, value) AS CAST(value AS BIGINT),
+    (n DECIMAL(38,9), value) AS CAST(value AS DECIMAL(38,9)),
     (n STRUCT(__bq_bignumeric VARCHAR), value) AS bq_internal.big_result(value),
     (n, value) AS value;
 CREATE OR REPLACE MACRO bq_internal.window_numeric_result

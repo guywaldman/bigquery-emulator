@@ -31,3 +31,19 @@ fn pipe_in_subquery_and_set_operation() {
         assert!(r.rows.iter().all(|v| v["x"] == 2));
     }
 }
+
+#[test]
+fn pipe_set_preserves_columns_and_uses_input_values() {
+    let e = Engine::open(None).unwrap();
+    let sql = "FROM (SELECT 2 AS x, 3 AS y) |> SET x = x * 10, y = x + y";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(r.rows[0], json!({"x":20,"y":5}));
+}
+
+#[test]
+fn pipe_join_using() {
+    let e = Engine::open(None).unwrap();
+    let sql = "FROM (SELECT 1 AS x, 'a' AS v) |> JOIN (SELECT 1 AS x, 'b' AS w) t USING (x)";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(r.rows[0], json!({"x":1,"v":"a","w":"b"}));
+}

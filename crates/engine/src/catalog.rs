@@ -603,6 +603,13 @@ impl Engine {
                             "changing maximum length is unsupported".into(),
                         ));
                     }
+                    if before["precision"] != after["precision"]
+                        || before["scale"] != after["scale"]
+                    {
+                        return Err(Error::Invalid(
+                            "changing decimal precision or scale is unsupported".into(),
+                        ));
+                    }
                     let old_children = before["fields"]
                         .as_array()
                         .map(Vec::as_slice)

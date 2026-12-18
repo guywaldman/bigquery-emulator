@@ -552,3 +552,43 @@ async fn base32_chr_and_edit_distance_options() {
         ["STRING", "BYTES", "STRING", "INTEGER"]
     );
 }
+
+#[tokio::test]
+async fn parameterized_numeric_rounds_and_rejects_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    let app = bq_rest::router(
+        engine.clone(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    assert_eq!(
+        query(&app, "CREATE TABLE `p.d.n` (v NUMERIC(5,2))").await.0,
+        StatusCode::OK
+    );
+    let schema = engine.get_table("p", "d", "n").unwrap()["schema"].clone();
+    assert_eq!(schema["fields"][0]["precision"], "5");
+    assert_eq!(schema["fields"][0]["scale"], "2");
+    assert_eq!(
+        query(&app, "INSERT INTO `p.d.n` VALUES (1.125)").await.0,
+        StatusCode::OK
+    );
+    let (status, result) = query(&app, "SELECT v FROM `p.d.n`").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["rows"][0]["f"][0]["v"], "1.13");
+    let (status, aggregate) = query(&app, "SELECT SUM(v) AS s, AVG(v) AS a FROM `p.d.n`").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        aggregate["schema"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|field| field["type"] == "NUMERIC")
+    );
+    assert_eq!(
+        query(&app, "INSERT INTO `p.d.n` VALUES (1000)").await.0,
+        StatusCode::BAD_REQUEST
+    );
+}

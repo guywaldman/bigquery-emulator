@@ -201,6 +201,30 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                 }
             }
             wrappers.push((format!("SELECT {projection} FROM ("), suffix));
+        } else if kind.eq_ignore_ascii_case("SET") {
+            let chars: Vec<char> = format!("({rest})").chars().collect();
+            let (assignments, _) = crate::lexer::function_args(&chars, 0)?;
+            let mut replacements = Vec::new();
+            for assignment in assignments {
+                let Some((name, expression)) = assignment.split_once('=') else {
+                    return Err("invalid pipe assignment");
+                };
+                let name = name.trim();
+                let expression = expression.trim();
+                if name.is_empty()
+                    || expression.is_empty()
+                    || !name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '`')
+                {
+                    return Err("invalid pipe assignment");
+                }
+                replacements.push(format!("{expression} AS {name}"));
+            }
+            wrappers.push((
+                format!("SELECT * REPLACE ({}) FROM (", replacements.join(", ")),
+                String::new(),
+            ));
         } else if kind.eq_ignore_ascii_case("SELECT") {
             wrappers.push((format!("SELECT {rest}\nFROM ("), String::new()));
         } else if kind.eq_ignore_ascii_case("EXTEND") {
@@ -211,7 +235,17 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
             wrappers.push((format!("SELECT * RENAME ({rest}\n) FROM ("), String::new()));
         } else if kind.eq_ignore_ascii_case("WHERE") {
             wrappers.push((String::from("SELECT * FROM ("), format!(" WHERE {rest}\n")));
-        } else if kind.eq_ignore_ascii_case("ORDER") || kind.eq_ignore_ascii_case("LIMIT") {
+        } else if kind.eq_ignore_ascii_case("JOIN")
+            || kind.eq_ignore_ascii_case("ORDER")
+            || kind.eq_ignore_ascii_case("LIMIT")
+            || ((kind.eq_ignore_ascii_case("LEFT")
+                || kind.eq_ignore_ascii_case("INNER")
+                || kind.eq_ignore_ascii_case("CROSS")
+                || kind.eq_ignore_ascii_case("FULL"))
+                && rest
+                    .get(..4)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("JOIN")))
+        {
             wrappers.push((String::from("SELECT * FROM ("), format!(" {stage}\n")));
         } else {
             return Ok(Cow::Borrowed(sql));
