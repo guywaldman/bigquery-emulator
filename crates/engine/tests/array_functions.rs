@@ -24,19 +24,19 @@ fn array_functions() {
         ),
         (
             "SELECT SUM(i) AS v FROM UNNEST([10,20,30]) WITH OFFSET i",
-            json!("3"),
+            json!(3),
         ),
         (
             "SELECT SUM(`item` * `idx`) AS v FROM UNNEST([10,20,30]) AS `item` WITH OFFSET AS `idx`",
-            json!("80"),
+            json!(80),
         ),
         (
             "SELECT SUM(x*i) AS v FROM UNNEST([10,20,30]) x WITH OFFSET i",
-            json!("80"),
+            json!(80),
         ),
         (
             "SELECT SUM(x*i) AS v FROM UNNEST([STRUCT([10,20,30] AS vals)]) s CROSS JOIN UNNEST(s.vals) AS x WITH OFFSET AS i",
-            json!("80"),
+            json!(80),
         ),
         (
             "SELECT COUNT(*) AS v FROM UNNEST([3,4]) x WITH OFFSET WHERE x > 0",
@@ -44,7 +44,7 @@ fn array_functions() {
         ),
         (
             "SELECT SUM(v) AS v FROM (SELECT LAST_VALUE(x IGNORE NULLS) OVER(ORDER BY i) v FROM UNNEST([1,NULL,3]) x WITH OFFSET i)",
-            json!("5"),
+            json!(5),
         ),
         (
             "SELECT COUNT(*) AS v FROM UNNEST([1,2,3]) a LEFT JOIN UNNEST([2,3]) b ON a=b WHERE b IS NULL",

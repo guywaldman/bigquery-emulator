@@ -36,10 +36,27 @@ fn rewrite_inner(sql: String, depth: usize) -> Result<String, &'static str> {
         return Ok(sql);
     }
     let chars: Vec<char> = sql.chars().collect();
+    let mut aliases = None;
+    let mut aliases_checked = false;
     let mut out = String::new();
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
+        if !aliases_checked
+            && (c == 'Q' || c == 'q')
+            && chars.get(i..i + 7).is_some_and(|w| {
+                w.iter()
+                    .zip("QUALIFY".chars())
+                    .all(|(a, b)| a.eq_ignore_ascii_case(&b))
+            })
+            && (i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_'))
+            && chars
+                .get(i + 7)
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == '_'))
+        {
+            aliases = window_aliases(&sql)?;
+            aliases_checked = true;
+        }
         if matches!(c, '\'' | '"' | '`') {
             let end = skip_quoted(&chars, i).unwrap_or(chars.len());
             out.extend(chars[i..end].iter());
@@ -206,23 +223,49 @@ fn rewrite_inner(sql: String, depth: usize) -> Result<String, &'static str> {
             i += width;
             continue;
         }
-        let aggregate = if numeric_literal(&rhs) && aggregate_operand(&lhs) {
-            Some((&lhs, &rhs, op))
-        } else if numeric_literal(&lhs) && aggregate_operand(&rhs) {
-            Some((
-                &rhs,
-                &lhs,
-                match op {
-                    "lt" => "gt",
-                    "le" => "ge",
-                    "gt" => "lt",
-                    "ge" => "le",
-                    _ => op,
-                },
-            ))
-        } else {
-            None
+        let typed_stat = |value: &str| {
+            value.contains("lambda bq_values")
+                && ["STDDEV_SAMP(", "CORR(", "APPROX_COUNT_DISTINCT("]
+                    .iter()
+                    .any(|name| value.to_ascii_uppercase().contains(name))
         };
+        if (typed_stat(&lhs) && numeric_literal(&rhs))
+            || (typed_stat(&rhs) && numeric_literal(&lhs))
+        {
+            out.truncate(start);
+            if negate {
+                out.push_str("NOT ");
+            }
+            out.push_str(&format!("bq_internal.`stat_{op}`({lhs}, {rhs})"));
+            i = end;
+            continue;
+        }
+        let is_window_alias = |value: &str| {
+            aliases.as_ref().is_some_and(|(qualify, aliases)| {
+                i >= *qualify
+                    && aliases
+                        .iter()
+                        .any(|alias| alias.eq_ignore_ascii_case(value))
+            })
+        };
+        let aggregate =
+            if numeric_literal(&rhs) && (aggregate_operand(&lhs) || is_window_alias(&lhs)) {
+                Some((&lhs, &rhs, op))
+            } else if numeric_literal(&lhs) && (aggregate_operand(&rhs) || is_window_alias(&rhs)) {
+                Some((
+                    &rhs,
+                    &lhs,
+                    match op {
+                        "lt" => "gt",
+                        "le" => "ge",
+                        "gt" => "lt",
+                        "ge" => "le",
+                        _ => op,
+                    },
+                ))
+            } else {
+                None
+            };
         if let Some((aggregate, literal, op)) = aggregate {
             out.truncate(start);
             if negate {
@@ -677,4 +720,44 @@ fn rewrite_membership(sql: String) -> Result<String, &'static str> {
         i += 1;
     }
     Ok(out)
+}
+
+fn window_aliases(sql: &str) -> Result<Option<(usize, Vec<String>)>, &'static str> {
+    let Some(qualify) = top_level_keyword_end(sql, "QUALIFY")? else {
+        return Ok(None);
+    };
+    let select = top_level_keyword_end(sql, "SELECT")?.unwrap_or(0);
+    let end = top_level_keyword_end(sql, "FROM")?
+        .map(|v| v - 4)
+        .unwrap_or(qualify - 7);
+    if end < select {
+        return Ok(None);
+    }
+    let wrapped = format!("({})", &sql[select..end]);
+    let chars: Vec<char> = wrapped.chars().collect();
+    let (items, _) = crate::function_args(&chars, 0)?;
+    let mut aliases = Vec::new();
+    for item in items {
+        let item = item.trim();
+        let Some(split) = item.rfind(char::is_whitespace) else {
+            continue;
+        };
+        let name = item[split..].trim();
+        let expr = item[..split].trim_end();
+        let expr = if expr
+            .get(expr.len().saturating_sub(3)..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(" AS"))
+        {
+            expr[..expr.len() - 3].trim_end()
+        } else {
+            expr
+        };
+        if !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && expr.to_ascii_uppercase().contains("OVER")
+        {
+            aliases.push(name.to_string());
+        }
+    }
+    Ok(Some((sql[..qualify].chars().count(), aliases)))
 }

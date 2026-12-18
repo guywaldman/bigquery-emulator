@@ -16,7 +16,7 @@ binary = target / "debug" / ("bigquery-emulator.exe" if os.name == "nt" else "bi
 
 
 @contextmanager
-def server(*, database=None, export_dir=None, token=None, storage_endpoint=None):
+def server(*, database=None, export_dir=None, token=None, storage_endpoint=None, log_level="info"):
     env = dict(os.environ, CARGO_TARGET_DIR=str(target))
     env.pop("STORAGE_EMULATOR_HOST", None)
     if storage_endpoint:
@@ -25,7 +25,7 @@ def server(*, database=None, export_dir=None, token=None, storage_endpoint=None)
     if token:
         env["BQ_EMULATOR_TOKEN"] = token
     directory = tempfile.TemporaryDirectory() if export_dir is None else nullcontext(str(export_dir))
-    args = [binary, "--port", "0", "--grpc-port", "0"]
+    args = [binary, "--port", "0", "--grpc-port", "0", "--log-level", log_level]
     if database is not None:
         args.extend(["--database", database])
     with (

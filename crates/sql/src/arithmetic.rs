@@ -1,6 +1,7 @@
 use alloc::{
     format,
     string::{String, ToString},
+    vec::Vec,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -96,11 +97,13 @@ impl Parser<'_> {
                 kind: Kind::Big,
             });
         }
-        let text = "CAST(? AS BIGINT)";
-        if self.s[start..].starts_with(text) {
-            self.i += text.len();
+        if let Some(rest) = self.s[start..].strip_prefix("CAST(")
+            && let Some((n, _)) = rest.split_once(" AS BIGINT)")
+            && (n == "?" || n.parse::<i64>().is_ok())
+        {
+            self.i += "CAST( AS BIGINT)".len() + n.len();
             return Some(Expr {
-                sql: text.to_string(),
+                sql: self.s[start..self.i].to_string(),
                 kind: Kind::Int,
             });
         }
@@ -165,7 +168,209 @@ impl Parser<'_> {
     }
 }
 
+pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
+    if expr.len() > 65536 {
+        return None;
+    }
+    let (expr, alias) = super::clause(expr, "AS").map_or((expr, None), |(a, b)| (a, Some(b)));
+    let chars: Vec<char> = expr.chars().collect();
+    let mut values = Vec::new();
+    let mut operators = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        while chars.get(i).is_some_and(|c| c.is_whitespace()) {
+            i += 1;
+        }
+        let start = i;
+        while let Some(c) = chars.get(i) {
+            if *c == '"' || *c == '`' {
+                i = super::skip_quoted(&chars, i)?;
+            } else if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '?') {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i == start {
+            return None;
+        }
+        if chars.get(i) == Some(&'(') {
+            i = super::function_args(&chars, i).ok()?.1;
+        }
+        values.push(chars[start..i].iter().collect::<String>());
+        while chars.get(i).is_some_and(|c| c.is_whitespace()) {
+            i += 1;
+        }
+        if i == chars.len() {
+            break;
+        }
+        if !matches!(chars[i], '+' | '-' | '*' | '/') {
+            return None;
+        }
+        operators.push(chars[i]);
+        i += 1;
+    }
+    if operators.is_empty()
+        || values.len() != operators.len() + 1
+        || !values.iter().any(|v| {
+            let value = v.to_ascii_uppercase();
+            [
+                "BIG_SUM",
+                "BIG_AVG",
+                "BIG_MIN",
+                "BIG_MAX",
+                "STDDEV_SAMP",
+                "CORR",
+                "APPROX_COUNT_DISTINCT",
+                "APPROX_QUANTILES",
+            ]
+            .iter()
+            .any(|name| value.contains(name))
+        })
+    {
+        return None;
+    }
+    if values.len() == 2 {
+        for quantile_index in 0..2 {
+            let value = &values[quantile_index];
+            for prefix in [
+                "bq_internal.`array_offset`",
+                "bq_internal.`array_ordinal`",
+                "bq_internal.`array_safe_offset`",
+                "bq_internal.`array_safe_ordinal`",
+            ] {
+                if !value
+                    .strip_prefix(prefix)
+                    .is_some_and(|suffix| suffix.starts_with('('))
+                {
+                    continue;
+                }
+                let chars: Vec<_> = value.chars().collect();
+                let (args, _) = super::function_args(&chars, prefix.len()).ok()?;
+                let [array, index] = args.as_slice() else {
+                    continue;
+                };
+                let qprefix = "bq_internal.`approx_quantiles`";
+                if !array.starts_with(&format!("{qprefix}(")) {
+                    continue;
+                }
+                let chars: Vec<_> = array.chars().collect();
+                let (args, _) = super::function_args(&chars, qprefix.len()).ok()?;
+                let [aggregate, n] = args.as_slice() else {
+                    continue;
+                };
+                let other = &values[1 - quantile_index];
+                let q =
+                    format!("{prefix}(bq_internal.`approx_quantiles`(bq_values.v0, {n}), {index})");
+                let (left, right) = if quantile_index == 0 {
+                    (q.as_str(), "bq_values.v1")
+                } else {
+                    ("bq_values.v1", q.as_str())
+                };
+                let result = format!(
+                    "list_transform([struct_pack(v0 := {aggregate}, v1 := {other})], lambda bq_values: {left} {} {right})[1]",
+                    operators[0]
+                );
+                return Some(if let Some(alias) = alias {
+                    format!("{result} AS {alias}")
+                } else {
+                    result
+                });
+            }
+        }
+    }
+    let fields = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| format!("v{i} := {v}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let approximate = values
+        .iter()
+        .any(|v| v.to_ascii_uppercase().starts_with("APPROX_COUNT_DISTINCT("));
+    if approximate
+        && values.iter().any(|v| {
+            let v = v.to_ascii_uppercase();
+            !v.starts_with("APPROX_COUNT_DISTINCT(")
+                && !(v.starts_with("CAST(")
+                    && (v.ends_with(" AS BIGINT)") || v.ends_with(" AS DOUBLE)")))
+        })
+    {
+        return None;
+    }
+    let float = values.iter().any(|v| {
+        let v = v.to_ascii_uppercase();
+        v.starts_with("STDDEV_SAMP(")
+            || v.starts_with("CORR(")
+            || (approximate && v.ends_with(" AS DOUBLE)"))
+    }) || (approximate && operators.contains(&'/'));
+    let integer = approximate && !float;
+    let operand = |i| {
+        if float {
+            format!("CAST(bq_values.v{i} AS DOUBLE)")
+        } else if integer {
+            format!("CAST(bq_values.v{i} AS BIGINT)")
+        } else {
+            format!("bq_values.v{i}")
+        }
+    };
+    let mut body = operand(0);
+    for (i, op) in operators.iter().enumerate() {
+        body.push_str(&format!(" {op} {}", operand(i + 1)));
+    }
+    let mut result =
+        format!("list_transform([struct_pack({fields})], lambda bq_values: {body})[1]");
+    if float {
+        result = format!("CAST({result} AS DOUBLE)");
+    } else if integer {
+        result = format!("CAST({result} AS BIGINT)");
+    }
+    if let Some(alias) = alias {
+        result.push_str(&format!(" AS {alias}"));
+    }
+    Some(result)
+}
+
+fn rewrite_aggregate_arithmetic(sql: &str) -> Option<String> {
+    if !sql.contains("big_")
+        && ![
+            "STDDEV_SAMP",
+            "CORR",
+            "APPROX_COUNT_DISTINCT",
+            "approx_quantiles",
+        ]
+        .iter()
+        .any(|name| sql.contains(name))
+    {
+        return None;
+    }
+    let (prefix, select) = super::clause(sql, "SELECT")?;
+    let (projection, from) = super::clause(select, "FROM")?;
+    let wrapped = format!("({projection})");
+    let chars: Vec<char> = wrapped.chars().collect();
+    let (items, _) = super::function_args(&chars, 0).ok()?;
+    let mut changed = false;
+    let items = items
+        .iter()
+        .map(|item| {
+            if let Some(rewritten) = aggregate_expression(item) {
+                changed = true;
+                rewritten
+            } else {
+                item.clone()
+            }
+        })
+        .collect::<Vec<_>>();
+    changed.then(|| {
+        let separator = if prefix.is_empty() { "" } else { "\n" };
+        format!("{prefix}{separator}SELECT {} FROM {from}", items.join(", "))
+    })
+}
+
 pub(crate) fn rewrite(sql: String) -> String {
+    if let Some(rewritten) = rewrite_aggregate_arithmetic(&sql) {
+        return rewritten;
+    }
     if !sql.contains("__bq_bignumeric") && !sql.contains("big_cast") {
         return sql;
     }
@@ -225,6 +430,11 @@ mod tests {
 
     #[test]
     fn rewrites_known_decimal_and_leaves_other_queries_alone() {
+        let (translated, _) = crate::translate_typed("p", None, "SELECT (@n * 2 + 1) / 3", &|_| {
+            Ok(Some("STRUCT(__bq_bignumeric VARCHAR)".into()))
+        })
+        .unwrap();
+        assert_eq!(translated.matches("bq_big_arithmetic").count(), 3);
         let literal =
             "SELECT (bq_internal.\"big_cast\"('1.25', false, false, false) * 2 + 1) / 3 AS value";
         assert!(rewrite(literal.into()).contains("bq_big_arithmetic"));

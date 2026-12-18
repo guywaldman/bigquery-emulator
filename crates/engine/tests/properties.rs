@@ -111,7 +111,7 @@ proptest! {
             SUM(x) AS total, MIN(x) AS lo, MAX(x) AS hi FROM t");
         let rows = engine.query("p", &sql, &json!({})).unwrap().rows;
         prop_assert_eq!(&rows[0]["n"], &json!(3));
-        prop_assert_eq!(&rows[0]["total"], &json!((a + b + c).to_string()));
+        prop_assert_eq!(&rows[0]["total"], &json!(a + b + c));
         prop_assert_eq!(&rows[0]["lo"], &json!(a.min(b).min(c)));
         prop_assert_eq!(&rows[0]["hi"], &json!(a.max(b).max(c)));
         let sql = format!("WITH t AS (SELECT {a} AS x UNION ALL SELECT {b} UNION ALL SELECT {c}) SELECT x, \
@@ -123,6 +123,19 @@ proptest! {
             prop_assert_eq!(&row["x"], &json!(sorted[i]));
             prop_assert_eq!(&row["rn"], &json!(i + 1));
         }
+    }
+
+    #[test]
+    fn numeric_average_and_window_sum(a in 0i64..1000, b in 0i64..1000) {
+        let engine = Engine::open(None).unwrap();
+        let sql = format!("SELECT AVG(x) AS v FROM UNNEST([NUMERIC '0.{a:09}', NUMERIC '0.{b:09}']) x");
+        let result = engine.query("p", &sql, &json!({})).unwrap();
+        prop_assert_eq!(&result.rows[0]["v"], &json!(format!("0.{:09}", (a + b + 1) / 2)));
+        prop_assert_eq!(&result.schema["fields"][0]["type"], &json!("NUMERIC"));
+        let sql = format!("SELECT SUM(x) OVER () AS v FROM UNNEST([{a},{b}]) x");
+        let result = engine.query("p", &sql, &json!({})).unwrap();
+        for row in &result.rows { prop_assert_eq!(&row["v"], &json!(a + b)); }
+        prop_assert_eq!(&result.schema["fields"][0]["type"], &json!("INTEGER"));
     }
 
     #[test]

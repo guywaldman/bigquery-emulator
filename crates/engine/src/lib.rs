@@ -8,6 +8,7 @@ mod diagnostics;
 mod geo;
 mod hashes;
 mod jobs;
+mod json_mutation;
 mod lex;
 mod numeric_functions;
 mod regex_extract;
@@ -58,6 +59,13 @@ impl From<duckdb::Error> for Error {
 }
 type AnonymousResults = std::collections::HashMap<(String, String, String), Weak<AnonymousResult>>;
 
+#[derive(Clone, Copy, PartialEq)]
+enum QueryMode {
+    GoogleSql,
+    Native,
+    DryRun,
+}
+
 /// Shared DuckDB-backed catalog and query engine.
 #[derive(Clone)]
 pub struct Engine {
@@ -101,11 +109,13 @@ impl Engine {
         hashes::install(&db)?;
         temporal::install(&db)?;
         string_functions::install(&db)?;
+        json_mutation::install(&db)?;
         type_names::install(&db)?;
         struct_eq::install(&db)?;
         db.execute_batch(include_str!("bignumeric.sql"))?;
         db.execute_batch(include_str!("operators.sql"))?;
         db.execute_batch(include_str!("numeric_functions.sql"))?;
+        db.execute_batch(include_str!("math.sql"))?;
         db.execute_batch(include_str!("json.sql"))?;
         db.execute_batch(include_str!("ranges.sql"))?;
         #[cfg(feature = "geo")]
@@ -311,7 +321,7 @@ impl Engine {
         config: &Value,
         consume: impl FnMut(arrow_array::RecordBatch) -> Result<()> + Send,
     ) -> Result<()> {
-        self.stream_mode(p, sql, config, false, consume)
+        self.stream_mode(p, sql, config, QueryMode::GoogleSql, consume)
     }
     pub fn stream_native(
         &self,
@@ -320,14 +330,27 @@ impl Engine {
         config: &Value,
         consume: impl FnMut(arrow_array::RecordBatch) -> Result<()> + Send,
     ) -> Result<()> {
-        self.stream_mode(p, sql, config, true, consume)
+        self.stream_mode(p, sql, config, QueryMode::Native, consume)
+    }
+    /// Binds one query or DML statement without executing it.
+    pub fn validate_query(&self, p: &str, sql: &str, config: &Value) -> Result<()> {
+        let keyword = bq_sql::first_keyword(sql);
+        if !keyword.eq_ignore_ascii_case("SELECT")
+            && !keyword.eq_ignore_ascii_case("WITH")
+            && !bq_sql::is_dml(sql)
+        {
+            return Err(Error::InvalidQuery(
+                "Expected a query or DML statement".into(),
+            ));
+        }
+        self.stream_mode(p, sql, config, QueryMode::DryRun, |_| Ok(()))
     }
     fn stream_mode(
         &self,
         p: &str,
         sql: &str,
         config: &Value,
-        internal: bool,
+        mode: QueryMode,
         mut consume: impl FnMut(arrow_array::RecordBatch) -> Result<()> + Send,
     ) -> Result<()> {
         let default = config
@@ -337,11 +360,15 @@ impl Engine {
             .pointer("/defaultDataset/projectId")
             .and_then(Value::as_str)
             .unwrap_or(p);
-        if !internal && ddl::execute(self, default_project, default, sql, config)? {
+        let internal = mode == QueryMode::Native;
+        if mode == QueryMode::GoogleSql
+            && ddl::execute(self, default_project, default, sql, config)?
+        {
             return Ok(());
         }
         let location = config["location"].as_str().unwrap_or("US").to_owned();
         let original_sql = sql.to_owned();
+        tracing::trace!(stage = "translation", "query stage");
         let (sql, values) = if internal {
             (sql.to_owned(), Vec::new())
         } else {
@@ -353,6 +380,14 @@ impl Engine {
         #[cfg(not(feature = "geo"))]
         db.execute_batch("SET search_path='bq_internal,main'")?;
         let sql = wildcard::expand(&db, sql)?;
+        if mode == QueryMode::DryRun
+            && sql.contains(';')
+            && lex::tokens(&sql, false)
+                .windows(2)
+                .any(|w| !w[0].quoted && w[0].text == ";")
+        {
+            return Err(Error::InvalidQuery("Expected a single statement".into()));
+        }
         let large_with = sql.len() > 1024
             && sql
                 .as_bytes()
@@ -368,6 +403,7 @@ impl Engine {
             depth > 64
         });
         let execute = move || -> Result<()> {
+            tracing::trace!(stage = "execution", "query stage");
             let mut prepared_sql = sql;
             let mut stmt = match db.prepare(&prepared_sql) {
                 Err(error) if !internal && error.to_string().contains("(STRUCT(") => {
@@ -391,6 +427,9 @@ impl Engine {
                 stmt = db.prepare(&ordered).map_err(|e| {
                     diagnostics::query(e, Some(&original_sql), default_project, default, &location)
                 })?;
+            }
+            if mode == QueryMode::DryRun {
+                return Ok(());
             }
             let json_columns: Vec<bool> = (0..stmt.column_count())
                 .map(|index| {
@@ -460,10 +499,14 @@ impl Engine {
             Ok(())
         };
         if large_with || deep {
+            let span = tracing::Span::current();
             std::thread::scope(|scope| {
                 std::thread::Builder::new()
                     .stack_size(32 * 1024 * 1024)
-                    .spawn_scoped(scope, execute)
+                    .spawn_scoped(scope, move || {
+                        let _guard = span.enter();
+                        execute()
+                    })
                     .map_err(|e| Error::Internal(e.to_string()))?
                     .join()
                     .map_err(|_| Error::Internal("query worker panicked".into()))?
@@ -473,19 +516,19 @@ impl Engine {
         }
     }
     pub fn query(&self, p: &str, sql: &str, config: &Value) -> Result<QueryResult> {
-        self.query_mode(p, sql, config, false)
+        self.query_mode(p, sql, config, QueryMode::GoogleSql)
     }
     fn query_mode(
         &self,
         p: &str,
         sql: &str,
         config: &Value,
-        internal: bool,
+        mode: QueryMode,
     ) -> Result<QueryResult> {
         let mut rows = Vec::new();
         let mut schema = None;
         let mut bytes = 0usize;
-        self.stream_mode(p, sql, config, internal, |batch| {
+        self.stream_mode(p, sql, config, mode, |batch| {
             if schema.is_none() {
                 schema = Some(schema_from_arrow(&batch.schema()));
             }
@@ -534,7 +577,7 @@ impl Engine {
             p,
             &format!("SELECT count(*) AS n FROM {}", tbl(p, d, t)),
             &json!({}),
-            true,
+            QueryMode::Native,
         )?;
         let total = count.rows[0]["n"]
             .as_u64()
@@ -543,7 +586,7 @@ impl Engine {
             p,
             &format!("{} LIMIT {} OFFSET {}", table_sql(p, d, t)?, limit, offset),
             &json!({}),
-            true,
+            QueryMode::Native,
         )?;
         result.total_rows = total;
         result.schema = metadata["schema"].clone();

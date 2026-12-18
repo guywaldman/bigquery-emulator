@@ -185,8 +185,80 @@ impl VArrowScalar for RegexpInstr {
         Ok(Arc::new(Int64Array::from(output)))
     }
 }
+struct Substr;
+impl VArrowScalar for Substr {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        [DataType::Utf8, DataType::Binary]
+            .into_iter()
+            .map(|t| {
+                ArrowFunctionSignature::exact(vec![t.clone(), DataType::Int64, DataType::Int64], t)
+            })
+            .collect()
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input.column(0);
+        let positions = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let lengths = input
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let bounds = |size: usize, pos: i64, len: i64| {
+            let start = if pos > 0 {
+                (pos as u64).saturating_sub(1).min(size as u64) as usize
+            } else if pos == 0 {
+                0
+            } else {
+                size.saturating_sub(pos.unsigned_abs().min(size as u64) as usize)
+            };
+            let end = start.saturating_add(len.max(0) as usize).min(size);
+            (start, end)
+        };
+        if let Some(values) = values.as_any().downcast_ref::<StringArray>() {
+            let mut out = Vec::with_capacity(input.num_rows());
+            for i in 0..input.num_rows() {
+                if values.is_null(i) || positions.is_null(i) || lengths.is_null(i) {
+                    out.push(None);
+                    continue;
+                }
+                let value = values.value(i);
+                let (start, end) =
+                    bounds(value.chars().count(), positions.value(i), lengths.value(i));
+                let from = value
+                    .char_indices()
+                    .nth(start)
+                    .map_or(value.len(), |(i, _)| i);
+                let to = value
+                    .char_indices()
+                    .nth(end)
+                    .map_or(value.len(), |(i, _)| i);
+                out.push(Some(value[from..to].to_string()));
+            }
+            Ok(Arc::new(StringArray::from(out)))
+        } else {
+            let values = values.as_any().downcast_ref::<BinaryArray>().unwrap();
+            let mut out = Vec::with_capacity(input.num_rows());
+            for i in 0..input.num_rows() {
+                if values.is_null(i) || positions.is_null(i) || lengths.is_null(i) {
+                    out.push(None);
+                    continue;
+                }
+                let value = values.value(i);
+                let (start, end) = bounds(value.len(), positions.value(i), lengths.value(i));
+                out.push(Some(&value[start..end]));
+            }
+            Ok(Arc::new(BinaryArray::from_iter(out)))
+        }
+    }
+}
 pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<Normalize>("bq_normalize")?;
     db.register_scalar_function::<SafeUtf8>("bq_safe_utf8")?;
-    db.register_scalar_function::<RegexpInstr>("bq_regexp_instr")
+    db.register_scalar_function::<RegexpInstr>("bq_regexp_instr")?;
+    db.register_scalar_function::<Substr>("bq_substr")
 }

@@ -18,8 +18,8 @@ fn null_and_native_aggregates() {
     let engine = Engine::open(None).unwrap();
     let result = engine.query("p", "SELECT SIGN(CAST(NULL AS BIGNUMERIC)) AS s, SUM(DISTINCT x) AS total, SUM(SUM(x)) OVER () AS window_total FROM (SELECT 1 AS x UNION ALL SELECT 1 AS x)", &json!({})).unwrap();
     assert!(result.rows[0]["s"].is_null());
-    assert_eq!(result.rows[0]["total"], "1");
-    assert_eq!(result.rows[0]["window_total"], "2");
+    assert_eq!(result.rows[0]["total"], 1);
+    assert_eq!(result.rows[0]["window_total"], 2);
 }
 
 #[test]
@@ -186,4 +186,150 @@ fn projected_bignumeric_order() {
         )
         .unwrap();
     assert_eq!(r.rows[0]["x"], 10);
+}
+
+#[test]
+fn math_domain_and_safe_calls() {
+    let engine = Engine::open(None).unwrap();
+    for sql in [
+        "SELECT SQRT(-1)",
+        "SELECT LN(0)",
+        "SELECT LOG(-1)",
+        "SELECT LOG(2, 1)",
+        "SELECT ACOS(2)",
+        "SELECT ATANH(1)",
+    ] {
+        assert_eq!(
+            engine
+                .query("p", sql, &json!({}))
+                .err()
+                .unwrap()
+                .to_string(),
+            "Mathematical function domain error",
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT SAFE.SQRT(-1) AS x",
+        "SELECT SAFE.LN(0) AS x",
+        "SELECT SAFE.LOG(2, 1) AS x",
+        "SELECT SQRT(NULL) AS x",
+    ] {
+        assert!(
+            engine
+                .query("p", sql, &json!({}))
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .rows[0]["x"]
+                .is_null(),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn math_preserves_special_float_values() {
+    let engine = Engine::open(None).unwrap();
+    let result = engine.query("p", "SELECT IS_NAN(SQRT(CAST('NaN' AS FLOAT64))) AS n, IS_INF(LN(CAST('Infinity' AS FLOAT64))) AS i", &json!({})).unwrap();
+    assert_eq!(result.rows[0]["n"], true);
+    assert_eq!(result.rows[0]["i"], true);
+}
+
+#[test]
+fn math_binary_nulls_and_overflow() {
+    let e = Engine::open(None).unwrap();
+    for sql in [
+        "SELECT LOG(NULL, 1) AS x",
+        "SELECT LOG(-1, NULL) AS x",
+        "SELECT POW(0, NULL) AS x",
+        "SELECT SAFE.EXP(1000) AS x",
+        "SELECT SAFE.POW(-1, 0.5) AS x",
+    ] {
+        assert!(
+            e.query("p", sql, &json!({}))
+                .unwrap_or_else(|err| panic!("{sql}: {err}"))
+                .rows[0]["x"]
+                .is_null(),
+            "{sql}"
+        );
+    }
+    for sql in ["SELECT EXP(1000)", "SELECT POW(-1, 0.5)", "SELECT LOG10(0)"] {
+        assert!(e.query("p", sql, &json!({})).is_err(), "{sql}");
+    }
+    let r = e.query("p", "SELECT LOG(8, 2) AS x", &json!({})).unwrap();
+    assert_eq!(r.rows[0]["x"], 3.0);
+}
+
+#[test]
+fn float_overflow_and_safe_arithmetic() {
+    let e = Engine::open(None).unwrap();
+    for sql in [
+        "SELECT 1e308 * 2",
+        "SELECT 1e308 + 1e308",
+        "SELECT 1e308 / 0.1",
+        "SELECT 1e308 * NUMERIC '2'",
+    ] {
+        assert_eq!(
+            e.query("p", sql, &json!({})).err().unwrap().to_string(),
+            "Floating point overflow",
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT SAFE_MULTIPLY(1e308, 2) AS x",
+        "SELECT SAFE_ADD(1e308, 1e308) AS x",
+        "SELECT SAFE_DIVIDE(1e308, 0.1) AS x",
+    ] {
+        assert!(
+            e.query("p", sql, &json!({})).unwrap().rows[0]["x"].is_null(),
+            "{sql}"
+        );
+    }
+    let r = e.query("p", "SELECT IS_INF(IEEE_DIVIDE(1,0)) AS a, IS_INF(CAST('inf' AS FLOAT64) + 1) AS b, IS_NAN(CAST('nan' AS FLOAT64) * 2) AS c", &json!({})).unwrap();
+    assert_eq!(r.rows[0]["a"], true);
+    assert_eq!(r.rows[0]["b"], true);
+    assert_eq!(r.rows[0]["c"], true);
+    for sql in [
+        "SELECT SAFE_ADD(RAND(), 1.0) AS x",
+        "SELECT x + 1e0 AS x FROM UNNEST([1e0, 2e0]) AS x",
+    ] {
+        e.query("p", sql, &json!({}))
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+    }
+}
+
+#[test]
+fn arithmetic_evaluates_per_row() {
+    let e = Engine::open(None).unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT COUNT(DISTINCT RAND() * 2e0) AS n FROM UNNEST(GENERATE_ARRAY(1,100))",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows[0]["n"], 100);
+    let r = e
+        .query(
+            "p",
+            "SELECT SUM(x * 2e0) AS n FROM (SELECT 1e0 AS x UNION ALL SELECT 2e0)",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows[0]["n"], 6.0);
+    let r = e
+        .query(
+            "p",
+            "SELECT a.x * 2e0 AS n FROM (SELECT 1e0 AS x) a JOIN (SELECT 1e0 AS x) b ON a.x = b.x",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows[0]["n"], 2.0);
+}
+
+#[test]
+fn arithmetic_preserves_numeric_types() {
+    let e = Engine::open(None).unwrap();
+    let r = e.query("p", "SELECT 1 + 2 AS i, NUMERIC '0.1' + NUMERIC '0.2' AS d, DATE '2024-01-01' + INTERVAL 1 DAY AS t", &json!({})).unwrap();
+    assert_eq!(r.rows[0]["i"], 3);
+    assert_eq!(r.rows[0]["d"], "0.300000000");
 }

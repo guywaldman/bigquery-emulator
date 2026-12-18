@@ -31,6 +31,8 @@ bq-rest = { path = "crates/rest", optional = true, default-features = false }
 bq-export = { path = "crates/export", optional = true, default-features = false }
 clap = { version = "4", features = ["derive", "env"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [profile.dev]
 debug = 0

@@ -1,3 +1,4 @@
+mod approximate;
 mod date_json;
 mod json_query;
 mod lifecycle;

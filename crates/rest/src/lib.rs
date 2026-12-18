@@ -261,7 +261,91 @@ pub fn router(engine: bq_engine::Engine, exports: bq_export::Destinations) -> Ro
         })
         .layer(axum::extract::DefaultBodyLimit::max(65 * 1024 * 1024))
         .layer(axum::middleware::from_fn(normalize_rejection))
+        .layer(axum::middleware::from_fn(log_request))
         .with_state(app)
+}
+
+async fn log_request(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    use futures_util::FutureExt;
+    use std::{
+        panic::AssertUnwindSafe,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    use tracing::Instrument;
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let method = match *request.method() {
+        axum::http::Method::GET => "GET",
+        axum::http::Method::POST => "POST",
+        axum::http::Method::PUT => "PUT",
+        axum::http::Method::PATCH => "PATCH",
+        axum::http::Method::DELETE => "DELETE",
+        _ => "OTHER",
+    };
+    let route = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .cloned();
+    let span = tracing::error_span!("rest", request_id = %format_args!("rest-{id}"));
+    async move {
+        let start = std::time::Instant::now();
+        let result = AssertUnwindSafe(next.run(request)).catch_unwind().await;
+        let panicked = result.is_err();
+        let mut response = result.unwrap_or_else(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internalError",
+                "Internal error",
+            )
+            .into_response()
+        });
+        let status = response.status();
+        let route = route.as_ref().map_or("unmatched", |p| p.as_str());
+        let duration_ms = start.elapsed().as_millis() as u64;
+        if status.is_server_error() {
+            if let Ok(value) = format!("rest-{id}").parse() {
+                response.headers_mut().insert("x-request-id", value);
+            }
+            if !panicked {
+                if status == StatusCode::SERVICE_UNAVAILABLE {
+                    tracing::warn!(
+                        method,
+                        route,
+                        status = status.as_u16(),
+                        duration_ms,
+                        "request unavailable"
+                    );
+                } else {
+                    tracing::error!(
+                        method,
+                        route,
+                        status = status.as_u16(),
+                        duration_ms,
+                        "request failed internally"
+                    );
+                }
+            }
+        } else if status == StatusCode::TOO_MANY_REQUESTS {
+            tracing::warn!(
+                method,
+                route,
+                status = status.as_u16(),
+                duration_ms,
+                "request unavailable"
+            );
+        } else {
+            tracing::debug!(
+                method,
+                route,
+                status = status.as_u16(),
+                duration_ms,
+                "request completed"
+            );
+        }
+        response
+    }
+    .instrument(span)
+    .await
 }
 
 async fn normalize_rejection(
@@ -382,7 +466,8 @@ impl From<bq_engine::Error> for ApiError {
 async fn run<T: Send + 'static>(
     f: impl FnOnce() -> bq_engine::Result<T> + Send + 'static,
 ) -> Result<T, ApiError> {
-    tokio::task::spawn_blocking(f)
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || span.in_scope(f))
         .await
         .map_err(|_| {
             ApiError::new(
@@ -396,6 +481,7 @@ async fn run<T: Send + 'static>(
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Params {
+    location: Option<String>,
     max_results: Option<usize>,
     page_token: Option<String>,
     start_index: Option<u64>,
@@ -753,5 +839,37 @@ mod tests {
             .status,
             StatusCode::FORBIDDEN
         );
+    }
+}
+
+#[cfg(test)]
+mod request_logging_tests {
+    use super::*;
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn panic_returns_sanitized_error_with_request_id() {
+        let app = Router::new()
+            .route("/panic", get(|| async { panic!("sensitive test payload") }))
+            .layer(axum::middleware::from_fn(log_request));
+        let response = app
+            .oneshot(Request::get("/panic").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            response.headers()["x-request-id"]
+                .to_str()
+                .unwrap()
+                .starts_with("rest-")
+        );
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("Internal error"));
+        assert!(!body.contains("sensitive test payload"));
     }
 }

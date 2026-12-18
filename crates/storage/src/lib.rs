@@ -51,6 +51,52 @@ struct Storage {
 }
 type Result<T> = std::result::Result<Response<T>, Status>;
 type StreamOf<T> = Pin<Box<dyn Stream<Item = std::result::Result<T, Status>> + Send>>;
+static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+struct Operation {
+    name: &'static str,
+    id: u64,
+    started: Instant,
+}
+impl Operation {
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            id: REQUEST_ID.fetch_add(1, Ordering::Relaxed),
+            started: Instant::now(),
+        }
+    }
+    fn finish(self, code: tonic::Code) {
+        let elapsed_ms = self.started.elapsed().as_millis() as u64;
+        match code {
+            tonic::Code::Internal | tonic::Code::Unknown | tonic::Code::DataLoss => {
+                tracing::error!(protocol = "grpc", operation = self.name, request_id = self.id, status = ?code, elapsed_ms, "storage request")
+            }
+            tonic::Code::Unavailable
+            | tonic::Code::ResourceExhausted
+            | tonic::Code::DeadlineExceeded
+            | tonic::Code::Aborted => {
+                tracing::warn!(protocol = "grpc", operation = self.name, request_id = self.id, status = ?code, elapsed_ms, "storage request")
+            }
+            _ => {
+                tracing::debug!(protocol = "grpc", operation = self.name, request_id = self.id, status = ?code, elapsed_ms, "storage request")
+            }
+        }
+    }
+}
+fn record_stream_status(current: &mut tonic::Code, next: tonic::Code) {
+    let level = |code| match code {
+        tonic::Code::Internal | tonic::Code::Unknown | tonic::Code::DataLoss => 2,
+        tonic::Code::Unavailable
+        | tonic::Code::ResourceExhausted
+        | tonic::Code::DeadlineExceeded
+        | tonic::Code::Aborted => 1,
+        _ => 0,
+    };
+    if *current == tonic::Code::Ok || level(next) > level(*current) {
+        *current = next;
+    }
+}
 fn status(e: bq_engine::Error) -> Status {
     match e {
         bq_engine::Error::Invalid(s) | bq_engine::Error::InvalidQuery(s) => {
@@ -175,8 +221,7 @@ fn projection(
     Ok(columns.join(", "))
 }
 
-#[tonic::async_trait]
-impl api::big_query_read_server::BigQueryRead for Storage {
+impl Storage {
     async fn create_read_session(
         &self,
         request: Request<api::CreateReadSessionRequest>,
@@ -248,7 +293,9 @@ impl api::big_query_read_server::BigQueryRead for Storage {
                     match options.picos_timestamp_precision {
                         0 | 1 => {}
                         2 | 3 => return Err(Status::unimplemented("timestamp precision")),
-                        _ => return Err(Status::invalid_argument("invalid timestamp precision")),
+                        _ => {
+                            return Err(Status::invalid_argument("invalid timestamp precision"));
+                        }
                     }
                 }
                 Some(OutputFormatSerializationOptions::AvroSerializationOptions(options))
@@ -260,7 +307,9 @@ impl api::big_query_read_server::BigQueryRead for Storage {
                     match options.picos_timestamp_precision {
                         0 | 1 => {}
                         2 | 3 => return Err(Status::unimplemented("timestamp precision")),
-                        _ => return Err(Status::invalid_argument("invalid timestamp precision")),
+                        _ => {
+                            return Err(Status::invalid_argument("invalid timestamp precision"));
+                        }
                     }
                 }
                 Some(_) => {
@@ -489,7 +538,7 @@ impl api::big_query_read_server::BigQueryRead for Storage {
         let mut sessions = self
             .sessions
             .lock()
-            .map_err(|_| Status::internal("session lock"))?;
+            .map_err(|_| Status::internal("Internal error"))?;
         sessions.retain(|_, v| v.created.elapsed() < SESSION_LIFETIME);
         let mut unique = std::collections::HashSet::new();
         let occupied = sessions
@@ -564,25 +613,35 @@ impl api::big_query_read_server::BigQueryRead for Storage {
         });
         Ok(Response::new(session))
     }
-    type ReadRowsStream = StreamOf<api::ReadRowsResponse>;
     async fn read_rows(
         &self,
         request: Request<api::ReadRowsRequest>,
-    ) -> Result<Self::ReadRowsStream> {
+    ) -> Result<StreamOf<api::ReadRowsResponse>> {
+        let operation = Operation::new("read_rows");
         let req = request.into_inner();
-        if req.offset < 0 {
-            return Err(Status::invalid_argument("negative offset"));
-        }
-        let stream = self
-            .sessions
-            .lock()
-            .map_err(|_| Status::internal("session lock"))?
-            .get(&req.read_stream)
-            .cloned()
-            .ok_or_else(|| Status::not_found("stream not found"))?;
-        if stream.created.elapsed() >= SESSION_LIFETIME {
-            return Err(Status::not_found("stream expired"));
-        }
+        let stream = (|| -> std::result::Result<ReadStream, Status> {
+            if req.offset < 0 {
+                return Err(Status::invalid_argument("negative offset"));
+            }
+            let stream = self
+                .sessions
+                .lock()
+                .map_err(|_| Status::internal("Internal error"))?
+                .get(&req.read_stream)
+                .cloned()
+                .ok_or_else(|| Status::not_found("stream not found"))?;
+            if stream.created.elapsed() >= SESSION_LIFETIME {
+                return Err(Status::not_found("stream expired"));
+            }
+            Ok(stream)
+        })();
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(error) => {
+                operation.finish(error.code());
+                return Err(error);
+            }
+        };
         let engine = self.engine.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(2);
         tokio::task::spawn_blocking(move || {
@@ -657,9 +716,17 @@ impl api::big_query_read_server::BigQueryRead for Storage {
                     consume,
                 )
             };
-            if let Err(e) = result {
-                let _ = tx.blocking_send(Err(status(e)));
-            }
+            let code = match result {
+                Ok(()) => tonic::Code::Ok,
+                Err(_) if tx.is_closed() => tonic::Code::Cancelled,
+                Err(e) => {
+                    let error = status(e);
+                    let code = error.code();
+                    let _ = tx.blocking_send(Err(error));
+                    code
+                }
+            };
+            operation.finish(code);
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
@@ -676,7 +743,7 @@ impl api::big_query_read_server::BigQueryRead for Storage {
         let mut sessions = self
             .sessions
             .lock()
-            .map_err(|_| Status::internal("session lock"))?;
+            .map_err(|_| Status::internal("Internal error"))?;
         sessions.retain(|_, s| s.created.elapsed() < SESSION_LIFETIME);
         let original = sessions
             .get(&req.name)
@@ -889,8 +956,7 @@ fn validate_record(
     }
     Ok(())
 }
-#[tonic::async_trait]
-impl api::big_query_write_server::BigQueryWrite for Storage {
+impl Storage {
     async fn create_write_stream(
         &self,
         request: Request<api::CreateWriteStreamRequest>,
@@ -908,15 +974,16 @@ impl api::big_query_write_server::BigQueryWrite for Storage {
         .map_err(|_| Status::internal("Internal error"))??;
         Ok(Response::new(result))
     }
-    type AppendRowsStream = StreamOf<api::AppendRowsResponse>;
     async fn append_rows(
         &self,
         request: Request<tonic::Streaming<api::AppendRowsRequest>>,
-    ) -> Result<Self::AppendRowsStream> {
+    ) -> Result<StreamOf<api::AppendRowsResponse>> {
         let mut input = request.into_inner();
         let storage = self.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let operation = Operation::new("append_rows");
         tokio::spawn(async move {
+            let mut code = tonic::Code::Ok;
             let mut stream = String::new();
             let mut schema: Option<MessageDescriptor> = None;
             let mut arrow_schema: Option<Vec<u8>> = None;
@@ -925,6 +992,7 @@ impl api::big_query_write_server::BigQueryWrite for Storage {
                     Ok(Some(r)) => r,
                     Ok(None) => break,
                     Err(e) => {
+                        record_stream_status(&mut code, e.code());
                         let _ = tx.send(Err(e)).await;
                         break;
                     }
@@ -933,6 +1001,7 @@ impl api::big_query_write_server::BigQueryWrite for Storage {
                     stream = request.write_stream.clone();
                 }
                 if stream.is_empty() {
+                    record_stream_status(&mut code, tonic::Code::InvalidArgument);
                     let response = api::AppendRowsResponse {
                         response: Some(api::append_rows_response::Response::Error(
                             bq_api::google::rpc::Status {
@@ -970,6 +1039,7 @@ impl api::big_query_write_server::BigQueryWrite for Storage {
                         (result, row_errors)
                     }
                     Err(_) => {
+                        code = tonic::Code::Internal;
                         let _ = tx.send(Err(Status::internal("Internal error"))).await;
                         break;
                     }
@@ -982,25 +1052,29 @@ impl api::big_query_write_server::BigQueryWrite for Storage {
                         write_stream: stream.clone(),
                         ..Default::default()
                     },
-                    Err(e) => api::AppendRowsResponse {
-                        response: Some(api::append_rows_response::Response::Error(
-                            bq_api::google::rpc::Status {
-                                code: e.code() as i32,
-                                message: e.message().to_string(),
-                                details: bq_api::google::rpc::Status::decode(e.details())
-                                    .map(|s| s.details)
-                                    .unwrap_or_default(),
-                            },
-                        )),
-                        write_stream: stream.clone(),
-                        row_errors,
-                        ..Default::default()
-                    },
+                    Err(e) => {
+                        record_stream_status(&mut code, e.code());
+                        api::AppendRowsResponse {
+                            response: Some(api::append_rows_response::Response::Error(
+                                bq_api::google::rpc::Status {
+                                    code: e.code() as i32,
+                                    message: e.message().to_string(),
+                                    details: bq_api::google::rpc::Status::decode(e.details())
+                                        .map(|s| s.details)
+                                        .unwrap_or_default(),
+                                },
+                            )),
+                            write_stream: stream.clone(),
+                            row_errors,
+                            ..Default::default()
+                        }
+                    }
                 };
                 if tx.send(Ok(response)).await.is_err() {
                     break;
                 }
             }
+            operation.finish(code);
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
@@ -1061,6 +1135,100 @@ impl api::big_query_write_server::BigQueryWrite for Storage {
         Ok(Response::new(result))
     }
 }
+async fn observe<T>(
+    name: &'static str,
+    future: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let operation = Operation::new(name);
+    let result = future.await;
+    operation.finish(result.as_ref().err().map_or(tonic::Code::Ok, Status::code));
+    result
+}
+
+#[tonic::async_trait]
+impl api::big_query_read_server::BigQueryRead for Storage {
+    type ReadRowsStream = StreamOf<api::ReadRowsResponse>;
+    async fn create_read_session(
+        &self,
+        request: Request<api::CreateReadSessionRequest>,
+    ) -> Result<api::ReadSession> {
+        observe(
+            "create_read_session",
+            Storage::create_read_session(self, request),
+        )
+        .await
+    }
+    async fn read_rows(
+        &self,
+        request: Request<api::ReadRowsRequest>,
+    ) -> Result<Self::ReadRowsStream> {
+        Storage::read_rows(self, request).await
+    }
+    async fn split_read_stream(
+        &self,
+        request: Request<api::SplitReadStreamRequest>,
+    ) -> Result<api::SplitReadStreamResponse> {
+        observe(
+            "split_read_stream",
+            Storage::split_read_stream(self, request),
+        )
+        .await
+    }
+}
+
+#[tonic::async_trait]
+impl api::big_query_write_server::BigQueryWrite for Storage {
+    type AppendRowsStream = StreamOf<api::AppendRowsResponse>;
+    async fn create_write_stream(
+        &self,
+        request: Request<api::CreateWriteStreamRequest>,
+    ) -> Result<api::WriteStream> {
+        observe(
+            "create_write_stream",
+            Storage::create_write_stream(self, request),
+        )
+        .await
+    }
+    async fn append_rows(
+        &self,
+        request: Request<tonic::Streaming<api::AppendRowsRequest>>,
+    ) -> Result<Self::AppendRowsStream> {
+        Storage::append_rows(self, request).await
+    }
+    async fn get_write_stream(
+        &self,
+        request: Request<api::GetWriteStreamRequest>,
+    ) -> Result<api::WriteStream> {
+        observe("get_write_stream", Storage::get_write_stream(self, request)).await
+    }
+    async fn finalize_write_stream(
+        &self,
+        request: Request<api::FinalizeWriteStreamRequest>,
+    ) -> Result<api::FinalizeWriteStreamResponse> {
+        observe(
+            "finalize_write_stream",
+            Storage::finalize_write_stream(self, request),
+        )
+        .await
+    }
+    async fn batch_commit_write_streams(
+        &self,
+        request: Request<api::BatchCommitWriteStreamsRequest>,
+    ) -> Result<api::BatchCommitWriteStreamsResponse> {
+        observe(
+            "batch_commit_write_streams",
+            Storage::batch_commit_write_streams(self, request),
+        )
+        .await
+    }
+    async fn flush_rows(
+        &self,
+        request: Request<api::FlushRowsRequest>,
+    ) -> Result<api::FlushRowsResponse> {
+        observe("flush_rows", Storage::flush_rows(self, request)).await
+    }
+}
+
 pub async fn serve(
     listener: tokio::net::TcpListener,
     engine: Engine,
@@ -1075,6 +1243,7 @@ pub async fn serve(
             .as_ref()
             .is_some_and(|token| !bq_api::accepts_bearer(token, header))
         {
+            Operation::new("authenticate").finish(tonic::Code::Unauthenticated);
             return Err(Status::unauthenticated("Missing or invalid bearer token"));
         }
         Ok(request)
@@ -1193,7 +1362,6 @@ mod tests {
     }
     #[tokio::test]
     async fn fallback_stream_reads_offsets_and_reports_errors() {
-        use api::big_query_read_server::BigQueryRead;
         use tokio_stream::StreamExt;
         let engine = Engine::open(None).unwrap();
         engine

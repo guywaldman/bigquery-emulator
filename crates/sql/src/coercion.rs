@@ -12,11 +12,18 @@ enum Kind {
     Numeric,
     Big,
     Float,
+    String,
 }
 
 fn kind(value: &str) -> Option<Kind> {
     let v = value.trim();
     let upper = v.to_ascii_uppercase();
+    let chars: Vec<char> = v.chars().collect();
+    if chars.first().is_some_and(|c| matches!(c, '\'' | '"'))
+        && super::skip_quoted(&chars, 0) == Some(chars.len())
+    {
+        return Some(Kind::String);
+    }
     if upper == "NULL" {
         return Some(Kind::Null);
     }
@@ -56,6 +63,13 @@ fn kind(value: &str) -> Option<Kind> {
             }
         }
     }
+    if !v
+        .as_bytes()
+        .first()
+        .is_some_and(|c| c.is_ascii_digit() || matches!(c, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
     if v.parse::<i64>().is_ok() {
         return Some(Kind::Int);
     }
@@ -65,12 +79,19 @@ fn kind(value: &str) -> Option<Kind> {
     None
 }
 
-fn promote(values: &mut [String]) {
+fn promote(values: &mut [String]) -> Result<(), &'static str> {
     let Some(kinds): Option<Vec<_>> = values.iter().map(|v| kind(v)).collect() else {
-        return;
+        return Ok(());
     };
+    if kinds.contains(&Kind::String)
+        && kinds
+            .iter()
+            .any(|k| matches!(k, Kind::Int | Kind::Numeric | Kind::Big | Kind::Float))
+    {
+        return Err("incompatible literal types");
+    }
     if !kinds.contains(&Kind::Big) {
-        return;
+        return Ok(());
     }
     let float = kinds.contains(&Kind::Float);
     for (value, kind) in values.iter_mut().zip(kinds) {
@@ -80,13 +101,105 @@ fn promote(values: &mut [String]) {
             *value = format!("CAST({value} AS BIGNUMERIC)");
         }
     }
+    Ok(())
+}
+
+fn numeric_token(chars: &[char]) -> bool {
+    if chars.is_empty() || chars.len() > 128 || !chars[0].is_ascii_digit() {
+        return false;
+    }
+    let value: String = chars.iter().collect();
+    value.parse::<f64>().is_ok()
+}
+
+fn mixed_binary(chars: &[char], start: usize, end: usize) -> bool {
+    let mut left = start;
+    while left > 0 && chars[left - 1].is_whitespace() {
+        left -= 1;
+    }
+    let mut right = end;
+    while chars.get(right).is_some_and(|c| c.is_whitespace()) {
+        right += 1;
+    }
+    let op = |c: char| matches!(c, '+' | '-' | '*' | '/' | '=' | '<' | '>' | '!');
+    if left > 0 && op(chars[left - 1]) && !chars[..left].ends_with(&['*', '/']) {
+        while left > 0 && op(chars[left - 1]) {
+            left -= 1;
+        }
+        while left > 0 && chars[left - 1].is_whitespace() {
+            left -= 1;
+        }
+        let end = left;
+        while left > 0
+            && (chars[left - 1].is_ascii_alphanumeric() || matches!(chars[left - 1], '_' | '.'))
+        {
+            left -= 1;
+        }
+        if numeric_token(&chars[left..end]) {
+            return true;
+        }
+    }
+    // A preceding word can be a typed literal prefix, such as DATE or NUMERIC.
+    let word_end = left;
+    while left > 0 && (chars[left - 1].is_ascii_alphanumeric() || chars[left - 1] == '_') {
+        left -= 1;
+    }
+    let typed = [
+        "DATE",
+        "TIME",
+        "DATETIME",
+        "TIMESTAMP",
+        "NUMERIC",
+        "DECIMAL",
+        "BIGNUMERIC",
+        "BIGDECIMAL",
+        "JSON",
+        "INTERVAL",
+        "B",
+        "R",
+        "BR",
+        "RB",
+    ]
+    .iter()
+    .any(|word| {
+        chars[left..word_end]
+            .iter()
+            .copied()
+            .map(|c| c.to_ascii_uppercase())
+            .eq(word.chars())
+    });
+    if !typed
+        && chars.get(right).is_some_and(|c| op(*c))
+        && !chars[right..].starts_with(&['-', '-'])
+        && !chars[right..].starts_with(&['/', '*'])
+    {
+        while chars.get(right).is_some_and(|c| op(*c)) {
+            right += 1;
+        }
+        while chars.get(right).is_some_and(|c| c.is_whitespace()) {
+            right += 1;
+        }
+        let start = right;
+        while chars
+            .get(right)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+        {
+            right += 1;
+        }
+        if numeric_token(&chars[start..right]) {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
-    if !sql
-        .as_bytes()
-        .windows(10)
-        .any(|w| w.eq_ignore_ascii_case(b"BIGNUMERIC") || w.eq_ignore_ascii_case(b"BIGDECIMAL"))
+    if !sql.contains('\'')
+        && !sql.contains('"')
+        && !sql
+            .as_bytes()
+            .windows(10)
+            .any(|w| w.eq_ignore_ascii_case(b"BIGNUMERIC") || w.eq_ignore_ascii_case(b"BIGDECIMAL"))
     {
         return Ok(Cow::Borrowed(sql));
     }
@@ -97,6 +210,8 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
         let chars: Vec<char> = sql.chars().collect();
         let mut out = String::with_capacity(sql.len());
         let mut i = 0;
+        let mut nesting = 0usize;
+        let mut unions = Vec::new();
         while i < chars.len() {
             if let Some(end) = super::skip_comment(&chars, i)? {
                 out.extend(chars[i..end].iter());
@@ -106,6 +221,9 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
             if matches!(chars[i], '\'' | '"' | '`') {
                 let end = super::skip_quoted(&chars, i)
                     .ok_or("unterminated quoted string or identifier")?;
+                if chars[i] != '`' && mixed_binary(&chars, i, end) {
+                    return Err("incompatible literal types");
+                }
                 out.extend(chars[i..end].iter());
                 i = end;
                 continue;
@@ -124,7 +242,28 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                 while chars.get(open).is_some_and(|c| c.is_whitespace()) {
                     open += 1;
                 }
-                if (word.eq_ignore_ascii_case("IF") || word.eq_ignore_ascii_case("COALESCE"))
+                if nesting == 0 && word.eq_ignore_ascii_case("UNION") && open > i {
+                    let mut end = open;
+                    while chars.get(end).is_some_and(char::is_ascii_alphabetic) {
+                        end += 1;
+                    }
+                    let modifier: String = chars[open..end].iter().collect();
+                    if (modifier.eq_ignore_ascii_case("ALL")
+                        || modifier.eq_ignore_ascii_case("DISTINCT"))
+                        && chars.get(end).is_some_and(|c| c.is_whitespace())
+                    {
+                        let offset = out.len();
+                        out.extend(chars[start..end].iter());
+                        unions.push(offset..out.len());
+                        i = end;
+                        continue;
+                    }
+                }
+                let conditional = word.eq_ignore_ascii_case("IF");
+                if (conditional
+                    || word.eq_ignore_ascii_case("COALESCE")
+                    || word.eq_ignore_ascii_case("IFNULL")
+                    || word.eq_ignore_ascii_case("NULLIF"))
                     && chars.get(open) == Some(&'(')
                 {
                     let (args, end) = super::function_args(&chars, open)?;
@@ -132,10 +271,10 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                         .iter()
                         .map(|a| inner(a, depth + 1))
                         .collect::<Result<Vec<_>, _>>()?;
-                    if word.eq_ignore_ascii_case("IF") && args.len() == 3 {
-                        promote(&mut args[1..]);
-                    } else if word.eq_ignore_ascii_case("COALESCE") {
-                        promote(&mut args);
+                    if conditional && args.len() == 3 {
+                        promote(&mut args[1..])?;
+                    } else if !conditional {
+                        promote(&mut args)?;
                     }
                     out.push_str(&format!("{word}({})", args.join(", ")));
                     i = end;
@@ -161,7 +300,7 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                         .iter()
                         .map(|a| inner(a, depth + 1))
                         .collect::<Result<Vec<_>, _>>()?;
-                    promote(&mut values);
+                    promote(&mut values)?;
                     out.push('[');
                     out.push_str(&values.join(", "));
                     out.push(']');
@@ -169,45 +308,104 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                     continue;
                 }
             }
+            match chars[i] {
+                '(' | '[' => nesting += 1,
+                ')' | ']' => nesting = nesting.saturating_sub(1),
+                _ => {}
+            }
             out.push(chars[i]);
             i += 1;
         }
-        Ok(out.to_string())
+        if !unions.is_empty() {
+            simple_union(&mut out, &unions)?;
+        }
+        Ok(out)
     }
-    let rewritten = inner(sql, 0)?;
-    Ok(Cow::Owned(simple_union(&rewritten).unwrap_or(rewritten)))
+    inner(sql, 0).map(Cow::Owned)
 }
 
-fn simple_union(sql: &str) -> Option<String> {
-    let mut parts = Vec::new();
-    let mut remaining = sql;
-    while let Some((left, right)) = super::clause(remaining, "UNION ALL") {
-        parts.push(left);
-        remaining = right;
+fn simple_union(sql: &mut String, unions: &[core::ops::Range<usize>]) -> Result<(), &'static str> {
+    let mut start = 0;
+    let mut parts = Vec::with_capacity(unions.len() + 1);
+    for union in unions {
+        parts.push(&sql[start..union.start]);
+        start = union.end;
     }
-    if parts.is_empty() {
-        return None;
-    }
-    parts.push(remaining);
-    let mut values = Vec::new();
+    parts.push(&sql[start..]);
+    let mut rows = Vec::with_capacity(parts.len());
     for part in &parts {
         let part = part.trim();
-        let prefix = part.get(..6)?;
-        if !prefix.eq_ignore_ascii_case("SELECT")
-            || !part.get(6..)?.starts_with(char::is_whitespace)
-        {
-            return None;
+        let Some(prefix) = part.get(..6) else {
+            return Ok(());
+        };
+        if !prefix.eq_ignore_ascii_case("SELECT") || !part[6..].starts_with(char::is_whitespace) {
+            return Ok(());
         }
-        let value = part[6..].trim();
-        kind(value)?;
-        values.push(value.to_string());
+        let wrapped = format!("({})", part[6..].trim());
+        let chars: Vec<char> = wrapped.chars().collect();
+        let (columns, end) = super::function_args(&chars, 0)?;
+        if end != chars.len() || columns.is_empty() {
+            return Ok(());
+        }
+        let mut row = Vec::new();
+        for column in columns {
+            let column = column.trim();
+            if kind(column).is_some() {
+                row.push((column.to_string(), String::new()));
+                continue;
+            }
+            let Some(split) = column.rfind(char::is_whitespace) else {
+                return Ok(());
+            };
+            let alias = column[split..].trim();
+            if alias.is_empty() || !alias.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Ok(());
+            }
+            let prefix = column[..split].trim_end();
+            let expr = if prefix
+                .get(prefix.len().saturating_sub(3)..)
+                .is_some_and(|s| s.eq_ignore_ascii_case(" AS"))
+            {
+                prefix[..prefix.len() - 3].trim_end()
+            } else {
+                prefix
+            };
+            if kind(expr).is_none() {
+                return Ok(());
+            }
+            row.push((expr.to_string(), column[expr.len()..].to_string()));
+        }
+        if rows
+            .first()
+            .is_some_and(|first: &Vec<(String, String)>| first.len() != row.len())
+        {
+            return Ok(());
+        }
+        rows.push(row);
     }
-    promote(&mut values);
-    Some(
-        values
-            .iter()
-            .map(|v| format!("SELECT {v}"))
-            .collect::<Vec<_>>()
-            .join(" UNION ALL "),
-    )
+    for column in 0..rows[0].len() {
+        let mut values: Vec<String> = rows.iter().map(|row| row[column].0.clone()).collect();
+        promote(&mut values)?;
+        for (row, value) in rows.iter_mut().zip(values) {
+            row[column].0 = value;
+        }
+    }
+    let mut result = String::with_capacity(sql.len());
+    for (i, row) in rows.iter().enumerate() {
+        if i > 0 {
+            result.push(' ');
+            result.push_str(&sql[unions[i - 1].clone()]);
+            result.push(' ');
+        }
+        result.push_str("SELECT ");
+        for (j, (value, alias)) in row.iter().enumerate() {
+            if j > 0 {
+                result.push_str(", ");
+            }
+            result.push_str(value);
+            result.push_str(alias);
+        }
+    }
+    *sql = result;
+    Ok(())
 }

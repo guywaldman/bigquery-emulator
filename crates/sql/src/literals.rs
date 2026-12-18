@@ -1,13 +1,11 @@
-use alloc::{
-    format,
-    string::{String, ToString},
-    vec::Vec,
-};
+use alloc::{format, string::String, vec::Vec};
 
-pub(super) fn type_numbers(sql: &str) -> Result<String, &'static str> {
+pub(super) fn type_numbers(sql: &str) -> Result<(String, bool), &'static str> {
     let chars: Vec<char> = sql.chars().collect();
     let mut out = String::with_capacity(sql.len());
     let mut i = 0;
+    let mut positional = 0usize;
+    let mut named = false;
     let mut last_word = String::new();
     let mut type_depth = Vec::new();
     let mut order_stack = Vec::new();
@@ -25,6 +23,16 @@ pub(super) fn type_numbers(sql: &str) -> Result<String, &'static str> {
             out.extend(chars[i..end].iter());
             i = end;
             continue;
+        }
+        if c == '?' {
+            out.push_str(&format!("@__bq_positional_{positional}"));
+            positional += 1;
+            i += 1;
+            last_word.clear();
+            continue;
+        }
+        if c == '@' {
+            named = true;
         }
         if c.is_ascii_alphabetic() || c == '_' {
             let start = i;
@@ -114,5 +122,8 @@ pub(super) fn type_numbers(sql: &str) -> Result<String, &'static str> {
         out.push(c);
         i += 1;
     }
-    Ok(out.to_string())
+    if positional > 0 && named {
+        return Err("cannot mix named and positional parameters");
+    }
+    Ok((out, positional > 0))
 }

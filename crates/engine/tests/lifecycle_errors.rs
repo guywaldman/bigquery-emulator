@@ -597,3 +597,21 @@ fn schema_drop_and_recreate() {
     assert!(e.get_table("other-project", "data", "t").is_err());
     run("DROP SCHEMA `other-project.data`").unwrap();
 }
+
+#[test]
+fn query_errors_preserve_safe_function_diagnostics() {
+    let e = Engine::open(None).unwrap();
+    for (sql, expected) in [
+        (
+            "SELECT REGEXP_INSTR('a', 'a', 0)",
+            "Invalid REGEXP_INSTR argument",
+        ),
+        (
+            "SELECT REGEXP_INSTR('a', '[')",
+            "Invalid regular expression",
+        ),
+    ] {
+        let error = e.query("p", sql, &json!({})).err().unwrap().to_string();
+        assert_eq!(error, expected, "{sql}");
+    }
+}

@@ -9,6 +9,7 @@ bundled = ["duckdb/bundled", "duckdb/json"]
 
 [dependencies]
 bq-sql = { path = "../sql" }
+tracing = "0.1"
 duckdb = { version = "=1.20000.1", features = ["vscalar", "vscalar-arrow"] }
 num-bigint = "0.4"
 serde_json = "1"

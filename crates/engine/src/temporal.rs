@@ -157,9 +157,54 @@ impl VArrowScalar for Parse {
     }
 }
 
+struct Format;
+impl VArrowScalar for Format {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let result: Vec<Option<String>> = (0..input.num_rows())
+            .map(|i| {
+                if values.is_null(i) {
+                    return None;
+                }
+                let mut out = String::new();
+                let mut chars = values.value(i).chars();
+                while let Some(c) = chars.next() {
+                    if c != '%' {
+                        out.push(c);
+                        continue;
+                    }
+                    match chars.next() {
+                        Some('F') => out.push_str("%Y-%m-%d"),
+                        Some('T') => out.push_str("%H:%M:%S"),
+                        Some(c) => {
+                            out.push('%');
+                            out.push(c);
+                        }
+                        None => out.push('%'),
+                    }
+                }
+                Some(out)
+            })
+            .collect();
+        Ok(Arc::new(StringArray::from(result)))
+    }
+}
+
 struct Local;
 struct Absolute;
-fn convert(input: RecordBatch, local: bool) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+struct SafeAbsolute;
+fn convert(input: RecordBatch, local: bool, safe: bool) -> Result<Arc<dyn Array>, Box<dyn Error>> {
     let times = input
         .column(0)
         .as_any()
@@ -176,18 +221,25 @@ fn convert(input: RecordBatch, local: bool) -> Result<Arc<dyn Array>, Box<dyn Er
             result.push(None);
             continue;
         }
-        let zone = Zone::parse(zones.value(i))?;
-        let utc = DateTime::from_timestamp_micros(times.value(i)).ok_or("Invalid datetime")?;
-        result.push(Some(if local {
-            zone.local(utc).and_utc().timestamp_micros()
-        } else {
-            zone.utc(utc.naive_utc())?
-        }));
+        let value = (|| -> Result<i64, Box<dyn Error>> {
+            let zone = Zone::parse(zones.value(i))?;
+            let utc = DateTime::from_timestamp_micros(times.value(i)).ok_or("Invalid datetime")?;
+            Ok(if local {
+                zone.local(utc).and_utc().timestamp_micros()
+            } else {
+                zone.utc(utc.naive_utc())?
+            })
+        })();
+        result.push(match value {
+            Ok(value) => Some(value),
+            Err(_) if safe => None,
+            Err(error) => return Err(error),
+        });
     }
     Ok(Arc::new(Int64Array::from(result)))
 }
 macro_rules! scalar {
-    ($name:ty, $local:expr) => {
+    ($name:ty, $local:expr, $safe:expr) => {
         impl VArrowScalar for $name {
             type State = ();
             fn signatures() -> Vec<ArrowFunctionSignature> {
@@ -197,15 +249,18 @@ macro_rules! scalar {
                 )]
             }
             fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-                convert(input, $local)
+                convert(input, $local, $safe)
             }
         }
     };
 }
-scalar!(Local, true);
-scalar!(Absolute, false);
+scalar!(Local, true, false);
+scalar!(Absolute, false, false);
+scalar!(SafeAbsolute, false, true);
 pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<Parse>("bq_parse_timestamp")?;
+    db.register_scalar_function::<Format>("bq_temporal_format")?;
     db.register_scalar_function::<Local>("bq_timezone_local")?;
-    db.register_scalar_function::<Absolute>("bq_timezone_utc")
+    db.register_scalar_function::<Absolute>("bq_timezone_utc")?;
+    db.register_scalar_function::<SafeAbsolute>("bq_timezone_utc_safe")
 }

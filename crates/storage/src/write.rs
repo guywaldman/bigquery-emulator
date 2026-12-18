@@ -100,7 +100,9 @@ pub(crate) fn create(
     if kind == api::write_stream::Type::Unspecified {
         return Err(Status::invalid_argument("missing stream type"));
     }
-    let mut state = writes.lock().map_err(|_| Status::internal("write lock"))?;
+    let mut state = writes
+        .lock()
+        .map_err(|_| Status::internal("Internal error"))?;
     if state.streams.len() >= MAX_STREAMS {
         return Err(Status::resource_exhausted("too many write streams"));
     }
@@ -138,7 +140,7 @@ pub(crate) fn get(
     }
     writes
         .lock()
-        .map_err(|_| Status::internal("write lock"))?
+        .map_err(|_| Status::internal("Internal error"))?
         .streams
         .get(name)
         .map(|s| s.info.clone())
@@ -161,7 +163,9 @@ pub(crate) fn append(
         engine.insert(p, d, t, &rows).map_err(status)?;
         return Ok(None);
     }
-    let mut state = writes.lock().map_err(|_| Status::internal("write lock"))?;
+    let mut state = writes
+        .lock()
+        .map_err(|_| Status::internal("Internal error"))?;
     let used = state.buffered_bytes;
     let s = state
         .streams
@@ -217,7 +221,9 @@ pub(crate) fn finalize(
     writes: &Writes,
     name: &str,
 ) -> Result<api::FinalizeWriteStreamResponse, Status> {
-    let mut state = writes.lock().map_err(|_| Status::internal("write lock"))?;
+    let mut state = writes
+        .lock()
+        .map_err(|_| Status::internal("Internal error"))?;
     let s = state
         .streams
         .get_mut(name)
@@ -237,7 +243,9 @@ pub(crate) fn commit(
     if names.is_empty() {
         return Err(Status::invalid_argument("at least one stream is required"));
     }
-    let mut state = writes.lock().map_err(|_| Status::internal("write lock"))?;
+    let mut state = writes
+        .lock()
+        .map_err(|_| Status::internal("Internal error"))?;
     let mut unique = HashSet::new();
     let mut errors = Vec::new();
     for name in names {
@@ -332,7 +340,9 @@ pub(crate) fn flush(
     name: &str,
     offset: i64,
 ) -> Result<api::FlushRowsResponse, Status> {
-    let mut state = writes.lock().map_err(|_| Status::internal("write lock"))?;
+    let mut state = writes
+        .lock()
+        .map_err(|_| Status::internal("Internal error"))?;
     let s = state
         .streams
         .get_mut(name)

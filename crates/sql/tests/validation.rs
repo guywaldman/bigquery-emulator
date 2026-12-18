@@ -20,7 +20,8 @@ fn rejects_invalid_sql_constructs() {
 
 #[test]
 fn parameters_preserve_order_and_types() {
-    let (sql, parameters) = translate_typed("p", None, "SELECT @x, ?, @x", &|p| {
+    assert!(translate("p", None, "SELECT @x, ?").is_err());
+    let (sql, parameters) = translate_typed("p", None, "SELECT @x, @y, @x", &|p| {
         Ok(matches!(p, Parameter::Named(_)).then(|| "INT64".into()))
     })
     .unwrap();
@@ -28,7 +29,7 @@ fn parameters_preserve_order_and_types() {
         parameters,
         [
             Parameter::Named("x".into()),
-            Parameter::Positional(0),
+            Parameter::Named("y".into()),
             Parameter::Named("x".into())
         ]
     );
@@ -95,6 +96,7 @@ fn translates_nested_ctes_quoted_aliases_and_functions() {
         "SELECT ST_ASGEOJSON(ST_GEOGPOINT(1,2)), LAX_INT64(JSON '1')",
         "SELECT arr[OFFSET(0)], arr[SAFE_OFFSET(1)], arr[ORDINAL(1)], arr[SAFE_ORDINAL(3)] FROM `p.d.t`",
         "SELECT * FROM `p.d.t` AS `alias` WHERE `alias`.x = @x",
+        "SELECT STRUCT(1 AS `field-name`).`field-name`",
     ] {
         assert!(translate("p", Some("d"), sql).is_ok(), "{sql}");
     }
@@ -105,7 +107,8 @@ fn rejects_invalid_struct_and_quantifiers() {
     for sql in [
         "SELECT STRUCT(1 AS a)[SAFE_OFFSET(0)]",
         "SELECT STRUCT(1 AS a)[OFFSET(x)]",
-        "SELECT STRUCT(1 AS `bad-name`)",
+        "SELECT STRUCT(1 AS bad-name)",
+        "SELECT STRUCT(1 AS ``)",
         "SELECT 'x' LIKE ANY UNNEST(1, 2)",
         "SELECT ARRAY_AGG(x ORDER BY x) OVER ()",
         "SELECT STRING_AGG(DISTINCT x) OVER ()",
@@ -146,9 +149,9 @@ fn scalar_literal_predicate_stays_native_for_index_scan() {
 }
 
 #[test]
-fn addition_requires_a_typed_null() {
+fn addition_accepts_an_untyped_null() {
     for sql in ["SELECT 1 + NULL", "SELECT NULL + 1"] {
-        assert!(translate("p", None, sql).is_err());
+        assert!(translate("p", None, sql).is_ok());
     }
     translate("p", None, "SELECT 1 + CAST(NULL AS INT64), @null + 1").unwrap();
 }

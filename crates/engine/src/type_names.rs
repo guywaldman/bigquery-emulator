@@ -105,7 +105,7 @@ fn name(value: &str) -> String {
     }
     match value {
         "TINYINT" | "SMALLINT" | "INTEGER" | "BIGINT" | "HUGEINT" | "UTINYINT" | "USMALLINT"
-        | "UINTEGER" | "UBIGINT" => "INT64",
+        | "UINTEGER" | "UBIGINT" | "\"NULL\"" | "NULL" => "INT64",
         "DOUBLE" | "FLOAT" => "FLOAT64",
         "VARCHAR" => "STRING",
         "BLOB" => "BYTES",

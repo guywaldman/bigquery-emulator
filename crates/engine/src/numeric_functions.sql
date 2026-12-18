@@ -38,6 +38,7 @@ CREATE OR REPLACE MACRO bq_internal.big_ceiling
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.round_big(n, 0, 'CEIL'),
     (n) AS main.ceiling(n);
 CREATE OR REPLACE MACRO bq_internal.big_sum
+    (n BIGINT) AS CAST(main.sum(n) AS BIGINT),
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(main.sum(CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM))),
     (n) AS main.sum(n);
 CREATE OR REPLACE MACRO bq_internal.big_min
@@ -47,9 +48,13 @@ CREATE OR REPLACE MACRO bq_internal.big_max
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(main.max(CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM))),
     (n) AS main.max(n);
 CREATE OR REPLACE MACRO bq_internal.big_avg
+    (n BIGINT) AS main.avg(n),
+    (n DOUBLE) AS main.avg(n),
+    (n DECIMAL(38,9)) AS CAST((bq_internal.big_result(bq_big_average(CAST(main.sum(bq_internal.big_scaled(n)) AS VARCHAR), CAST(main.count(n) AS BIGINT)))).__bq_bignumeric AS DECIMAL(38,9)),
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(bq_big_average(CAST(main.sum(CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM)) AS VARCHAR), CAST(main.count(n) AS BIGINT))),
     (n) AS main.avg(n);
 CREATE OR REPLACE MACRO bq_internal.big_sum_distinct
+    (n BIGINT) AS CAST(main.sum(DISTINCT n) AS BIGINT),
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(main.sum(DISTINCT CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM))),
     (n) AS main.sum(DISTINCT n);
 CREATE OR REPLACE MACRO bq_internal.big_min_distinct
@@ -59,6 +64,9 @@ CREATE OR REPLACE MACRO bq_internal.big_max_distinct
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(main.max(DISTINCT CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM))),
     (n) AS main.max(DISTINCT n);
 CREATE OR REPLACE MACRO bq_internal.big_avg_distinct
+    (n BIGINT) AS main.avg(DISTINCT n),
+    (n DOUBLE) AS main.avg(DISTINCT n),
+    (n DECIMAL(38,9)) AS CAST((bq_internal.big_result(bq_big_average(CAST(main.sum(DISTINCT bq_internal.big_scaled(n)) AS VARCHAR), CAST(main.count(DISTINCT n) AS BIGINT)))).__bq_bignumeric AS DECIMAL(38,9)),
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(bq_big_average(CAST(main.sum(DISTINCT CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM)) AS VARCHAR), CAST(main.count(DISTINCT n) AS BIGINT))),
     (n) AS main.avg(DISTINCT n);
 CREATE OR REPLACE MACRO bq_internal.rand() AS main.random();
@@ -85,3 +93,45 @@ CREATE OR REPLACE MACRO bq_internal.range_bucket(point, boundaries) AS
                 THEN error('Invalid RANGE_BUCKET boundaries')
             ELSE list_count(list_filter(boundaries, lambda b: b <= p))
         END), 1);
+CREATE OR REPLACE MACRO bq_internal.window_numeric_input
+    (n STRUCT(__bq_bignumeric VARCHAR)) AS CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM),
+    (n) AS n;
+CREATE OR REPLACE MACRO bq_internal.window_avg_input
+    (n BIGINT) AS n,
+    (n DOUBLE) AS n,
+    (n DECIMAL(38,9)) AS bq_internal.big_scaled(n),
+    (n STRUCT(__bq_bignumeric VARCHAR)) AS CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM),
+    (n) AS n;
+CREATE OR REPLACE MACRO bq_internal.window_numeric_sum
+    (n BIGINT, value) AS CAST(value AS BIGINT),
+    (n STRUCT(__bq_bignumeric VARCHAR), value) AS bq_internal.big_result(value),
+    (n, value) AS value;
+CREATE OR REPLACE MACRO bq_internal.window_numeric_result
+    (n STRUCT(__bq_bignumeric VARCHAR), value) AS bq_internal.big_result(value),
+    (n, value) AS value;
+CREATE OR REPLACE MACRO bq_internal.window_numeric_avg
+    (n BIGINT, native_avg, total, count) AS native_avg,
+    (n DOUBLE, native_avg, total, count) AS native_avg,
+    (n DECIMAL(38,9), native_avg, total, count) AS CAST((bq_internal.big_result(bq_big_average(CAST(total AS VARCHAR), CAST(count AS BIGINT)))).__bq_bignumeric AS DECIMAL(38,9)),
+    (n STRUCT(__bq_bignumeric VARCHAR), native_avg, total, count) AS bq_internal.big_result(bq_big_average(CAST(total AS VARCHAR), CAST(count AS BIGINT))),
+    (n, native_avg, total, count) AS native_avg;
+
+CREATE OR REPLACE MACRO bq_internal.stat_eq(a,b) AS main."="(a,b);
+CREATE OR REPLACE MACRO bq_internal.stat_lt(a,b) AS main."<"(a,b);
+CREATE OR REPLACE MACRO bq_internal.stat_le(a,b) AS main."<="(a,b);
+CREATE OR REPLACE MACRO bq_internal.stat_gt(a,b) AS main.">"(a,b);
+CREATE OR REPLACE MACRO bq_internal.stat_ge(a,b) AS main.">="(a,b);
+
+CREATE OR REPLACE MACRO bq_internal.countif_bool(n BOOLEAN) AS n;
+
+CREATE OR REPLACE MACRO bq_internal.approx_quantiles(values, n) AS
+    list_extract(list_transform([values], lambda vals:
+        CASE WHEN vals IS NULL THEN NULL
+             WHEN n IS NULL OR n <= 0 OR n > 100000 THEN error('invalid quantile count')
+             ELSE list_transform(range(0, n + 1), lambda i:
+                list_extract(vals, CAST(floor(i * (len(vals) - 1) / n + 0.5) AS BIGINT) + 1))
+        END), 1);
+
+CREATE OR REPLACE MACRO bq_internal.top_weight
+    (n STRUCT(__bq_bignumeric VARCHAR)) AS CASE WHEN bq_internal.big_scaled(n) < 0 THEN error('invalid weight') ELSE n END,
+    (n) AS CASE WHEN n < 0 OR isnan(TRY_CAST(n AS DOUBLE)) THEN error('invalid weight') ELSE n END;

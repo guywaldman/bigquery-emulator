@@ -32,6 +32,23 @@ async fn query_function_results_are_serialized_as_bigquery_json() {
         bq_export::Destinations::new(dir.path().to_owned(), None),
     );
     let cases = [
+        ("SELECT SUM(x)+1 FROM UNNEST([1,2]) x", json!("4")),
+        ("SELECT SUM(x)+1e0 FROM UNNEST([1.0,2.0]) x", json!("4.0")),
+        ("SELECT SUM(x)*2.0 FROM UNNEST([1,2]) x", json!("6.0")),
+        ("SELECT AVG(x)*2 FROM UNNEST([1,2]) x", json!("3.0")),
+        (
+            "SELECT SUM(x)*100/COUNT(*) FROM UNNEST([1,2]) x",
+            json!("150.0"),
+        ),
+        ("SELECT SUM(x)+1*2 FROM UNNEST([1,2]) x", json!("5")),
+        (
+            "WITH t AS (SELECT 1 AS x UNION ALL SELECT 2) SELECT\nSUM(x)+1 AS `total value` FROM t",
+            json!("4"),
+        ),
+        (
+            "SELECT SUM(x)+1 FROM UNNEST([BIGNUMERIC '1.5', BIGNUMERIC '2.5']) x",
+            json!("5"),
+        ),
         (
             "SELECT ARRAY_AGG(DISTINCT x ORDER BY x DESC LIMIT 2) FROM UNNEST([1,3,2,3]) x",
             json!([{ "v": "3" }, { "v": "2" }]),
@@ -129,4 +146,140 @@ async fn persisted_global_sort_weights_each_occurrence_by_its_one_based_rank() {
     let (_, result) = query(&app, "SELECT SUM(rn*amount) FROM (SELECT amount, ROW_NUMBER() OVER(ORDER BY amount,id) rn FROM bench.events)").await;
     let expected: i64 = (1..=100_000).map(|rank| rank * ((rank - 1) / 100)).sum();
     assert_eq!(result["rows"][0]["f"][0]["v"], expected.to_string());
+}
+
+#[tokio::test]
+async fn error_function_preserves_user_message_and_short_circuits() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    for (sql, expected) in [
+        ("SELECT ERROR('Oops')", "Oops"),
+        ("SELECT ERROR(CONCAT('bad', CHR(10), 'value'))", "bad value"),
+        (
+            "SELECT ERROR(NULL)",
+            "Input to ERROR function must not be NULL",
+        ),
+    ] {
+        let (status, body) = query(&app, sql).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{sql}: {body}");
+        assert_eq!(body["error"]["message"], expected, "{sql}: {body}");
+    }
+    let (status, body) = query(&app, "SELECT IF(TRUE, 1, ERROR('unreachable')) AS x").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"][0]["f"][0]["v"], "1");
+}
+
+#[tokio::test]
+async fn local_limits_apply_after_null_filtering_distinctness_and_ordering() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    for (sql, expected) in [
+        (
+            "SELECT STRING_AGG(x,',' ORDER BY x LIMIT 2) FROM UNNEST(['c','a','b']) x",
+            json!("a,b"),
+        ),
+        (
+            "SELECT STRING_AGG(DISTINCT x,'|' ORDER BY x DESC LIMIT 2) FROM UNNEST(['b',NULL,'c','c','a']) x",
+            json!("c|b"),
+        ),
+        (
+            "SELECT STRING_AGG(x LIMIT 2) FROM UNNEST(ARRAY<STRING>[]) x",
+            json!(null),
+        ),
+        (
+            "SELECT ARRAY_CONCAT_AGG(x.a ORDER BY x.i DESC LIMIT 1) FROM UNNEST([STRUCT([1,2] AS a,1 AS i), STRUCT([3,4] AS a,2 AS i)]) x",
+            json!([{"v":"3"},{"v":"4"}]),
+        ),
+        (
+            "SELECT ARRAY_CONCAT_AGG(x.a) FROM UNNEST([STRUCT([1,2] AS a), STRUCT([3,4] AS a)]) x",
+            json!([{"v":"1"},{"v":"2"},{"v":"3"},{"v":"4"}]),
+        ),
+        (
+            "SELECT ARRAY_CONCAT_AGG(CAST(NULL AS ARRAY<INT64>)) IS NULL",
+            json!("true"),
+        ),
+    ] {
+        let (status, result) = query(&app, sql).await;
+        assert_eq!(status, StatusCode::OK, "{sql}: {result}");
+        assert_eq!(result["rows"][0]["f"][0]["v"], expected, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn aggregate_result_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    for (sql, typ, value) in [
+        ("SELECT SUM(x) FROM UNNEST([1,2]) x", "INTEGER", "3"),
+        (
+            "SELECT SUM(x) OVER () FROM UNNEST([1,2]) x LIMIT 1",
+            "INTEGER",
+            "3",
+        ),
+        (
+            "SELECT COUNTIF(x) FROM UNNEST(ARRAY<BOOL>[]) x",
+            "INTEGER",
+            "0",
+        ),
+        ("SELECT AVG(x) FROM UNNEST([1,2]) x", "FLOAT", "1.5"),
+        (
+            "SELECT AVG(x) OVER () FROM UNNEST([1,2]) x LIMIT 1",
+            "FLOAT",
+            "1.5",
+        ),
+        (
+            "SELECT AVG(x) FROM UNNEST([NUMERIC '1.000000001', NUMERIC '1.000000003']) x",
+            "NUMERIC",
+            "1.000000002",
+        ),
+    ] {
+        let (status, body) = query(&app, sql).await;
+        assert_eq!(status, StatusCode::OK, "{sql}: {body}");
+        assert_eq!(body["schema"]["fields"][0]["type"], typ, "{sql}");
+        assert_eq!(body["rows"][0]["f"][0]["v"], value, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn trailing_null_predicates_remain_usable() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    for sql in [
+        "CREATE SCHEMA d",
+        "CREATE TABLE d.probe (id INT64, score FLOAT64, active BOOL)",
+        "INSERT INTO d.probe VALUES (1,NULL,NULL),(2,2,NULL)",
+    ] {
+        let (status, body) = query(&app, sql).await;
+        assert_eq!(status, StatusCode::OK, "{sql}: {body}");
+    }
+    for (sql, expected) in [
+        (
+            "SELECT COUNT(*) FROM UNNEST([1,2,3]) a LEFT JOIN UNNEST([2,3]) b ON a=b WHERE b IS NULL",
+            "1",
+        ),
+        ("SELECT COUNT(*) FROM d.probe WHERE score IS NULL", "1"),
+        ("SELECT COUNT(*) FROM d.probe WHERE active IS NULL", "2"),
+        ("SELECT COUNT(*) FROM d.probe WHERE active IS NULL   ", "2"),
+        (
+            "SELECT COUNT(*) FROM d.probe WHERE active IS NULL /* trailing */",
+            "2",
+        ),
+        ("SELECT 1", "1"),
+    ] {
+        let (status, body) = query(&app, sql).await;
+        assert_eq!(status, StatusCode::OK, "{sql}: {body}");
+        assert_eq!(body["rows"][0]["f"][0]["v"], expected, "{sql}");
+    }
 }

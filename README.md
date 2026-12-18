@@ -12,6 +12,8 @@ The server exposes the vendored discovery document at `/$discovery/rest?version=
 
 Use trusted clients and SQL. Both listeners use plaintext and accept anonymous requests by default. Set `BQ_EMULATOR_TOKEN` to require `Authorization: Bearer <token>` on both. Use a local test token. There is no OAuth verification or IAM enforcement.
 
+Logs go to stderr at `info` by default. Set `RUST_LOG` or pass `--log-level error|warn|info|debug|trace` (which takes precedence) to control verbosity. Debug logs include request IDs, operation status and duration; trace logs include sanitized query stages. Internal REST errors include an `x-request-id` header for correlation. Set `RUST_BACKTRACE=1` and enable debug logging for panic backtraces.
+
 ```sh
 docker build -t bigquery-emulator .
 docker run --rm -p 127.0.0.1:9050:9050 -p 127.0.0.1:9060:9060 bigquery-emulator
@@ -25,11 +27,11 @@ docker run --rm -p 127.0.0.1:9050:9050 -p 127.0.0.1:9060:9060 bigquery-emulator
 - Inspect selected `INFORMATION_SCHEMA` columns for `TABLES`, `COLUMNS`, `SCHEMATA` and `INDEXES`.
 - Storage v1 supports Arrow and Avro reads with nested field projection, filters, sampling, offsets and stream splitting. Reads support LZ4 response compression or LZ4 and ZSTD compression of Arrow buffers. Sessions that fit the shared 64 MiB snapshot budget support up to 32 parallel streams. Larger reads fall back to one stream over current data. Sampled reads require a snapshot. Write protobuf or Arrow batches to default, committed, pending or buffered streams.
 
-Parameters include `BIGNUMERIC`, `INTERVAL` and ranges of `DATE`, `DATETIME` or `TIMESTAMP`. Exact `BIGNUMERIC` operations include `+`, `-`, `*`, `/`, `DIV`, `MOD`, safe arithmetic, rounding and basic `SUM`, `AVG`, `MIN` and `MAX`. Decimal aggregates support `DISTINCT`. Windowed `BIGNUMERIC` aggregates are unsupported. Numeric ordering of `BIGNUMERIC` is limited to simple projected identifiers. Deeply nested arithmetic involving columns can be slow to bind. Struct equality compares fields by position with SQL null semantics. JSON is not comparable. Structured `IN` lists and `BETWEEN` support explicit constructors and literals. Other complex expressions can still follow DuckDB semantics. Queries are limited to 1,024 CTEs and 512 levels of parenthesis nesting.
+Parameters include `BIGNUMERIC`, `INTERVAL` and ranges of `DATE`, `DATETIME` or `TIMESTAMP`. Exact `BIGNUMERIC` operations include `+`, `-`, `*`, `/`, `DIV`, `MOD`, safe arithmetic, rounding and `SUM`, `AVG`, `MIN` and `MAX`. Decimal aggregates support `DISTINCT` or window frames. Nested `BIGNUMERIC` aggregates and numeric ordering by `BIGNUMERIC` window keys remain unsupported. Numeric ordering outside windows is limited to simple projected identifiers. Deeply nested arithmetic involving columns can be slow to bind. Struct equality compares fields by position with SQL null semantics. JSON is not comparable. Structured `IN` lists and `BETWEEN` support explicit constructors and literals. Other complex expressions can still follow DuckDB semantics. Queries are limited to 1,024 CTEs and 512 levels of parenthesis nesting.
 
 Discovery lists the full upstream API. Dataset undelete and models are unsupported. Row access policies are stored as metadata and do not restrict reads. IAM permission checks return requested permissions for existing tables and routines without evaluating policies. Service account lookup returns a synthetic address under `emulator.invalid`. Adding a repeated field inside an existing record is unsupported.
 
-Jobs run synchronously and cannot be cancelled. The in-memory job cache holds up to 1,024 jobs or 64 MiB. SELECT results without a destination are available through REST and Storage Read until their job is deleted or evicted. These temporary tables support top-level field selection and sampling. Row restrictions require a physical table. Queries with explicit destinations have a 10 MiB JSON limit. Loads are limited to 64 MiB and 100,000 rows.
+Jobs run synchronously and cannot be cancelled. Dry runs validate a single query or DML statement and report zero bytes processed. The in-memory job cache holds up to 1,024 jobs or 64 MiB. SELECT results without a destination are available through REST and Storage Read until their job is deleted or evicted. These temporary tables support top-level field selection and sampling. Row restrictions require a physical table. Queries with explicit destinations have a 10 MiB JSON limit. Loads are limited to 64 MiB and 100,000 rows.
 
 ## Indexes and geography
 

@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 import requests
 import uuid
 from google.api_core.client_options import ClientOptions
+from google.api_core.exceptions import BadRequest
 from google.auth.credentials import AnonymousCredentials
 from google.cloud import bigquery
 
@@ -22,6 +23,19 @@ try:
     config = bigquery.LoadJobConfig(schema=schema, source_format=bigquery.SourceFormat.CSV)
     job = client.load_table_from_file(io.BytesIO(b"alpha,1\nbeta,2\n"), table, job_config=config)
     job.result()
+    dry = bigquery.QueryJobConfig(dry_run=True)
+    probe = client.query(f"DELETE FROM `{table}` WHERE TRUE;", job_config=dry)
+    assert probe.total_bytes_processed == 0
+    assert probe.job_id not in {j.job_id for j in client.list_jobs()}
+    try:
+        client.query(f"SELECT nonexistent FROM `{table}`", job_config=dry)
+    except BadRequest as error:
+        assert "Unrecognized name: nonexistent at [1:8]" in str(error), error
+    else:
+        raise AssertionError("Dry run accepted a missing column")
+    regional = client.query("SELECT 1 AS n", location="EU")
+    assert client.get_job(regional.job_id, location="EU").location == "EU"
+    assert [row.n for row in regional.result()] == [1]
     assert [tuple(row.values()) for row in client.list_rows(table)] == [("alpha", 1), ("beta", 2)]
     append = bigquery.LoadJobConfig(schema=schema, write_disposition=bigquery.WriteDisposition.WRITE_APPEND)
     client.load_table_from_json([{"name":"gamma", "value":3}], table, job_config=append).result()

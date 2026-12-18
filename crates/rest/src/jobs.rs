@@ -14,25 +14,26 @@ pub(super) async fn query(
     let engine = a.engine.clone();
     let dry_run = v["dryRun"].as_bool().unwrap_or(false);
     let (out, batches, query_config, project, mut stats) = run(move || {
-        let (mut out, stats, batches) =
-            execute_query(&a.engine, &a.exports, &p, &v, dry_run, false).map_err(|error| {
-                match error {
-                    bq_engine::Error::NotFound(message)
-                        if message.starts_with("Not found: Table ") =>
-                    {
-                        bq_engine::Error::InvalidQuery(message)
-                    }
-                    other => other,
+        let (out, stats, batches) = execute_query(&a.engine, &a.exports, &p, &v, dry_run, false)
+            .map_err(|error| match error {
+                bq_engine::Error::NotFound(message) if message.starts_with("Not found: Table ") => {
+                    bq_engine::Error::InvalidQuery(message)
                 }
+                other => other,
             })?;
-        if dry_run {
-            out["totalBytesProcessed"] = json!("0");
-        }
         Ok((out, batches, v, p, stats))
     })
     .await?;
+    if dry_run {
+        return Ok(Json(
+            json!({"kind":"bigquery#queryResponse","jobComplete":true,
+            "totalBytesProcessed":stats["query"]["totalBytesProcessed"],
+            "statementType":stats["query"]["statementType"]}),
+        ));
+    }
     let id = new_job_id();
-    let reference = json!({"projectId":project,"jobId":id});
+    let location = query_config["location"].as_str().unwrap_or("US");
+    let reference = json!({"projectId":project,"jobId":id,"location":location});
     record_times(&mut stats, start_time);
     let mut resource =
         json!({"kind":"bigquery#job", "jobReference":reference, "status":{"state":"DONE"}});
@@ -59,6 +60,8 @@ pub(super) async fn query(
     if use_int64 {
         use_int64_timestamps(&mut out);
     }
+    out["location"] = reference["location"].clone();
+    out["queryId"] = json!(id);
     out["jobReference"] = reference;
     out["statementType"] = job.resource["statistics"]["query"]["statementType"].clone();
     out["kind"] = json!("bigquery#queryResponse");
@@ -102,20 +105,35 @@ fn register_anonymous(engine: &bq_engine::Engine, job: &Job) -> Result<(), ApiEr
     }
     Ok(())
 }
-fn missing_job() -> ApiError {
-    ApiError::new(StatusCode::NOT_FOUND, "notFound", "Job not found")
+fn find_job<'a>(
+    jobs: &'a HashMap<String, Arc<Job>>,
+    project: &str,
+    id: &str,
+    q: &Params,
+) -> Result<&'a Arc<Job>, ApiError> {
+    jobs.get(&format!("{project}:{id}"))
+        .filter(|job| {
+            q.location.as_deref().is_none_or(|location| {
+                job.resource["jobReference"]["location"]
+                    .as_str()
+                    .is_some_and(|v| v.eq_ignore_ascii_case(location))
+            })
+        })
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "notFound",
+                format!("Not found: Job {project}:{id}"),
+            )
+        })
 }
 pub(super) async fn get_job(
     State(a): State<App>,
     Path((p, id)): Path<(String, String)>,
+    Query(q): Query<Params>,
 ) -> Result<Json<Value>, ApiError> {
     let jobs = a.jobs.lock().unwrap();
-    Ok(Json(
-        jobs.get(&format!("{p}:{id}"))
-            .ok_or_else(missing_job)?
-            .resource
-            .clone(),
-    ))
+    Ok(Json(find_job(&jobs, &p, &id, &q)?.resource.clone()))
 }
 pub(super) fn paged_result(job: &Job, q: &Params) -> Result<Value, ApiError> {
     if let Some(snapshot) = &job.anonymous {
@@ -247,13 +265,7 @@ pub(super) async fn query_results(
     Path((p, id)): Path<(String, String)>,
     Query(q): Query<Params>,
 ) -> Result<Json<Value>, ApiError> {
-    let v = a
-        .jobs
-        .lock()
-        .unwrap()
-        .get(&format!("{p}:{id}"))
-        .cloned()
-        .ok_or_else(missing_job)?;
+    let v = find_job(&a.jobs.lock().unwrap(), &p, &id, &q)?.clone();
     if v.result.is_null() {
         let mut result = json!({"jobComplete":v.resource["status"]["state"] == "DONE", "jobReference":v.resource["jobReference"]});
         if let Some(errors) = v.resource["status"].get("errors") {
@@ -278,25 +290,6 @@ pub(super) async fn create_job(
     Json(v): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     execute_job(a, p, v, None).await
-}
-
-fn validate_dry_run(
-    engine: &bq_engine::Engine,
-    project: &str,
-    sql: &str,
-    config: &Value,
-) -> bq_engine::Result<()> {
-    let trimmed = sql.trim_start();
-    let first = bq_sql::first_keyword(trimmed);
-    if !(first.eq_ignore_ascii_case("SELECT") || first.eq_ignore_ascii_case("WITH"))
-        || trimmed.contains(';')
-    {
-        return Err(bq_engine::Error::Invalid(
-            "dry run supports a single SELECT or WITH statement".into(),
-        ));
-    }
-    engine.query(project, &format!("EXPLAIN {trimmed}"), config)?;
-    Ok(())
 }
 
 fn statement_type(sql: &str) -> &'static str {
@@ -336,7 +329,7 @@ fn execute_query(
         .ok_or_else(|| bq_engine::Error::Invalid("query required".into()))?;
     let statement_type = statement_type(sql);
     if dry_run {
-        validate_dry_run(engine, project, sql, q)?;
+        engine.validate_query(project, sql, q)?;
         return Ok((
             json!({"jobComplete":true}),
             json!({"query":{"totalBytesProcessed":"0","statementType":statement_type}}),
@@ -409,18 +402,35 @@ pub(super) async fn execute_job(
             "exactly one job configuration object is required",
         ));
     }
-    if v["configuration"]["dryRun"].as_bool().unwrap_or(false)
-        && !v["configuration"]["query"].is_object()
-    {
+    let dry_run = v["configuration"]["dryRun"].as_bool().unwrap_or(false);
+    if dry_run && !v["configuration"]["query"].is_object() {
         return Err(invalid_upload("dryRun requires a query job"));
     }
-    let id = v["jobReference"]["jobId"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(new_job_id);
+    let reference = &v["jobReference"];
+    if (!reference.is_null() && !reference.is_object())
+        || reference
+            .get("projectId")
+            .is_some_and(|project| project != &p)
+    {
+        return Err(invalid_upload("Invalid job reference for project"));
+    }
+    let id = match reference.get("jobId") {
+        None => new_job_id(),
+        Some(Value::String(id))
+            if (1..=1024).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) =>
+        {
+            id.clone()
+        }
+        _ => return Err(invalid_upload("Invalid job ID")),
+    };
+    let location = reference["location"].as_str().unwrap_or("US");
+    let reference = json!({"projectId":p,"jobId":id,"location":location});
     let key = format!("{p}:{id}");
     let start_time = timestamp_millis();
-    {
+    if !dry_run {
         let mut jobs = a.jobs.lock().unwrap();
         if jobs.contains_key(&key) {
             return Err(ApiError::new(
@@ -432,12 +442,15 @@ pub(super) async fn execute_job(
         put_job(
             &mut jobs,
             key.clone(),
-            json!({"jobReference":{"projectId":p,"jobId":id},"status":{"state":"RUNNING"}}),
+            json!({"jobReference":reference,"status":{"state":"RUNNING"},"statistics":{"creationTime":start_time}}),
             Value::Null,
             vec![],
         )?;
     }
-    let config = v["configuration"].clone();
+    let mut config = v["configuration"].clone();
+    if let Some(query) = config.get_mut("query") {
+        query["location"] = reference["location"].clone();
+    }
     let engine = a.engine.clone();
     let registry_engine = a.engine.clone();
     let exports = a.exports.clone();
@@ -488,19 +501,13 @@ pub(super) async fn execute_job(
             engine.copy_job_tables(&sources, (dp, dd, dt), copy)?;
             Ok((json!({"jobComplete":true}), json!({"copy":{}}), vec![]))
         } else {
-            execute_query(
-                &engine,
-                &exports,
-                &project,
-                &config["query"],
-                config["dryRun"].as_bool().unwrap_or(false),
-                true,
-            )
+            execute_query(&engine, &exports, &project, &config["query"], dry_run, true)
         }
     })
     .await;
     let (result, mut statistics, batches, error) = match result {
         Ok((value, stats, batches)) => (value, stats, batches, None),
+        Err(error) if dry_run => return Err(error),
         Err(error) => {
             let mut detail = json!({"reason":error.reason,"message":error.message});
             if let Some(location) = error.location {
@@ -511,7 +518,7 @@ pub(super) async fn execute_job(
     };
     let mut job = v;
     job["kind"] = json!("bigquery#job");
-    job["jobReference"] = json!({"projectId":p,"jobId":id});
+    job["jobReference"] = reference;
     if !batches.is_empty() {
         job["configuration"]["query"]["destinationTable"] = anonymous_destination(&p, &id);
     }
@@ -523,6 +530,9 @@ pub(super) async fn execute_job(
     record_times(&mut statistics, start_time);
     job["statistics"] = statistics;
 
+    if dry_run {
+        return Ok(Json(job));
+    }
     let mut jobs = a.jobs.lock().unwrap();
     if let Err(error) = put_job(&mut jobs, key.clone(), job.clone(), result, batches) {
         job["status"]["errorResult"] = json!({"reason":error.reason,"message":error.message});
@@ -537,40 +547,92 @@ pub(super) async fn execute_job(
 pub(super) async fn list_jobs(
     State(a): State<App>,
     Path(p): Path<String>,
-    Query(q): Query<Params>,
-) -> Json<Value> {
+    Query(params): Query<Vec<(String, String)>>,
+) -> Result<Json<Value>, ApiError> {
+    let invalid = || {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "Invalid job list parameter",
+        )
+    };
+    let mut page_token = None;
+    let mut max_results = 100usize;
+    let mut min_time = None;
+    let mut max_time = None;
+    let mut parent = None;
+    let mut states = Vec::new();
+    let mut projection = "full";
+    for (key, value) in &params {
+        match key.as_str() {
+            "pageToken" => page_token = Some(value.parse::<usize>().map_err(|_| invalid())?),
+            "maxResults" => max_results = value.parse::<usize>().map_err(|_| invalid())?,
+            "minCreationTime" => min_time = Some(value.parse::<u64>().map_err(|_| invalid())?),
+            "maxCreationTime" => max_time = Some(value.parse::<u64>().map_err(|_| invalid())?),
+            "parentJobId" => parent = Some(value.as_str()),
+            "stateFilter" if ["done", "pending", "running"].contains(&value.as_str()) => {
+                states.push(value.as_str())
+            }
+            "stateFilter" => return Err(invalid()),
+            "projection" if ["full", "minimal"].contains(&value.as_str()) => projection = value,
+            "projection" => return Err(invalid()),
+            "allUsers" if value != "true" && value != "false" => return Err(invalid()),
+            _ => {}
+        }
+    }
     let jobs = a.jobs.lock().unwrap();
     let mut values = jobs
         .values()
-        .filter(|j| j.resource["jobReference"]["projectId"] == p)
+        .filter_map(|job| {
+            let resource = &job.resource;
+            let time = resource["statistics"]["creationTime"]
+                .as_str()?
+                .parse::<u64>()
+                .ok()?;
+            let state = resource["status"]["state"].as_str()?;
+            (resource["jobReference"]["projectId"] == p
+                && resource["statistics"]["parentJobId"].as_str() == parent
+                && min_time.is_none_or(|min| time >= min)
+                && max_time.is_none_or(|max| time <= max)
+                && (states.is_empty() || states.iter().any(|s| state.eq_ignore_ascii_case(s))))
+            .then(|| (time, job.clone()))
+        })
         .collect::<Vec<_>>();
-    values.sort_by(|a, b| {
-        a.resource["jobReference"]["jobId"]
-            .as_str()
-            .cmp(&b.resource["jobReference"]["jobId"].as_str())
-    });
-    let start = q
-        .page_token
-        .as_deref()
-        .and_then(|token| token.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(values.len());
+    drop(jobs);
+    values.sort_unstable_by_key(|(time, job)| std::cmp::Reverse((*time, job.sequence)));
+    let start = page_token.unwrap_or(0);
+    if start > values.len() {
+        return Err(invalid());
+    }
     let end = start
-        .saturating_add(q.max_results.unwrap_or(100).clamp(1, 10000))
+        .saturating_add(max_results.clamp(1, 10000))
         .min(values.len());
     let next = (end < values.len()).then(|| end.to_string());
     let values = values[start..end]
         .iter()
-        .map(|job| job.resource.clone())
+        .map(|(_, job)| {
+            let mut resource = job.resource.clone();
+            resource["state"] = resource["status"]["state"].clone();
+            if let Some(error) = resource["status"].get("errorResult") {
+                resource["errorResult"] = error.clone();
+            }
+            if projection == "minimal" {
+                resource.as_object_mut().unwrap().remove("configuration");
+            }
+            resource
+        })
         .collect::<Vec<_>>();
-    Json(json!({"kind":"bigquery#jobList","jobs":values,"nextPageToken":next}))
+    Ok(Json(
+        json!({"kind":"bigquery#jobList","jobs":values,"nextPageToken":next}),
+    ))
 }
 pub(super) async fn cancel_job(
     State(a): State<App>,
     Path((p, id)): Path<(String, String)>,
+    Query(q): Query<Params>,
 ) -> Result<Json<Value>, ApiError> {
     let jobs = a.jobs.lock().unwrap();
-    let job = jobs.get(&format!("{p}:{id}")).ok_or_else(missing_job)?;
+    let job = find_job(&jobs, &p, &id, &q)?;
     if job.resource["status"]["state"] != "DONE" {
         return Err(ApiError::new(
             StatusCode::NOT_IMPLEMENTED,
@@ -585,12 +647,11 @@ pub(super) async fn cancel_job(
 pub(super) async fn delete_job(
     State(a): State<App>,
     Path((p, id)): Path<(String, String)>,
+    Query(q): Query<Params>,
 ) -> Result<StatusCode, ApiError> {
-    a.jobs
-        .lock()
-        .unwrap()
-        .remove(&format!("{p}:{id}"))
-        .ok_or_else(missing_job)?;
+    let mut jobs = a.jobs.lock().unwrap();
+    find_job(&jobs, &p, &id, &q)?;
+    jobs.remove(&format!("{p}:{id}"));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -924,17 +985,21 @@ pub(super) async fn upload_chunk(
         }
     };
     let worker_app = a.clone();
-    let result = tokio::spawn(async move {
-        let mut finalizer = Finalizer {
-            uploads: worker_app.uploads.clone(),
-            id,
-            done: false,
-        };
-        let outcome = execute_job(worker_app, p, job, Some(data))
-            .await
-            .map(|Json(value)| value);
-        finalizer.finish(outcome)
-    })
+    use tracing::Instrument;
+    let result = tokio::spawn(
+        async move {
+            let mut finalizer = Finalizer {
+                uploads: worker_app.uploads.clone(),
+                id,
+                done: false,
+            };
+            let outcome = execute_job(worker_app, p, job, Some(data))
+                .await
+                .map(|Json(value)| value);
+            finalizer.finish(outcome)
+        }
+        .in_current_span(),
+    )
     .await
     .map_err(|_| {
         ApiError::new(

@@ -8,6 +8,17 @@ pub(crate) fn query(
     region: &str,
 ) -> Error {
     let text = error.to_string();
+
+    if let Some(encoded) = text
+        .strip_prefix("Invalid Input Error: __bq_user_error_v1__")
+        .and_then(|s| s.lines().next())
+        && let Ok(bytes) =
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)
+        && let Ok(message) = String::from_utf8(bytes)
+    {
+        return Error::InvalidQuery(message.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+
     let name = |prefix: &str, suffix: &str| {
         let value = text.strip_prefix(prefix)?.split_once(suffix)?.0;
         if value.is_empty() || !value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -74,6 +85,35 @@ pub(crate) fn query(
         format!("Function not found: {function}")
     } else if text.starts_with("Parser Error:") {
         "Syntax error in query".into()
+    } else if let Some(message) = [
+        "Invalid regular expression",
+        "Regular expression has more than one capturing group",
+        "Invalid REGEXP_INSTR argument",
+        "Invalid normalization mode",
+        "Invalid time zone",
+        "Invalid TIMESTAMP value",
+        "Invalid JSONPath",
+        "JSON array index is too large",
+        "JSON_ARRAY_INSERT path must end in an array index",
+        "JSON_VALUE_ARRAY cannot return an array containing NULL",
+        "invalid JSON conversion to INT64",
+        "invalid JSON conversion to BOOL",
+        "invalid JSON conversion to STRING",
+    ]
+    .into_iter()
+    .find(|message| text.starts_with(&format!("Invalid Input Error: {message}")))
+    {
+        message.into()
+    } else if text.starts_with("Invalid Input Error: math domain error") {
+        "Mathematical function domain error".into()
+    } else if text.starts_with("Invalid Input Error: floating point overflow") {
+        "Floating point overflow".into()
+    } else if text.starts_with("Invalid Input Error: empty array") {
+        "Cannot access an element of an empty array".into()
+    } else if text.starts_with("Out of Range Error:")
+        && text.to_ascii_lowercase().contains("overflow")
+    {
+        "Integer or numeric overflow".into()
     } else if text.starts_with("Invalid Input Error: division by zero") {
         "Division by zero".into()
     } else if text.starts_with("Invalid Input Error: Invalid RANGE_BUCKET boundaries") {
