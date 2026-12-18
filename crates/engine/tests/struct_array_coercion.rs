@@ -98,3 +98,32 @@ fn unnest_null_struct_array() {
     assert!(result.rows.is_empty());
     assert_eq!(result.schema["fields"][0]["type"], "RECORD");
 }
+
+#[test]
+fn explicitly_typed_struct_array_constructors() {
+    let engine = Engine::open(None).unwrap();
+    let query = |sql: &str| {
+        engine
+            .query("p", sql, &json!({}))
+            .unwrap_or_else(|err| panic!("{sql}: {err}"))
+    };
+    let result = query("SELECT ARRAY<STRUCT<a INT64>>[STRUCT(1),STRUCT(2)] AS v");
+    assert_eq!(result.rows, vec![json!({"v":[{"a":1},{"a":2}]})]);
+    assert_eq!(result.schema["fields"][0]["fields"][0]["name"], "a");
+    let result = query("SELECT ARRAY<STRUCT<a INT64,b FLOAT64>>[STRUCT(1,2),STRUCT(3,4)] AS v");
+    assert_eq!(
+        result.rows,
+        vec![json!({"v":[{"a":1,"b":2.0},{"a":3,"b":4.0}]})]
+    );
+    assert_eq!(
+        query("SELECT STRUCT<a INT64,b FLOAT64>(1,2) AS v").rows,
+        vec![json!({"v":{"a":1,"b":2.0}})]
+    );
+    let result = query(
+        "SELECT ARRAY<STRUCT<x STRUCT<a INT64,b FLOAT64>>>[STRUCT(STRUCT(1,2)),STRUCT(STRUCT(3,4))] AS v",
+    );
+    assert_eq!(
+        result.rows,
+        vec![json!({"v":[{"x":{"a":1,"b":2.0}},{"x":{"a":3,"b":4.0}}]})]
+    );
+}

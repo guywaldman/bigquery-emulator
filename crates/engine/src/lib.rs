@@ -1138,10 +1138,97 @@ impl Engine {
                 return Ok(());
             }
             let mut prepared_sql = wildcard::expand(db, sql)?;
-            let mut stmt = match db.prepare(&prepared_sql) {
-                Err(error) if !internal && error.to_string().contains("(STRUCT(") => {
-                    prepared_sql = lex::struct_subscripts(db, &prepared_sql).ok_or(error)?;
-                    db.prepare(&prepared_sql).map_err(|e| {
+            let candidate_stmt = if !internal
+                && prepared_sql.contains("STRUCT(")
+                && let Some(candidate) = lex::retry_unnest_struct_fields(&prepared_sql)
+            {
+                match db.prepare(&candidate) {
+                    Ok(stmt) => {
+                        prepared_sql = candidate;
+                        Some(stmt)
+                    }
+                    Err(error)
+                        if error.to_string().contains(
+                            "UNNEST() can only be applied to lists, structs and NULL",
+                        ) =>
+                    {
+                        None
+                    }
+                    Err(error) => {
+                        return Err(diagnostics::query(
+                            error,
+                            Some(&original_sql),
+                            default_project,
+                            default,
+                            &location,
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            let mut stmt = if let Some(stmt) = candidate_stmt {
+                stmt
+            } else {
+                match db.prepare(&prepared_sql) {
+                    Err(error)
+                        if !internal
+                            && error
+                                .to_string()
+                                .starts_with("Binder Error: Referenced column ") =>
+                    {
+                        if let Some(rewritten) = lex::retry_unnest_struct_fields(&prepared_sql) {
+                            prepared_sql = rewritten;
+                            db.prepare(&prepared_sql).map_err(|e| {
+                                diagnostics::query(
+                                    e,
+                                    Some(&original_sql),
+                                    default_project,
+                                    default,
+                                    &location,
+                                )
+                            })?
+                        } else {
+                            return Err(diagnostics::query(
+                                error,
+                                Some(&original_sql),
+                                default_project,
+                                default,
+                                &location,
+                            ));
+                        }
+                    }
+                    Err(error)
+                        if !internal
+                            && error
+                                .to_string()
+                                .contains("unordered_map::at: key not found") =>
+                    {
+                        prepared_sql =
+                            lex::retry_correlated_equality(&prepared_sql).ok_or(error)?;
+                        db.prepare(&prepared_sql).map_err(|e| {
+                            diagnostics::query(
+                                e,
+                                Some(&original_sql),
+                                default_project,
+                                default,
+                                &location,
+                            )
+                        })?
+                    }
+                    Err(error) if !internal && error.to_string().contains("(STRUCT(") => {
+                        prepared_sql = lex::struct_subscripts(db, &prepared_sql).ok_or(error)?;
+                        db.prepare(&prepared_sql).map_err(|e| {
+                            diagnostics::query(
+                                e,
+                                Some(&original_sql),
+                                default_project,
+                                default,
+                                &location,
+                            )
+                        })?
+                    }
+                    result => result.map_err(|e| {
                         diagnostics::query(
                             e,
                             Some(&original_sql),
@@ -1149,11 +1236,8 @@ impl Engine {
                             default,
                             &location,
                         )
-                    })?
+                    })?,
                 }
-                result => result.map_err(|e| {
-                    diagnostics::query(e, Some(&original_sql), default_project, default, &location)
-                })?,
             };
             if !internal && let Some(ordered) = lex::bignumeric_order(&prepared_sql, &stmt) {
                 drop(stmt);

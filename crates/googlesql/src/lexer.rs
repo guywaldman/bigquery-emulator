@@ -77,6 +77,7 @@ pub(super) fn function_args(
     let mut start = open + 1;
     let mut i = start;
     let mut depth = 0usize;
+    let mut type_depth = 0usize;
     while i < chars.len() {
         let c = chars[i];
         if matches!(c, '\'' | '"' | '`') {
@@ -85,6 +86,27 @@ pub(super) fn function_args(
         } else if let Some(end) = skip_comment(chars, i)? {
             i = end;
             continue;
+        } else if c == '<' {
+            let mut end = i;
+            while end > start && chars[end - 1].is_whitespace() {
+                end -= 1;
+            }
+            let mut word = end;
+            while word > start
+                && (chars[word - 1].is_ascii_alphanumeric() || chars[word - 1] == '_')
+            {
+                word -= 1;
+            }
+            let name: String = chars[word..end].iter().collect();
+            if type_depth > 0
+                || ["STRUCT", "ARRAY", "RANGE"]
+                    .iter()
+                    .any(|kind| name.eq_ignore_ascii_case(kind))
+            {
+                type_depth += 1;
+            }
+        } else if c == '>' && type_depth > 0 {
+            type_depth -= 1;
         } else if c == '(' || c == '[' {
             depth += 1;
         } else if c == closing && depth == 0 {
@@ -95,7 +117,7 @@ pub(super) fn function_args(
             return Ok((args, i + 1));
         } else if c == ')' || c == ']' {
             depth = depth.saturating_sub(1);
-        } else if c == ',' && depth == 0 {
+        } else if c == ',' && depth == 0 && type_depth == 0 {
             args.push(chars[start..i].iter().collect());
             start = i + 1;
         }

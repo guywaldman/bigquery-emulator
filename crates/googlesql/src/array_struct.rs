@@ -6,18 +6,23 @@ use alloc::{
 
 fn fields(value: &str) -> Result<Option<Vec<(String, String)>>, &'static str> {
     let value = value.trim();
-    let Some(prefix) = value.get(..6) else {
+    let tuple = value.starts_with('(');
+    let body = if tuple {
+        value
+    } else if value
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("STRUCT"))
+    {
+        value[6..].trim_start()
+    } else {
         return Ok(None);
     };
-    if !prefix.eq_ignore_ascii_case("STRUCT") {
-        return Ok(None);
-    }
-    let chars: Vec<char> = value[6..].trim_start().chars().collect();
+    let chars: Vec<char> = body.chars().collect();
     if chars.first() != Some(&'(') {
         return Ok(None);
     }
     let (items, end) = crate::function_args(&chars, 0)?;
-    if end != chars.len() || items.is_empty() {
+    if end != chars.len() || items.is_empty() || (tuple && items.len() < 2) {
         return Ok(None);
     }
     let mut result = Vec::new();

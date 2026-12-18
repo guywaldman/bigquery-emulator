@@ -4,6 +4,117 @@ pub(super) struct Token {
     pub(super) text: String,
     pub(super) quoted: bool,
 }
+
+pub(super) fn retry_correlated_equality(sql: &str) -> Option<String> {
+    let words = tokens(sql, false);
+    if !words.first().is_some_and(|word| {
+        !word.quoted
+            && (word.text.eq_ignore_ascii_case("SELECT") || word.text.eq_ignore_ascii_case("WITH"))
+    }) || words
+        .iter()
+        .filter(|word| !word.quoted && word.text.eq_ignore_ascii_case("EXISTS"))
+        .take(2)
+        .count()
+        != 2
+    {
+        return None;
+    }
+    let positions: Vec<_> = words
+        .windows(4)
+        .filter(|parts| {
+            !parts[0].quoted
+                && parts[0].text.eq_ignore_ascii_case("bq_internal")
+                && parts[1].text == "."
+                && parts[2].quoted
+                && parts[2].text.eq_ignore_ascii_case("eq")
+                && parts[3].text == "("
+        })
+        .map(|parts| (parts[0].start, parts[2].end))
+        .collect();
+    if positions.is_empty() {
+        return None;
+    }
+    let mut result = sql.to_owned();
+    for (start, end) in positions.into_iter().rev() {
+        result.replace_range(start..end, "bq_generic_eq");
+    }
+    Some(result)
+}
+
+pub(super) fn retry_unnest_struct_fields(sql: &str) -> Option<String> {
+    let words = tokens(sql, false);
+    if !words.first().is_some_and(|word| {
+        !word.quoted
+            && (word.text.eq_ignore_ascii_case("SELECT") || word.text.eq_ignore_ascii_case("WITH"))
+    }) {
+        return None;
+    }
+    let mut edits = Vec::new();
+    for index in 1..words.len().saturating_sub(1) {
+        if !words[index].text.eq_ignore_ascii_case("UNNEST")
+            || words[index].quoted
+            || words[index + 1].text != "("
+            || !["FROM", "JOIN", ","]
+                .iter()
+                .any(|word| words[index - 1].text.eq_ignore_ascii_case(word))
+        {
+            continue;
+        }
+        let mut depth = 1usize;
+        let mut end = index + 2;
+        while end < words.len() && depth > 0 {
+            if words[end].text == "(" {
+                depth += 1;
+            }
+            if words[end].text == ")" {
+                depth -= 1;
+            }
+            end += 1;
+        }
+        if depth != 0 {
+            return None;
+        }
+        let simple_identifier = end == index + 4
+            && words[index + 2]
+                .text
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+        let typed_parameter = words[index + 2].text.eq_ignore_ascii_case("CAST")
+            && sql[words[index + 2].start..words[end - 1].start].contains("STRUCT(");
+        if !simple_identifier && !typed_parameter {
+            continue;
+        }
+        let next = words.get(end);
+        if next.is_some_and(|word| {
+            ![
+                "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "QUALIFY", "WINDOW", ")", ",",
+            ]
+            .iter()
+            .any(|end| word.text.eq_ignore_ascii_case(end))
+        }) {
+            continue;
+        }
+        let start = words[index].start;
+        let finish = words[end - 1].end;
+        edits.push((
+            start,
+            finish,
+            format!(
+                "(SELECT unnest(__bq_struct_item) FROM {} AS __bq_struct_items(__bq_struct_item))",
+                &sql[start..finish]
+            ),
+        ));
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let mut result = sql.to_owned();
+    for (start, end, value) in edits.into_iter().rev() {
+        result.replace_range(start..end, &value);
+    }
+    Some(result)
+}
 pub(super) struct DdlTableTarget<'a> {
     pub(super) table: (&'a str, &'a str, &'a str),
     pub(super) end: usize,

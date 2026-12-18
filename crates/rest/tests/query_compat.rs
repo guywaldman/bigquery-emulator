@@ -119,6 +119,44 @@ async fn positional_struct_array_values_and_schema() {
 }
 
 #[tokio::test]
+async fn value_table_and_correlated_struct_parameter() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(
+        &app,
+        "SELECT ARRAY(SELECT AS STRUCT x AS a FROM UNNEST([1,2]) x ORDER BY x) AS v",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["rows"],
+        json!([{"f":[{"v":[{"v":{"f":[{"v":"1"}]}},{"v":{"f":[{"v":"2"}]}}]}]}])
+    );
+    assert_eq!(body["schema"]["fields"][0]["fields"][0]["name"], "a");
+    let input = json!({"query":"WITH t AS (SELECT @params AS params, 'count' AS k, 99 AS v) SELECT (SELECT v FROM UNNEST(params) WHERE k='price') AS u, (SELECT p.v FROM UNNEST(params) p WHERE p.k='price') AS q FROM t", "useLegacySql":false,"parameterMode":"NAMED","queryParameters":[{"name":"params","parameterType":{"type":"ARRAY","arrayType":{"type":"STRUCT","structTypes":[{"name":"k","type":{"type":"STRING"}},{"name":"v","type":{"type":"INT64"}}]}},"parameterValue":{"arrayValues":[{"structValues":{"k":{"value":"price"},"v":{"value":"42"}}},{"structValues":{"k":{"value":"count"},"v":{"value":"7"}}}]}}]});
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(input.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"], json!([{"f":[{"v":"42"},{"v":"42"}]}]));
+    assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
+    assert_eq!(body["schema"]["fields"][1]["type"], "INTEGER");
+}
+
+#[tokio::test]
 async fn query_function_results_are_serialized_as_bigquery_json() {
     let dir = tempfile::tempdir().unwrap();
     let app = bq_rest::router(

@@ -14,9 +14,23 @@ use duckdb::{
 use num_bigint::BigInt;
 
 struct StructEq;
+struct GenericEq;
 
 fn bignumeric(t: &DataType) -> bool {
     matches!(t, DataType::Struct(fields) if fields.len() == 1 && fields[0].name() == "__bq_bignumeric" && fields[0].data_type() == &DataType::Utf8)
+}
+
+fn contains_collatable_string(t: &DataType) -> bool {
+    if bignumeric(t) {
+        return false;
+    }
+    match t {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => true,
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| contains_collatable_string(field.data_type())),
+        _ => false,
+    }
 }
 
 fn validate(a: &DataType, b: &DataType) -> Result<(), Box<dyn Error>> {
@@ -211,6 +225,52 @@ impl VScalar for StructEq {
     }
 }
 
+impl VScalar for GenericEq {
+    type State = ();
+    fn signatures() -> Vec<ScalarFunctionSignature> {
+        vec![ScalarFunctionSignature::exact(
+            vec![LogicalTypeId::Any.into(), LogicalTypeId::Any.into()],
+            LogicalTypeId::Boolean.into(),
+        )]
+    }
+    fn invoke(
+        _: &(),
+        input: &mut DataChunkHandle,
+        output: &mut dyn WritableVector,
+    ) -> Result<(), Box<dyn Error>> {
+        let len = input.len();
+        let array = |index| -> Result<Arc<dyn Array>, Box<dyn Error>> {
+            let vector = input.flat_vector(index);
+            if vector
+                .logical_type()
+                .get_alias()
+                .is_some_and(|alias| alias.eq_ignore_ascii_case("JSON"))
+            {
+                return Err("JSON values are not comparable".into());
+            }
+            Ok(match vector.logical_type().id() {
+                LogicalTypeId::Struct => struct_array(&input.struct_vector(index), len)?,
+                LogicalTypeId::SqlNull => Arc::new(NullArray::new(len)),
+                LogicalTypeId::Decimal => decimal_array(&vector, len)?,
+                _ => flat_vector_to_arrow_array(&vector, len)?,
+            })
+        };
+        let (a, b) = (array(0)?, array(1)?);
+        if contains_collatable_string(a.data_type()) || contains_collatable_string(b.data_type()) {
+            return Err("correlated string comparisons are unsupported".into());
+        }
+        validate(a.data_type(), b.data_type())?;
+        let values = (0..len)
+            .map(|i| compare(a.as_ref(), b.as_ref(), i))
+            .collect::<Result<Vec<_>, _>>()?;
+        write_arrow_array_to_vector(
+            &(Arc::new(BooleanArray::from(values)) as Arc<dyn Array>),
+            output,
+        )
+    }
+}
+
 pub fn install(db: &Connection) -> duckdb::Result<()> {
-    db.register_scalar_function::<StructEq>("bq_struct_eq")
+    db.register_scalar_function::<StructEq>("bq_struct_eq")?;
+    db.register_scalar_function::<GenericEq>("bq_generic_eq")
 }

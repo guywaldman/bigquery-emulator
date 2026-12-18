@@ -13,6 +13,7 @@ mod literals;
 mod pipe;
 mod quantified;
 mod recursive_sets;
+mod value_table;
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     format,
@@ -922,6 +923,26 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
             }
             let name: String = chars[start..i].iter().collect();
             let upper = name.to_ascii_uppercase();
+            if upper == "SELECT" {
+                let prefix = out.trim_end();
+                let table = if let Some(before) = prefix.strip_suffix('(') {
+                    let word = before
+                        .trim_end()
+                        .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .next()
+                        .unwrap_or("");
+                    ["FROM", "JOIN", "AS"]
+                        .iter()
+                        .any(|keyword| word.eq_ignore_ascii_case(keyword))
+                } else {
+                    true
+                };
+                if let Some((replacement, end)) = value_table::rewrite(&chars, i, table, depth)? {
+                    out.push_str(&replacement);
+                    i = end;
+                    continue;
+                }
+            }
             let mut open = i;
             while chars.get(open).is_some_and(|c| c.is_whitespace()) {
                 open += 1;
@@ -1012,9 +1033,40 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         if nesting != 0 {
                             return Err("unterminated array");
                         }
+                        let struct_type = ty
+                            .get(..7)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("STRUCT<"))
+                            && ty.ends_with('>');
+                        let items = if struct_type {
+                            Some(function_args(&chars[literal..end], 0)?.0)
+                        } else {
+                            None
+                        };
+                        let null_only = items.as_ref().is_some_and(|items| {
+                            items
+                                .iter()
+                                .all(|item| item.trim().eq_ignore_ascii_case("NULL"))
+                        });
                         let value: String = chars[literal..end].iter().collect();
-                        let value = rewrite_functions_mode(&value, depth + 1, false)?;
-                        out.push_str(&format!("CAST({value} AS {translated}[])"));
+                        let value = if let Some(values) = items
+                            .as_ref()
+                            .map(|items| array_struct::normalize(items, depth + 1))
+                            .transpose()?
+                            .flatten()
+                        {
+                            format!("[{}]", values.join(", "))
+                        } else {
+                            rewrite_functions_mode(&value, depth + 1, false)?
+                        };
+                        if struct_type && !null_only {
+                            let fields = struct_type_fields(&ty[7..ty.len() - 1], 0)?;
+                            let converted = struct_cast_inline("__bq_array_item", &fields)?;
+                            out.push_str(&format!(
+                                "list_transform({value}, lambda __bq_array_item: {converted})"
+                            ));
+                        } else {
+                            out.push_str(&format!("CAST({value} AS {translated}[])"));
+                        }
                         i = end;
                         continue;
                     }
@@ -1594,12 +1646,13 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     || word.eq_ignore_ascii_case("FROM")
                     || word.eq_ignore_ascii_case("JOIN");
                 let struct_array = table_unnest
-                    && arg.as_ref().is_some_and(|arg| {
-                        let arg = arg.trim_start();
-                        arg.strip_prefix('[')
-                            .is_some_and(|items| items.trim_start().starts_with("struct_pack("))
-                            || (arg.starts_with("CAST([") && arg.contains(" AS STRUCT("))
-                    });
+                    && (typed_struct
+                        || arg.as_ref().is_some_and(|arg| {
+                            let arg = arg.trim_start();
+                            arg.strip_prefix('[')
+                                .is_some_and(|items| items.trim_start().starts_with("struct_pack("))
+                                || (arg.starts_with("CAST([") && arg.contains(" AS STRUCT("))
+                        }));
                 let (alias, next) = match first {
                     Some((ref name, _)) if name.eq_ignore_ascii_case("WITH") => {
                         ("_bq_item".to_string(), end)
@@ -3716,7 +3769,10 @@ fn struct_cast_inline(value: &str, fields: &[(String, String)]) -> Result<String
             let nested = parts
                 .iter()
                 .map(|part| {
-                    let (name, ty) = part.split_once(' ').ok_or("invalid struct field type")?;
+                    let (name, ty) = part
+                        .trim()
+                        .split_once(' ')
+                        .ok_or("invalid struct field type")?;
                     Ok((name.to_string(), ty.to_string()))
                 })
                 .collect::<Result<Vec<_>, &'static str>>()?;
