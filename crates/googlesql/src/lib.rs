@@ -1568,7 +1568,14 @@ fn rewrite_functions_mode(
                 if let Some((value, typ)) = clause(&raw_arg, "AS")
                     && value.trim().eq_ignore_ascii_case("NULL")
                 {
-                    let target = match typ.trim().to_ascii_uppercase().as_str() {
+                    let upper_type = typ.trim().to_ascii_uppercase();
+                    if upper_type.starts_with("ARRAY<RANGE<") && upper_type.ends_with(">>") {
+                        let target = structured_type(typ.trim(), 0)?;
+                        out.push_str(&format!("CAST(NULL AS {target})"));
+                        i = end;
+                        continue;
+                    }
+                    let target = match upper_type.as_str() {
                         "RANGE<DATE>" => Some("STRUCT(__bq_range_start DATE, __bq_range_end DATE)"),
                         "RANGE<DATETIME>" => {
                             Some("STRUCT(__bq_range_start DATETIME, __bq_range_end DATETIME)")
@@ -1960,6 +1967,7 @@ fn rewrite_functions_mode(
                         | "ARRAY_FILTER"
                         | "ARRAY_TRANSFORM"
                         | "ARRAY_REDUCE"
+                        | "ARRAY_IS_DISTINCT"
                         | "ARRAY_FIND"
                         | "ARRAY_FIND_ALL"
                         | "ARRAY_OFFSET"
@@ -2909,6 +2917,16 @@ fn rewrite_functions_mode(
                         }
                         format!(
                             "(SELECT CASE WHEN typeof(list_extract(__bq_reduce_array, 1)) <> typeof(__bq_reduce_initial) OR starts_with(typeof(__bq_reduce_initial), 'STRUCT') THEN error('unsupported array reduce accumulator type') ELSE list_reduce(__bq_reduce_array, lambda {parameters}: CASE WHEN typeof(({expression})) <> typeof(__bq_reduce_initial) THEN error('invalid array reduce result type') ELSE ({expression}) END, __bq_reduce_initial) END FROM (SELECT {array} AS __bq_reduce_array, {initial} AS __bq_reduce_initial))"
+                        )
+                    }
+                    ("ARRAY_IS_DISTINCT", [value]) => {
+                        let value = if value.trim().eq_ignore_ascii_case("NULL") {
+                            "CAST(NULL AS BIGINT[])"
+                        } else {
+                            value.as_str()
+                        };
+                        format!(
+                            "(SELECT CASE WHEN a IS NULL THEN NULL ELSE len(list_distinct(a)) + CASE WHEN list_count(a) < len(a) THEN 1 ELSE 0 END = len(a) END FROM (SELECT {value} AS a))"
                         )
                     }
                     ("ARRAY_FIND" | "ARRAY_FIND_ALL" | "ARRAY_OFFSET" | "ARRAY_OFFSETS", _) => {
@@ -4067,6 +4085,20 @@ fn structured_type(ty: &str, depth: usize) -> Result<String, &'static str> {
                 .map(|(n, t)| format!("{n} {t}"))
                 .collect::<Vec<_>>()
                 .join(", ")
+        ))
+    } else if ty
+        .get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("RANGE<"))
+        && ty.ends_with('>')
+    {
+        let element = match ty[6..ty.len() - 1].trim().to_ascii_uppercase().as_str() {
+            "DATE" => "DATE",
+            "DATETIME" => "DATETIME",
+            "TIMESTAMP" => "TIMESTAMPTZ",
+            _ => return Err("unsupported range element type"),
+        };
+        Ok(format!(
+            "STRUCT(__bq_range_start {element}, __bq_range_end {element})"
         ))
     } else if ty
         .get(..6)

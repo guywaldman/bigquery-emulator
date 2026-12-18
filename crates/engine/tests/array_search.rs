@@ -256,3 +256,16 @@ fn array_search_value_collation() {
     let result = engine.query("p", sql, &serde_json::json!({})).unwrap();
     assert_eq!(result.rows[0], serde_json::json!({"v":"É","n":0}));
 }
+
+#[test]
+fn array_is_distinct_counts_nulls_and_grouped_nan() {
+    let e = bq_engine::Engine::open(None).unwrap();
+    let sql = "SELECT ARRAY_IS_DISTINCT(NULL) AS n, ARRAY_IS_DISTINCT([NULL]) AS one, ARRAY_IS_DISTINCT([NULL,NULL]) AS two, ARRAY_IS_DISTINCT([STRUCT(1),STRUCT(1)]) AS structs, ARRAY_IS_DISTINCT([CAST('NaN' AS FLOAT64),CAST('NaN' AS FLOAT64)]) AS nan";
+    let r = e
+        .query("p", sql, &serde_json::json!({}))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        r.rows[0],
+        serde_json::json!({"n":null,"one":true,"two":false,"structs":false,"nan":false})
+    );
+}

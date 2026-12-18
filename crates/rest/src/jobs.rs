@@ -79,6 +79,40 @@ fn remember_query(
     }
 }
 
+fn register_script_jobs(
+    jobs: &mut HashMap<String, Arc<Job>>,
+    project: &str,
+    parent: &str,
+    location: &str,
+    events: Value,
+) {
+    for event in events.as_array().into_iter().flatten() {
+        let id = new_job_id();
+        let mut resource = json!({"kind":"bigquery#job", "jobReference":{"projectId":project,"jobId":id,"location":location}, "status":{"state":"DONE"}, "statistics":{"parentJobId":parent,"creationTime":event["startTime"],"startTime":event["startTime"],"endTime":event["endTime"],"query":{"statementType":event["statementType"]}}});
+        if let Some(transaction) = event["transactionId"].as_str() {
+            resource["statistics"]["transactionInfo"] = json!({"transactionId":transaction});
+        }
+        if let Some(sql) = event["query"].as_str() {
+            resource["configuration"]["query"]["query"] = json!(sql);
+        }
+        if put_job(
+            jobs,
+            format!("{project}:{id}"),
+            resource,
+            Value::Null,
+            vec![],
+        )
+        .is_err()
+        {
+            tracing::warn!(
+                operation = "script_child_job",
+                "Unable to retain script child job"
+            );
+            break;
+        }
+    }
+}
+
 pub(super) async fn query(
     State(a): State<App>,
     Path(p): Path<String>,
@@ -226,6 +260,10 @@ async fn query_complete(
         return Ok(Json(result));
     }
     let reference = json!({"projectId":project,"jobId":id,"location":location});
+    let children = stats
+        .as_object_mut()
+        .and_then(|stats| stats.remove("__scriptJobs"))
+        .unwrap_or(Value::Null);
     record_times(&mut stats, start_time);
     let mut resource =
         json!({"kind":"bigquery#job", "jobReference":reference, "status":{"state":"DONE"}});
@@ -248,6 +286,7 @@ async fn query_complete(
     let key = format!("{project}:{id}");
     let job = {
         let mut jobs = jobs.lock().unwrap();
+        register_script_jobs(&mut jobs, &project, &id, &location, children);
         if let Err(error) = put_job(&mut jobs, key.clone(), resource, out, batches) {
             if let Some(id) = &created_session {
                 engine.delete_session(&project, id)?;
@@ -327,12 +366,14 @@ fn timestamp_millis() -> String {
         .to_string()
 }
 fn new_job_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     format!(
-        "job_{}",
+        "job_{}_{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
-            .as_nanos()
+            .as_nanos(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     )
 }
 fn anonymous_destination(project: &str, id: &str) -> Value {
@@ -721,7 +762,8 @@ fn execute_query(
             batches,
         ));
     }
-    let result = engine.query(project, sql, q)?;
+    let mut result = engine.query(project, sql, q)?;
+    let script_jobs = std::mem::take(&mut result.script_jobs);
     if write_destination && let Some(dest) = q.get("destinationTable") {
         let dp = dest["projectId"].as_str().unwrap_or(project);
         let dd = dest["datasetId"]
@@ -733,6 +775,9 @@ fn execute_query(
         engine.write_job_rows(dp, dd, dt, &result.schema, &result.rows, q)?;
     }
     let mut stats = json!({"query":{"totalBytesProcessed":"0","statementType":statement_type}});
+    if !script_jobs.is_empty() {
+        stats["__scriptJobs"] = Value::Array(script_jobs);
+    }
     if let Some(count) = result.dml_affected_rows {
         stats["query"]["numDmlAffectedRows"] = json!(count.to_string());
         if matches!(statement_type, "INSERT" | "UPDATE" | "DELETE") {
@@ -982,6 +1027,10 @@ pub(super) async fn execute_job(
             (json!({"jobComplete":true}), json!({}), vec![], Some(detail))
         }
     };
+    let children = statistics
+        .as_object_mut()
+        .and_then(|statistics| statistics.remove("__scriptJobs"))
+        .unwrap_or(Value::Null);
     let mut job = v;
     if job["configuration"]["query"].is_object()
         && job["configuration"]["query"]["priority"].is_null()
@@ -1006,6 +1055,7 @@ pub(super) async fn execute_job(
         return Ok(Json(job));
     }
     let mut jobs = a.jobs.lock().unwrap();
+    register_script_jobs(&mut jobs, &p, &id, &location, children);
     let created_session = (job["configuration"]["query"]["createSession"] == true)
         .then(|| {
             job["statistics"]["sessionInfo"]["sessionId"]

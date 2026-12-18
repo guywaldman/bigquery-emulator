@@ -402,12 +402,36 @@ struct Runner<'a> {
     steps: usize,
     cancellation: Option<&'a super::QueryCancellation>,
     transaction: bool,
+    transaction_id: Option<String>,
+    jobs: std::collections::VecDeque<Value>,
+    jobs_bytes: usize,
     next_id: u64,
     script_id: u64,
     cleanup_ids: Vec<String>,
     output: Option<QueryResult>,
 }
 impl Runner<'_> {
+    fn record_sql_job(&mut self, sql: &str, start: i64) {
+        let size = if sql.len() <= 64 * 1024 { sql.len() } else { 0 };
+        while self.jobs.len() >= 512 || self.jobs_bytes.saturating_add(size) > 1024 * 1024 {
+            if let Some(old) = self.jobs.pop_front() {
+                self.jobs_bytes = self
+                    .jobs_bytes
+                    .saturating_sub(old["query"].as_str().map_or(0, str::len));
+            } else {
+                break;
+            }
+        }
+        let mut job = json!({"statementType":googlesql::first_keyword(sql).to_ascii_uppercase(), "startTime":start.to_string(), "endTime":chrono::Utc::now().timestamp_millis().to_string()});
+        if size > 0 {
+            job["query"] = json!(sql);
+            self.jobs_bytes += size;
+        }
+        if let Some(id) = &self.transaction_id {
+            job["transactionId"] = json!(id);
+        }
+        self.jobs.push_back(job);
+    }
     fn unique(&mut self) -> String {
         self.next_id += 1;
         format!("__bq_script_{}_{}", self.script_id, self.next_id)
@@ -543,6 +567,7 @@ impl Runner<'_> {
             total_rows: rows.len() as u64,
             rows,
             dml_affected_rows: None,
+            script_jobs: Vec::new(),
         })
     }
     fn temporary_query(
@@ -1170,6 +1195,7 @@ impl Runner<'_> {
                     using,
                 } => self.dynamic(expression, into, using)?,
                 Statement::Sql(sql) => {
+                    let job_start = chrono::Utc::now().timestamp_millis();
                     let tokens = lex::tokens(sql, true);
                     let is = |i: usize, word: &str| {
                         tokens
@@ -1244,6 +1270,7 @@ impl Runner<'_> {
                                     )?;
                                 }
                             }
+                            self.record_sql_job(sql, job_start);
                             continue;
                         }
                         if !temporary_table && !transaction && !dml {
@@ -1258,7 +1285,15 @@ impl Runner<'_> {
                         }
                         if transaction {
                             self.transaction = is(0, "BEGIN");
+                            if self.transaction {
+                                self.transaction_id =
+                                    Some(format!("txn_{}_{}", self.script_id, self.steps));
+                            }
                         }
+                    }
+                    self.record_sql_job(sql, job_start);
+                    if is(0, "COMMIT") || is(0, "ROLLBACK") {
+                        self.transaction_id = None;
                     }
                 }
             }
@@ -1347,6 +1382,9 @@ pub(super) fn execute(
         steps: 0,
         cancellation: engine.cancellation.as_deref(),
         transaction: false,
+        transaction_id: None,
+        jobs: std::collections::VecDeque::new(),
+        jobs_bytes: 0,
         next_id: 0,
         script_id: NEXT_SCRIPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         cleanup_ids: Vec::new(),
@@ -1364,10 +1402,13 @@ pub(super) fn execute(
     if result? != Flow::Normal {
         return Err(Error::InvalidQuery("Loop control outside loop".into()));
     }
-    Ok(runner.output.unwrap_or(QueryResult {
+    let mut output = runner.output.unwrap_or(QueryResult {
         schema: json!({"fields":[]}),
         rows: Vec::new(),
         total_rows: 0,
         dml_affected_rows: None,
-    }))
+        script_jobs: Vec::new(),
+    });
+    output.script_jobs = runner.jobs.into();
+    Ok(output)
 }

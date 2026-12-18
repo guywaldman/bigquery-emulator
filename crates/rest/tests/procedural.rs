@@ -188,3 +188,91 @@ async fn typed_and_templated_temp_functions_preserve_schema() {
         assert_eq!(body["schema"]["fields"][0]["type"], kind);
     }
 }
+
+#[tokio::test]
+async fn transaction_script_reports_executed_child_jobs() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    engine
+        .query("p", "CREATE TABLE `p.d.t` (v INT64)", &json!({}))
+        .unwrap();
+    let app = bq_rest::router(
+        engine.clone(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let sql = "BEGIN TRANSACTION; INSERT INTO `p.d.t` VALUES (1); UPDATE `p.d.t` SET v = 2; COMMIT TRANSACTION;";
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"query":sql}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    let id = result["jobReference"]["jobId"].as_str().unwrap();
+    let parent = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/bigquery/v2/projects/p/jobs/{id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let parent: Value =
+        serde_json::from_slice(&to_bytes(parent.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert!(parent["statistics"].get("__scriptJobs").is_none());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/bigquery/v2/projects/p/jobs?parentJobId={id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    let jobs = result["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 4);
+    assert_eq!(
+        jobs.iter()
+            .map(|job| job["jobReference"]["jobId"].as_str().unwrap())
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        4
+    );
+    let ids = jobs
+        .iter()
+        .map(|job| {
+            job["statistics"]["transactionInfo"]["transactionId"]
+                .as_str()
+                .unwrap()
+        })
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(ids.len(), 1);
+    assert!(
+        jobs.iter()
+            .all(|job| job["status"]["state"] == "DONE" && job["statistics"]["parentJobId"] == id)
+    );
+    assert_eq!(
+        engine
+            .query("p", "SELECT v FROM `p.d.t`", &json!({}))
+            .unwrap()
+            .rows,
+        vec![json!({"v":2})]
+    );
+    let response = app.oneshot(Request::post("/bigquery/v2/projects/p/jobs").header("content-type", "application/json").body(Body::from(json!({"jobReference":{"jobId":"script_insert"},"configuration":{"query":{"query":"SELECT 1; SELECT 2;"}}}).to_string())).unwrap()).await.unwrap();
+    let job: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert!(job["statistics"].get("__scriptJobs").is_none());
+}

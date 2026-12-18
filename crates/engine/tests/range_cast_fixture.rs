@@ -25,3 +25,13 @@ fn datetime_range_ctas_preserves_element_type() {
         "DATETIME"
     );
 }
+
+#[test]
+fn arrays_of_ranges_preserve_type_and_null() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT ARRAY_LENGTH(CAST(NULL AS ARRAY<RANGE<DATE>>)) AS n, ARRAY_LENGTH(ARRAY<RANGE<DATETIME>>[]) AS z, ARRAY_LENGTH(ARRAY<RANGE<TIMESTAMP>>[RANGE<TIMESTAMP> '[2020-01-01, 2021-01-01)']) AS one";
+    let result = e
+        .query("p", sql, &json!({}))
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(result.rows[0], json!({"n":null,"z":0,"one":1}));
+}

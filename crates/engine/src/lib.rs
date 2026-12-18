@@ -162,6 +162,7 @@ pub struct QueryResult {
     pub rows: Vec<Value>,
     pub total_rows: u64,
     pub dml_affected_rows: Option<u64>,
+    pub script_jobs: Vec<Value>,
 }
 struct ParameterizedBigInsert {
     target: String,
@@ -1786,6 +1787,7 @@ impl Engine {
             rows,
             total_rows,
             dml_affected_rows,
+            script_jobs: Vec::new(),
         })
     }
     pub fn read_table(
@@ -1811,6 +1813,7 @@ impl Engine {
                 rows: Vec::new(),
                 total_rows: 0,
                 dml_affected_rows: None,
+                script_jobs: Vec::new(),
             });
         }
         let count = self.query_mode(
