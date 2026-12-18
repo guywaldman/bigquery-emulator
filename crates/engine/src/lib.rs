@@ -8,6 +8,7 @@ mod collation;
 mod ddl;
 mod diagnostics;
 mod distance;
+mod dml_returning;
 #[cfg(feature = "geo")]
 mod geo;
 #[cfg(feature = "geo")]
@@ -744,7 +745,15 @@ impl Engine {
         consume: impl FnMut(arrow_array::RecordBatch) -> Result<()> + Send,
     ) -> Result<()> {
         self.with_translation_cancellation(|| {
-            self.stream_mode(p, sql, config, QueryMode::GoogleSql, consume)
+            let returning = dml_returning::parse(sql);
+            self.stream_mode(
+                p,
+                sql,
+                config,
+                QueryMode::GoogleSql,
+                returning.as_ref(),
+                consume,
+            )
         })
     }
     pub fn stream_native(
@@ -754,7 +763,7 @@ impl Engine {
         config: &Value,
         consume: impl FnMut(arrow_array::RecordBatch) -> Result<()> + Send,
     ) -> Result<()> {
-        self.stream_mode(p, sql, config, QueryMode::Native, consume)
+        self.stream_mode(p, sql, config, QueryMode::Native, None, consume)
     }
     /// Binds one query or DML statement without executing it.
     pub fn validate_query(&self, p: &str, sql: &str, config: &Value) -> Result<()> {
@@ -767,7 +776,15 @@ impl Engine {
                 "Expected a query or DML statement".into(),
             ));
         }
-        self.stream_mode(p, sql, config, QueryMode::DryRun, |_| Ok(()))
+        let returning = dml_returning::parse(sql);
+        self.stream_mode(
+            p,
+            sql,
+            config,
+            QueryMode::DryRun,
+            returning.as_ref(),
+            |_| Ok(()),
+        )
     }
     pub fn describe_query(&self, p: &str, sql: &str, config: &Value) -> Result<(Value, u64)> {
         let default = config["defaultDataset"]["datasetId"].as_str();
@@ -1092,6 +1109,7 @@ impl Engine {
         sql: &str,
         config: &Value,
         mode: QueryMode,
+        returning: Option<&dml_returning::Clause>,
         mut consume: impl FnMut(arrow_array::RecordBatch) -> Result<()> + Send,
     ) -> Result<()> {
         if let Some(control) = &self.cancellation {
@@ -1166,6 +1184,47 @@ impl Engine {
         } else {
             None
         };
+        if mode == QueryMode::GoogleSql && returning.is_some_and(|clause| clause.action_star()) {
+            let tokens = lex::tokens(sql, true);
+            let index = if keyword == "UPDATE" {
+                1
+            } else if tokens.get(1).is_some_and(|t| {
+                t.text.eq_ignore_ascii_case("INTO") || t.text.eq_ignore_ascii_case("FROM")
+            }) {
+                2
+            } else {
+                1
+            };
+            let Some(((project, dataset, table), _)) =
+                lex::table_reference(&tokens, index, default_project, default)
+            else {
+                return Err(Error::InvalidQuery(
+                    "WITH ACTION requires a catalog table".into(),
+                ));
+            };
+            let table = self.get_table(project, dataset, table)?;
+            if table["schema"]["fields"].as_array().is_some_and(|fields| {
+                fields.iter().any(|field| {
+                    field["name"]
+                        .as_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("ACTION"))
+                })
+            }) {
+                return Err(Error::InvalidQuery(
+                    "ACTION conflicts with returned column".into(),
+                ));
+            }
+        }
+        if keyword == "MERGE" && returning.is_some() {
+            return Err(Error::InvalidQuery(
+                "RETURNING for MERGE is unsupported".into(),
+            ));
+        }
+        if big_target.is_some() && returning.is_some() {
+            return Err(Error::InvalidQuery(
+                "RETURNING with parameterized BIGNUMERIC INSERT is unsupported".into(),
+            ));
+        }
         let internal = mode == QueryMode::Native;
         if mode == QueryMode::GoogleSql
             && !ddl_tokens.is_empty()
@@ -1174,6 +1233,7 @@ impl Engine {
             return Ok(());
         }
         let location = config["location"].as_str().unwrap_or("US").to_owned();
+        let returning_transaction = mode == QueryMode::GoogleSql && returning.is_some();
         let original_sql = sql.to_owned();
         let direct_geography = if !internal
             && sql
@@ -1278,7 +1338,13 @@ impl Engine {
         let (sql, values) = if internal {
             (sql.to_owned(), Vec::new())
         } else {
-            let (translated, values) = bind_sql(default_project, default, sql, config)?;
+            let rewritten_returning = returning.map(|clause| clause.rewrite(sql, &keyword));
+            let (translated, values) = bind_sql(
+                default_project,
+                default,
+                rewritten_returning.as_deref().unwrap_or(sql),
+                config,
+            )?;
             let rewritten = if keyword == "UPDATE" {
                 let numbered = if translated.contains('?') {
                     let mut numbered = translated.clone();
@@ -1636,6 +1702,11 @@ impl Engine {
             if mode == QueryMode::DryRun {
                 return Ok(());
             }
+            let returning_transaction = if returning_transaction && session.is_none() {
+                Some(dml_returning::Transaction::begin(db)?)
+            } else {
+                None
+            };
             let json_columns: Vec<bool> = (0..stmt.column_count())
                 .map(|index| {
                     stmt.column_logical_type(index)
@@ -1731,6 +1802,12 @@ impl Engine {
                 consume(batch)?;
             }
             drop(stmt);
+            if let Some(transaction) = returning_transaction {
+                if let Some(control) = &self.cancellation {
+                    control.check()?;
+                }
+                transaction.commit()?;
+            }
             Ok(())
         };
         let result = if large_with || deep {
@@ -1797,7 +1874,12 @@ impl Engine {
         let mut rows = Vec::new();
         let mut schema = None;
         let mut bytes = 0usize;
-        self.stream_mode(p, sql, config, mode, |batch| {
+        let returning = if mode == QueryMode::Native {
+            None
+        } else {
+            dml_returning::parse(sql)
+        };
+        self.stream_mode(p, sql, config, mode, returning.as_ref(), |batch| {
             if schema.is_none() {
                 schema = Some(schema_from_arrow(&batch.schema()));
             }
@@ -1813,7 +1895,9 @@ impl Engine {
             rows.append(&mut batch_rows);
             Ok(())
         })?;
-        let dml_affected_rows = if googlesql::is_dml(sql) {
+        let dml_affected_rows = if googlesql::is_dml(sql) && returning.is_some() {
+            Some(rows.len() as u64)
+        } else if googlesql::is_dml(sql) {
             let count = rows
                 .first()
                 .and_then(|row| row.get("Count"))

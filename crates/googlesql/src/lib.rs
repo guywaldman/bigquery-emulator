@@ -2565,15 +2565,7 @@ fn rewrite_functions_mode(
                             "list_extract(list_transform([struct_pack(v := {value}, p := {pretty})], lambda {binding}: list_extract(list_transform([bq_json_stringify(COALESCE(CAST(to_json({binding}.v) AS VARCHAR), 'null'), typeof({binding}.v))], lambda {encoded}: CASE WHEN {binding}.p IS NULL THEN NULL WHEN {encoded} IN ('0.0', '-0.0') THEN '0' WHEN {binding}.p THEN bq_json_pretty({encoded}) ELSE {encoded} END), 1)), 1)"
                         )
                     }
-                    ("TO_JSON", [value]) if cfg!(feature = "geo") => {
-                        let binding = names.get(false)?;
-                        format!(
-                            "CAST(list_extract(list_transform([{value}], lambda {binding}: CASE WHEN contains(typeof({binding}), 'GEOMETRY') THEN coalesce(CAST(bq_json_geography(CAST(to_json({binding}) AS VARCHAR), typeof({binding})) AS JSON), CAST('null' AS JSON)) ELSE coalesce(to_json({binding}), CAST('null' AS JSON)) END), 1) AS JSON)"
-                        )
-                    }
-                    ("TO_JSON", [value]) => {
-                        format!("coalesce(to_json({value}), CAST('null' AS JSON))")
-                    }
+                    ("TO_JSON", [value]) => format!("bq_internal.`to_json_value`({value})"),
                     ("LAX_FLOAT64", [value]) => format!("bq_internal.`lax_float64`({value})"),
                     ("CHR", [value]) => format!(
                         "list_extract(list_transform([{value}], lambda v: CASE WHEN v = 0 THEN '' ELSE chr(CAST(v AS INTEGER)) END), 1)"

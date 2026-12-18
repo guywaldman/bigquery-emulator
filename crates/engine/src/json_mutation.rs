@@ -15,7 +15,7 @@ struct JsonSet;
 struct JsonDmlSet;
 struct JsonParse;
 struct JsonStringify;
-#[cfg(feature = "geo")]
+struct JsonQuoteNonfinite;
 struct JsonGeography;
 struct JsonKeys;
 struct ContainsSubstr;
@@ -263,6 +263,28 @@ impl VArrowScalar for JsonStringify {
     }
 }
 
+impl VArrowScalar for JsonQuoteNonfinite {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        Ok(Arc::new(StringArray::from(
+            (0..values.len())
+                .map(|i| (!values.is_null(i)).then(|| quote_nonfinite(values.value(i))))
+                .collect::<Vec<_>>(),
+        )))
+    }
+}
+
 fn quote_nonfinite(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -390,22 +412,8 @@ fn write_json_string(value: &Value, typ: &str, output: &mut String) -> Result<()
         }
         output.push('}');
     } else if typ == "BLOB" {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
         let text = value.as_str().ok_or("invalid bytes JSON")?;
-        let bytes = text.as_bytes();
-        let mut result = Vec::new();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'x') && i + 3 < bytes.len() {
-                let hex = std::str::from_utf8(&bytes[i + 2..i + 4])?;
-                result.push(u8::from_str_radix(hex, 16)?);
-                i += 4;
-            } else {
-                result.push(bytes[i]);
-                i += 1;
-            }
-        }
-        output.push_str(&serde_json::to_string(&STANDARD.encode(result))?);
+        output.push_str(&serde_json::to_string(&encode_blob_json(text)?)?);
     } else if matches!(
         typ,
         "BIGINT"
@@ -429,11 +437,28 @@ fn write_json_string(value: &Value, typ: &str, output: &mut String) -> Result<()
     }
     Ok(())
 }
+fn encode_blob_json(text: &str) -> Result<String, Box<dyn Error>> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'x') && i + 3 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 2..i + 4])?;
+            decoded.push(u8::from_str_radix(hex, 16)?);
+            i += 4;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Ok(STANDARD.encode(decoded))
+}
+
 #[cfg(feature = "geo")]
 fn geography_json_text(text: &str) -> String {
     text.replace(" (", "(")
 }
-#[cfg(feature = "geo")]
 fn normalize_geography_json(
     raw: &serde_json::value::RawValue,
     typ: &str,
@@ -443,9 +468,15 @@ fn normalize_geography_json(
         output.push_str("null");
         return Ok(());
     }
+    #[cfg(feature = "geo")]
     if typ == "GEOMETRY" {
         let value: String = serde_json::from_str(raw.get())?;
         output.push_str(&serde_json::to_string(&geography_json_text(&value))?);
+        return Ok(());
+    }
+    if typ == "BLOB" {
+        let value: String = serde_json::from_str(raw.get())?;
+        output.push_str(&serde_json::to_string(&encode_blob_json(&value)?)?);
     } else if let Some(inner) = typ.strip_suffix("[]") {
         let items: Vec<Box<serde_json::value::RawValue>> = serde_json::from_str(raw.get())?;
         output.push('[');
@@ -478,7 +509,6 @@ fn normalize_geography_json(
     }
     Ok(())
 }
-#[cfg(feature = "geo")]
 impl VArrowScalar for JsonGeography {
     type State = ();
     fn signatures() -> Vec<ArrowFunctionSignature> {
@@ -1149,8 +1179,10 @@ pub(crate) fn install(db: &Connection) -> Result<(), duckdb::Error> {
     db.register_scalar_function::<JsonParse>("bq_parse_json")?;
     db.register_scalar_function::<JsonKeys>("bq_json_keys")?;
     db.register_scalar_function::<ContainsSubstr>("bq_contains_substr")?;
+    db.register_scalar_function::<JsonGeography>("bq_json_special")?;
     #[cfg(feature = "geo")]
     db.register_scalar_function::<JsonGeography>("bq_json_geography")?;
+    db.register_scalar_function::<JsonQuoteNonfinite>("bq_json_quote_nonfinite")?;
     db.register_scalar_function::<JsonStringify>("bq_json_stringify")
 }
 

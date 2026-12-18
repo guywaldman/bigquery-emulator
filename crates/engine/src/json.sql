@@ -74,3 +74,20 @@ CREATE OR REPLACE MACRO bq_internal.string_function(v, safe) AS
 CREATE OR REPLACE MACRO bq_internal.format_to_string
     (v BLOB, fmt VARCHAR) AS bq_bytes_to_string(v, fmt),
     (v DATE, fmt VARCHAR) AS bq_format_cast_date(v, fmt);
+
+CREATE OR REPLACE MACRO bq_internal.to_json_value(v) AS
+    list_extract(list_transform([v], lambda x:
+        list_extract(list_transform([coalesce(to_json(x), CAST('null' AS JSON))], lambda j:
+            CASE
+                WHEN contains(typeof(x), 'GEOMETRY') OR contains(typeof(x), 'BLOB') THEN
+                    CAST(bq_json_special(
+                        CASE WHEN contains(typeof(x), 'DOUBLE') OR contains(typeof(x), 'FLOAT')
+                            THEN bq_json_quote_nonfinite(CAST(j AS VARCHAR))
+                            ELSE CAST(j AS VARCHAR) END,
+                        typeof(x)) AS JSON)
+                WHEN contains(typeof(x), 'DOUBLE') OR contains(typeof(x), 'FLOAT') THEN
+                    CAST(bq_json_quote_nonfinite(CAST(j AS VARCHAR)) AS JSON)
+                ELSE j
+            END
+        ), 1)
+    ), 1);

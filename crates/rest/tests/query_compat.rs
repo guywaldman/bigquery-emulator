@@ -755,3 +755,42 @@ async fn union_struct_fields_are_matched_by_position() {
         ])
     );
 }
+
+#[tokio::test]
+async fn dml_returning_exposes_rows_and_affected_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    let app = bq_rest::router(
+        engine,
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    assert_eq!(
+        query(&app, "CREATE TABLE `p.d.r` (id INT64, v STRING)")
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (status, body) = query(
+        &app,
+        "INSERT INTO `p.d.r` VALUES (1, 'a'), (2, 'b') THEN RETURN id, v",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["numDmlAffectedRows"], "2");
+    assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
+    assert_eq!(
+        body["rows"],
+        json!([{"f":[{"v":"1"},{"v":"a"}]},{"f":[{"v":"2"},{"v":"b"}]}])
+    );
+    let (status, body) = query(
+        &app,
+        "UPDATE `p.d.r` SET v = 'c' WHERE id = 1 THEN RETURN id, v",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["numDmlAffectedRows"], "1");
+    assert_eq!(body["rows"], json!([{"f":[{"v":"1"},{"v":"c"}]}]));
+}
