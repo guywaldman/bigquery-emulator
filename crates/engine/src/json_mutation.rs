@@ -396,40 +396,114 @@ impl VArrowScalar for JsonValidateCast {
     type State = ();
     fn signatures() -> Vec<ArrowFunctionSignature> {
         vec![ArrowFunctionSignature::exact(
-            vec![DataType::Utf8, DataType::Boolean],
+            vec![DataType::Utf8, DataType::Utf8, DataType::Boolean],
             DataType::Utf8,
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        use duckdb::arrow::array::builder::StringBuilder;
         let values = input
             .column(0)
             .as_any()
             .downcast_ref::<StringArray>()
             .unwrap();
-        let safe = input
+        let types = input
             .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let safe = input
+            .column(2)
             .as_any()
             .downcast_ref::<BooleanArray>()
             .unwrap();
-        let mut output = Vec::with_capacity(values.len());
+        let mut output = StringBuilder::new();
         for i in 0..values.len() {
-            if values.is_null(i) || safe.is_null(i) {
-                output.push(None);
+            if values.is_null(i) || types.is_null(i) || safe.is_null(i) {
+                output.append_null();
                 continue;
             }
             let value = values.value(i);
             if let Some(kind) = nonfinite_number(value) {
                 if safe.value(i) {
-                    output.push(None);
+                    output.append_null();
                 } else {
                     return Err(kind.into());
                 }
+            } else if types.value(i).contains("__bq_bignumeric")
+                || types.value(i).contains("TIMESTAMP")
+            {
+                let raw: Box<serde_json::value::RawValue> = serde_json::from_str(value)?;
+                let mut normalized = String::with_capacity(value.len());
+                normalize_cast_json(&raw, types.value(i), &mut normalized)?;
+                output.append_value(normalized);
             } else {
-                output.push(Some(value));
+                output.append_value(value);
             }
         }
-        Ok(Arc::new(StringArray::from(output)))
+        Ok(Arc::new(output.finish()))
     }
+}
+
+fn normalize_cast_json(
+    raw: &serde_json::value::RawValue,
+    typ: &str,
+    output: &mut String,
+) -> Result<(), Box<dyn Error>> {
+    if raw.get() == "null" {
+        output.push_str("null");
+    } else if typ == "STRUCT(__bq_bignumeric VARCHAR)" {
+        let value: std::collections::BTreeMap<String, String> = serde_json::from_str(raw.get())?;
+        let number = value
+            .get("__bq_bignumeric")
+            .ok_or("invalid BIGNUMERIC JSON")?;
+        let parsed: Box<serde_json::value::RawValue> = serde_json::from_str(number)?;
+        if !parsed
+            .get()
+            .bytes()
+            .next()
+            .is_some_and(|b| b == b'-' || b.is_ascii_digit())
+        {
+            return Err("invalid BIGNUMERIC JSON".into());
+        }
+        output.push_str(parsed.get());
+    } else if typ == "TIMESTAMP" {
+        let mut value: String = serde_json::from_str(raw.get())?;
+        if value.as_bytes().get(10) == Some(&b' ') {
+            value.replace_range(10..11, "T");
+        }
+        output.push_str(&serde_json::to_string(&value)?);
+    } else if let Some(inner) = typ.strip_suffix("[]") {
+        let items: Vec<Box<serde_json::value::RawValue>> = serde_json::from_str(raw.get())?;
+        output.push('[');
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                output.push(',');
+            }
+            normalize_cast_json(item, inner, output)?;
+        }
+        output.push(']');
+    } else if let Some(fields) = struct_fields(typ) {
+        let values: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
+            serde_json::from_str(raw.get())?;
+        output.push('{');
+        for (i, (name, value)) in values.iter().enumerate() {
+            if i > 0 {
+                output.push(',');
+            }
+            output.push_str(&serde_json::to_string(name)?);
+            output.push(':');
+            if let Some((_, ty)) = fields.iter().find(|(field, _)| field == name) {
+                normalize_cast_json(value, ty, output)?;
+            } else {
+                output.push_str(value.get());
+            }
+        }
+        output.push('}');
+    } else {
+        output.push_str(raw.get());
+    }
+    Ok(())
 }
 
 fn find_nonfinite(input: &str) -> Option<(usize, &'static str)> {

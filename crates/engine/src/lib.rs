@@ -3,6 +3,7 @@ mod array_path;
 mod bignumeric;
 mod connection;
 mod external_arrow;
+mod nested_dml;
 pub use external_arrow::{external_arrow_batch, external_arrow_batch_with_precision};
 pub use temporal::{format_pico_timestamp, parse_pico_timestamp};
 mod catalog;
@@ -1348,11 +1349,17 @@ impl Engine {
         let (sql, values) = if internal {
             (sql.to_owned(), Vec::new())
         } else {
-            let rewritten_returning = returning.map(|clause| clause.rewrite(sql, &keyword));
+            let nested = if keyword == "UPDATE" && returning.is_none() {
+                nested_dml::rewrite(self, default_project, default, sql)?
+            } else {
+                None
+            };
+            let source = nested.as_deref().unwrap_or(sql);
+            let rewritten_returning = returning.map(|clause| clause.rewrite(source, &keyword));
             let (translated, values) = bind_sql(
                 default_project,
                 default,
-                rewritten_returning.as_deref().unwrap_or(sql),
+                rewritten_returning.as_deref().unwrap_or(source),
                 config,
             )?;
             let rewritten = if keyword == "UPDATE" {

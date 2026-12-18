@@ -21,6 +21,7 @@ mod literals;
 mod offset_ident;
 mod pipe;
 mod pipe_if;
+mod pivot_names;
 mod quantified;
 mod range_sessionize;
 mod recursive_sets;
@@ -97,6 +98,7 @@ pub fn translate_typed(
     let sql = range_sessionize::rewrite(&sql)?;
     let sql = pipe::rewrite(&sql)?;
     let sql = offset_ident::rewrite(&sql)?;
+    let sql = pivot_names::rewrite(&sql)?;
     let sql = unpivot::rewrite(&sql)?;
     cancellation::check()?;
     let sql = window_range::rewrite(&sql)?;
@@ -1624,7 +1626,7 @@ fn rewrite_functions_mode(
                     } else {
                         format!("{cast}({binding} AS JSON)")
                     };
-                    out.push_str(&format!("CAST(list_extract(list_transform([{value}], lambda {binding}: bq_json_validate_cast(CAST(({converted}) AS VARCHAR), {safe_cast})), 1) AS JSON)"));
+                    out.push_str(&format!("CAST(list_extract(list_transform([{value}], lambda {binding}: bq_json_validate_cast(CAST(({converted}) AS VARCHAR), typeof({binding}), {safe_cast})), 1) AS JSON)"));
                     i = end;
                     continue;
                 }
@@ -3047,9 +3049,9 @@ fn rewrite_functions_mode(
                         "bq_regexp_instr({value}, {pattern}, {position}, {occurrence}, {end})"
                     ),
                     ("REGEXP_CONTAINS", [a, b]) => format!("bq_regexp_contains({a}, {b})"),
-                    ("REGEXP_EXTRACT_ALL", [value, pattern]) => format!(
-                        "(SELECT CASE WHEN _bq_v IS NULL OR _bq_r IS NULL THEN NULL WHEN bq_regex_capture_count(_bq_r) = 0 THEN regexp_extract_all(_bq_v, _bq_r, 0) ELSE regexp_extract_all(_bq_v, _bq_r, 1) END FROM (SELECT {value} AS _bq_v, {pattern} AS _bq_r))"
-                    ),
+                    ("REGEXP_EXTRACT_ALL", [value, pattern]) => {
+                        format!("bq_internal.`regexp_extract_all`({value}, {pattern})")
+                    }
                     ("REGEXP_EXTRACT" | "REGEXP_SUBSTR", [value, pattern]) => {
                         regex_extract(value, pattern, "1", "1", safe)
                     }

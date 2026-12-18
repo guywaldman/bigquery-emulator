@@ -1,0 +1,278 @@
+use crate::recursive_sets::{skip_trivia, tokens};
+use alloc::{
+    borrow::Cow,
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
+
+fn identifier(value: &str) -> Option<&str> {
+    let value = value.trim();
+    let value = value
+        .strip_prefix('`')
+        .and_then(|v| v.strip_suffix('`'))
+        .unwrap_or(value);
+    if value.len() > 128 {
+        return None;
+    }
+    let mut chars = value.chars();
+    (chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    .then_some(value)
+}
+
+pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
+    if !sql
+        .as_bytes()
+        .windows(5)
+        .any(|w| w.eq_ignore_ascii_case(b"PIVOT"))
+    {
+        return Ok(Cow::Borrowed(sql));
+    }
+    let chars: Vec<char> = sql.chars().collect();
+    let words = tokens(&chars)?;
+    let pivots: Vec<_> = words
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.word == "PIVOT" && w.depth == 0)
+        .collect();
+    if pivots.len() != 1 {
+        return Ok(Cow::Borrowed(sql));
+    }
+    let (index, pivot) = pivots[0];
+    let Some(from) = words[..index].iter().rev().find(|w| w.depth == 0) else {
+        return Ok(Cow::Borrowed(sql));
+    };
+    if from.word != "FROM" {
+        return Ok(Cow::Borrowed(sql));
+    }
+    let source_start = skip_trivia(&chars, from.end)?;
+    if chars.get(source_start) != Some(&'(') {
+        return Ok(Cow::Borrowed(sql));
+    }
+    let source_end = super::lexer::parenthesis_end(&chars, source_start)?;
+    if skip_trivia(&chars, source_end)? != pivot.start {
+        return Ok(Cow::Borrowed(sql));
+    }
+    let source: String = chars[source_start + 1..source_end - 1].iter().collect();
+    let Some((prefix, select)) = super::clause(&source, "SELECT") else {
+        return Ok(Cow::Borrowed(sql));
+    };
+    if !prefix.trim().is_empty() {
+        return Ok(Cow::Borrowed(sql));
+    }
+    let Some((columns, _)) = super::clause(select, "FROM") else {
+        return Ok(Cow::Borrowed(sql));
+    };
+    let column_chars: Vec<char> = format!("({columns})").chars().collect();
+    let (column_items, _) = super::function_args(&column_chars, 0)?;
+    let Some(columns): Option<Vec<_>> = column_items.iter().map(|s| identifier(s)).collect() else {
+        return Ok(Cow::Borrowed(sql));
+    };
+    let open = skip_trivia(&chars, pivot.end)?;
+    if chars.get(open) != Some(&'(') {
+        return Ok(Cow::Borrowed(sql));
+    }
+    let end = super::lexer::parenthesis_end(&chars, open)?;
+    let args: String = chars[open + 1..end - 1].iter().collect();
+    let Some((aggregates, rest)) = super::clause(&args, "FOR") else {
+        return Ok(Cow::Borrowed(sql));
+    };
+    let Some((pivot_field, values)) = super::clause(rest, "IN") else {
+        return Ok(Cow::Borrowed(sql));
+    };
+    if identifier(pivot_field).is_none() {
+        return Ok(Cow::Borrowed(sql));
+    }
+    let aggregate_chars: Vec<char> = format!("({aggregates})").chars().collect();
+    let (aggregate_items, _) = super::function_args(&aggregate_chars, 0)?;
+    if aggregate_items.is_empty() || aggregate_items.len() > 16 {
+        return Ok(Cow::Borrowed(sql));
+    }
+    let mut aliases = Vec::new();
+    for aggregate in &aggregate_items {
+        let (expr, alias) = super::clause(aggregate, "AS")
+            .map_or((aggregate.as_str(), None), |(a, b)| (a, identifier(b)));
+        let expr = expr.trim();
+        let Some(open) = expr.find('(') else {
+            return Ok(Cow::Borrowed(sql));
+        };
+        if !["ANY_VALUE", "COUNT", "COUNTIF", "LOGICAL_AND", "LOGICAL_OR"]
+            .iter()
+            .any(|s| expr[..open].trim().eq_ignore_ascii_case(s))
+        {
+            return Ok(Cow::Borrowed(sql));
+        }
+        if alias.is_none()
+            && (aggregate_items.len() > 1 || super::clause(aggregate, "AS").is_some())
+        {
+            return Ok(Cow::Borrowed(sql));
+        }
+        aliases.push(alias.map(str::to_string));
+    }
+    let value_chars: Vec<char> = values.trim().chars().collect();
+    if value_chars.first() != Some(&'(') {
+        return Ok(Cow::Borrowed(sql));
+    }
+    let (value_items, value_end) = super::function_args(&value_chars, 0)?;
+    if value_chars[value_end..].iter().any(|c| !c.is_whitespace())
+        || value_items.is_empty()
+        || value_items.len() > 128
+    {
+        return Ok(Cow::Borrowed(sql));
+    }
+    let mut native_values: Vec<(String, String)> = Vec::new();
+    let mut labels = Vec::new();
+    for item in value_items {
+        let (value, alias) =
+            super::clause(&item, "AS").map_or((item.as_str(), None), |(a, b)| (a, identifier(b)));
+        if super::clause(&item, "AS").is_some() && alias.is_none() {
+            return Ok(Cow::Borrowed(sql));
+        }
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("NULL")
+            && alias.is_none()
+            && aliases.len() == 1
+            && aliases[0].is_none()
+        {
+            return Ok(Cow::Borrowed(sql));
+        }
+        let (key, default) = if value.eq_ignore_ascii_case("NULL") {
+            ("null".to_string(), "NULL".to_string())
+        } else if let Ok(n) = value.parse::<u64>() {
+            (format!("n{n}"), n.to_string())
+        } else if let Some(literal) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\''))
+            && identifier(literal) == Some(literal)
+        {
+            (format!("s{value}"), literal.to_string())
+        } else {
+            return Ok(Cow::Borrowed(sql));
+        };
+        let label = alias.unwrap_or(&default).to_string();
+        let position = if let Some(i) = native_values.iter().position(|(k, _)| k == &key) {
+            i
+        } else {
+            let i = native_values.len();
+            native_values.push((key, value.to_string()));
+            i
+        };
+        labels.push((
+            position,
+            label,
+            alias.is_none() && value.parse::<u64>().is_ok(),
+        ));
+    }
+    let mut prefix = "__bq_pivot_".to_string();
+    while sql
+        .as_bytes()
+        .windows(prefix.len())
+        .any(|w| w.eq_ignore_ascii_case(prefix.as_bytes()))
+    {
+        if prefix.len() > 64 {
+            return Err("pivot internal name limit exceeded");
+        }
+        prefix.push('_');
+    }
+    let mut native_columns = Vec::new();
+    for i in 0..native_values.len() {
+        for alias in &aliases {
+            let native = alias
+                .as_ref()
+                .map_or_else(|| format!("{prefix}{i}"), |a| format!("{prefix}{i}_{a}"));
+            if columns.iter().any(|c| c.eq_ignore_ascii_case(&native)) {
+                return Ok(Cow::Borrowed(sql));
+            }
+            native_columns.push(native);
+        }
+    }
+    let mut selected = Vec::new();
+    let mut output_names: Vec<String> = Vec::new();
+    for (position, label, numeric_default) in labels {
+        for (j, alias) in aliases.iter().enumerate() {
+            let output = alias.as_ref().map_or_else(
+                || {
+                    if numeric_default {
+                        format!("_{label}")
+                    } else {
+                        label.clone()
+                    }
+                },
+                |a| format!("{a}_{label}"),
+            );
+            if output_names.iter().any(|n| n.eq_ignore_ascii_case(&output))
+                || columns
+                    .iter()
+                    .any(|column| column.eq_ignore_ascii_case(&output))
+            {
+                return Ok(Cow::Borrowed(sql));
+            }
+            output_names.push(output.clone());
+            selected.push(format!(
+                "`{}` AS `{}`",
+                native_columns[position * aliases.len() + j],
+                output
+            ));
+        }
+    }
+    let in_values = native_values
+        .iter()
+        .enumerate()
+        .map(|(i, (_, v))| format!("{v} AS {prefix}{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let excludes = native_columns
+        .iter()
+        .map(|n| format!("`{n}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source: String = chars[source_start..source_end].iter().collect();
+    let replacement = format!(
+        "(SELECT * EXCLUDE ({excludes}), {} FROM {source} PIVOT({aggregates} FOR {pivot_field} IN ({in_values})))",
+        selected.join(", ")
+    );
+    let before: String = chars[..from.end].iter().collect();
+    let after: String = chars[end..].iter().collect();
+    Ok(Cow::Owned(format!("{before} {replacement}{after}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rewrite;
+    use alloc::format;
+
+    #[test]
+    fn leaves_nonpivot_and_unsupported_shapes_unchanged() {
+        for sql in [
+            "SELECT 'PIVOT(--literal)' AS s",
+            "SELECT * FROM t PIVOT(SUM(v) FOR k IN (1))",
+            "SELECT * FROM (SELECT x,y FROM t) PIVOT(COUNT(x) FOR y IN (NULL))",
+            "SELECT * FROM (SELECT x,y FROM t) PIVOT(COUNT(x) FOR y IN (-1))",
+            "SELECT * FROM (SELECT x,y FROM t) PIVOT(COUNT(x) FOR y IN ('`abc`'))",
+            "SELECT * FROM (SELECT x,y FROM t) PIVOT(COUNT(x) FOR y IN (' abc '))",
+        ] {
+            assert_eq!(rewrite(sql).unwrap(), sql);
+        }
+    }
+
+    #[test]
+    fn comment_markers_in_literals_do_not_block_pivot() {
+        let sql =
+            "SELECT 'a--b' AS s, n_1 FROM (SELECT x,y FROM t) PIVOT(COUNT(x) AS n FOR y IN (1))";
+        let out = rewrite(sql).unwrap();
+        assert!(out.contains("'a--b'"));
+        assert!(out.contains("__bq_pivot_"));
+    }
+
+    #[test]
+    fn long_and_unterminated_labels_do_not_expand_or_panic() {
+        let alias = "a".repeat(129);
+        let sql = format!(
+            "SELECT * FROM (SELECT x,y FROM t) PIVOT(COUNT(x) AS n FOR y IN (1 AS {alias}))"
+        );
+        assert_eq!(rewrite(&sql).unwrap(), sql);
+        let invalid = "SELECT * FROM (SELECT x,y FROM t) PIVOT(COUNT(x) FOR y IN ('))";
+        assert!(rewrite(invalid).is_err());
+    }
+}

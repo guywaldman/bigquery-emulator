@@ -1181,6 +1181,7 @@ fn rewrite_membership(sql: String) -> Result<String, &'static str> {
     let mut out = String::new();
     let mut i = 0;
     let mut next_cancel_check = 0;
+    let mut struct_prefix = None;
     while i < chars.len() {
         if i >= next_cancel_check {
             crate::cancellation::check()?;
@@ -1365,6 +1366,35 @@ fn rewrite_membership(sql: String) -> Result<String, &'static str> {
                         return Err("IN subquery must return one column");
                     }
                     let query = &operands[0];
+                    if let Some(expression) =
+                        struct_unnest_membership(&left, query, negated, "__bq_struct_in_")
+                    {
+                        if struct_prefix.is_none() {
+                            let words = crate::recursive_sets::tokens(&chars)?;
+                            let mut prefix = "__bq_struct_in_".to_string();
+                            while {
+                                let upper = prefix.to_ascii_uppercase();
+                                words.iter().any(|w| w.word.starts_with(&upper))
+                            } {
+                                if prefix.len() > 64 {
+                                    return Err("struct membership internal name limit exceeded");
+                                }
+                                prefix.push('_');
+                            }
+                            struct_prefix = Some(prefix);
+                        }
+                        let prefix = struct_prefix.as_deref().unwrap();
+                        let expression = if prefix == "__bq_struct_in_" {
+                            expression
+                        } else {
+                            struct_unnest_membership(&left, query, negated, prefix)
+                                .ok_or("invalid struct membership")?
+                        };
+                        out.truncate(start);
+                        out.push_str(&expression);
+                        i = finish;
+                        continue;
+                    }
                     out.truncate(start);
                     out.push_str(&format!("list_extract(list_transform([{left}], lambda v: CASE WHEN v IS NULL THEN NULL ELSE struct_pack(nan := (typeof(v) IN ('DOUBLE', 'FLOAT') AND coalesce(isnan(TRY_CAST(v AS DOUBLE)), FALSE)), value := v) END), 1) {}IN (SELECT CASE WHEN COLUMNS(*) IS NULL THEN NULL ELSE struct_pack(nan := FALSE, value := COLUMNS(*)) END FROM ({query}) AS __bq_in)", if negated { "NOT " } else { "" }));
                     i = finish;
@@ -1453,6 +1483,53 @@ fn rewrite_membership(sql: String) -> Result<String, &'static str> {
         i += 1;
     }
     Ok(out)
+}
+
+fn struct_unnest_membership(
+    left: &str,
+    query: &str,
+    negated: bool,
+    prefix: &str,
+) -> Option<String> {
+    let value = left.trim();
+    let chars: Vec<char> = value.chars().collect();
+    if chars.contains(&'[') {
+        return None;
+    }
+    let tuple = chars.first() == Some(&'(')
+        && crate::function_args(&chars, 0)
+            .ok()
+            .is_some_and(|(items, end)| items.len() > 1 && end == chars.len());
+    let upper = value.to_ascii_uppercase();
+    if !tuple && !upper.starts_with("STRUCT_PACK(") && !upper.contains(" AS STRUCT(") {
+        return None;
+    }
+    let query = query.trim();
+    let body = query
+        .get(..6)?
+        .eq_ignore_ascii_case("SELECT")
+        .then(|| query[6..].trim())?;
+    let open = body
+        .get(..6)?
+        .eq_ignore_ascii_case("UNNEST")
+        .then(|| body[6..].trim_start())?;
+    let chars: Vec<char> = open.chars().collect();
+    if chars.first() != Some(&'(') {
+        return None;
+    }
+    let (args, end) = crate::function_args(&chars, 0).ok()?;
+    if args.len() != 1 || chars[end..].iter().any(|c| !c.is_whitespace()) {
+        return None;
+    }
+    let array = &args[0];
+    let result = format!(
+        "list_extract(list_transform([{left}], lambda {prefix}l: list_extract(list_transform([list_transform({array}, lambda {prefix}r: bq_struct_eq({prefix}l, {prefix}r))], lambda {prefix}m: CASE WHEN list_contains({prefix}m, TRUE) THEN TRUE WHEN len(list_filter({prefix}m, lambda {prefix}v: {prefix}v IS NULL)) > 0 THEN NULL ELSE FALSE END), 1)), 1)"
+    );
+    Some(if negated {
+        format!("NOT ({result})")
+    } else {
+        result
+    })
 }
 
 fn window_aliases(sql: &str) -> Result<Option<(usize, Vec<String>)>, &'static str> {

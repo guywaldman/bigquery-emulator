@@ -1057,3 +1057,29 @@ async fn temporary_sql_aggregate_function_executes_in_script() {
     assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
     assert_eq!(body["rows"][0]["f"][0]["v"], "14");
 }
+
+#[tokio::test]
+async fn nested_delete_preserves_array_order_and_counts_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    let app = bq_rest::router(
+        engine,
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, _) = query(
+        &app,
+        "CREATE TABLE `p.d.t` AS SELECT 1 AS id, [3,1,2,1] AS a",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = query(&app, "UPDATE `p.d.t` SET (DELETE a WHERE a=1) WHERE id=1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["numDmlAffectedRows"], "1");
+    let (status, body) = query(&app, "SELECT a FROM `p.d.t`").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["schema"]["fields"][0]["mode"], "REPEATED");
+    assert_eq!(body["rows"][0]["f"][0]["v"], json!([{"v":"3"},{"v":"2"}]));
+}

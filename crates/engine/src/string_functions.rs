@@ -1952,6 +1952,97 @@ impl VArrowScalar for RegexpReplace {
     }
 }
 
+struct RegexpExtractAllBytes;
+impl VArrowScalar for RegexpExtractAllBytes {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Binary, DataType::Binary],
+            DataType::List(Arc::new(Field::new("item", DataType::Binary, true))),
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+        let patterns = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+        let mut output = duckdb::arrow::array::builder::ListBuilder::new(BinaryBuilder::new());
+        let mut cache: Option<(String, regex::bytes::Regex)> = None;
+        for row in 0..input.num_rows() {
+            if values.is_null(row) || patterns.is_null(row) {
+                output.append(false);
+                continue;
+            }
+            let raw_pattern = patterns.value(row);
+            if raw_pattern.len() > 1024 * 1024 {
+                return Err("Invalid regular expression".into());
+            }
+            let pattern = if raw_pattern.is_ascii() {
+                std::borrow::Cow::Borrowed(std::str::from_utf8(raw_pattern).unwrap())
+            } else {
+                let mut pattern = String::with_capacity(raw_pattern.len());
+                let mut backslashes = 0usize;
+                for byte in raw_pattern {
+                    if !byte.is_ascii() && backslashes % 2 == 1 {
+                        return Err("Invalid regular expression".into());
+                    }
+                    backslashes = if *byte == b'\\' { backslashes + 1 } else { 0 };
+                    if byte.is_ascii() {
+                        pattern.push(char::from(*byte));
+                    } else {
+                        pattern.push_str(&format!("\\x{byte:02X}"));
+                    }
+                }
+                std::borrow::Cow::Owned(pattern)
+            };
+            if cache
+                .as_ref()
+                .is_none_or(|(previous, _)| previous != pattern.as_ref())
+            {
+                let compiled = regex::bytes::RegexBuilder::new(&pattern)
+                    .unicode(false)
+                    .build()
+                    .map_err(|_| "Invalid regular expression")?;
+                if compiled.captures_len() > 2 {
+                    return Err("Regular expression has more than one capturing group".into());
+                }
+                cache = Some((pattern.into_owned(), compiled));
+            }
+            let regex = &cache.as_ref().unwrap().1;
+            let value = values.value(row);
+            let mut offset = 0usize;
+            let mut work = 0usize;
+            while let Some(captures) = regex.captures_at(value, offset) {
+                let whole = captures.get(0).unwrap();
+                let empty = whole.start() == whole.end();
+                if empty && whole.end() == value.len() && !value.is_empty() {
+                    break;
+                }
+                let matched = captures
+                    .get(if regex.captures_len() == 1 { 0 } else { 1 })
+                    .map_or(&[][..], |m| m.as_bytes());
+                work = work.saturating_add(matched.len() + 1);
+                if work > 10 * 1024 * 1024 {
+                    return Err("Regexp result too large".into());
+                }
+                output.values().append_value(matched);
+                offset = if empty { whole.end() + 1 } else { whole.end() };
+                if offset > value.len() {
+                    break;
+                }
+            }
+            output.append(true);
+        }
+        Ok(Arc::new(output.finish()))
+    }
+}
+
 struct RegexpExtract;
 impl VArrowScalar for RegexpExtract {
     type State = ();
@@ -3049,6 +3140,8 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<RegexpContains>("bq_regexp_contains")?;
     db.register_scalar_function::<RegexpReplace>("bq_regexp_replace")?;
     db.register_scalar_function::<RegexpExtract>("bq_regexp_extract")?;
+    db.register_scalar_function::<RegexpExtractAllBytes>("bq_regexp_extract_all_bytes")?;
+    db.execute_batch("CREATE OR REPLACE MACRO bq_internal.regexp_extract_all (v VARCHAR, p VARCHAR) AS CASE WHEN v IS NULL OR p IS NULL THEN NULL WHEN bq_regex_capture_count(p) = 0 THEN main.regexp_extract_all(v, p, 0) ELSE main.regexp_extract_all(v, p, 1) END, (v BLOB, p BLOB) AS bq_regexp_extract_all_bytes(v, p)")?;
     db.register_scalar_function::<RegexpInstr>("bq_regexp_instr")?;
     db.register_scalar_function::<Substr>("bq_substr")
 }

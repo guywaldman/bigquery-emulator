@@ -441,3 +441,92 @@ fn json_parameter_indices_preserve_bindings_and_reject_overlap() {
         "[{\"v\":11},{\"v\":99}]"
     );
 }
+
+#[test]
+fn nested_delete_filters_arrays_atomically() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.query("p", "CREATE TABLE `p.d.t` AS SELECT 1 AS id, [1,2,3] AS a UNION ALL SELECT 2, CAST(NULL AS ARRAY<INT64>)", &json!({})).unwrap();
+    e.query(
+        "p",
+        "UPDATE `p.d.t` SET (DELETE a WHERE a=2) WHERE id=1",
+        &json!({}),
+    )
+    .unwrap();
+    assert_eq!(
+        e.query("p", "SELECT a FROM `p.d.t` WHERE id=1", &json!({}))
+            .unwrap()
+            .rows[0]["a"],
+        json!([1, 3])
+    );
+    assert!(
+        e.query(
+            "p",
+            "UPDATE `p.d.t` SET (DELETE a WHERE TRUE) WHERE id IN (1,2)",
+            &json!({})
+        )
+        .is_err()
+    );
+    assert_eq!(
+        e.query("p", "SELECT a FROM `p.d.t` WHERE id=1", &json!({}))
+            .unwrap()
+            .rows[0]["a"],
+        json!([1, 3])
+    );
+    assert!(
+        e.query(
+            "p",
+            "UPDATE `p.d.t` SET (DELETE a WHERE 1) WHERE id=1",
+            &json!({})
+        )
+        .is_err()
+    );
+    let params = json!({"queryParameters":[{"name":"a","parameterType":{"type":"INT64"},"parameterValue":{"value":"3"}},{"name":"id","parameterType":{"type":"INT64"},"parameterValue":{"value":"1"}}]});
+    let r = e
+        .query(
+            "p",
+            "UPDATE `p.d.t` SET (DELETE a WHERE a=@a) WHERE id=@id",
+            &params,
+        )
+        .unwrap();
+    assert_eq!(r.dml_affected_rows, Some(1));
+    assert_eq!(
+        e.query("p", "SELECT a FROM `p.d.t` WHERE id=1", &json!({}))
+            .unwrap()
+            .rows[0]["a"],
+        json!([1])
+    );
+    let r = e
+        .query(
+            "p",
+            "UPDATE `p.d.t` SET (DELETE a WHERE NULL) WHERE id=1",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.dml_affected_rows, Some(1));
+    assert_eq!(
+        e.query("p", "SELECT a FROM `p.d.t` WHERE id=1", &json!({}))
+            .unwrap()
+            .rows[0]["a"],
+        json!([1])
+    );
+    e.query("p", "INSERT INTO `p.d.t` VALUES (3,[5,6,7])", &json!({}))
+        .unwrap();
+    e.query(
+        "p",
+        "UPDATE `p.d.t` SET (DELETE a WITH OFFSET AS ix WHERE ix=1) WHERE id=3",
+        &json!({}),
+    )
+    .unwrap();
+    assert_eq!(
+        e.query("p", "SELECT a FROM `p.d.t` WHERE id=3", &json!({}))
+            .unwrap()
+            .rows[0]["a"],
+        json!([5, 7])
+    );
+    assert!(
+        e.query("p", "UPDATE `p.d.t` SET (DELETE", &json!({}))
+            .is_err()
+    );
+}
