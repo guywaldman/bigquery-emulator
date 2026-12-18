@@ -61,6 +61,82 @@ fn decimal_cast_literal(chars: &[char], mut pos: usize) -> Option<(String, Strin
     Some((value, typ, pos + 1))
 }
 
+fn bignumeric_array_numbers(
+    chars: &[char],
+    mut p: usize,
+    numbers: &mut alloc::collections::BTreeMap<usize, (usize, String)>,
+) -> Result<(), &'static str> {
+    while chars.get(p).is_some_and(|c| c.is_whitespace()) {
+        p += 1;
+    }
+    if chars.get(p) != Some(&'<') {
+        return Ok(());
+    }
+    p += 1;
+    while chars.get(p).is_some_and(|c| c.is_whitespace()) {
+        p += 1;
+    }
+    let start = p;
+    while chars.get(p).is_some_and(|c| c.is_ascii_alphabetic()) {
+        p += 1;
+    }
+    let typ: String = chars[start..p].iter().collect();
+    while chars.get(p).is_some_and(|c| c.is_whitespace()) {
+        p += 1;
+    }
+    if !typ.eq_ignore_ascii_case("BIGNUMERIC") || chars.get(p) != Some(&'>') {
+        return Ok(());
+    }
+    p += 1;
+    while chars.get(p).is_some_and(|c| c.is_whitespace()) {
+        p += 1;
+    }
+    if chars.get(p) != Some(&'[') {
+        return Ok(());
+    }
+    let (items, _) = super::function_args(chars, p)?;
+    let mut offset = p + 1;
+    for item in items {
+        crate::cancellation::check()?;
+        let parts: Vec<char> = item.chars().collect();
+        let mut begin = 0;
+        loop {
+            while parts.get(begin).is_some_and(|c| c.is_whitespace()) {
+                begin += 1;
+            }
+            if let Some(end) = super::skip_comment(&parts, begin)? {
+                begin = end;
+            } else {
+                break;
+            }
+        }
+        let mut end = begin;
+        while parts
+            .get(end)
+            .is_some_and(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | 'e' | 'E'))
+        {
+            end += 1;
+        }
+        let value: String = parts[begin..end].iter().collect();
+        let mut tail = end;
+        loop {
+            while parts.get(tail).is_some_and(|c| c.is_whitespace()) {
+                tail += 1;
+            }
+            if let Some(next) = super::skip_comment(&parts, tail)? {
+                tail = next;
+            } else {
+                break;
+            }
+        }
+        if tail == parts.len() && value.parse::<f64>().is_ok() {
+            numbers.insert(offset + begin, (offset + end, value));
+        }
+        offset += parts.len() + 1;
+    }
+    Ok(())
+}
+
 pub(super) fn type_numbers(sql: &str) -> Result<(String, bool), &'static str> {
     crate::cancellation::check()?;
     let chars: Vec<char> = sql.chars().collect();
@@ -73,10 +149,17 @@ pub(super) fn type_numbers(sql: &str) -> Result<(String, bool), &'static str> {
     let mut order_stack = Vec::new();
     let mut order_by = false;
     let mut next_cancel_check = 0;
+    let mut bignumeric_numbers = alloc::collections::BTreeMap::new();
     while i < chars.len() {
         if i >= next_cancel_check {
             crate::cancellation::check()?;
             next_cancel_check = i.saturating_add(1024);
+        }
+        if let Some((end, value)) = bignumeric_numbers.remove(&i) {
+            out.push_str(&format!("BIGNUMERIC '{value}'"));
+            i = end;
+            last_word.clear();
+            continue;
         }
         if let Some(end) = super::skip_comment(&chars, i)? {
             out.extend(chars[i..end].iter());
@@ -112,6 +195,9 @@ pub(super) fn type_numbers(sql: &str) -> Result<(String, bool), &'static str> {
             }
             let word: String = chars[start..i].iter().collect();
             let upper = word.to_ascii_uppercase();
+            if upper == "ARRAY" {
+                bignumeric_array_numbers(&chars, i, &mut bignumeric_numbers)?;
+            }
             if matches!(upper.as_str(), "CAST" | "SAFE_CAST")
                 && let Some((value, typ, end)) = decimal_cast_literal(&chars, i)
             {

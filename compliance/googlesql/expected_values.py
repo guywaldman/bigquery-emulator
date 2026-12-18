@@ -49,6 +49,18 @@ def verified_error(expected, status, response):
     ):
         return False
     message = error.get("message", "")
+    if re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*Illegal NULL separator in STRING_AGG\s*",
+        expected,
+        re.I,
+    ):
+        return message == "Illegal NULL separator in STRING_AGG"
+    if re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*The provided JSON input is not an integer\s*",
+        expected,
+        re.I,
+    ):
+        return message == "JSON input is not an integer"
     if re.match(r"^ERROR:\s*generic::out_of_range:\s*division by zero\b", expected, re.I):
         return message.casefold() == "division by zero"
     if re.fullmatch(
@@ -319,23 +331,26 @@ def parse_value(text, typ):
 
 def parse_dml_expected(text):
     match = re.fullmatch(
-        r"\s*STRUCT\s*<\s*num_rows_modified\s+INT64\s*,\s*all_rows\s+ARRAY\s*<>\s*>\s*\{(.*)\}\s*",
+        r"\s*STRUCT\s*<\s*num_rows_modified\s+INT64\s*,\s*all_rows\s+ARRAY\s*<>\s*(,\s*returning_rows\s+ARRAY\s*<>\s*)?>\s*\{(.*)\}\s*",
         text,
         re.I | re.S,
     )
     if not match:
         raise Unsupported("DML result envelope")
-    values = split_items(match[1])
-    if len(values) != 2 or not re.fullmatch(r"\d+", values[0]):
+    values = split_items(match[2])
+    if len(values) != (3 if match[1] else 2) or not re.fullmatch(r"\d+", values[0]):
         raise Unsupported("DML result values")
-    rows = parse_value(values[1], Type("ARRAY"))
-    if (
-        not isinstance(rows, Sequence)
-        or rows.element_type is None
-        or rows.element_type.kind != "STRUCT"
-    ):
-        raise Unsupported("DML row type")
-    return int(values[0]), (rows.element_type, rows)
+    parsed = []
+    for value in values[1:]:
+        rows = parse_value(value, Type("ARRAY"))
+        if (
+            not isinstance(rows, Sequence)
+            or rows.element_type is None
+            or rows.element_type.kind != "STRUCT"
+        ):
+            raise Unsupported("DML row type")
+        parsed.append((rows.element_type, rows))
+    return int(values[0]), parsed[0], parsed[1] if len(parsed) == 2 else None
 
 
 def parse_null_array_expected(text):

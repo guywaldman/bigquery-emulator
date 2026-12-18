@@ -365,7 +365,7 @@ fn simple_union(sql: &mut String, unions: &[core::ops::Range<usize>]) -> Result<
         if !prefix.eq_ignore_ascii_case("SELECT") || !part[6..].starts_with(char::is_whitespace) {
             return Ok(());
         }
-        let wrapped = format!("({})", part[6..].trim());
+        let wrapped = format!("({}\n)", part[6..].trim());
         let chars: Vec<char> = wrapped.chars().collect();
         let (columns, end) = super::function_args(&chars, 0)?;
         if end != chars.len() || columns.is_empty() {

@@ -97,6 +97,8 @@ pub(crate) fn query(
         "JSON_ARRAY_INSERT path must end in an array index",
         "JSON_VALUE_ARRAY cannot return an array containing NULL",
         "invalid JSON conversion to INT64",
+        "JSON number has a fractional part",
+        "JSON input is not an integer",
         "invalid JSON conversion to BOOL",
         "invalid JSON conversion to STRING",
     ]

@@ -59,6 +59,11 @@ CREATE OR REPLACE MACRO bq_internal.json_int64(v, safe := false) AS
              (json_type(v) = 'DOUBLE' AND trunc(TRY_CAST(v AS DOUBLE)) = TRY_CAST(v AS DOUBLE)))
              AND TRY_CAST(json_extract_string(v, '$') AS BIGINT) IS NOT NULL
              THEN TRY_CAST(json_extract_string(v, '$') AS BIGINT)
+         WHEN NOT safe AND typeof(v) = 'JSON' AND json_type(v) = 'DOUBLE'
+              AND trunc(TRY_CAST(v AS DOUBLE)) <> TRY_CAST(v AS DOUBLE)
+              THEN error('JSON number has a fractional part')
+         WHEN NOT safe AND typeof(v) = 'JSON' AND json_type(v) NOT IN ('BIGINT', 'UBIGINT', 'DOUBLE')
+              THEN error('JSON input is not an integer')
          WHEN NOT safe THEN error('invalid JSON conversion to INT64') END;
 CREATE OR REPLACE MACRO bq_internal.json_bool(v, safe := false) AS
     CASE WHEN v IS NULL THEN NULL

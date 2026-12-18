@@ -487,7 +487,7 @@ try:
                         record("pass" if matches else "failure_result", str(j)[:300])
                         continue
                     if re.match(r"\s*STRUCT\s*<\s*num_rows_modified\b", ex, re.I):
-                        affected, parsed = parse_dml_expected(ex)
+                        affected, parsed, returning = parse_dml_expected(ex)
                         target = re.match(
                             r"\s*(?:INSERT(?:\s+INTO)?|UPDATE|DELETE(?:\s+FROM)?|MERGE(?:\s+INTO)?)\s+([A-Za-z_][A-Za-z_0-9]*)\b",
                             sql,
@@ -514,13 +514,16 @@ try:
                         ) == affected and compare_response(
                             fetch_pages(url, state), parsed
                         )
+                        if returning is not None:
+                            matches = matches and compare_response(fetch_pages(url, j), returning)
+                            flags["mapped_numeric_type"] = type_mapped(*returning)
                     else:
                         parsed = parse_expected(ex)
                         aliases = re.findall(
                             r"\bAS\s+`?([A-Za-z_][A-Za-z_0-9]*)`?", sql, re.I
                         )
                         matches = compare_response(fetch_pages(url, j), parsed, aliases)
-                    flags["mapped_numeric_type"] = type_mapped(*parsed)
+                    flags["mapped_numeric_type"] = flags.get("mapped_numeric_type", False) or type_mapped(*parsed)
                     flags["nondeterministic_golden"] = (
                         "NOTE: Reference implementation reports non-determinism." in ex
                     )

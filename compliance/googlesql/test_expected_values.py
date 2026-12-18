@@ -103,11 +103,12 @@ class ExpectedValuesTest(unittest.TestCase):
             parse_expected('ARRAY<STRUCT<JSON>>[{{"a": Infinity}}]')
 
     def test_dml_state_checks_names_types_and_values(self):
-        count, parsed = parse_dml_expected(
+        count, parsed, returning = parse_dml_expected(
             "STRUCT<num_rows_modified INT64, all_rows ARRAY<>>{2, "
             'ARRAY<STRUCT<id INT64, value STRING>>[unknown order: {1, "x"}, {2, NULL}]}'
         )
         self.assertEqual(count, 2)
+        self.assertIsNone(returning)
         actual = response(
             [{"name": "id", "type": "INTEGER"}, {"name": "value", "type": "STRING"}],
             [{"f": [{"v": "2"}, {"v": None}]}, {"f": [{"v": "1"}, {"v": "x"}]}],
@@ -128,6 +129,41 @@ class ExpectedValuesTest(unittest.TestCase):
         self.assertTrue(compare_response(actual, parsed))
         actual["schema"]["fields"][0]["type"] = "FLOAT"
         self.assertFalse(compare_response(actual, parsed))
+
+    def test_dml_returning_requires_typed_rows_and_names(self):
+        count, table, returning = parse_dml_expected(
+            "STRUCT<num_rows_modified INT64, all_rows ARRAY<>, returning_rows ARRAY<>>"
+            "{1, ARRAY<STRUCT<id INT64>>[{7}], "
+            'ARRAY<STRUCT<value STRING>>[{"x"}]}'
+        )
+        self.assertEqual(count, 1)
+        state = response([{"name": "id", "type": "INTEGER"}], [{"f": [{"v": "7"}]}])
+        result = response([{"name": "value", "type": "STRING"}], [{"f": [{"v": "x"}]}])
+        self.assertTrue(compare_response(state, table))
+        self.assertTrue(compare_response(result, returning))
+        result["rows"][0]["f"][0]["v"] = "wrong"
+        self.assertFalse(compare_response(result, returning))
+        result["rows"][0]["f"][0]["v"] = "x"
+        result["schema"]["fields"][0]["type"] = "BYTES"
+        self.assertFalse(compare_response(result, returning))
+        result["schema"]["fields"][0]["type"] = "STRING"
+        result["schema"]["fields"][0]["name"] = "wrong"
+        self.assertFalse(compare_response(result, returning))
+
+    def test_verified_json_and_separator_errors_are_specific(self):
+        def error(message):
+            return {"error": {"message": message, "errors": [{"reason": "invalidQuery"}]}}
+
+        json_expected = "ERROR: generic::out_of_range: The provided JSON input is not an integer"
+        self.assertTrue(verified_error(json_expected, 400, error("JSON input is not an integer")))
+        self.assertFalse(verified_error(json_expected, 400, error("JSON number has a fractional part")))
+        self.assertFalse(verified_error(json_expected, 500, error("JSON input is not an integer")))
+        wrong_reason = error("JSON input is not an integer")
+        wrong_reason["error"]["errors"][0]["reason"] = "notFound"
+        self.assertFalse(verified_error(json_expected, 400, wrong_reason))
+        separator = "ERROR: generic::out_of_range: Illegal NULL separator in STRING_AGG"
+        self.assertTrue(verified_error(separator, 400, error("Illegal NULL separator in STRING_AGG")))
+        self.assertFalse(verified_error(separator, 400, error("Invalid query")))
 
     def test_unordered_array_and_nested_struct(self):
         parsed = parse_expected(

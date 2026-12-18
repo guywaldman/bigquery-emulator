@@ -377,6 +377,29 @@ async fn string_agg_preserves_binary_values() {
 }
 
 #[tokio::test]
+async fn json_integer_errors_distinguish_type_and_fraction() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    for (sql, expected) in [
+        ("SELECT INT64(JSON '\"4\"')", "JSON input is not an integer"),
+        (
+            "SELECT INT64(JSON '10.1')",
+            "JSON number has a fractional part",
+        ),
+    ] {
+        let (status, body) = query(&app, sql).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["message"], expected);
+    }
+    let (status, body) = query(&app, "SELECT SAFE.INT64(JSON '10.1') AS v").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["rows"][0]["f"][0]["v"].is_null());
+}
+
+#[tokio::test]
 async fn final_arrays_reject_null_elements() {
     let dir = tempfile::tempdir().unwrap();
     let app = bq_rest::router(
@@ -840,4 +863,21 @@ async fn bignumeric_order_works_for_computed_and_array_subqueries() {
         body["rows"],
         json!([{"f":[{"v":"-123456789"},{"v":"0"}]},{"f":[{"v":"-1000"},{"v":"1"}]},{"f":[{"v":"3"},{"v":"2"}]},{"f":[{"v":"222"},{"v":"3"}]}])
     );
+}
+
+#[tokio::test]
+async fn array_reduce_index_and_ignore_nulls_use_original_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(
+        &app,
+        "SELECT ARRAY_REDUCE([10,NULL,30], 0, (a,x,i)->a+x*(i+1), ignore_nulls => true) AS v",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
+    assert_eq!(body["rows"], json!([{"f":[{"v":"100"}]}]));
 }

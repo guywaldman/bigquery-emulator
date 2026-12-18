@@ -3,6 +3,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 mod arithmetic;
+mod array_reduce;
 mod array_search;
 mod array_struct;
 mod array_zip;
@@ -1138,6 +1139,24 @@ fn rewrite_functions_mode(
                         if nesting != 0 {
                             return Err("unterminated array");
                         }
+                        if ty.eq_ignore_ascii_case("BIGNUMERIC") {
+                            let (items, _) = function_args(&chars[literal..end], 0)?;
+                            let mut values = Vec::with_capacity(items.len());
+                            for item in items {
+                                let item = item.trim();
+                                let value = rewrite_functions_mode(item, depth + 1, false, names)?;
+                                values.push(format!(
+                                    "bq_internal.`big_cast`({value}, false, false, false)"
+                                ));
+                            }
+                            if values.is_empty() {
+                                out.push_str("CAST([] AS STRUCT(__bq_bignumeric VARCHAR)[])");
+                            } else {
+                                out.push_str(&format!("[{}]", values.join(", ")));
+                            }
+                            i = end;
+                            continue;
+                        }
                         let struct_type = ty
                             .get(..7)
                             .is_some_and(|s| s.eq_ignore_ascii_case("STRUCT<"))
@@ -2142,8 +2161,7 @@ fn rewrite_functions_mode(
                             let zip_lambda = upper == "ARRAY_ZIP"
                                 && zip_parameters.starts_with('(')
                                 && zip_parameters.ends_with(')');
-                            if (upper == "ARRAY_REDUCE" && (index == 1 || index == 2)) || zip_lambda
-                            {
+                            if (upper == "ARRAY_REDUCE" && (1..=3).contains(&index)) || zip_lambda {
                                 return Ok(format!(
                                     "{parameters}->{}",
                                     rewrite_functions_nested(body, depth + 1, names)?
@@ -2908,38 +2926,7 @@ fn rewrite_functions_mode(
                             "(SELECT CASE WHEN __bq_array IS NULL OR __bq_targets IS NULL THEN NULL ELSE {condition} END FROM (SELECT {array} AS __bq_array, {target} AS __bq_targets))"
                         )
                     }
-                    ("ARRAY_REDUCE", [array, lambda]) => {
-                        let (parameters, expression) = lambda
-                            .split_once("->")
-                            .ok_or("expected array reduce lambda")?;
-                        let parameters = parameters
-                            .trim()
-                            .strip_prefix('(')
-                            .and_then(|s| s.strip_suffix(')'))
-                            .ok_or("expected array reduce parameters")?;
-                        if parameters.split(',').count() != 2 {
-                            return Err("unsupported array reduce lambda");
-                        }
-                        format!(
-                            "(SELECT CASE WHEN starts_with(typeof(list_extract(__bq_reduce_array, 1)), 'STRUCT') THEN error('unsupported array reduce accumulator type') WHEN __bq_reduce_array IS NULL OR len(__bq_reduce_array) = 0 THEN list_extract(__bq_reduce_array, 1) ELSE list_reduce(__bq_reduce_array, lambda {parameters}: CASE WHEN typeof(({expression})) <> typeof(list_extract(__bq_reduce_array, 1)) THEN error('invalid array reduce result type') ELSE ({expression}) END) END FROM (SELECT {array} AS __bq_reduce_array))"
-                        )
-                    }
-                    ("ARRAY_REDUCE", [array, initial, lambda]) => {
-                        let (parameters, expression) = lambda
-                            .split_once("->")
-                            .ok_or("expected array reduce lambda")?;
-                        let parameters = parameters
-                            .trim()
-                            .strip_prefix('(')
-                            .and_then(|s| s.strip_suffix(')'))
-                            .ok_or("expected array reduce parameters")?;
-                        if parameters.split(',').count() != 2 {
-                            return Err("unsupported array reduce lambda");
-                        }
-                        format!(
-                            "(SELECT CASE WHEN typeof(list_extract(__bq_reduce_array, 1)) <> typeof(__bq_reduce_initial) OR starts_with(typeof(__bq_reduce_initial), 'STRUCT') THEN error('unsupported array reduce accumulator type') ELSE list_reduce(__bq_reduce_array, lambda {parameters}: CASE WHEN typeof(({expression})) <> typeof(__bq_reduce_initial) THEN error('invalid array reduce result type') ELSE ({expression}) END, __bq_reduce_initial) END FROM (SELECT {array} AS __bq_reduce_array, {initial} AS __bq_reduce_initial))"
-                        )
-                    }
+                    ("ARRAY_REDUCE", _) => array_reduce::render(&args, names)?,
                     ("ARRAY_IS_DISTINCT", [value]) => {
                         let value = if value.trim().eq_ignore_ascii_case("NULL") {
                             "CAST(NULL AS BIGINT[])"
@@ -4288,7 +4275,9 @@ fn struct_cast_inline(value: &str, fields: &[(String, String)]) -> Result<String
     let mut output = Vec::new();
     for (index, (name, ty)) in fields.iter().enumerate() {
         let field = format!("struct_extract_at({value}, {})", index + 1);
-        let converted = if ty.starts_with("STRUCT(") && ty.ends_with(')') {
+        let converted = if ty == "STRUCT(__bq_bignumeric VARCHAR)" {
+            format!("bq_internal.`big_cast`({field}, false, false, false)")
+        } else if ty.starts_with("STRUCT(") && ty.ends_with(')') {
             let chars: Vec<char> = ty[6..].chars().collect();
             let (parts, _) = function_args(&chars, 0)?;
             let nested = parts
@@ -4349,10 +4338,12 @@ fn struct_scalar_type(ty: &str) -> Option<&'static str> {
         "BOOL" | "BOOLEAN" => Some("BOOLEAN"),
         "BYTES" | "BLOB" => Some("BLOB"),
         "NUMERIC" => Some("DECIMAL(38,9)"),
+        "BIGNUMERIC" => Some("STRUCT(__bq_bignumeric VARCHAR)"),
         "DATE" => Some("DATE"),
         "DATETIME" => Some("TIMESTAMP"),
         "TIMESTAMP" => Some("TIMESTAMPTZ"),
         "TIME" => Some("TIME"),
+        "INTERVAL" => Some("INTERVAL"),
         _ => None,
     }
 }
