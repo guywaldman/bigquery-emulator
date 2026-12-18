@@ -147,14 +147,12 @@ pub fn translate_typed(
                     .is_some_and(|c| c.eq_ignore_ascii_case(&'b'))))
             && matches!(chars.get(i + 2), Some('\'') | Some('"'))
         {
-            out.push_str("BLOB ");
             bytes_string = true;
             raw_string = true;
             i += 2;
             continue;
         }
         if (c == 'b' || c == 'B') && matches!(chars.get(i + 1), Some('\'') | Some('"')) {
-            out.push_str("BLOB ");
             bytes_string = true;
             i += 1;
             continue;
@@ -231,25 +229,13 @@ pub fn translate_typed(
                     out.push_str(&ident(&value));
                 }
             } else if bytes_string {
-                out.push('\'');
-                if raw_string {
-                    let value = if c == '"' {
-                        value.replace("\"\"", "\"").replace('\'', "''")
-                    } else {
-                        value.clone()
-                    };
-                    out.push_str(&value.replace('\\', "\\x5C"));
-                } else if c == '"' {
-                    out.push_str(
-                        &value
-                            .replace("\"\"", "\"")
-                            .replace("\\\"", "\"")
-                            .replace('\'', "''"),
-                    );
-                } else {
-                    out.push_str(&value);
+                use core::fmt::Write;
+                let bytes = literals::decode_bytes(&value, c, raw_string)?;
+                out.push_str("from_hex('");
+                for byte in bytes {
+                    write!(out, "{byte:02x}").map_err(|_| "invalid bytes literal")?;
                 }
-                out.push('\'');
+                out.push_str("')");
             } else {
                 let decoded = literals::decode_string(&value, c, raw_string)?;
                 out.push('\'');
@@ -1749,7 +1735,12 @@ fn rewrite_functions_mode(
                         "CAST"
                     };
                     if target == "VARCHAR" {
-                        out.push_str(&format!("bq_internal.`string_cast`({value})"));
+                        let function = if upper == "SAFE_CAST" {
+                            "safe_string_cast"
+                        } else {
+                            "string_cast"
+                        };
+                        out.push_str(&format!("bq_internal.`{function}`({value})"));
                     } else if target == "BIGINT" {
                         let function = if upper == "SAFE_CAST" {
                             "safe_cast_int64"
@@ -2004,6 +1995,10 @@ fn rewrite_functions_mode(
                         | "DATETIME_DIFF"
                         | "TIME_DIFF"
                         | "TO_HEX"
+                        | "LOWER"
+                        | "UPPER"
+                        | "LCASE"
+                        | "UCASE"
                         | "FORMAT_DATE"
                         | "FORMAT_TIME"
                         | "FORMAT_DATETIME"
@@ -2082,6 +2077,9 @@ fn rewrite_functions_mode(
                         | "TYPEOF"
                         | "RANGE"
                         | "BIT_COUNT"
+                        | "BIT_AND"
+                        | "BIT_OR"
+                        | "BIT_XOR"
                         | "DATE_ADD"
                         | "DATE_SUB"
                         | "DATE_TRUNC"
@@ -2435,6 +2433,42 @@ fn rewrite_functions_mode(
                     ("BIT_LENGTH", [value]) => format!("(bq_internal.`byte_length`({value}) * 8)"),
                     ("TYPEOF", [value]) => format!("bq_type_name(typeof({value}))"),
                     ("RANGE", [start, end]) => format!("bq_internal.`make_range`({start}, {end})"),
+                    ("BIT_AND" | "BIT_OR" | "BIT_XOR", [arg]) => {
+                        let arg = arg.trim();
+                        let (distinct, arg) = if arg
+                            .get(..8)
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("DISTINCT"))
+                            && arg.as_bytes().get(8).is_some_and(u8::is_ascii_whitespace)
+                        {
+                            (true, arg[8..].trim())
+                        } else {
+                            (false, arg)
+                        };
+                        if distinct && window {
+                            return Err("DISTINCT is unsupported for window bit aggregates");
+                        }
+                        let (value, filter) = clause(arg, "WHERE")
+                            .map_or((arg, None), |(value, filter)| {
+                                (value.trim(), Some(filter.trim()))
+                            });
+                        if filter.is_some() && window {
+                            return Err("WHERE is unsupported for window bit aggregates");
+                        }
+                        let value = if value.eq_ignore_ascii_case("NULL") {
+                            "CAST(NULL AS BIGINT)"
+                        } else {
+                            value
+                        };
+                        let value = filter.map_or_else(
+                            || value.to_string(),
+                            |filter| format!("CASE WHEN ({filter}) THEN ({value}) END"),
+                        );
+                        let suffix = if distinct { "_distinct_agg" } else { "_agg" };
+                        format!(
+                            "bq_internal.`{}{suffix}`({value})",
+                            upper.to_ascii_lowercase()
+                        )
+                    }
                     ("BIT_COUNT", [value]) => format!("bq_bit_count({value})"),
                     (function @ ("LPAD" | "RPAD"), [value, length]) => {
                         let value = if value.trim().eq_ignore_ascii_case("NULL") {
@@ -2467,6 +2501,8 @@ fn rewrite_functions_mode(
                             function.to_ascii_lowercase()
                         )
                     }
+                    ("LOWER" | "LCASE", [value]) => format!("bq_internal.`lower_case`({value})"),
+                    ("UPPER" | "UCASE", [value]) => format!("bq_internal.`upper_case`({value})"),
                     ("TO_HEX", [value]) => format!("lower(hex({value}))"),
                     ("SAFE_DIVIDE", [a, b])
                         if [a, b].iter().any(|v| {
@@ -2758,7 +2794,43 @@ fn rewrite_functions_mode(
                         }
                     }
                     ("CONCAT", [value]) => format!("bq_internal.`concat_one`({value})"),
-                    ("CONCAT", [_, _, ..]) => format!("(({}))", args.join(") || (")),
+                    ("CONCAT", [_, _, ..]) => {
+                        if args
+                            .iter()
+                            .any(|value| value.trim().eq_ignore_ascii_case("NULL"))
+                        {
+                            let exemplar = args
+                                .iter()
+                                .position(|value| !value.trim().eq_ignore_ascii_case("NULL"));
+                            let null = exemplar.map_or_else(
+                                || "CAST(NULL AS VARCHAR)".into(),
+                                |index| format!("cast_to_type(NULL, bq_internal.`concat_one`(__bq_concat.c{index}))"),
+                            );
+                            let fields: Vec<_> = args
+                                .iter()
+                                .enumerate()
+                                .map(|(index, value)| format!("c{index} := ({value})"))
+                                .collect();
+                            let values: Vec<_> = args
+                                .iter()
+                                .enumerate()
+                                .map(|(index, value)| {
+                                    if value.trim().eq_ignore_ascii_case("NULL") {
+                                        null.clone()
+                                    } else {
+                                        format!("__bq_concat.c{index}")
+                                    }
+                                })
+                                .collect();
+                            format!(
+                                "list_extract(list_transform([struct_pack({})], lambda __bq_concat: (({}))), 1)",
+                                fields.join(", "),
+                                values.join(") || (")
+                            )
+                        } else {
+                            format!("(({}))", args.join(") || ("))
+                        }
+                    }
                     ("ELEMENTWISE_SUM" | "ELEMENTWISE_AVG", [value]) => {
                         let function = if upper == "ELEMENTWISE_SUM" {
                             "elementwise_sum"

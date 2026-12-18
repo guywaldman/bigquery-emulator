@@ -444,3 +444,28 @@ CREATE OR REPLACE MACRO bq_internal.elementwise_avg_having_distinct
     (a FLOAT[], k, maximum BOOLEAN) AS bq_internal.elem_avg_float_matrix(list_distinct(bq_internal.elementwise_having_values(a, k, maximum))),
     (a DOUBLE[], k, maximum BOOLEAN) AS bq_internal.elem_avg_float_matrix(list_distinct(bq_internal.elementwise_having_values(a, k, maximum))),
     (a DECIMAL(38,9)[], k, maximum BOOLEAN) AS error('NUMERIC elementwise average is unsupported');
+CREATE OR REPLACE MACRO bq_internal.bit_and_agg
+    (a BLOB) AS from_hex(substr(hex(CAST(main.bit_and(CAST('\x00'::BLOB || a AS BIT)) AS BLOB)), 3)),
+    (a) AS main.bit_and(a);
+CREATE OR REPLACE MACRO bq_internal.bit_or_agg
+    (a BLOB) AS from_hex(substr(hex(CAST(main.bit_or(CAST('\x00'::BLOB || a AS BIT)) AS BLOB)), 3)),
+    (a) AS main.bit_or(a);
+CREATE OR REPLACE MACRO bq_internal.bit_xor_agg
+    (a BLOB) AS from_hex(substr(hex(CAST(main.bit_xor(CAST('\x00'::BLOB || a AS BIT)) AS BLOB)), 3)),
+    (a) AS main.bit_xor(a);
+CREATE OR REPLACE MACRO bq_internal.bit_and_distinct_agg
+    (a BLOB) AS from_hex(substr(hex(CAST(main.bit_and(DISTINCT CAST('\x00'::BLOB || a AS BIT)) AS BLOB)), 3)),
+    (a) AS main.bit_and(DISTINCT a);
+CREATE OR REPLACE MACRO bq_internal.bit_or_distinct_agg
+    (a BLOB) AS from_hex(substr(hex(CAST(main.bit_or(DISTINCT CAST('\x00'::BLOB || a AS BIT)) AS BLOB)), 3)),
+    (a) AS main.bit_or(DISTINCT a);
+CREATE OR REPLACE MACRO bq_internal.bit_xor_distinct_agg
+    (a BLOB) AS from_hex(substr(hex(CAST(main.bit_xor(DISTINCT CAST('\x00'::BLOB || a AS BIT)) AS BLOB)), 3)),
+    (a) AS main.bit_xor(DISTINCT a);
+
+CREATE OR REPLACE MACRO bq_internal.lower_case
+    (x BLOB) AS bq_bytes_ascii_case(x, false),
+    (x VARCHAR) AS main.lower(x);
+CREATE OR REPLACE MACRO bq_internal.upper_case
+    (x BLOB) AS bq_bytes_ascii_case(x, true),
+    (x VARCHAR) AS main.upper(x);

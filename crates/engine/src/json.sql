@@ -51,7 +51,8 @@ CREATE OR REPLACE MACRO bq_internal.lax_bool(v) AS
     WHEN json_type(v) = 'VARCHAR' AND lower(json_extract_string(v,'$')) IN ('true','false') THEN CAST(json_extract_string(v,'$') AS BOOLEAN)
     ELSE NULL END;
 CREATE OR REPLACE MACRO bq_internal.lax_string(v) AS
-    CASE WHEN json_type(v) IN ('VARCHAR','BIGINT','UBIGINT','DOUBLE','BOOLEAN') THEN json_extract_string(v,'$') ELSE NULL END;
+    CASE WHEN json_type(v) = 'DOUBLE' THEN bq_json_lax_number(CAST(v AS VARCHAR))
+    WHEN json_type(v) IN ('VARCHAR','BIGINT','UBIGINT','BOOLEAN') THEN json_extract_string(v,'$') ELSE NULL END;
 CREATE OR REPLACE MACRO bq_internal.json_int64(v, safe := false) AS
     CASE WHEN v IS NULL THEN NULL
          WHEN typeof(v) = 'JSON' AND (

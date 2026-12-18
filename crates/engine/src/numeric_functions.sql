@@ -103,10 +103,14 @@ CREATE OR REPLACE MACRO bq_internal.ieee_divide(x, y) AS main."/"(
 CREATE OR REPLACE MACRO bq_internal.is_nan(x) AS isnan(x);
 CREATE OR REPLACE MACRO bq_internal.is_inf(x) AS isinf(x);
 CREATE OR REPLACE MACRO bq_internal.string_cast(x) AS
-    CASE WHEN typeof(x) = 'STRUCT(__bq_bignumeric VARCHAR)' THEN json_extract_string(to_json(x), '$.__bq_bignumeric')
+    CASE WHEN typeof(x) = 'BLOB' THEN bq_bytes_to_string(TRY_CAST(x AS BLOB), 'utf8')
+        WHEN typeof(x) = 'STRUCT(__bq_bignumeric VARCHAR)' THEN json_extract_string(to_json(x), '$.__bq_bignumeric')
         WHEN starts_with(typeof(x), 'DECIMAL') AND contains(CAST(x AS VARCHAR), '.')
         THEN rtrim(rtrim(CAST(x AS VARCHAR), '0'), '.')
         ELSE CAST(x AS VARCHAR) END;
+CREATE OR REPLACE MACRO bq_internal.safe_string_cast(x) AS
+    CASE WHEN typeof(x) = 'BLOB' THEN TRY(bq_bytes_to_string(TRY_CAST(x AS BLOB), 'utf8'))
+        ELSE bq_internal.string_cast(x) END;
 CREATE OR REPLACE MACRO bq_internal.generate_uuid() AS CAST(main.uuid() AS VARCHAR);
 
 CREATE OR REPLACE MACRO bq_internal.range_bucket(point, boundaries) AS

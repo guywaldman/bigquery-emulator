@@ -876,6 +876,18 @@ fn operand_end(chars: &[char], start: usize) -> Option<usize> {
     if matches!(c, '\'' | '"') {
         return skip_quoted(chars, start);
     }
+    if c.eq_ignore_ascii_case(&'b') || c.eq_ignore_ascii_case(&'r') {
+        let mut end = start + 1;
+        if chars.get(end).is_some_and(|next| {
+            (c.eq_ignore_ascii_case(&'b') && next.eq_ignore_ascii_case(&'r'))
+                || (c.eq_ignore_ascii_case(&'r') && next.eq_ignore_ascii_case(&'b'))
+        }) {
+            end += 1;
+        }
+        if matches!(chars.get(end), Some('\'' | '"')) {
+            return skip_quoted(chars, end);
+        }
+    }
     if c == '(' {
         let mut depth = 1;
         let mut i = start + 1;

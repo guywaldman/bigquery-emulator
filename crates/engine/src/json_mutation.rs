@@ -16,6 +16,7 @@ struct JsonDmlSet;
 struct JsonParse;
 struct JsonStringify;
 struct JsonQuoteNonfinite;
+struct JsonLaxNumber;
 struct JsonGeography;
 struct JsonKeys;
 struct ContainsSubstr;
@@ -257,6 +258,43 @@ impl VArrowScalar for JsonStringify {
             let value: Value = serde_json::from_str(&normalized)?;
             let mut text = String::new();
             write_json_string(&value, types.value(i), &mut text)?;
+            output.push(Some(text));
+        }
+        Ok(Arc::new(StringArray::from(output)))
+    }
+}
+
+impl VArrowScalar for JsonLaxNumber {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let mut output = Vec::with_capacity(values.len());
+        for i in 0..values.len() {
+            if values.is_null(i) {
+                output.push(None);
+                continue;
+            }
+            let number: f64 = values.value(i).trim().parse()?;
+            if !number.is_finite() {
+                return Err("invalid JSON number".into());
+            }
+            let mut text = serde_json::to_string(&number)?;
+            if let Some(mantissa) = text.strip_suffix(".0") {
+                text = mantissa.to_owned();
+            }
+            if text == "-0" {
+                text = "0".into();
+            }
             output.push(Some(text));
         }
         Ok(Arc::new(StringArray::from(output)))
@@ -1183,6 +1221,7 @@ pub(crate) fn install(db: &Connection) -> Result<(), duckdb::Error> {
     #[cfg(feature = "geo")]
     db.register_scalar_function::<JsonGeography>("bq_json_geography")?;
     db.register_scalar_function::<JsonQuoteNonfinite>("bq_json_quote_nonfinite")?;
+    db.register_scalar_function::<JsonLaxNumber>("bq_json_lax_number")?;
     db.register_scalar_function::<JsonStringify>("bq_json_stringify")
 }
 

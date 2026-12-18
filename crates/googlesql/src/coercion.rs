@@ -91,6 +91,29 @@ fn promote(values: &mut [String]) -> Result<(), &'static str> {
         return Err("incompatible literal types");
     }
     if !kinds.contains(&Kind::Big) {
+        if kinds.contains(&Kind::Numeric)
+            && values.iter().zip(&kinds).all(|(value, kind)| {
+                if *kind != Kind::Float {
+                    return true;
+                }
+                let value = value.trim_start_matches(['+', '-']);
+                let Some((integer, fraction)) = value.split_once('.') else {
+                    return false;
+                };
+                !integer.is_empty()
+                    && !fraction.is_empty()
+                    && integer.len() <= 29
+                    && fraction.len() <= 9
+                    && integer.bytes().all(|c| c.is_ascii_digit())
+                    && fraction.bytes().all(|c| c.is_ascii_digit())
+            })
+        {
+            for (value, kind) in values.iter_mut().zip(kinds) {
+                if kind == Kind::Float {
+                    *value = format!("CAST({value} AS NUMERIC)");
+                }
+            }
+        }
         return Ok(());
     }
     let float = kinds.contains(&Kind::Float);
@@ -201,6 +224,10 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
             .as_bytes()
             .windows(10)
             .any(|w| w.eq_ignore_ascii_case(b"BIGNUMERIC") || w.eq_ignore_ascii_case(b"BIGDECIMAL"))
+        && !sql
+            .as_bytes()
+            .windows(7)
+            .any(|w| w.eq_ignore_ascii_case(b"NUMERIC"))
     {
         return Ok(Cow::Borrowed(sql));
     }
@@ -313,6 +340,36 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                     out.push(']');
                     i = end;
                     continue;
+                }
+            }
+            if chars[i] == '(' {
+                let mut start = i + 1;
+                while chars.get(start).is_some_and(|c| c.is_whitespace()) {
+                    start += 1;
+                }
+                if chars.get(start..start + 6).is_some_and(|s| {
+                    s.iter()
+                        .zip("SELECT".chars())
+                        .all(|(a, b)| a.eq_ignore_ascii_case(&b))
+                }) {
+                    let end = super::lexer::parenthesis_end(&chars, i)?;
+                    let body = &chars[i + 1..end - 1];
+                    if body.windows(7).any(|w| {
+                        w.iter()
+                            .zip("NUMERIC".chars())
+                            .all(|(a, b)| a.eq_ignore_ascii_case(&b))
+                    }) && body.windows(5).any(|w| {
+                        w.iter()
+                            .zip("UNION".chars())
+                            .all(|(a, b)| a.eq_ignore_ascii_case(&b))
+                    }) {
+                        let body: String = body.iter().collect();
+                        out.push('(');
+                        out.push_str(&inner(&body, depth + 1)?);
+                        out.push(')');
+                        i = end;
+                        continue;
+                    }
                 }
             }
             match chars[i] {

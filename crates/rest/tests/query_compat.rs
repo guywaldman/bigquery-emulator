@@ -5,6 +5,24 @@ use axum::{
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+#[tokio::test]
+async fn untyped_null_result_has_integer_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(
+        &app,
+        "SELECT NULL AS a FULL UNION DISTINCT CORRESPONDING SELECT NULL AS b",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
+    assert_eq!(body["schema"]["fields"][1]["type"], "INTEGER");
+    assert_eq!(body["rows"][0]["f"], json!([{"v":null},{"v":null}]));
+}
+
 async fn query(app: &axum::Router, sql: &str) -> (StatusCode, Value) {
     let response = app
         .clone()
@@ -880,4 +898,26 @@ async fn array_reduce_index_and_ignore_nulls_use_original_offsets() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
     assert_eq!(body["rows"], json!([{"f":[{"v":"100"}]}]));
+}
+
+#[tokio::test]
+async fn bytes_bit_aggregates_return_bytes_and_validate_lengths() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(&app, "SELECT BIT_AND(x) AS a, BIT_OR(x) AS o, BIT_XOR(DISTINCT x) AS d FROM UNNEST([b'aa', b'ab', b'aa']) x").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["rows"],
+        json!([{"f":[{"v":"YWA="},{"v":"YWM="},{"v":"AAM="}]}])
+    );
+    assert_eq!(body["schema"]["fields"][0]["type"], "BYTES");
+    assert_eq!(
+        query(&app, "SELECT BIT_AND(x) FROM UNNEST([b'a', b'aa']) x")
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
 }

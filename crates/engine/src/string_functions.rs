@@ -133,6 +133,9 @@ impl VArrowScalar for SplitBytes {
             }
             let (value, delimiter) = (a.value(i), b.value(i));
             if delimiter.is_empty() {
+                if value.is_empty() {
+                    result.values().append_value([]);
+                }
                 for byte in value {
                     result.values().append_value([*byte]);
                 }
@@ -421,6 +424,49 @@ fn normalize(input: RecordBatch, fold: bool) -> Result<Arc<dyn Array>, Box<dyn E
     }
     Ok(Arc::new(StringArray::from(output)))
 }
+struct BytesAsciiCase;
+impl VArrowScalar for BytesAsciiCase {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Binary, DataType::Boolean],
+            DataType::Binary,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+        let upper = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        let mut result = BinaryBuilder::new();
+        for i in 0..input.num_rows() {
+            if values.is_null(i) || upper.is_null(i) {
+                result.append_null();
+                continue;
+            }
+            let bytes: Vec<u8> = values
+                .value(i)
+                .iter()
+                .map(|b| {
+                    if upper.value(i) {
+                        b.to_ascii_uppercase()
+                    } else {
+                        b.to_ascii_lowercase()
+                    }
+                })
+                .collect();
+            result.append_value(bytes);
+        }
+        Ok(Arc::new(result.finish()))
+    }
+}
+
 struct SafeUtf8;
 impl VArrowScalar for SafeUtf8 {
     type State = ();
@@ -2915,6 +2961,7 @@ impl VArrowScalar for ScalarTranslate {
 pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<StringToBytes>("bq_string_to_bytes")?;
     db.register_scalar_function::<BytesToString>("bq_bytes_to_string")?;
+    db.register_scalar_function::<BytesAsciiCase>("bq_bytes_ascii_case")?;
     db.register_scalar_function::<SplitSubstr>("bq_split_substr")?;
     db.register_scalar_function::<JsonPretty>("bq_json_pretty")?;
     db.register_scalar_function::<FromProtoPrimitive>("bq_from_proto_primitive")?;

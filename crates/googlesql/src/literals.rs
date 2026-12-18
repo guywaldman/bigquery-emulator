@@ -296,6 +296,20 @@ pub(super) fn type_numbers(sql: &str) -> Result<(String, bool), &'static str> {
 }
 
 pub(super) fn decode_string(value: &str, quote: char, raw: bool) -> Result<String, &'static str> {
+    String::from_utf8(decode_literal(value, quote, raw, true)?)
+        .map_err(|_| "invalid UTF-8 string literal")
+}
+
+pub(super) fn decode_bytes(value: &str, quote: char, raw: bool) -> Result<Vec<u8>, &'static str> {
+    decode_literal(value, quote, raw, false)
+}
+
+fn decode_literal(
+    value: &str,
+    quote: char,
+    raw: bool,
+    unicode_escapes: bool,
+) -> Result<Vec<u8>, &'static str> {
     let chars: Vec<char> = value.chars().collect();
     let mut bytes = Vec::with_capacity(value.len());
     let mut i = 0;
@@ -330,9 +344,19 @@ pub(super) fn decode_string(value: &str, quote: char, raw: bool) -> Result<Strin
                                 .ok_or("invalid hexadecimal escape")?;
                         i += 1;
                     }
+                    if unicode_escapes {
+                        let mut buffer = [0; 4];
+                        bytes.extend_from_slice(
+                            char::from_u32(value)
+                                .ok_or("invalid hexadecimal escape")?
+                                .encode_utf8(&mut buffer)
+                                .as_bytes(),
+                        );
+                        continue;
+                    }
                     value as u8
                 }
-                '0'..='7' => {
+                '0'..='3' => {
                     let mut value = escaped.to_digit(8).unwrap();
                     for _ in 0..2 {
                         value = value * 8
@@ -342,9 +366,22 @@ pub(super) fn decode_string(value: &str, quote: char, raw: bool) -> Result<Strin
                                 .ok_or("invalid octal escape")?;
                         i += 1;
                     }
+                    if unicode_escapes {
+                        let mut buffer = [0; 4];
+                        bytes.extend_from_slice(
+                            char::from_u32(value)
+                                .ok_or("invalid octal escape")?
+                                .encode_utf8(&mut buffer)
+                                .as_bytes(),
+                        );
+                        continue;
+                    }
                     u8::try_from(value).map_err(|_| "invalid octal escape")?
                 }
                 'u' | 'U' => {
+                    if !unicode_escapes {
+                        return Err("Unicode escapes are not allowed in bytes literals");
+                    }
                     let mut value = 0;
                     for _ in 0..if escaped == 'u' { 4 } else { 8 } {
                         value = value * 16
@@ -367,7 +404,7 @@ pub(super) fn decode_string(value: &str, quote: char, raw: bool) -> Result<Strin
             bytes.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
         }
     }
-    String::from_utf8(bytes).map_err(|_| "invalid UTF-8 string literal")
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -382,7 +419,7 @@ mod tests {
         );
         assert_eq!(decode_string(r"a\n", '\'', true).unwrap(), r"a\n");
         assert_eq!(decode_string("a''b", '\'', false).unwrap(), "a'b");
-        assert!(decode_string(r"\xFF", '\'', false).is_err());
+        assert_eq!(decode_string(r"\xFF", '\'', false).unwrap(), "ÿ");
         assert!(decode_string(r"\q", '\'', false).is_err());
     }
 }

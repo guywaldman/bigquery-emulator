@@ -191,7 +191,8 @@ fn arrow_field_inner(field: &arrow_schema::Field, nested: bool) -> Value {
     } else {
         match typ {
             DataType::Boolean => "BOOLEAN",
-            DataType::Int8
+            DataType::Null
+            | DataType::Int8
             | DataType::Int16
             | DataType::Int32
             | DataType::Int64
