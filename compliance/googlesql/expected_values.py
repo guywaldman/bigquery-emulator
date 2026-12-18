@@ -468,12 +468,34 @@ def parse_dml_expected(text):
 
 def parse_null_array_expected(text):
     match = re.fullmatch(
-        r"\s*ARRAY<STRUCT<ARRAY<>>>\s*\[\s*\{\s*ARRAY<([A-Za-z0-9_]+)>\(NULL\)\s*\}\s*\]\s*",
+        r"\s*ARRAY<STRUCT<ARRAY<>>>\s*\[\s*\{\s*(ARRAY<.+>)\(NULL\)\s*\}\s*\]\s*",
         text,
+        re.S,
     )
     if not match:
         raise Unsupported("null array result envelope")
-    return Type("ARRAY", (parse_type(match[1]),))
+    result = parse_type(match[1])
+    if result.kind != "ARRAY" or len(result.children) != 1:
+        raise Unsupported("null array result type")
+    return result
+
+
+def compare_null_array_response(response, expected):
+    fields = response.get("schema", {}).get("fields", [])
+    rows = response.get("rows", [])
+    return (
+        response.get("jobComplete", True)
+        and int(response.get("totalRows", len(rows))) == 1
+        and len(fields) == 2
+        and fields[0].get("name") == "__bq_is_null"
+        and fields[0].get("type") in ("BOOLEAN", "BOOL")
+        and fields[1].get("name") == "__bq_null_array"
+        and schema_matches(expected, fields[1])
+        and len(rows) == 1
+        and len(rows[0].get("f", [])) == 2
+        and str(rows[0]["f"][0].get("v")).lower() == "true"
+        and rows[0]["f"][1].get("v") in (None, [])
+    )
 
 
 def parse_expected(text):

@@ -14,12 +14,12 @@ import urllib.request
 from expected_values import (
     Unsupported,
     compare_response,
+    compare_null_array_response,
     explicit_aliases,
     parse_dml_expected,
     parse_expected,
     parse_null_array_expected,
     parameter_from_field,
-    schema_matches,
     type_mapped,
     verified_error,
 )
@@ -419,15 +419,11 @@ try:
                 if "(NULL)" in ex:
                     try:
                         null_array_type = parse_null_array_expected(ex)
-                        expression = re.fullmatch(
-                            r"\s*SELECT\s+(LAX_[A-Z0-9_]+_ARRAY\s*\(\s*(?:NULL|JSON\s*'[^']*')\s*\))\s*;?\s*",
-                            sql,
-                            re.I,
-                        )
-                        if expression:
+                        statement = sql.strip().rstrip(";").strip()
+                        if re.match(r"^(?:SELECT|WITH)\b", statement, re.I):
                             query = (
-                                "SELECT __bq_null_array IS NULL AS __bq_is_null, __bq_null_array "
-                                "FROM (SELECT " + expression[1] + " AS __bq_null_array)"
+                                "SELECT __bq_null_array IS NULL AS __bq_is_null, __bq_null_probe.* "
+                                "FROM (" + statement + ") AS __bq_null_probe(__bq_null_array)"
                             )
                         else:
                             null_array_type = None
@@ -471,19 +467,7 @@ try:
                     continue
                 try:
                     if null_array_type is not None:
-                        fields = j.get("schema", {}).get("fields", [])
-                        rows = j.get("rows", [])
-                        matches = (
-                            j.get("jobComplete", True)
-                            and int(j.get("totalRows", len(rows))) == 1
-                            and len(fields) == 2
-                            and fields[0].get("type") in ("BOOLEAN", "BOOL")
-                            and schema_matches(null_array_type, fields[1])
-                            and len(rows) == 1
-                            and len(rows[0].get("f", [])) == 2
-                            and str(rows[0]["f"][0].get("v")).lower() == "true"
-                            and rows[0]["f"][1].get("v") in (None, [])
-                        )
+                        matches = compare_null_array_response(j, null_array_type)
                         flags["mapped_numeric_type"] = type_mapped(null_array_type, ())
                         record("pass" if matches else "failure_result", str(j)[:300])
                         continue

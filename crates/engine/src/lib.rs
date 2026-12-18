@@ -1375,6 +1375,7 @@ impl Engine {
                     default,
                     sql,
                     numbered.as_deref().unwrap_or(&translated),
+                    config,
                 )?
             } else {
                 None

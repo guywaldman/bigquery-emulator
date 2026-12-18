@@ -786,6 +786,32 @@ async fn update_json_object_fields_preserves_atomicity() {
         body["rows"][0]["f"][0]["v"],
         "{\"a\":{\"b\":7,\"items\":[null,null,42]}}"
     );
+    let body = json!({
+        "query": "UPDATE `p.d.j` SET j['a']['items'][@index] = @value WHERE id = @id",
+        "useLegacySql": false,
+        "queryParameters": [
+            {"name":"index","parameterType":{"type":"INT64"},"parameterValue":{"value":"1"}},
+            {"name":"value","parameterType":{"type":"INT64"},"parameterValue":{"value":"9"}},
+            {"name":"id","parameterType":{"type":"INT64"},"parameterValue":{"value":"1"}},
+        ],
+    });
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let (status, body) = query(&app, "SELECT j FROM `p.d.j` WHERE id = 1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["rows"][0]["f"][0]["v"],
+        "{\"a\":{\"b\":7,\"items\":[null,9,42]}}"
+    );
 }
 
 #[tokio::test]

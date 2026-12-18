@@ -23,7 +23,7 @@ cargo build -p bq-rest --example googlesql_compliance --features collation,geo,b
 python3 compliance/googlesql/files.py /tmp/googlesql --output-dir /tmp/googlesql-engine-results --server-binary target/debug/examples/googlesql_compliance
 ```
 
-The adapter uses the same REST routes and fixture setup, but allows NULL array elements in final results. Ambiguous array parameter setups remain in the denominator and are reported separately.
+The adapter uses the same REST routes and fixture setup, but allows NULL array elements in final results. Ambiguous array parameter setups remain in the denominator and are reported separately. Typed NULL-array expectations are checked with a row-preserving derived-table probe that verifies nullness and the full element schema.
 
 Both function runs use the same extracted cases; `--legacy-bytes` reproduces the original baseline's literal encoding. The default encodes non-ASCII bytes as escapes. The extractor supports a subset of C++ scalar test cases; it does not represent the entire upstream suite. Some upstream test names are internal driver names rather than SQL function names. Results include each extracted case and its outcome.
 

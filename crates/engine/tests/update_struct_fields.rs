@@ -387,3 +387,57 @@ fn json_subscript_updates_keep_positional_parameter_order() {
         "{\"a\":11,\"b\":22}"
     );
 }
+
+#[test]
+fn json_parameter_indices_preserve_bindings_and_reject_overlap() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.query("p", "CREATE TABLE `p.d.j` (id INT64, j JSON)", &json!({}))
+        .unwrap();
+    e.query("p", "INSERT INTO `p.d.j` VALUES (1, JSON '[]')", &json!({}))
+        .unwrap();
+    let named = json!({"queryParameters":[{"name":"a","parameterType":{"type":"INT64"},"parameterValue":{"value":"0"}},{"name":"b","parameterType":{"type":"INT64"},"parameterValue":{"value":"1"}}]});
+    e.query(
+        "p",
+        "UPDATE `p.d.j` SET j[@a].v = 11, j[@b].v = 22 WHERE id=1",
+        &named,
+    )
+    .unwrap();
+    assert_eq!(
+        e.query(
+            "p",
+            "SELECT TO_JSON_STRING(j) AS v FROM `p.d.j`",
+            &json!({})
+        )
+        .unwrap()
+        .rows[0]["v"],
+        "[{\"v\":11},{\"v\":22}]"
+    );
+    let overlap = json!({"queryParameters":[{"name":"a","parameterType":{"type":"INT64"},"parameterValue":{"value":"0"}},{"name":"b","parameterType":{"type":"INT64"},"parameterValue":{"value":"0"}}]});
+    assert!(
+        e.query(
+            "p",
+            "UPDATE `p.d.j` SET j[@a].v = 1, j[@b].v = 2 WHERE id=1",
+            &overlap
+        )
+        .is_err()
+    );
+    let positional = json!({"queryParameters":[{"parameterType":{"type":"INT64"},"parameterValue":{"value":"1"}},{"parameterType":{"type":"INT64"},"parameterValue":{"value":"99"}},{"parameterType":{"type":"INT64"},"parameterValue":{"value":"1"}}]});
+    e.query(
+        "p",
+        "UPDATE `p.d.j` SET j[?].v = ? WHERE id = ?",
+        &positional,
+    )
+    .unwrap();
+    assert_eq!(
+        e.query(
+            "p",
+            "SELECT TO_JSON_STRING(j) AS v FROM `p.d.j`",
+            &json!({})
+        )
+        .unwrap()
+        .rows[0]["v"],
+        "[{\"v\":11},{\"v\":99}]"
+    );
+}

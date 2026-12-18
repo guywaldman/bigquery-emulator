@@ -3,6 +3,7 @@ import unittest
 from expected_values import (
     Unsupported,
     compare_response,
+    compare_null_array_response,
     explicit_aliases,
     parse_dml_expected,
     parse_expected,
@@ -85,6 +86,37 @@ class ExpectedValuesTest(unittest.TestCase):
         self.assertFalse(
             schema_matches(expected, {"type": "STRING", "mode": "REPEATED"})
         )
+
+    def test_null_struct_array_requires_matching_field_names_and_types(self):
+        expected = parse_null_array_expected("ARRAY<STRUCT<ARRAY<>>>[{ARRAY<STRUCT<a INT64, b STRING>>(NULL)}]")
+        actual = {"type": "RECORD", "mode": "REPEATED", "fields": [{"name":"a", "type":"INTEGER"}, {"name":"b", "type":"STRING"}]}
+        self.assertTrue(schema_matches(expected, actual))
+        actual["fields"][0]["name"] = "wrong"
+        self.assertFalse(schema_matches(expected, actual))
+        actual["fields"][0]["name"] = "a"
+        actual["fields"][1]["type"] = "INTEGER"
+        self.assertFalse(schema_matches(expected, actual))
+
+    def test_null_array_response_requires_null_and_aliases(self):
+        expected = parse_null_array_expected("ARRAY<STRUCT<ARRAY<>>>[{ARRAY<STRUCT<a INT64, b STRING>>(NULL)}]")
+        result = response([{"name":"__bq_is_null", "type":"BOOLEAN"}, {"name":"__bq_null_array", "type":"RECORD", "mode":"REPEATED", "fields":[{"name":"a", "type":"INTEGER"}, {"name":"b", "type":"STRING"}]}], [{"f":[{"v":"true"}, {"v":[]}]}])
+        self.assertTrue(compare_null_array_response(result, expected))
+        result["rows"] = []
+        self.assertFalse(compare_null_array_response(result, expected))
+        result["rows"] = [{"f":[{"v":"true"}, {"v":[]}]}, {"f":[{"v":"true"}, {"v":[]}]}]
+        self.assertFalse(compare_null_array_response(result, expected))
+        result["rows"] = [{"f":[{"v":"true"}, {"v":[]}]}]
+        result["schema"]["fields"].append({"name":"extra", "type":"INTEGER"})
+        self.assertFalse(compare_null_array_response(result, expected))
+        result["schema"]["fields"].pop()
+        result["rows"][0]["f"][0]["v"] = "false"
+        self.assertFalse(compare_null_array_response(result, expected))
+        result["rows"][0]["f"][0]["v"] = "true"
+        result["schema"]["fields"][1]["name"] = "wrong"
+        self.assertFalse(compare_null_array_response(result, expected))
+        result["schema"]["fields"][1]["name"] = "__bq_null_array"
+        result["schema"]["fields"][1]["fields"][0]["name"] = "wrong"
+        self.assertFalse(compare_null_array_response(result, expected))
 
     def test_json_null_is_distinct_from_sql_null(self):
         parsed = parse_expected("ARRAY<STRUCT<JSON, JSON>>[{null, NULL}]")
