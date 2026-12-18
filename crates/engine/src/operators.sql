@@ -5,6 +5,12 @@ CREATE OR REPLACE MACRO bq_internal.subscript(a, i BIGINT) AS
            WHEN i < 0 OR i >= len(a) THEN error('array index out of bounds: ' || CAST(i AS VARCHAR))
            ELSE i + 1 END],
     (a, i VARCHAR) AS a[i];
+CREATE OR REPLACE MACRO bq_internal.range_frame_key
+    (v BIGINT) AS CAST(v AS HUGEINT),
+    (v INTEGER) AS CAST(v AS HUGEINT),
+    (v UINTEGER) AS CAST(v AS HUGEINT),
+    (v UBIGINT) AS CAST(v AS HUGEINT),
+    (v) AS v;
 CREATE OR REPLACE MACRO bq_internal.range_key(r) AS
     struct_pack(lower_present := r.__bq_range_start IS NOT NULL, lower_bound := r.__bq_range_start,
                 upper_missing := r.__bq_range_end IS NULL, upper_bound := r.__bq_range_end);

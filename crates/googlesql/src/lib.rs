@@ -20,6 +20,7 @@ mod quantified;
 mod range_sessionize;
 mod recursive_sets;
 mod value_table;
+mod window_range;
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     format,
@@ -87,6 +88,7 @@ pub fn translate_typed(
     let sql = range_sessionize::rewrite(&sql)?;
     let sql = pipe::rewrite(&sql)?;
     cancellation::check()?;
+    let sql = window_range::rewrite(&sql)?;
     let sql = quantified::rewrite(&sql)?;
     cancellation::check()?;
     let sql = recursive_sets::rewrite(&sql)?;

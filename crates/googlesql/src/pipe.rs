@@ -34,29 +34,7 @@ fn nested(sql: &str, depth: usize) -> Result<Cow<'_, str>, &'static str> {
             i = end;
         } else if chars[i] == '(' {
             let start = i;
-            let mut level = 1usize;
-            i += 1;
-            while i < chars.len() && level > 0 {
-                if i >= next_cancel_check {
-                    crate::cancellation::check()?;
-                    next_cancel_check = i.saturating_add(1024);
-                }
-                if matches!(chars[i], '\'' | '"' | '`') {
-                    i = skip_quoted(&chars, i).ok_or("unterminated quote")?;
-                } else if let Some(end) = skip_comment(&chars, i)? {
-                    i = end;
-                } else {
-                    if chars[i] == '(' {
-                        level += 1;
-                    } else if chars[i] == ')' {
-                        level -= 1;
-                    }
-                    i += 1;
-                }
-            }
-            if level != 0 {
-                return Err("unclosed parenthesis");
-            }
+            i = crate::lexer::parenthesis_end(&chars, start)?;
             if chars[start + 1..i - 1].windows(2).any(|p| p == ['|', '>']) {
                 let inner: String = chars[start + 1..i - 1].iter().collect();
                 let rewritten = nested(&inner, depth + 1)?;

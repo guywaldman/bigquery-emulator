@@ -136,3 +136,32 @@ pub(super) fn function_args(
     }
     Err("unterminated function call")
 }
+
+pub(super) fn parenthesis_end(chars: &[char], open: usize) -> Result<usize, &'static str> {
+    let mut level = 1usize;
+    let mut i = open + 1;
+    let mut check = i;
+    while i < chars.len() {
+        if i >= check {
+            crate::cancellation::check()?;
+            check = i.saturating_add(1024);
+        }
+        if matches!(chars[i], '\'' | '"' | '`') {
+            i = skip_quoted(chars, i).ok_or("unterminated quote")?;
+        } else if let Some(end) = skip_comment(chars, i)? {
+            i = end;
+        } else {
+            if chars[i] == '(' {
+                level += 1;
+            }
+            if chars[i] == ')' {
+                level -= 1;
+                if level == 0 {
+                    return Ok(i + 1);
+                }
+            }
+            i += 1;
+        }
+    }
+    Err("unclosed parenthesis")
+}
