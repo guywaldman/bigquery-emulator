@@ -82,6 +82,12 @@ def verified_error(expected, status, response):
     ):
         return False
     message = error.get("message", "")
+    nested_null = re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*Cannot execute a nested (DELETE|UPDATE|INSERT) statement on a NULL array value\s*",
+        expected,
+    )
+    if nested_null:
+        return message == f"Cannot execute nested {nested_null[1]} on NULL array"
     if re.fullmatch(
         r"ERROR:\s*generic::out_of_range:\s*Unnested arrays under STRICT mode must have equal lengths\s*",
         expected,

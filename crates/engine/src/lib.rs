@@ -64,6 +64,10 @@ pub fn is_script_query(sql: &str) -> bool {
     script::is_script(sql)
 }
 
+pub fn script_statement_type(sql: &str) -> Option<&'static str> {
+    script::statement_type(sql)
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 pub enum Error {

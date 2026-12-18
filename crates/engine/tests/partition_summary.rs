@@ -128,7 +128,7 @@ fn nested_and_numeric_timestamp_inputs() {
         {"name":"record","type":"RECORD","fields":[{"name":"ts","type":"TIMESTAMP"},{"name":"pico","type":"TIMESTAMP","timestampPrecision":"12"}]}
     ]}})).unwrap();
     e.insert("p", "d", "t", &[
-        json!({"ts":"-0.5","items":["1969-12-31T23:30:00-02:00",0.25,null],"record":{"ts":"1970-01-01T00:30:00+02:00","pico":"1970-01-01T01:00:00.000000000001+01:00"}}),
+        json!({"ts":"-0.5","items":["1969-12-31T23:30:00-02:00",0.25],"record":{"ts":"1970-01-01T00:30:00+02:00","pico":"1970-01-01T01:00:00.000000000001+01:00"}}),
         json!({"ts":1.25,"items":[],"record":{"ts":null,"pico":null}}),
     ]).unwrap();
     let result = e.query("p", "SELECT UNIX_MICROS(ts) AS us, UNIX_MICROS(items[OFFSET(0)]) AS a, UNIX_MICROS(items[OFFSET(1)]) AS b, UNIX_MICROS(record.ts) AS nested FROM p.d.t WHERE ARRAY_LENGTH(items)>0", &json!({})).unwrap();

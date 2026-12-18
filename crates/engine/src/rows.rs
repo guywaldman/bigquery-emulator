@@ -289,6 +289,16 @@ pub(crate) fn validate_record(row: &Value, fields: &[Value], prefix: &str) -> Re
                 "Required field {prefix}{name} cannot be null"
             )));
         }
+        if repeated(field) && !value.is_null() {
+            let items = value.as_array().ok_or_else(|| {
+                Error::Invalid(format!("Expected array for field {prefix}{name}"))
+            })?;
+            if items.iter().any(Value::is_null) {
+                return Err(Error::Invalid(format!(
+                    "Array field {prefix}{name} cannot contain null elements"
+                )));
+            }
+        }
         if let Some(children) = field["fields"].as_array()
             && !value.is_null()
         {

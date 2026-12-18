@@ -734,7 +734,8 @@ fn execute_query(
     if let Some(location) = q["location"].as_str() {
         engine.validate_query_location(project, sql, q, location)?;
     }
-    let statement_type = statement_type(sql);
+    let statement_type =
+        bq_engine::script_statement_type(sql).unwrap_or_else(|| statement_type(sql));
     if dry_run {
         engine.validate_query(project, sql, q)?;
         let (schema, bytes) = if statement_type == "SELECT" {
@@ -756,10 +757,7 @@ fn execute_query(
             vec![],
         ));
     }
-    if statement_type == "SELECT"
-        && !bq_engine::is_script_query(sql)
-        && !(write_destination && q.get("destinationTable").is_some())
-    {
+    if statement_type == "SELECT" && !(write_destination && q.get("destinationTable").is_some()) {
         let mut batches = Vec::new();
         let mut bytes = 0usize;
         engine.stream(project, sql, q, |batch| {

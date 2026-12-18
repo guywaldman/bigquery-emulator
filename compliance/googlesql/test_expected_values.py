@@ -380,6 +380,11 @@ class ExpectedValuesTest(unittest.TestCase):
         self.assertFalse(verified_error(cast_range, 400, error("INT32 cast out of range: -1")))
         self.assertFalse(verified_error(cast_range, 400, error("Invalid query")))
         self.assertFalse(verified_error(cast_range, 500, error("UINT32 cast out of range: -1")))
+        nested_null = "ERROR: generic::out_of_range: Cannot execute a nested DELETE statement on a NULL array value"
+        self.assertTrue(verified_error(nested_null, 400, error("Cannot execute nested DELETE on NULL array")))
+        self.assertFalse(verified_error(nested_null, 400, error("Cannot execute nested UPDATE on NULL array")))
+        self.assertFalse(verified_error(nested_null, 400, error("Invalid query")))
+        self.assertFalse(verified_error(nested_null, 500, error("Cannot execute nested DELETE on NULL array")))
         zero_step = "ERROR: generic::out_of_range: Sequence step cannot be 0."
         self.assertTrue(verified_error(zero_step, 400, error("Sequence step cannot be 0")))
         self.assertFalse(verified_error(zero_step, 400, error("Invalid query")))

@@ -282,3 +282,40 @@ async fn java_method_override_patches_catalog_resources() {
         "updated"
     );
 }
+
+#[tokio::test]
+async fn insert_all_rejects_null_array_elements_without_partial_writes() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    engine.create_table("p", "d", json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"j","type":"JSON","mode":"REPEATED"},{"name":"r","type":"RECORD","fields":[{"name":"xs","type":"INTEGER","mode":"REPEATED"}]}]}})).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        engine.clone(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let data = json!({"rows":[{"json":{"j":[{"x":1}],"r":{"xs":[1,2]}}},{"json":{"j":[null],"r":{"xs":[]}}}]});
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/datasets/d/tables/t/insertAll")
+                .header("content-type", "application/json")
+                .body(Body::from(data.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert!(body["insertErrors"].is_array(), "{body}");
+    assert_eq!(engine.table_row_count("p", "d", "t").unwrap(), 0);
+    assert!(
+        engine
+            .insert("p", "d", "t", &[json!({"j":[],"r":{"xs":[1,null]}})])
+            .is_err()
+    );
+    engine
+        .insert("p", "d", "t", &[json!({"j":[],"r":null})])
+        .unwrap();
+}

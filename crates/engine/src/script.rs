@@ -1409,6 +1409,22 @@ impl Runner<'_> {
                             let project = self.config["defaultDataset"]["projectId"]
                                 .as_str()
                                 .unwrap_or(self.project);
+                            if is(1, "SCHEMA") {
+                                if !ddl::execute(
+                                    self.engine,
+                                    project,
+                                    self.default,
+                                    sql,
+                                    self.config,
+                                    &tokens,
+                                )? {
+                                    return Err(Error::InvalidQuery(
+                                        "Unsupported schema statement".into(),
+                                    ));
+                                }
+                                self.record_sql_job(sql, job_start);
+                                continue;
+                            }
                             let target = lex::ddl_table_target(&tokens, project, self.default)
                                 .ok_or_else(|| {
                                     Error::InvalidQuery("Expected a qualified table name".into())
@@ -1474,40 +1490,53 @@ impl Runner<'_> {
     }
 }
 
-pub(super) fn is_script(sql: &str) -> bool {
-    let first = googlesql::first_keyword(sql).to_ascii_uppercase();
-    if matches!(
-        first.as_str(),
-        "DECLARE" | "EXECUTE" | "IF" | "WHILE" | "LOOP" | "REPEAT" | "FOR"
-    ) {
-        return true;
+pub(super) fn statement_type(sql: &str) -> Option<&'static str> {
+    let first = googlesql::first_keyword(sql);
+    if ["DECLARE", "EXECUTE", "IF", "WHILE", "LOOP", "REPEAT", "FOR"]
+        .iter()
+        .any(|word| first.eq_ignore_ascii_case(word))
+    {
+        return Some("SCRIPT");
     }
-    if first == "CREATE" {
+    if first.eq_ignore_ascii_case("CREATE") {
         let tokens = lex::tokens(sql, true);
-        if tokens.len() >= 3
-            && !tokens[1].quoted
-            && matches!(
-                tokens[1].text.to_ascii_uppercase().as_str(),
-                "TEMP" | "TEMPORARY"
-            )
-            && !tokens[2].quoted
-            && (tokens[2].text.eq_ignore_ascii_case("FUNCTION")
-                || (tokens[2].text.eq_ignore_ascii_case("AGGREGATE")
-                    && tokens
-                        .get(3)
-                        .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("FUNCTION"))))
-        {
-            return true;
+        let is = |i: usize, word: &str| {
+            tokens
+                .get(i)
+                .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
+        };
+        let temporary_function = (is(1, "TEMP") || is(1, "TEMPORARY"))
+            && (is(2, "FUNCTION") || (is(2, "AGGREGATE") && is(3, "FUNCTION")));
+        if temporary_function {
+            let multiple = tokens
+                .iter()
+                .enumerate()
+                .any(|(i, t)| !t.quoted && t.text == ";" && i + 1 < tokens.len());
+            return Some(if multiple {
+                "SCRIPT"
+            } else {
+                "CREATE_FUNCTION"
+            });
         }
+        return tokens
+            .iter()
+            .enumerate()
+            .any(|(i, t)| !t.quoted && t.text == ";" && i + 1 < tokens.len())
+            .then_some("SCRIPT");
     }
     if !sql.contains(';') {
-        return false;
+        return None;
     }
     let tokens = lex::tokens(sql, true);
     tokens
         .iter()
         .enumerate()
         .any(|(i, t)| !t.quoted && t.text == ";" && i + 1 < tokens.len())
+        .then_some("SCRIPT")
+}
+
+pub(super) fn is_script(sql: &str) -> bool {
+    statement_type(sql).is_some()
 }
 
 pub(super) fn execute(

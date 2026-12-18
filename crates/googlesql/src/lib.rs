@@ -539,6 +539,7 @@ pub fn translate_typed(
                 return Err("SQL nesting limit exceeded");
             }
         } else if c == ')' {
+            unnest_alias = false;
             depth = depth.saturating_sub(1);
             while ctes.last().is_some_and(|(_, level)| *level > depth) {
                 let (name, _) = ctes.pop().unwrap();
