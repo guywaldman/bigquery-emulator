@@ -235,7 +235,7 @@ impl Engine {
         )? {
             db.execute_batch("SET GLOBAL TimeZone='UTC'")?;
         }
-        db.execute_batch("SET enable_external_access=false; SET GLOBAL default_null_order='NULLS_FIRST_ON_ASC_LAST_ON_DESC'; SET lock_configuration=true; CREATE TABLE IF NOT EXISTS bq_datasets (project VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,name)); CREATE TABLE IF NOT EXISTS bq_routines (project VARCHAR, dataset VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,dataset,name))")?;
+        db.execute_batch("SET enable_external_access=false; SET GLOBAL default_null_order='NULLS_FIRST_ON_ASC_LAST_ON_DESC'; SET lock_configuration=true; CREATE TABLE IF NOT EXISTS bq_datasets (project VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,name)); CREATE TABLE IF NOT EXISTS bq_routines (project VARCHAR, dataset VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,dataset,name)); CREATE TABLE IF NOT EXISTS bq_empty_tables (project VARCHAR, dataset VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,dataset,name))")?;
         let partitions_present = partition::initialize(&db)?;
         bignumeric::install(&db)?;
         numeric_functions::install(&db)?;
@@ -1092,6 +1092,17 @@ impl Engine {
         limit: usize,
     ) -> Result<QueryResult> {
         let metadata = self.get_table(p, d, t)?;
+        if metadata["schema"]["fields"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+        {
+            return Ok(QueryResult {
+                schema: metadata["schema"].clone(),
+                rows: Vec::new(),
+                total_rows: 0,
+                dml_affected_rows: None,
+            });
+        }
         let count = self.query_mode(
             p,
             &format!("SELECT count(*) AS n FROM {}", tbl(p, d, t)),
@@ -1213,6 +1224,22 @@ fn json_rows_writer_impl(base64_binary: bool) -> arrow_json::ArrayWriter<Vec<u8>
             }
         }
     }
+    struct Float32<'a>(&'a arrow_array::Float32Array);
+    impl Encoder for Float32<'_> {
+        fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+            use std::io::Write;
+            let value = f64::from(self.0.value(idx));
+            if value.is_finite() {
+                let _ = write!(out, "{value}");
+            } else if value.is_nan() {
+                out.extend_from_slice(br#""NaN""#);
+            } else if value.is_sign_negative() {
+                out.extend_from_slice(br#""-Infinity""#);
+            } else {
+                out.extend_from_slice(br#""Infinity""#);
+            }
+        }
+    }
     enum Binary<'a> {
         Normal(&'a arrow_array::BinaryArray),
         Large(&'a arrow_array::LargeBinaryArray),
@@ -1260,6 +1287,7 @@ fn json_rows_writer_impl(base64_binary: bool) -> arrow_json::ArrayWriter<Vec<u8>
                 DataType::Decimal128(..) | DataType::Decimal256(..) => {
                     Box::new(Quoted(make_encoder(field, array, &OPTIONS)?))
                 }
+                DataType::Float32 => Box::new(Float32(array.as_any().downcast_ref().unwrap())),
                 DataType::Float64 => Box::new(Float(
                     array.as_any().downcast_ref().unwrap(),
                     make_encoder(field, array, &OPTIONS)?,

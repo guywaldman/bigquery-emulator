@@ -151,6 +151,56 @@ pub(super) fn execute(
             .get(i)
             .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
     };
+    let mut table_index = 1;
+    let replace = is_create && keyword(table_index, "OR") && keyword(table_index + 1, "REPLACE");
+    if replace {
+        table_index += 2;
+    }
+    if keyword(table_index, "TABLE") {
+        table_index += 1;
+        let conditional = if is_create {
+            keyword(table_index, "IF")
+                && keyword(table_index + 1, "NOT")
+                && keyword(table_index + 2, "EXISTS")
+        } else {
+            keyword(table_index, "IF") && keyword(table_index + 1, "EXISTS")
+        };
+        if conditional {
+            table_index += if is_create { 3 } else { 2 };
+        }
+        if let Some(((p, d, t), end)) =
+            crate::lex::table_reference(&tokens, table_index, project, default)
+        {
+            let empty = match engine.is_empty_table(p, d, t) {
+                Ok(value) => value,
+                Err(Error::NotFound(_)) => false,
+                Err(error) => return Err(error),
+            };
+            if empty {
+                if is_drop {
+                    let tail = &tokens[end..];
+                    if !tail.is_empty()
+                        && !(tail.len() == 1 && !tail[0].quoted && tail[0].text == ";")
+                    {
+                        return Err(Error::InvalidQuery("Invalid DROP TABLE statement".into()));
+                    }
+                    engine.delete_table(p, d, t)?;
+                    return Ok(true);
+                }
+                if conditional && !replace {
+                    if tokens.iter().enumerate().any(|(i, token)| {
+                        !token.quoted && token.text == ";" && i + 1 != tokens.len()
+                    }) {
+                        return Err(Error::InvalidQuery("Expected a single statement".into()));
+                    }
+                    return Ok(true);
+                }
+                return Err(Error::Conflict(format!(
+                    "Already Exists: Table {p}:{d}.{t}"
+                )));
+            }
+        }
+    }
     if keyword(1, "SCHEMA") {
         let mut index = 2;
         let conditional = if is_create {
@@ -253,11 +303,29 @@ pub(super) fn execute(
             _ => {}
         }
     }
+    let is_table =
+        keyword(1, "TABLE") || keyword(1, "OR") && keyword(2, "REPLACE") && keyword(3, "TABLE");
+    let typed_ctas = is_table
+        .then(|| {
+            words
+                .iter()
+                .position(|(_, _, kind)| *kind == "AS")
+                .filter(|&index| {
+                    let before = sql[..words[index].0].trim_end();
+                    before.ends_with(')')
+                        && tokens
+                            .iter()
+                            .take_while(|token| token.start < words[index].0)
+                            .any(|token| !token.quoted && token.text == "(")
+                })
+        })
+        .flatten();
     let first = match words
         .iter()
         .position(|(_, _, kind)| *kind == "PARTITION BY" || *kind == "CLUSTER BY")
     {
         Some(index) => index,
+        None if typed_ctas.is_some() => typed_ctas.unwrap(),
         None if tokens
             .iter()
             .any(|token| !token.quoted && token.text.eq_ignore_ascii_case("GEOGRAPHY"))
@@ -396,17 +464,22 @@ pub(super) fn execute(
         resource["schema"]["fields"] = json!(geo_fields);
     }
     let (mut native, mut values) = bind_sql(project, default, &ddl_sql, config)?;
+    let mut insert = None;
     if let Some(start) = query_start {
         let end = tokens
             .last()
             .filter(|t| !t.quoted && t.text == ";")
             .map_or(sql.len(), |t| t.start);
         let (query, params) = bind_sql(project, default, &sql[start..end], config)?;
-        // Sort after LIMIT so row-group pruning doesn't change which rows are materialized.
-        keys.extend(fields.iter().map(|name| googlesql::ident(name)));
-        let order = keys.join(", ");
-        native.push_str(&format!("\nAS SELECT * FROM ({query}\n) ORDER BY {order}"));
-        values.extend(params);
+        if typed_ctas.is_some() && partition.is_none() && fields.is_empty() {
+            insert = Some((format!("INSERT INTO {} {query}", tbl(p, d, t)), params));
+        } else {
+            // Sort after LIMIT so row-group pruning doesn't change which rows are materialized.
+            keys.extend(fields.iter().map(|name| googlesql::ident(name)));
+            let order = keys.join(", ");
+            native.push_str(&format!("\nAS SELECT * FROM ({query}\n) ORDER BY {order}"));
+            values.extend(params);
+        }
     }
     let db = engine.lock()?;
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema=? AND table_name=?)", duckdb::params![ns(p,d),t], |r| r.get(0))?;
@@ -430,6 +503,19 @@ pub(super) fn execute(
                     config["location"].as_str().unwrap_or("US"),
                 )
             })?;
+        if let Some((query, params)) = &insert {
+            let query = crate::wildcard::expand(&db, query.clone())?;
+            db.execute(&query, duckdb::params_from_iter(params.iter()))
+                .map_err(|e| {
+                    crate::diagnostics::query(
+                        e,
+                        Some(sql),
+                        project,
+                        default,
+                        config["location"].as_str().unwrap_or("US"),
+                    )
+                })?;
+        }
         let mut stmt = db.prepare("SELECT column_name, data_type FROM information_schema.columns WHERE table_schema=? AND table_name=?")?;
         let columns = stmt
             .query_map(duckdb::params![ns(p, d), t], |r| {

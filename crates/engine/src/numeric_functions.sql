@@ -11,6 +11,8 @@ CREATE OR REPLACE MACRO bq_internal.safe_cast_int64(n) AS CASE
     ELSE TRY_CAST(n AS BIGINT) END;
 CREATE OR REPLACE MACRO bq_internal.big_sign
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(CASE WHEN bq_internal.big_scaled(n) IS NULL THEN NULL WHEN bq_internal.big_scaled(n) < 0 THEN bq_internal.big_scaled(-1) WHEN bq_internal.big_scaled(n) > 0 THEN bq_internal.big_scaled(1) ELSE bq_internal.big_scaled(0) END),
+    (n BIGINT) AS CAST(main.sign(n) AS BIGINT),
+    (n DOUBLE) AS CAST(main.sign(n) AS DOUBLE),
     (n) AS main.sign(n);
 CREATE OR REPLACE MACRO bq_internal.round_big(n STRUCT(__bq_bignumeric VARCHAR), places, mode) AS
     bq_internal.big_result(bq_big_round(bq_big_scaled(n.__bq_bignumeric), CAST(places AS BIGINT), mode));
@@ -27,6 +29,7 @@ CREATE OR REPLACE MACRO bq_internal.big_trunc
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.round_big(n, 0, 'TRUNC'),
     (n) AS main.trunc(n),
     (n STRUCT(__bq_bignumeric VARCHAR), places) AS bq_internal.round_big(n, places, 'TRUNC'),
+    (n DOUBLE, places BIGINT) AS CASE WHEN places < -308 THEN 0.0::DOUBLE WHEN places > 308 THEN n ELSE main.trunc(n, CAST(places AS INTEGER)) END,
     (n, places) AS main.trunc(n, CAST(places AS INTEGER));
 CREATE OR REPLACE MACRO bq_internal.big_floor
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.round_big(n, 0, 'FLOOR'),

@@ -2,6 +2,7 @@
 extern crate alloc;
 mod arithmetic;
 mod array_search;
+mod array_zip;
 mod bitwise;
 mod coercion;
 mod comparisons;
@@ -89,6 +90,8 @@ pub fn translate_typed(
     let mut unnest_alias = false;
     let mut last_word = String::new();
     let mut merge = false;
+    let mut raw_string = false;
+    let mut bytes_string = false;
     let mut from_depths = BTreeSet::new();
     while i < chars.len() {
         let c = chars[i];
@@ -104,10 +107,12 @@ pub fn translate_typed(
         }
         if (c == 'b' || c == 'B') && matches!(chars.get(i + 1), Some('\'') | Some('"')) {
             out.push_str("BLOB ");
+            bytes_string = true;
             i += 1;
             continue;
         }
         if (c == 'r' || c == 'R') && matches!(chars.get(i + 1), Some('\'') | Some('"')) {
+            raw_string = true;
             i += 1;
             continue;
         }
@@ -177,20 +182,27 @@ pub fn translate_typed(
                 } else {
                     out.push_str(&ident(&value));
                 }
-            } else if c == '"' {
+            } else if bytes_string {
                 out.push('\'');
-                out.push_str(
-                    &value
-                        .replace("\"\"", "\"")
-                        .replace("\\\"", "\"")
-                        .replace('\'', "''"),
-                );
+                if c == '"' {
+                    out.push_str(
+                        &value
+                            .replace("\"\"", "\"")
+                            .replace("\\\"", "\"")
+                            .replace('\'', "''"),
+                    );
+                } else {
+                    out.push_str(&value);
+                }
                 out.push('\'');
             } else {
-                out.push(c);
-                out.push_str(&value);
-                out.push(c);
+                let decoded = literals::decode_string(&value, c, raw_string)?;
+                out.push('\'');
+                out.push_str(&decoded.replace('\'', "''"));
+                out.push('\'');
             }
+            raw_string = false;
+            bytes_string = false;
             table = false;
             continue;
         }
@@ -1413,6 +1425,9 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         | "RPAD"
                         | "CONCAT"
                         | "ARRAY_TO_STRING"
+                        | "ELEMENTWISE_SUM"
+                        | "ELEMENTWISE_AVG"
+                        | "ARRAY_ZIP"
                         | "ARRAY_FIND"
                         | "ARRAY_FIND_ALL"
                         | "ARRAY_OFFSET"
@@ -1457,6 +1472,19 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         | "ARRAY_CONCAT_AGG"
                         | "STRING_AGG"
                         | "BYTE_LENGTH"
+                        | "OCTET_LENGTH"
+                        | "LENGTH"
+                        | "CHAR_LENGTH"
+                        | "CHARACTER_LENGTH"
+                        | "ASCII"
+                        | "SEC"
+                        | "CSC"
+                        | "SECH"
+                        | "CSCH"
+                        | "COTH"
+                        | "UNICODE"
+                        | "REVERSE"
+                        | "TRANSLATE"
                         | "BIT_LENGTH"
                         | "TYPEOF"
                         | "BIT_COUNT"
@@ -1718,15 +1746,55 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         format!("bq_internal.`big_{}`({value})", upper.to_ascii_lowercase())
                     }
                     ("SUM" | "AVG" | "MIN" | "MAX", [value]) => format!("{upper}({value})"),
-                    ("BYTE_LENGTH", [value]) => format!("bq_internal.`byte_length`({value})"),
+                    ("BYTE_LENGTH" | "OCTET_LENGTH", [value]) => {
+                        format!("bq_internal.`byte_length`({value})")
+                    }
+                    ("LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH", [value]) => {
+                        format!("bq_scalar_length({value})")
+                    }
+                    ("ASCII", [value]) => format!("bq_scalar_ascii({value})"),
+                    (name @ ("SEC" | "CSC" | "SECH" | "CSCH" | "COTH"), [value]) => format!(
+                        "bq_scalar_{}(CAST({value} AS DOUBLE))",
+                        name.to_ascii_lowercase()
+                    ),
+                    ("UNICODE", [value]) => format!("bq_scalar_unicode({value})"),
+                    ("REVERSE", [value]) => format!("bq_scalar_reverse({value})"),
+                    ("TRANSLATE", [value, source, target]) => {
+                        format!("bq_scalar_translate({value}, {source}, {target})")
+                    }
                     ("BIT_LENGTH", [value]) => format!("(bq_internal.`byte_length`({value}) * 8)"),
                     ("TYPEOF", [value]) => format!("bq_type_name(typeof({value}))"),
                     ("BIT_COUNT", [value]) => format!("bq_bit_count({value})"),
                     (function @ ("LPAD" | "RPAD"), [value, length]) => {
-                        format!("{function}({value}, CAST({length} AS INTEGER), ' ')")
+                        let value = if value.trim().eq_ignore_ascii_case("NULL") {
+                            "CAST(NULL AS VARCHAR)".into()
+                        } else {
+                            value.clone()
+                        };
+                        format!(
+                            "bq_scalar_{}({value}, {length})",
+                            function.to_ascii_lowercase()
+                        )
                     }
                     (function @ ("LPAD" | "RPAD"), [value, length, pattern]) => {
-                        format!("{function}({value}, CAST({length} AS INTEGER), {pattern})")
+                        let value_null = value.trim().eq_ignore_ascii_case("NULL");
+                        let pattern_null = pattern.trim().eq_ignore_ascii_case("NULL");
+                        let typed_value = if value_null && pattern_null {
+                            "CAST(NULL AS VARCHAR)".into()
+                        } else if value_null {
+                            format!("cast_to_type(NULL, {pattern})")
+                        } else {
+                            value.clone()
+                        };
+                        let typed_pattern = if pattern_null {
+                            format!("cast_to_type(NULL, {typed_value})")
+                        } else {
+                            pattern.clone()
+                        };
+                        format!(
+                            "bq_scalar_{}({typed_value}, {length}, {typed_pattern})",
+                            function.to_ascii_lowercase()
+                        )
                     }
                     ("TO_HEX", [value]) => format!("lower(hex({value}))"),
                     ("SAFE_DIVIDE", [a, b]) => format!("bq_internal.`safe_divide`({a}, {b})"),
@@ -1750,7 +1818,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         format!("greatest({n}, 0)")
                     }
                     ("REGEXP_REPLACE", [value, pattern, replacement]) => {
-                        format!("regexp_replace({value}, {pattern}, {replacement}, 'g')")
+                        format!("bq_regexp_replace({value}, {pattern}, {replacement})")
                     }
                     ("SUBSTR" | "SUBSTRING", [value, position]) => {
                         format!("bq_substr({value}, {position}, 9223372036854775807)")
@@ -1830,7 +1898,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     ("LTRIM", [value, characters]) => format!("bq_ltrim({value}, {characters})"),
                     ("RTRIM", [value, characters]) => format!("bq_rtrim({value}, {characters})"),
                     ("TRIM" | "LTRIM" | "RTRIM", [value]) => {
-                        format!("{}({value})", upper.to_ascii_lowercase())
+                        format!("bq_{}({value})", upper.to_ascii_lowercase())
                     }
                     ("STARTS_WITH", [value, pattern]) => {
                         format!("bq_starts_with({value}, {pattern})")
@@ -1890,6 +1958,65 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     ("SPLIT", [value, delimiter]) => format!("string_split({value}, {delimiter})"),
                     ("CONCAT", [value]) => format!("bq_internal.`concat_one`({value})"),
                     ("CONCAT", [_, _, ..]) => format!("(({}))", args.join(") || (")),
+                    ("ELEMENTWISE_SUM" | "ELEMENTWISE_AVG", [value]) => {
+                        let function = if upper == "ELEMENTWISE_SUM" {
+                            "elementwise_sum"
+                        } else {
+                            "elementwise_avg"
+                        };
+                        let distinct = starts_distinct(value);
+                        let value = if distinct {
+                            value.trim_start()[8..].trim_start()
+                        } else {
+                            value.as_str()
+                        };
+                        if let Some((array, having)) = clause(value, "HAVING") {
+                            if window {
+                                return Err("HAVING is not supported in a window aggregate");
+                            }
+                            let (kind, key) = having
+                                .trim()
+                                .split_once(char::is_whitespace)
+                                .ok_or("invalid aggregate HAVING")?;
+                            let maximum = if kind.eq_ignore_ascii_case("MAX") {
+                                true
+                            } else if kind.eq_ignore_ascii_case("MIN") {
+                                false
+                            } else {
+                                return Err("invalid aggregate HAVING");
+                            };
+                            let suffix = if distinct {
+                                "_having_distinct"
+                            } else {
+                                "_having"
+                            };
+                            format!(
+                                "bq_internal.`{function}{suffix}`({array}, {}, {maximum})",
+                                key.trim()
+                            )
+                        } else if window {
+                            let mut open = next + 4;
+                            while chars.get(open).is_some_and(|c| c.is_whitespace()) {
+                                open += 1;
+                            }
+                            if chars.get(open) != Some(&'(') {
+                                return Err("unsupported named window");
+                            }
+                            let (_, close) = function_args(&chars, open)?;
+                            let spec: String = chars[open + 1..close - 1].iter().collect();
+                            let spec = rewrite_functions(&spec, depth + 1)?;
+                            i = close;
+                            let distinct = if distinct { "DISTINCT " } else { "" };
+                            format!(
+                                "bq_internal.`{function}_window`(cast_to_type(NULL, {value}), list({distinct}{value}) OVER ({spec}))"
+                            )
+                        } else if distinct {
+                            format!("bq_internal.`{function}_distinct`({value})")
+                        } else {
+                            format!("bq_internal.`{function}`({value})")
+                        }
+                    }
+                    ("ARRAY_ZIP", _) => array_zip::render(&args, safe)?,
                     ("ARRAY_FIND" | "ARRAY_FIND_ALL" | "ARRAY_OFFSET" | "ARRAY_OFFSETS", _) => {
                         array_search::render(&upper, &args)?
                     }
@@ -2301,7 +2428,8 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                 if safe
                     && !matches!(
                         upper.as_str(),
-                        "REGEXP_EXTRACT"
+                        "ARRAY_ZIP"
+                            | "REGEXP_EXTRACT"
                             | "REGEXP_SUBSTR"
                             | "SUBSTR"
                             | "SUBSTRING"

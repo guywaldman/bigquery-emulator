@@ -20,6 +20,10 @@ impl Engine {
             Err(Error::NotFound(_)) => None,
             Err(e) => return Err(e),
         };
+        let t = existing
+            .as_ref()
+            .and_then(|table| table["tableReference"]["tableId"].as_str())
+            .unwrap_or(t);
         if existing.is_none() && config["createDisposition"] == "CREATE_NEVER" {
             return Err(Error::NotFound("destination table not found".into()));
         }
@@ -35,7 +39,13 @@ impl Engine {
         let fields = schema["fields"]
             .as_array()
             .ok_or_else(|| Error::Invalid("schema fields required".into()))?;
+        let empty_existing = existing.as_ref().is_some_and(|table| {
+            table["schema"]["fields"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        });
         if let Some(dest) = &existing
+            && !empty_existing
             && !same_fields(&schema["fields"], &dest["schema"]["fields"])
         {
             return Err(Error::Invalid(
@@ -93,7 +103,7 @@ impl Engine {
         let prior_count =
             if fields.len() > super::history::MAX_FIELDS || rows.len() > super::history::MAX_ROWS {
                 None
-            } else if existing.is_some() {
+            } else if existing.is_some() && !empty_existing {
                 db.query_row(
                     &format!("SELECT count(*) FROM {}", tbl(p, d, t)),
                     [],
@@ -105,7 +115,7 @@ impl Engine {
             };
         let mut partition_start = None;
         transaction(&db, || {
-            if existing.is_some() {
+            if existing.is_some() && !empty_existing {
                 prepare_existing(&db, &tbl(p, d, t), disposition)?;
             } else {
                 db.execute_batch(&format!(
@@ -114,8 +124,15 @@ impl Engine {
                     columns.join(",")
                 ))?;
                 let time = super::catalog::now_ms();
-                let resource = json!({"kind":"bigquery#table", "id":format!("{p}:{d}.{t}"), "selfLink":format!("https://www.googleapis.com/bigquery/v2/projects/{p}/datasets/{d}/tables/{t}"), "tableReference":{"projectId":p,"datasetId":d,"tableId":t}, "type":"TABLE", "location":dataset["location"], "creationTime":time, "lastModifiedTime":time, "schema":schema});
+                let mut resource = existing.clone().unwrap_or_else(|| json!({"kind":"bigquery#table", "id":format!("{p}:{d}.{t}"), "selfLink":format!("https://www.googleapis.com/bigquery/v2/projects/{p}/datasets/{d}/tables/{t}"), "tableReference":{"projectId":p,"datasetId":d,"tableId":t}, "type":"TABLE", "location":dataset["location"], "creationTime":time, "lastModifiedTime":time}));
+                resource["schema"] = schema.clone();
                 super::catalog::set_resource(&db, p, d, t, false, &resource)?;
+                if empty_existing {
+                    db.execute(
+                        "DELETE FROM bq_empty_tables WHERE project=? AND dataset=? AND name=?",
+                        duckdb::params![p, d, t],
+                    )?;
+                }
             }
             if partition_day.is_some() {
                 partition_start = Some(super::partition::append_start(

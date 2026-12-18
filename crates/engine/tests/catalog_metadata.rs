@@ -267,3 +267,116 @@ fn case_insensitive_dataset_resolves_table_names() {
     engine.delete_table("p", "ci", "myTABLE").unwrap();
     assert!(engine.get_table("p", "ci", "MyTable").is_err());
 }
+
+#[test]
+fn empty_schema_table_can_be_listed_updated_and_deleted() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.create_table("p", "d", json!({"tableReference":{"tableId":"empty"}}))
+        .unwrap();
+    assert_eq!(
+        e.get_table("p", "d", "empty").unwrap()["schema"]["fields"],
+        json!([])
+    );
+    assert_eq!(e.table_row_count("p", "d", "empty").unwrap(), 0);
+    assert!(
+        e.read_table("p", "d", "empty", 0, 10)
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    assert_eq!(e.list_tables("p", "d").unwrap().len(), 1);
+    assert!(e.delete_dataset("p", "d", false).is_err());
+    assert!(
+        e.update_table(
+            "p",
+            "d",
+            "empty",
+            json!({"schema":{"fields":[{"name":"bad","type":"NO_SUCH_TYPE"}]}}),
+            false
+        )
+        .is_err()
+    );
+    assert_eq!(
+        e.get_table("p", "d", "empty").unwrap()["schema"]["fields"],
+        json!([])
+    );
+    e.update_table(
+        "p",
+        "d",
+        "empty",
+        json!({"schema":{"fields":[{"name":"n","type":"INTEGER"}]}}),
+        false,
+    )
+    .unwrap();
+    e.insert("p", "d", "empty", &[json!({"n":1})]).unwrap();
+    assert_eq!(e.table_row_count("p", "d", "empty").unwrap(), 1);
+    e.delete_table("p", "d", "empty").unwrap();
+    assert!(e.list_tables("p", "d").unwrap().is_empty());
+}
+
+#[test]
+fn empty_schema_table_materializes_on_first_load_and_cannot_be_shadowed() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.create_table(
+        "p",
+        "d",
+        json!({"tableReference":{"tableId":"empty"},"description":"kept"}),
+    )
+    .unwrap();
+    assert!(
+        e.query("p", "DROP TABLE `p.d.empty` unexpected", &json!({}))
+            .is_err()
+    );
+    assert!(
+        e.query("p", "DROP TABLE `p.d.empty`; SELECT 1", &json!({}))
+            .is_err()
+    );
+    assert!(e.get_table("p", "d", "empty").is_ok());
+    assert!(
+        e.query("p", "CREATE TABLE `p.d.empty` AS SELECT 1 AS n", &json!({}))
+            .is_err()
+    );
+    assert!(
+        e.query(
+            "p",
+            "CREATE TABLE IF NOT EXISTS `p.d.empty` AS SELECT 1 AS n",
+            &json!({})
+        )
+        .is_ok()
+    );
+    assert!(
+        e.get_table("p", "d", "empty").unwrap()["schema"]["fields"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let schema = json!({"fields":[{"name":"n","type":"INTEGER"}]});
+    assert!(
+        e.write_job_rows(
+            "p",
+            "d",
+            "empty",
+            &schema,
+            &[json!({"n":"bad"})],
+            &json!({})
+        )
+        .is_err()
+    );
+    assert!(
+        e.get_table("p", "d", "empty").unwrap()["schema"]["fields"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    e.write_job_rows("p", "d", "empty", &schema, &[json!({"n":7})], &json!({}))
+        .unwrap();
+    assert_eq!(
+        e.get_table("p", "d", "empty").unwrap()["description"],
+        "kept"
+    );
+    assert_eq!(e.table_row_count("p", "d", "empty").unwrap(), 1);
+}

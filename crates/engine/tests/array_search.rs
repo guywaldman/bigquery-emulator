@@ -73,3 +73,116 @@ fn float32_widening_preserves_value() {
         .unwrap();
     assert_eq!(result.rows[0]["v"].as_f64().unwrap(), f64::from(0.1_f32));
 }
+
+#[test]
+fn array_zip_modes_and_aliases() {
+    let engine = Engine::open(None).unwrap();
+    let result = engine
+        .query(
+            "p",
+            "SELECT ARRAY_ZIP([1] AS a, ['x','y'] AS b, mode => 'PAD') AS z",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0]["z"],
+        json!([{"a":1,"b":"x"},{"a":null,"b":"y"}])
+    );
+    let result = engine
+        .query(
+            "p",
+            "SELECT ARRAY_ZIP([1,2] AS a, ['x'] AS b, mode => 'TRUNCATE') AS z",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(result.rows[0]["z"], json!([{"a":1,"b":"x"}]));
+    let empty = engine
+        .query("p", "SELECT ARRAY_ZIP([] AS a, []) AS z", &json!({}))
+        .unwrap();
+    assert_eq!(empty.schema["fields"][0]["fields"][0]["type"], "INTEGER");
+    assert_eq!(empty.schema["fields"][0]["fields"][1]["type"], "INTEGER");
+    let result = engine
+        .query(
+            "p",
+            "SELECT SAFE.ARRAY_ZIP([1] AS a, ['x','y'] AS b) AS z",
+            &json!({}),
+        )
+        .unwrap();
+    assert!(result.rows[0]["z"].is_null());
+    assert!(
+        engine
+            .query(
+                "p",
+                "SELECT ARRAY_ZIP([1] AS a, ['x','y'] AS b)",
+                &json!({})
+            )
+            .is_err()
+    );
+    let result = engine
+        .query(
+            "p",
+            "SELECT ARRAY_ZIP(CAST(NULL AS ARRAY<INT64>) AS a, ['x'] AS b) AS z",
+            &json!({}),
+        )
+        .unwrap();
+    assert!(result.rows[0]["z"].is_null());
+}
+
+#[test]
+fn array_zip_transformation() {
+    let engine = Engine::open(None).unwrap();
+    let sql =
+        "SELECT ARRAY_ZIP([1,2], ['a','b'], transformation => (x,y) -> x > 1 OR y != 'a') AS z";
+    let result = engine.query("p", sql, &json!({})).unwrap();
+    assert_eq!(result.rows[0]["z"], json!([false, true]));
+    let sql = "SELECT ARRAY_ZIP([1], ['a','b'], mode => 'PAD', transformation => (x,y) -> STRUCT(x,y)) AS z";
+    let result = engine.query("p", sql, &json!({})).unwrap();
+    assert_eq!(
+        result.rows[0]["z"],
+        json!([{"x":1,"y":"a"},{"x":null,"y":"b"}])
+    );
+}
+
+#[test]
+fn ctas_preserves_float32_before_widening() {
+    let engine = Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    engine
+        .query(
+            "p",
+            "CREATE TABLE d.f AS SELECT CAST(0.1 AS FLOAT) AS value",
+            &json!({}),
+        )
+        .unwrap();
+    let result = engine
+        .query(
+            "p",
+            "SELECT CAST(value AS DOUBLE) AS value FROM d.f",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0]["value"].as_f64().unwrap(),
+        f64::from(0.1_f32)
+    );
+    let result = engine
+        .query(
+            "p",
+            "SELECT value FROM d.f UNION ALL SELECT CAST(1 AS INT64) AS value",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0]["value"].as_f64().unwrap(),
+        f64::from(0.1_f32)
+    );
+    let result = engine
+        .query("p", "SELECT [CAST(0.1 AS FLOAT)] AS value", &json!({}))
+        .unwrap();
+    assert_eq!(
+        result.rows[0]["value"][0].as_f64().unwrap(),
+        f64::from(0.1_f32)
+    );
+}

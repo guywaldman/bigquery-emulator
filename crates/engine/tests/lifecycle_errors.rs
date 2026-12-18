@@ -136,7 +136,7 @@ fn table_schema_and_policy_errors_preserve_state() {
         .unwrap();
     for resource in [
         json!({}),
-        json!({"tableReference":{"tableId":"bad"}}),
+        json!({"tableReference":{"tableId":"bad"},"schema":{"fields":"invalid"}}),
         json!({"tableReference":{"tableId":"v"},"view":{}}),
         json!({"tableReference":{"tableId":"bad"},"schema":{"fields":[{"type":"INTEGER"}]}}),
     ] {

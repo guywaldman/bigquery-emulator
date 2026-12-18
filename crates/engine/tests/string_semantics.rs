@@ -78,3 +78,50 @@ fn unary_concat_preserves_bytes_and_coerces_other_values() {
         assert_eq!(result.rows[0]["value"], expected, "{sql}");
     }
 }
+
+#[test]
+fn string_and_bytes_scalar_overloads() {
+    let engine = Engine::open(None).unwrap();
+    for (sql, expected) in [
+        ("SELECT LENGTH(b'abc') AS v", json!(3)),
+        ("SELECT OCTET_LENGTH('é') AS v", json!(2)),
+        ("SELECT ASCII(b'abc') AS v", json!(97)),
+        ("SELECT REVERSE(b'abc') AS v", json!("Y2Jh")),
+        (
+            "SELECT TRANSLATE(b'abcde', b'ad', b'x') AS v",
+            json!("eGJjZQ=="),
+        ),
+        ("SELECT LPAD(b'abc', 5, b'xy') AS v", json!("eHlhYmM=")),
+        ("SELECT RPAD('é', 3, '界') AS v", json!("é界界")),
+    ] {
+        let result = engine
+            .query("p", sql, &json!({}))
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert_eq!(result.rows[0]["v"], expected, "{sql}");
+    }
+    for sql in [
+        "SELECT LPAD(NULL, 3, 'x') AS v",
+        "SELECT RPAD('x', 3, NULL) AS v",
+        "SELECT LPAD(NULL, 3) AS v",
+    ] {
+        let result = engine.query("p", sql, &json!({})).unwrap();
+        assert_eq!(result.schema["fields"][0]["type"], "STRING");
+        assert!(result.rows[0]["v"].is_null());
+    }
+    for sql in [
+        "SELECT LPAD(NULL, 3, b'x') AS v",
+        "SELECT RPAD(b'x', 3, NULL) AS v",
+    ] {
+        let result = engine.query("p", sql, &json!({})).unwrap();
+        assert_eq!(result.schema["fields"][0]["type"], "BYTES");
+        assert!(result.rows[0]["v"].is_null());
+    }
+    for sql in [
+        "SELECT LPAD(b'a', -1)",
+        "SELECT RPAD(b'a', 3, b'')",
+        "SELECT LPAD(b'a', 10485761)",
+        "SELECT TRANSLATE(b'abc', b'aa', b'bc')",
+    ] {
+        assert!(engine.query("p", sql, &json!({})).is_err(), "{sql}");
+    }
+}

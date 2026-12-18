@@ -264,6 +264,9 @@ impl VArrowScalar for FormatGrouped {
                 integer.to_owned()
             };
             let width = usize::try_from(widths.value(i)).unwrap_or(0);
+            if width > 10_000 {
+                return Err("FORMAT width exceeds limit".into());
+            }
             let padding =
                 width.saturating_sub(sign.len() + prefix.len() + grouped.len() + rest.len());
             let result = match aligns.value(i) {
@@ -362,30 +365,41 @@ struct Trim;
 struct Ltrim;
 struct Rtrim;
 fn trim_signatures() -> Vec<ArrowFunctionSignature> {
-    [DataType::Utf8, DataType::Binary]
-        .into_iter()
-        .map(|t| ArrowFunctionSignature::exact(vec![t.clone(), t.clone()], t))
-        .collect()
+    vec![
+        ArrowFunctionSignature::exact(vec![DataType::Utf8], DataType::Utf8),
+        ArrowFunctionSignature::exact(vec![DataType::Utf8, DataType::Utf8], DataType::Utf8),
+        ArrowFunctionSignature::exact(vec![DataType::Binary, DataType::Binary], DataType::Binary),
+    ]
 }
 fn trim(input: RecordBatch, left: bool, right: bool) -> Result<Arc<dyn Array>, Box<dyn Error>> {
     if let Some(values) = input.column(0).as_any().downcast_ref::<StringArray>() {
-        let chars = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let chars = (input.num_columns() == 2).then(|| {
+            input
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+        });
         let mut out = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
-            if values.is_null(i) || chars.is_null(i) {
+            if values.is_null(i) || chars.is_some_and(|c| c.is_null(i)) {
                 out.push(None);
                 continue;
             }
             let mut v = values.value(i);
             if left {
-                v = v.trim_start_matches(|c| chars.value(i).contains(c));
+                v = if let Some(chars) = chars {
+                    v.trim_start_matches(|c| chars.value(i).contains(c))
+                } else {
+                    v.trim_start_matches(char::is_whitespace)
+                };
             }
             if right {
-                v = v.trim_end_matches(|c| chars.value(i).contains(c));
+                v = if let Some(chars) = chars {
+                    v.trim_end_matches(|c| chars.value(i).contains(c))
+                } else {
+                    v.trim_end_matches(char::is_whitespace)
+                };
             }
             out.push(Some(v));
         }
@@ -840,6 +854,188 @@ impl VArrowScalar for RegexpContains {
     }
 }
 
+fn captures_from<'a>(
+    regex: &regex::Regex,
+    text: &'a str,
+    mut offset: usize,
+    occurrence: usize,
+) -> Option<regex::Captures<'a>> {
+    let mut found = 0;
+    let mut previous_end = None;
+    loop {
+        let captures = regex.captures_at(text, offset)?;
+        let whole = captures.get(0)?;
+        let empty = whole.start() == whole.end();
+        if !(empty && previous_end == Some(whole.end())) {
+            if found == occurrence {
+                return Some(captures);
+            }
+            found += 1;
+        }
+        previous_end = Some(whole.end());
+        offset = if empty {
+            whole.end() + text[whole.end()..].chars().next()?.len_utf8()
+        } else {
+            whole.end()
+        };
+    }
+}
+fn byte_captures_from<'a>(
+    regex: &regex::bytes::Regex,
+    text: &'a [u8],
+    mut offset: usize,
+    occurrence: usize,
+) -> Option<regex::bytes::Captures<'a>> {
+    let mut found = 0;
+    let mut previous_end = None;
+    loop {
+        let captures = regex.captures_at(text, offset)?;
+        let whole = captures.get(0)?;
+        let empty = whole.start() == whole.end();
+        if !(empty && previous_end == Some(whole.end())) {
+            if found == occurrence {
+                return Some(captures);
+            }
+            found += 1;
+        }
+        previous_end = Some(whole.end());
+        offset = if empty {
+            whole.end().checked_add(1)?
+        } else {
+            whole.end()
+        };
+        if offset > text.len() {
+            return None;
+        }
+    }
+}
+
+struct RegexpReplace;
+impl VArrowScalar for RegexpReplace {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        [DataType::Utf8, DataType::Binary]
+            .into_iter()
+            .map(|t| ArrowFunctionSignature::exact(vec![t.clone(), t.clone(), t.clone()], t))
+            .collect()
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let (source, pattern, replacement) = (input.column(0), input.column(1), input.column(2));
+        let strings = source.as_any().downcast_ref::<StringArray>();
+        let mut output = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if input.columns().iter().any(|column| column.is_null(i)) {
+                output.push(None);
+                continue;
+            }
+            let (text, pat, replace, unicode) = if let Some(values) = strings {
+                (
+                    values.value(i).as_bytes(),
+                    pattern
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap()
+                        .value(i)
+                        .as_bytes(),
+                    replacement
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap()
+                        .value(i)
+                        .as_bytes(),
+                    true,
+                )
+            } else {
+                (
+                    source
+                        .as_any()
+                        .downcast_ref::<BinaryArray>()
+                        .unwrap()
+                        .value(i),
+                    pattern
+                        .as_any()
+                        .downcast_ref::<BinaryArray>()
+                        .unwrap()
+                        .value(i),
+                    replacement
+                        .as_any()
+                        .downcast_ref::<BinaryArray>()
+                        .unwrap()
+                        .value(i),
+                    false,
+                )
+            };
+            let pat = std::str::from_utf8(pat).map_err(|_| "Invalid regular expression")?;
+            let regex = regex::bytes::RegexBuilder::new(pat)
+                .unicode(unicode)
+                .build()
+                .map_err(|_| "Invalid regular expression")?;
+            let mut j = 0;
+            while j < replace.len() {
+                if replace[j] == b'\\' {
+                    j += 1;
+                    let c = *replace.get(j).ok_or("Invalid regexp replacement")?;
+                    if c != b'\\'
+                        && (!c.is_ascii_digit() || usize::from(c - b'0') >= regex.captures_len())
+                    {
+                        return Err("Invalid regexp replacement".into());
+                    }
+                }
+                j += 1;
+            }
+            let mut out = Vec::new();
+            let mut previous = 0;
+            let append = |out: &mut Vec<u8>, bytes: &[u8]| -> Result<(), Box<dyn Error>> {
+                if out.len().saturating_add(bytes.len()) > 10 * 1024 * 1024 {
+                    return Err("Regexp replacement result too large".into());
+                }
+                out.extend_from_slice(bytes);
+                Ok(())
+            };
+            for captures in regex.captures_iter(text) {
+                let whole = captures.get(0).unwrap();
+                if unicode {
+                    let text = std::str::from_utf8(text)?;
+                    if !text.is_char_boundary(whole.start()) || !text.is_char_boundary(whole.end())
+                    {
+                        continue;
+                    }
+                }
+                append(&mut out, &text[previous..whole.start()])?;
+                let mut j = 0;
+                while j < replace.len() {
+                    if replace[j] == b'\\' {
+                        j += 1;
+                        let c = replace[j];
+                        if c == b'\\' {
+                            append(&mut out, b"\\")?;
+                        } else if let Some(group) = captures.get(usize::from(c - b'0')) {
+                            append(&mut out, group.as_bytes())?;
+                        }
+                    } else {
+                        append(&mut out, &replace[j..j + 1])?;
+                    }
+                    j += 1;
+                }
+                previous = whole.end();
+            }
+            append(&mut out, &text[previous..])?;
+            output.push(Some(out));
+        }
+        if strings.is_some() {
+            let result = output
+                .into_iter()
+                .map(|value| value.map(String::from_utf8).transpose())
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Arc::new(StringArray::from(result)))
+        } else {
+            Ok(Arc::new(BinaryArray::from_iter(
+                output.iter().map(|v| v.as_deref()),
+            )))
+        }
+    }
+}
+
 struct RegexpExtract;
 impl VArrowScalar for RegexpExtract {
     type State = ();
@@ -902,10 +1098,7 @@ impl VArrowScalar for RegexpExtract {
                     text.char_indices().nth(pos).map(|(j, _)| j)
                 };
                 let result = offset
-                    .and_then(|offset| {
-                        re.captures_iter(&text[offset..])
-                            .nth((occurrence - 1) as usize)
-                    })
+                    .and_then(|offset| captures_from(re, text, offset, (occurrence - 1) as usize))
                     .and_then(|c| {
                         c.get(if re.captures_len() == 1 { 0 } else { 1 })
                             .map(|m| m.as_str().to_owned())
@@ -947,9 +1140,9 @@ impl VArrowScalar for RegexpExtract {
                 }
                 let text = values.value(i);
                 let pos = usize::try_from(position - 1).unwrap_or(usize::MAX);
-                let result = text
-                    .get(pos..)
-                    .and_then(|text| re.captures_iter(text).nth((occurrence - 1) as usize))
+                let result = (pos <= text.len())
+                    .then(|| byte_captures_from(re, text, pos, (occurrence - 1) as usize))
+                    .flatten()
                     .and_then(|c| {
                         c.get(if re.captures_len() == 1 { 0 } else { 1 })
                             .map(|m| m.as_bytes().to_vec())
@@ -1039,15 +1232,12 @@ impl VArrowScalar for RegexpInstr {
                 if pat.is_empty() {
                     0
                 } else if let Some((offset, _)) = text.char_indices().nth(index) {
-                    regex
-                        .captures_iter(&text[offset..])
-                        .nth(nth)
+                    captures_from(regex, text, offset, nth)
                         .and_then(|c| c.get(if regex.captures_len() == 1 { 0 } else { 1 }))
                         .map(|m| {
-                            1 + index
-                                + text[offset..offset + if end == 0 { m.start() } else { m.end() }]
-                                    .chars()
-                                    .count()
+                            1 + text[..if end == 0 { m.start() } else { m.end() }]
+                                .chars()
+                                .count()
                         })
                         .unwrap_or(0)
                 } else {
@@ -1074,11 +1264,9 @@ impl VArrowScalar for RegexpInstr {
                     return Err("Regular expression has more than one capturing group".into());
                 }
                 if !pat.is_empty() && index < text.len() {
-                    regex
-                        .captures_iter(&text[index..])
-                        .nth(nth)
+                    byte_captures_from(regex, text, index, nth)
                         .and_then(|c| c.get(if regex.captures_len() == 1 { 0 } else { 1 }))
-                        .map(|m| 1 + index + if end == 0 { m.start() } else { m.end() })
+                        .map(|m| 1 + if end == 0 { m.start() } else { m.end() })
                         .unwrap_or(0)
                 } else {
                     0
@@ -1166,7 +1354,366 @@ impl VArrowScalar for Substr {
         }
     }
 }
+struct ScalarSec;
+struct ScalarCsc;
+struct ScalarSech;
+struct ScalarCsch;
+struct ScalarCoth;
+fn reciprocal_trig(
+    input: RecordBatch,
+    function: fn(f64) -> f64,
+    name: &str,
+) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+    let values = input
+        .column(0)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    let mut out = Vec::with_capacity(values.len());
+    for i in 0..values.len() {
+        if values.is_null(i) {
+            out.push(None);
+            continue;
+        }
+        let value = values.value(i);
+        let divisor = function(value);
+        if divisor == 0.0 || (value.is_infinite() && matches!(name, "SEC" | "CSC")) {
+            return Err(format!("{name} domain error").into());
+        }
+        out.push(Some(1.0 / divisor));
+    }
+    Ok(Arc::new(Float64Array::from(out)))
+}
+macro_rules! reciprocal_trig_impl {
+    ($name:ident, $method:ident, $label:literal) => {
+        impl VArrowScalar for $name {
+            type State = ();
+            fn signatures() -> Vec<ArrowFunctionSignature> {
+                vec![ArrowFunctionSignature::exact(
+                    vec![DataType::Float64],
+                    DataType::Float64,
+                )]
+            }
+            fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+                reciprocal_trig(input, f64::$method, $label)
+            }
+        }
+    };
+}
+reciprocal_trig_impl!(ScalarSec, cos, "SEC");
+reciprocal_trig_impl!(ScalarCsc, sin, "CSC");
+reciprocal_trig_impl!(ScalarSech, cosh, "SECH");
+reciprocal_trig_impl!(ScalarCsch, sinh, "CSCH");
+reciprocal_trig_impl!(ScalarCoth, tanh, "COTH");
+
+struct ScalarLpad;
+struct ScalarRpad;
+fn pad_signatures() -> Vec<ArrowFunctionSignature> {
+    let mut result = Vec::new();
+    for t in [DataType::Binary, DataType::Utf8] {
+        result.push(ArrowFunctionSignature::exact(
+            vec![t.clone(), DataType::Int64],
+            t.clone(),
+        ));
+        result.push(ArrowFunctionSignature::exact(
+            vec![t.clone(), DataType::Int64, t.clone()],
+            t,
+        ));
+    }
+    result
+}
+fn pad(input: RecordBatch, left: bool) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+    let values = input.column(0);
+    let lengths = input
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let pattern = (input.num_columns() == 3).then(|| input.column(2));
+    if let Some(values) = values.as_any().downcast_ref::<StringArray>() {
+        let patterns = pattern.map(|p| p.as_any().downcast_ref::<StringArray>().unwrap());
+        let mut out = Vec::with_capacity(values.len());
+        for i in 0..values.len() {
+            if values.is_null(i) || lengths.is_null(i) || patterns.is_some_and(|p| p.is_null(i)) {
+                out.push(None);
+                continue;
+            }
+            let length =
+                usize::try_from(lengths.value(i)).map_err(|_| "Negative padding length")?;
+            if length > 10 * 1024 * 1024 {
+                return Err("Padding result too large".into());
+            }
+            let chars: Vec<char> = values.value(i).chars().take(length).collect();
+            let fill: Vec<char> = patterns.map_or(" ", |p| p.value(i)).chars().collect();
+            if fill.is_empty() {
+                return Err("Empty padding pattern".into());
+            }
+            let count = length.saturating_sub(chars.len());
+            let padding = (0..count).map(|j| fill[j % fill.len()]);
+            let value: String = if left {
+                padding.chain(chars).collect()
+            } else {
+                chars.into_iter().chain(padding).collect()
+            };
+            if value.len() > 10 * 1024 * 1024 {
+                return Err("Padding result too large".into());
+            }
+            out.push(Some(value));
+        }
+        Ok(Arc::new(StringArray::from(out)))
+    } else {
+        let values = values.as_any().downcast_ref::<BinaryArray>().unwrap();
+        let patterns = pattern.map(|p| p.as_any().downcast_ref::<BinaryArray>().unwrap());
+        let mut out = Vec::with_capacity(values.len());
+        for i in 0..values.len() {
+            if values.is_null(i) || lengths.is_null(i) || patterns.is_some_and(|p| p.is_null(i)) {
+                out.push(None);
+                continue;
+            }
+            let length =
+                usize::try_from(lengths.value(i)).map_err(|_| "Negative padding length")?;
+            if length > 10 * 1024 * 1024 {
+                return Err("Padding result too large".into());
+            }
+            let value = values.value(i);
+            let value = &value[..value.len().min(length)];
+            let fill = patterns.map_or(b" ".as_slice(), |p| p.value(i));
+            if fill.is_empty() {
+                return Err("Empty padding pattern".into());
+            }
+            let count = length.saturating_sub(value.len());
+            let padding = (0..count).map(|j| fill[j % fill.len()]);
+            out.push(Some(if left {
+                padding.chain(value.iter().copied()).collect::<Vec<_>>()
+            } else {
+                value.iter().copied().chain(padding).collect::<Vec<_>>()
+            }));
+        }
+        Ok(Arc::new(BinaryArray::from_iter(
+            out.iter().map(|v| v.as_deref()),
+        )))
+    }
+}
+macro_rules! pad_impl {
+    ($name:ident, $left:expr) => {
+        impl VArrowScalar for $name {
+            type State = ();
+            fn signatures() -> Vec<ArrowFunctionSignature> {
+                pad_signatures()
+            }
+            fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+                pad(input, $left)
+            }
+        }
+    };
+}
+pad_impl!(ScalarLpad, true);
+pad_impl!(ScalarRpad, false);
+
+struct ScalarUnicode;
+impl VArrowScalar for ScalarUnicode {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8],
+            DataType::Int64,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let a = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        Ok(Arc::new(Int64Array::from(
+            (0..a.len())
+                .map(|i| (!a.is_null(i)).then(|| a.value(i).chars().next().map_or(0, |c| c as i64)))
+                .collect::<Vec<_>>(),
+        )))
+    }
+}
+struct ScalarLength;
+struct ScalarAscii;
+struct ScalarReverse;
+struct ScalarTranslate;
+
+fn scalar_signatures(output: bool) -> Vec<ArrowFunctionSignature> {
+    [DataType::Utf8, DataType::Binary]
+        .into_iter()
+        .map(|data_type| {
+            ArrowFunctionSignature::exact(
+                vec![data_type.clone()],
+                if output { data_type } else { DataType::Int64 },
+            )
+        })
+        .collect()
+}
+impl VArrowScalar for ScalarLength {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        scalar_signatures(false)
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let value = input.column(0);
+        let output: Vec<Option<i64>> = if let Some(a) = value.as_any().downcast_ref::<StringArray>()
+        {
+            (0..a.len())
+                .map(|i| (!a.is_null(i)).then(|| a.value(i).chars().count() as i64))
+                .collect()
+        } else {
+            let a = value.as_any().downcast_ref::<BinaryArray>().unwrap();
+            (0..a.len())
+                .map(|i| (!a.is_null(i)).then(|| a.value(i).len() as i64))
+                .collect()
+        };
+        Ok(Arc::new(Int64Array::from(output)))
+    }
+}
+impl VArrowScalar for ScalarAscii {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        scalar_signatures(false)
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let value = input.column(0);
+        let mut output = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if value.is_null(i) {
+                output.push(None);
+                continue;
+            }
+            let bytes = if let Some(a) = value.as_any().downcast_ref::<StringArray>() {
+                a.value(i).as_bytes()
+            } else {
+                value
+                    .as_any()
+                    .downcast_ref::<BinaryArray>()
+                    .unwrap()
+                    .value(i)
+            };
+            let first = bytes.first().copied().unwrap_or(0);
+            if value.data_type() == &DataType::Utf8 && first >= 128 {
+                return Err("ASCII requires an ASCII character".into());
+            }
+            output.push(Some(i64::from(first)));
+        }
+        Ok(Arc::new(Int64Array::from(output)))
+    }
+}
+impl VArrowScalar for ScalarReverse {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        scalar_signatures(true)
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let value = input.column(0);
+        if let Some(a) = value.as_any().downcast_ref::<StringArray>() {
+            let out: Vec<Option<String>> = (0..a.len())
+                .map(|i| (!a.is_null(i)).then(|| a.value(i).chars().rev().collect()))
+                .collect();
+            Ok(Arc::new(StringArray::from(out)))
+        } else {
+            let a = value.as_any().downcast_ref::<BinaryArray>().unwrap();
+            let out: Vec<Option<Vec<u8>>> = (0..a.len())
+                .map(|i| (!a.is_null(i)).then(|| a.value(i).iter().rev().copied().collect()))
+                .collect();
+            Ok(Arc::new(BinaryArray::from_iter(
+                out.iter().map(|v| v.as_deref()),
+            )))
+        }
+    }
+}
+impl VArrowScalar for ScalarTranslate {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        [DataType::Utf8, DataType::Binary]
+            .into_iter()
+            .map(|t| ArrowFunctionSignature::exact(vec![t.clone(), t.clone(), t.clone()], t))
+            .collect()
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let (a, b, c) = (input.column(0), input.column(1), input.column(2));
+        if let (Some(a), Some(b), Some(c)) = (
+            a.as_any().downcast_ref::<StringArray>(),
+            b.as_any().downcast_ref::<StringArray>(),
+            c.as_any().downcast_ref::<StringArray>(),
+        ) {
+            let mut out = Vec::with_capacity(a.len());
+            for i in 0..a.len() {
+                if a.is_null(i) || b.is_null(i) || c.is_null(i) {
+                    out.push(None);
+                    continue;
+                }
+                let mut map = std::collections::HashMap::new();
+                let mut targets = c.value(i).chars();
+                for ch in b.value(i).chars() {
+                    if map.insert(ch, targets.next()).is_some() {
+                        return Err("Duplicate character in TRANSLATE source".into());
+                    }
+                }
+                out.push(Some(
+                    a.value(i)
+                        .chars()
+                        .filter_map(|ch| map.get(&ch).copied().unwrap_or(Some(ch)))
+                        .collect::<String>(),
+                ));
+            }
+            Ok(Arc::new(StringArray::from(out)))
+        } else {
+            let (a, b, c) = (
+                a.as_any().downcast_ref::<BinaryArray>().unwrap(),
+                b.as_any().downcast_ref::<BinaryArray>().unwrap(),
+                c.as_any().downcast_ref::<BinaryArray>().unwrap(),
+            );
+            let mut out = Vec::with_capacity(a.len());
+            for i in 0..a.len() {
+                if a.is_null(i) || b.is_null(i) || c.is_null(i) {
+                    out.push(None);
+                    continue;
+                }
+                let mut map = [None; 256];
+                let mut seen = [false; 256];
+                for (j, ch) in b.value(i).iter().copied().enumerate() {
+                    if seen[ch as usize] {
+                        return Err("Duplicate byte in TRANSLATE source".into());
+                    }
+                    seen[ch as usize] = true;
+                    map[ch as usize] = c.value(i).get(j).copied();
+                }
+                out.push(Some(
+                    a.value(i)
+                        .iter()
+                        .copied()
+                        .filter_map(|ch| {
+                            if seen[ch as usize] {
+                                map[ch as usize]
+                            } else {
+                                Some(ch)
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                ));
+            }
+            Ok(Arc::new(BinaryArray::from_iter(
+                out.iter().map(|v| v.as_deref()),
+            )))
+        }
+    }
+}
+
 pub fn install(db: &Connection) -> duckdb::Result<()> {
+    db.register_scalar_function::<ScalarSec>("bq_scalar_sec")?;
+    db.register_scalar_function::<ScalarCsc>("bq_scalar_csc")?;
+    db.register_scalar_function::<ScalarSech>("bq_scalar_sech")?;
+    db.register_scalar_function::<ScalarCsch>("bq_scalar_csch")?;
+    db.register_scalar_function::<ScalarCoth>("bq_scalar_coth")?;
+    db.register_scalar_function::<ScalarLpad>("bq_scalar_lpad")?;
+    db.register_scalar_function::<ScalarRpad>("bq_scalar_rpad")?;
+    db.register_scalar_function::<ScalarUnicode>("bq_scalar_unicode")?;
+    db.register_scalar_function::<ScalarLength>("bq_scalar_length")?;
+    db.register_scalar_function::<ScalarAscii>("bq_scalar_ascii")?;
+    db.register_scalar_function::<ScalarReverse>("bq_scalar_reverse")?;
+    db.register_scalar_function::<ScalarTranslate>("bq_scalar_translate")?;
     db.register_scalar_function::<Normalize>("bq_normalize")?;
     db.register_scalar_function::<SafeUtf8>("bq_safe_utf8")?;
     db.register_scalar_function::<FormatText>("bq_format_text")?;
@@ -1182,6 +1729,7 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<Initcap>("bq_initcap")?;
     db.register_scalar_function::<Instr>("bq_instr")?;
     db.register_scalar_function::<RegexpContains>("bq_regexp_contains")?;
+    db.register_scalar_function::<RegexpReplace>("bq_regexp_replace")?;
     db.register_scalar_function::<RegexpExtract>("bq_regexp_extract")?;
     db.register_scalar_function::<RegexpInstr>("bq_regexp_instr")?;
     db.register_scalar_function::<Substr>("bq_substr")

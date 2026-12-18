@@ -12,6 +12,14 @@ fn validate_dataset_id(d: &str) -> Result<()> {
 }
 
 impl Engine {
+    pub(crate) fn is_empty_table(&self, p: &str, d: &str, t: &str) -> Result<bool> {
+        let insensitive = self.get_dataset(p, d)?["isCaseInsensitive"]
+            .as_bool()
+            .unwrap_or(false);
+        let db = self.lock()?;
+        let count: i64 = db.query_row("SELECT count(*) FROM bq_empty_tables WHERE project=? AND dataset=? AND (name=? OR (? AND lower(name)=lower(?)))", params![p,d,t,insensitive,t], |row| row.get(0))?;
+        Ok(count != 0)
+    }
     pub fn create_dataset(&self, p: &str, mut v: Value) -> Result<Value> {
         let d = v
             .pointer("/datasetReference/datasetId")
@@ -98,12 +106,24 @@ impl Engine {
         self.get_dataset(p, d)?;
         let db = self.lock()?;
         transaction(&db, || {
+            let empty_tables: i64 = db.query_row(
+                "SELECT count(*) FROM bq_empty_tables WHERE project=? AND dataset=?",
+                params![p, d],
+                |row| row.get(0),
+            )?;
+            if empty_tables > 0 && !cascade {
+                return Err(Error::Conflict("Dataset is not empty".into()));
+            }
             db.execute_batch(&format!(
                 "DROP SCHEMA {} {}",
                 ident(&ns(p, d)),
                 if cascade { "CASCADE" } else { "RESTRICT" }
             ))?;
             super::partition::remove_dataset(&db, p, d)?;
+            db.execute(
+                "DELETE FROM bq_empty_tables WHERE project=? AND dataset=?",
+                params![p, d],
+            )?;
             db.execute(
                 "DELETE FROM bq_routines WHERE project=? AND dataset=?",
                 params![p, d],
@@ -221,13 +241,20 @@ impl Engine {
         })
     }
     pub fn create_table(&self, p: &str, d: &str, mut v: Value) -> Result<Value> {
-        self.get_dataset(p, d)?;
+        let dataset = self.get_dataset(p, d)?;
         let t = v
             .pointer("/tableReference/tableId")
             .and_then(Value::as_str)
             .ok_or_else(|| Error::Invalid("missing tableId".into()))?
             .to_owned();
         let view = v.get("view").filter(|v| !v.is_null()).is_some();
+        let empty = !view
+            && v["externalDataConfiguration"].is_null()
+            && (v["schema"].is_null()
+                || v["schema"]["fields"].as_array().is_some_and(Vec::is_empty));
+        if empty {
+            v["schema"] = json!({"fields":[]});
+        }
         let sql = if view {
             let query = v["view"]["query"]
                 .as_str()
@@ -235,6 +262,8 @@ impl Engine {
             let (query, _) = googlesql::translate(p, Some(d), query)
                 .map_err(|e| Error::InvalidQuery(e.into()))?;
             format!("CREATE VIEW {} AS {}", tbl(p, d, &t), query)
+        } else if empty {
+            String::new()
         } else {
             let fields = v
                 .pointer("/schema/fields")
@@ -261,9 +290,10 @@ impl Engine {
         v["creationTime"] = json!(now_ms());
         v["lastModifiedTime"] = v["creationTime"].clone();
         let db = self.lock()?;
+        let insensitive = dataset["isCaseInsensitive"].as_bool().unwrap_or(false);
         let exists: i64 = db.query_row(
-            "SELECT count(*) FROM information_schema.tables WHERE table_schema=? AND table_name=?",
-            params![ns(p, d), t],
+            "SELECT (SELECT count(*) FROM information_schema.tables WHERE table_schema=? AND (table_name=? OR (? AND lower(table_name)=lower(?)))) + (SELECT count(*) FROM bq_empty_tables WHERE project=? AND dataset=? AND (name=? OR (? AND lower(name)=lower(?))))",
+            params![ns(p, d), t, insensitive, t, p, d, t, insensitive, t],
             |r| r.get(0),
         )?;
         if exists != 0 {
@@ -272,6 +302,13 @@ impl Engine {
             )));
         }
         transaction(&db, || {
+            if empty {
+                db.execute(
+                    "INSERT INTO bq_empty_tables VALUES (?,?,?,?)",
+                    params![p, d, t, v.to_string()],
+                )?;
+                return Ok(());
+            }
             db.execute_batch(&sql).map_err(|e| {
                 crate::diagnostics::query(
                     e,
@@ -292,6 +329,11 @@ impl Engine {
             .as_bool()
             .unwrap_or(false);
         let db = self.lock()?;
+        match db.query_row("SELECT resource FROM bq_empty_tables WHERE project=? AND dataset=? AND (name=? OR (? AND lower(name)=lower(?)))", params![p,d,t,insensitive,t], |row| row.get::<_, String>(0)) {
+            Ok(resource) => return serde_json::from_str(&resource).map_err(|e| Error::Internal(e.to_string())),
+            Err(duckdb::Error::QueryReturnedNoRows) => {},
+            Err(error) => return Err(error.into()),
+        }
         let (actual, kind): (String, String) = db.query_row("SELECT table_name, table_type FROM information_schema.tables WHERE table_schema=? AND (table_name=? OR (? AND lower(table_name)=lower(?)))", params![ns(p,d),t,insensitive,t], |r| Ok((r.get(0)?,r.get(1)?))).map_err(|_| Error::NotFound(format!("Not found: Table {p}:{d}.{t}")))?;
         let t = actual.as_str();
         let columns: Vec<(String, String, String)> = {
@@ -363,6 +405,10 @@ impl Engine {
     }
     pub fn table_row_count(&self, p: &str, d: &str, t: &str) -> Result<u64> {
         let db = self.lock()?;
+        let empty: i64 = db.query_row("SELECT count(*) FROM bq_empty_tables e JOIN bq_datasets d ON e.project=d.project AND e.dataset=d.name WHERE e.project=? AND e.dataset=? AND (e.name=? OR (coalesce(json_extract_string(d.resource,'$.isCaseInsensitive')='true',false) AND lower(e.name)=lower(?)))", params![p,d,t,t], |row| row.get(0))?;
+        if empty != 0 {
+            return Ok(0);
+        }
         let count: i64 = db.query_row(
             &format!("SELECT count(*) FROM {}", tbl(p, d, t)),
             [],
@@ -420,6 +466,35 @@ impl Engine {
         updated["lastModifiedTime"] = json!(now_ms());
         let db = self.lock()?;
         transaction(&db, || {
+            let empty: i64 = db.query_row(
+                "SELECT count(*) FROM bq_empty_tables WHERE project=? AND dataset=? AND name=?",
+                params![p, d, t],
+                |row| row.get(0),
+            )?;
+            if empty != 0 {
+                let fields = updated["schema"]["fields"]
+                    .as_array()
+                    .ok_or_else(|| Error::Invalid("missing schema".into()))?;
+                if fields.is_empty() {
+                    db.execute("UPDATE bq_empty_tables SET resource=? WHERE project=? AND dataset=? AND name=?", params![updated.to_string(),p,d,t])?;
+                } else {
+                    let columns = fields
+                        .iter()
+                        .map(column_definition)
+                        .collect::<Result<Vec<_>>>()?;
+                    db.execute_batch(&format!(
+                        "CREATE TABLE {} ({})",
+                        tbl(p, d, t),
+                        columns.join(",")
+                    ))?;
+                    set_resource(&db, p, d, t, false, &updated)?;
+                    db.execute(
+                        "DELETE FROM bq_empty_tables WHERE project=? AND dataset=? AND name=?",
+                        params![p, d, t],
+                    )?;
+                }
+                return Ok(());
+            }
             if let Some(raw) = table_resource(&db, p, d, t, current["type"] == "VIEW")? {
                 for key in ["__iam", "__row_policies"] {
                     if let Some(value) = raw.get(key) {
@@ -500,7 +575,19 @@ impl Engine {
         let rows = stmt.query_map(params![ns(p, d)], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
-        rows.map(|row| { let (t,kind)=row?; Ok(json!({"kind":"bigquery#table","id":format!("{p}:{d}.{t}"),"type":if kind == "VIEW" {"VIEW"} else {"TABLE"},"tableReference":{"projectId":p,"datasetId":d,"tableId":t}})) }).collect()
+        let mut tables = rows.map(|row| { let (t,kind)=row?; Ok(json!({"kind":"bigquery#table","id":format!("{p}:{d}.{t}"),"type":if kind == "VIEW" {"VIEW"} else {"TABLE"},"tableReference":{"projectId":p,"datasetId":d,"tableId":t}})) }).collect::<Result<Vec<_>>>()?;
+        let mut empty =
+            db.prepare("SELECT name FROM bq_empty_tables WHERE project=? AND dataset=?")?;
+        for name in empty.query_map(params![p, d], |row| row.get::<_, String>(0))? {
+            let name = name?;
+            tables.push(json!({"kind":"bigquery#table","id":format!("{p}:{d}.{name}"),"type":"TABLE","tableReference":{"projectId":p,"datasetId":d,"tableId":name}}));
+        }
+        tables.sort_by(|a, b| {
+            a["tableReference"]["tableId"]
+                .as_str()
+                .cmp(&b["tableReference"]["tableId"].as_str())
+        });
+        Ok(tables)
     }
     pub fn delete_table(&self, p: &str, d: &str, t: &str) -> Result<()> {
         let _history_mutation = self.history_table_mutation(p, d, t)?;
@@ -508,6 +595,14 @@ impl Engine {
         let db = self.lock()?;
         transaction(&db, || {
             super::partition::remove(&db, p, d, t)?;
+            let actual = table["tableReference"]["tableId"].as_str().unwrap_or(t);
+            if db.execute(
+                "DELETE FROM bq_empty_tables WHERE project=? AND dataset=? AND name=?",
+                params![p, d, actual],
+            )? != 0
+            {
+                return Ok(());
+            }
             db.execute_batch(&format!(
                 "DROP {} {}",
                 if table["type"] == "VIEW" {

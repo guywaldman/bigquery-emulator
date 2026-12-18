@@ -133,3 +133,95 @@ pub(super) fn type_numbers(sql: &str) -> Result<(String, bool), &'static str> {
     }
     Ok((out, positional > 0))
 }
+
+pub(super) fn decode_string(value: &str, quote: char, raw: bool) -> Result<String, &'static str> {
+    let chars: Vec<char> = value.chars().collect();
+    let mut bytes = Vec::with_capacity(value.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        if c == quote && chars.get(i) == Some(&quote) {
+            i += 1;
+            bytes.push(c as u8);
+        } else if c == '\\' && !raw {
+            let escaped = *chars.get(i).ok_or("invalid string escape")?;
+            i += 1;
+            let byte = match escaped {
+                'a' => 7,
+                'b' => 8,
+                'f' => 12,
+                'n' => 10,
+                'r' => 13,
+                't' => 9,
+                'v' => 11,
+                '\\' => b'\\',
+                '\'' => b'\'',
+                '"' => b'"',
+                '?' => b'?',
+                'x' | 'X' => {
+                    let mut value = 0;
+                    for _ in 0..2 {
+                        value = value * 16
+                            + chars
+                                .get(i)
+                                .and_then(|c| c.to_digit(16))
+                                .ok_or("invalid hexadecimal escape")?;
+                        i += 1;
+                    }
+                    value as u8
+                }
+                '0'..='7' => {
+                    let mut value = escaped.to_digit(8).unwrap();
+                    for _ in 0..2 {
+                        value = value * 8
+                            + chars
+                                .get(i)
+                                .and_then(|c| c.to_digit(8))
+                                .ok_or("invalid octal escape")?;
+                        i += 1;
+                    }
+                    u8::try_from(value).map_err(|_| "invalid octal escape")?
+                }
+                'u' | 'U' => {
+                    let mut value = 0;
+                    for _ in 0..if escaped == 'u' { 4 } else { 8 } {
+                        value = value * 16
+                            + chars
+                                .get(i)
+                                .and_then(|c| c.to_digit(16))
+                                .ok_or("invalid Unicode escape")?;
+                        i += 1;
+                    }
+                    let ch = char::from_u32(value).ok_or("invalid Unicode escape")?;
+                    let mut buffer = [0; 4];
+                    bytes.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+                    continue;
+                }
+                _ => return Err("invalid string escape"),
+            };
+            bytes.push(byte);
+        } else {
+            let mut buffer = [0; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| "invalid UTF-8 string literal")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_string;
+
+    #[test]
+    fn string_escapes_validate_utf8_and_preserve_raw_content() {
+        assert_eq!(
+            decode_string(r"a\n\t\x41\u00E9", '\'', false).unwrap(),
+            "a\n\tAé"
+        );
+        assert_eq!(decode_string(r"a\n", '\'', true).unwrap(), r"a\n");
+        assert_eq!(decode_string("a''b", '\'', false).unwrap(), "a'b");
+        assert!(decode_string(r"\xFF", '\'', false).is_err());
+        assert!(decode_string(r"\q", '\'', false).is_err());
+    }
+}

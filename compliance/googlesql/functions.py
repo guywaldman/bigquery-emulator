@@ -187,10 +187,39 @@ with m.server(log_level="info") as (env, proc):
             else c["function"]
         )
         c["sql_function"] = sql_function
-        c["sql"] = "SELECT %s(%s) AS x" % (
-            sql_function,
-            ",".join(map(literal, c["args"])),
-        )
+        if (
+            options.upstream_aliases
+            and c["function"]
+            in ("starts_with_collator", "ends_with_collator", "strpos_with_collator")
+            and c["args"][0] == ("STRING", "binary")
+        ):
+            sql_function = {
+                "starts_with_collator": "starts_with",
+                "ends_with_collator": "ends_with",
+                "strpos_with_collator": "strpos",
+            }[c["function"]]
+            c["sql_function"] = sql_function + " (binary collation)"
+            c["sql"] = "SELECT %s(%s) AS x" % (
+                sql_function,
+                ",".join(map(literal, c["args"][1:])),
+            )
+        elif options.upstream_aliases and c["function"] == "regexp_match":
+            typ = c["args"][1][0]
+            pattern = "CONCAT(%s,%s,%s)" % (
+                literal((typ, r"\A(?:")),
+                literal(c["args"][1]),
+                literal((typ, r")\z")),
+            )
+            c["sql_function"] = "regexp_contains (full match)"
+            c["sql"] = "SELECT REGEXP_CONTAINS(%s,%s) AS x" % (
+                literal(c["args"][0]),
+                pattern,
+            )
+        else:
+            c["sql"] = "SELECT %s(%s) AS x" % (
+                sql_function,
+                ",".join(map(literal, c["args"])),
+            )
         req = urllib.request.Request(
             env["BIGQUERY_ENDPOINT"] + "/bigquery/v2/projects/test/queries",
             data=json.dumps({"query": c["sql"], "useLegacySql": False}).encode(),
@@ -203,7 +232,19 @@ with m.server(log_level="info") as (env, proc):
             got = data["rows"][0]["f"][0]["v"]
             t, want = c["expected"]
             c["actual"] = [typ, got]
-            if got is None or want is None:
+            driver_bytes = (
+                options.upstream_aliases
+                and c["function"] in ("lpad_bytes", "rpad_bytes")
+                and t == "STRING"
+            )
+            if driver_bytes:
+                c["comparison"] = "C++ std::string result compared to SQL BYTES"
+                equal = (
+                    typ == "BYTES"
+                    and got is not None
+                    and base64.b64decode(got, validate=True) == want.encode("utf-8")
+                )
+            elif got is None or want is None:
                 equal = got is None and want is None
             elif t == "FLOAT":
                 equal = math.isclose(float(got), want, rel_tol=1e-6, abs_tol=1e-9)
@@ -215,7 +256,7 @@ with m.server(log_level="info") as (env, proc):
                 equal = base64.b64decode(got) == want.encode()
             else:
                 equal = got == want
-            c["status"] = "pass" if typ == t and equal else "mismatch"
+            c["status"] = "pass" if (driver_bytes or typ == t) and equal else "mismatch"
         except urllib.error.HTTPError as e:
             c["status"] = "http_error"
             c["actual"] = [e.code, e.read().decode(errors="replace")]

@@ -47,7 +47,14 @@ pub(super) fn load(
     let mut schema = config["schema"].clone();
     if schema.is_null() {
         match engine.get_table(p, d, t.split_once('$').map_or(t, |(base, _)| base)) {
-            Ok(table) => schema = table["schema"].clone(),
+            Ok(table)
+                if table["schema"]["fields"]
+                    .as_array()
+                    .is_some_and(|fields| !fields.is_empty()) =>
+            {
+                schema = table["schema"].clone()
+            }
+            Ok(_) => {}
             Err(Error::NotFound(_)) => {}
             Err(error) => return Err(error),
         }
@@ -376,8 +383,78 @@ pub(super) fn load(
                         axum::body::Bytes::from(data),
                     )
                     .map_err(|_| Error::Invalid("Invalid Parquet data".into()))?;
+                let mut inferred = bq_engine::schema_from_arrow(builder.schema());
+                if let Some(targets) = config["decimalTargetTypes"]
+                    .as_array()
+                    .filter(|targets| !targets.is_empty())
+                {
+                    let targets = targets
+                        .iter()
+                        .map(|target| {
+                            target
+                                .as_str()
+                                .ok_or_else(|| Error::Invalid("Invalid decimal target type".into()))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    if targets
+                        .iter()
+                        .any(|target| !matches!(*target, "NUMERIC" | "BIGNUMERIC" | "STRING"))
+                    {
+                        return Err(Error::Invalid("Invalid decimal target type".into()));
+                    }
+                    fn map_decimal(
+                        data_type: &arrow_schema::DataType,
+                        field: &mut Value,
+                        targets: &[&str],
+                    ) -> Result<()> {
+                        use arrow_schema::DataType;
+                        match data_type {
+                            DataType::Decimal128(precision, scale)
+                            | DataType::Decimal256(precision, scale) => {
+                                let integer_digits = i16::from(*precision) - i16::from(*scale);
+                                let numeric = *scale <= 9
+                                    && integer_digits <= 29
+                                    && targets.contains(&"NUMERIC");
+                                let bignumeric = *scale <= 38
+                                    && integer_digits <= 38
+                                    && targets.contains(&"BIGNUMERIC");
+                                field["type"] = json!(if numeric {
+                                    "NUMERIC"
+                                } else if bignumeric {
+                                    "BIGNUMERIC"
+                                } else if targets.contains(&"STRING") {
+                                    "STRING"
+                                } else {
+                                    return Err(Error::Invalid(
+                                        "Parquet decimal exceeds allowed NUMERIC target types"
+                                            .into(),
+                                    ));
+                                });
+                            }
+                            DataType::Struct(fields) => {
+                                let children = field["fields"].as_array_mut().ok_or_else(|| {
+                                    Error::Invalid("Invalid Parquet schema".into())
+                                })?;
+                                for (source, destination) in fields.iter().zip(children) {
+                                    map_decimal(source.data_type(), destination, targets)?;
+                                }
+                            }
+                            DataType::List(child) | DataType::LargeList(child) => {
+                                map_decimal(child.data_type(), field, targets)?
+                            }
+                            _ => {}
+                        }
+                        Ok(())
+                    }
+                    let fields = inferred["fields"]
+                        .as_array_mut()
+                        .ok_or_else(|| Error::Invalid("Invalid Parquet schema".into()))?;
+                    for (source, destination) in builder.schema().fields().iter().zip(fields) {
+                        map_decimal(source.data_type(), destination, &targets)?;
+                    }
+                }
                 if schema.is_null() {
-                    schema = bq_engine::schema_from_arrow(builder.schema());
+                    schema = inferred;
                 }
                 let reader = builder
                     .build()
@@ -744,6 +821,33 @@ fn prepare_csv_records(
 mod tests {
     use super::*;
 
+    #[test]
+    fn first_load_materializes_schema_less_table() {
+        let engine = Engine::open(None).unwrap();
+        engine
+            .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+            .unwrap();
+        engine
+            .create_table("p", "d", json!({"tableReference":{"tableId":"empty"}}))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sources = bq_export::Destinations::new(dir.path().to_owned(), None);
+        let config = json!({"destinationTable":{"datasetId":"d","tableId":"empty"},"sourceFormat":"NEWLINE_DELIMITED_JSON","autodetect":true});
+        load(
+            &engine,
+            &sources,
+            "p",
+            &config,
+            Some(b"{\"n\":7}\n".to_vec()),
+        )
+        .unwrap();
+        assert_eq!(
+            engine.get_table("p", "d", "empty").unwrap()["schema"]["fields"][0]["name"],
+            "n"
+        );
+        assert_eq!(engine.table_row_count("p", "d", "empty").unwrap(), 1);
+    }
+
     #[cfg(feature = "csv")]
     #[test]
     fn preserves_blank_records_outside_quoted_fields() {
@@ -931,6 +1035,15 @@ mod tests {
             load(&engine, &sources, "p", &config_ref, None).unwrap();
             let result = engine.get_table("p", "d", &table_ref).unwrap();
             assert_eq!(result["schema"]["fields"][2]["name"], "extra");
+            if format == "PARQUET" {
+                let forced_numeric = json!({"destinationTable":{"datasetId":"d","tableId":"forced_numeric"},"sourceFormat":format,"sourceUris":[path],"decimalTargetTypes":["NUMERIC"]});
+                assert!(load(&engine, &sources, "p", &forced_numeric, None).is_err());
+                let strings = json!({"destinationTable":{"datasetId":"d","tableId":"decimal_strings"},"sourceFormat":format,"sourceUris":[path],"decimalTargetTypes":["STRING"]});
+                load(&engine, &sources, "p", &strings, None).unwrap();
+                let table = engine.get_table("p", "d", "decimal_strings").unwrap();
+                assert_eq!(table["schema"]["fields"][0]["type"], "STRING");
+                assert_eq!(table["schema"]["fields"][1]["type"], "STRING");
+            }
             let error = load(&engine, &sources, "p", &config, Some(b"invalid".to_vec()))
                 .unwrap_err()
                 .to_string();
