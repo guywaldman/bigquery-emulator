@@ -380,3 +380,52 @@ fn empty_schema_table_materializes_on_first_load_and_cannot_be_shadowed() {
     );
     assert_eq!(e.table_row_count("p", "d", "empty").unwrap(), 1);
 }
+#[test]
+fn concurrent_sql_and_schema_less_creation_cannot_shadow() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset(
+            "p",
+            serde_json::json!({"datasetReference":{"datasetId":"d"}}),
+        )
+        .unwrap();
+    for index in 0..32 {
+        let name = format!("t{index}");
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let name = &name;
+            let barrier = &barrier;
+            let engine = &engine;
+            let api = scope.spawn(move || {
+                barrier.wait();
+                engine
+                    .create_table(
+                        "p",
+                        "d",
+                        serde_json::json!({"tableReference":{"tableId":name}}),
+                    )
+                    .is_ok()
+            });
+            let sql = scope.spawn(move || {
+                barrier.wait();
+                engine
+                    .query(
+                        "p",
+                        &format!("CREATE TABLE `p.d.{name}` (x INT64)"),
+                        &serde_json::json!({}),
+                    )
+                    .is_ok()
+            });
+            assert_ne!(api.join().unwrap(), sql.join().unwrap());
+        });
+        assert_eq!(
+            engine
+                .list_tables("p", "d")
+                .unwrap()
+                .iter()
+                .filter(|t| t["tableReference"]["tableId"] == name)
+                .count(),
+            1
+        );
+    }
+}

@@ -125,3 +125,65 @@ fn string_and_bytes_scalar_overloads() {
         assert!(engine.query("p", sql, &json!({})).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn internal_primitive_conversions_preserve_types_and_reject_unsupported_values() {
+    let engine = Engine::open(None).unwrap();
+    for (sql, expected_type, expected) in [
+        ("SELECT FROM_PROTO(TRUE) AS v", "BOOLEAN", json!(true)),
+        ("SELECT FROM_PROTO(b'abc') AS v", "BYTES", json!("YWJj")),
+        ("SELECT FROM_PROTO('abc') AS v", "STRING", json!("abc")),
+        (
+            "SELECT FROM_PROTO(CAST(12.3 AS FLOAT64)) AS v",
+            "FLOAT",
+            json!(12.3),
+        ),
+        ("SELECT BIT_CAST_TO_INT64(-3) AS v", "INTEGER", json!(-3)),
+    ] {
+        let result = engine
+            .query("p", sql, &json!({}))
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert_eq!(result.schema["fields"][0]["type"], expected_type);
+        assert_eq!(result.rows[0]["v"], expected);
+    }
+    for sql in [
+        "SELECT FROM_PROTO(STRUCT(1 AS x))",
+        "SELECT BIT_CAST_TO_INT64(CAST(1.2 AS FLOAT64))",
+    ] {
+        assert!(engine.query("p", sql, &json!({})).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn regex_positions_and_json_pretty_printing() {
+    let engine = Engine::open(None).unwrap();
+    for (sql, expected) in [
+        (
+            "SELECT REGEXP_EXTRACT('xyzabc', '^abc', 4) AS v",
+            json!(null),
+        ),
+        ("SELECT REGEXP_INSTR('aaa', 'a*', 2, 2) AS v", json!(0)),
+        (
+            "SELECT REGEXP_REPLACE('T€T', '', 'K') AS v",
+            json!("KTK€KTK"),
+        ),
+        (
+            "SELECT REGEXP_REPLACE(b'banana', b'(.)a(.)', b'\\x5c1\\x5c2') AS v",
+            json!("Ym5hbmE="),
+        ),
+        (
+            "SELECT TO_JSON_STRING(CAST(NULL AS INT64)) AS v",
+            json!("null"),
+        ),
+        ("SELECT TO_JSON_STRING(-0.0) AS v", json!("0")),
+        (
+            "SELECT TO_JSON_STRING(STRUCT(1 AS a, 2 AS b), TRUE) AS v",
+            json!("{\n  \"a\": 1,\n  \"b\": 2\n}"),
+        ),
+    ] {
+        let result = engine
+            .query("p", sql, &json!({}))
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert_eq!(result.rows[0]["v"], expected, "{sql}");
+    }
+}

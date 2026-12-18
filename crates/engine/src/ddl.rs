@@ -138,6 +138,7 @@ pub(super) fn execute(
     default: Option<&str>,
     sql: &str,
     config: &Value,
+    tokens: &[crate::lex::Token],
 ) -> Result<bool> {
     let first = googlesql::first_keyword(sql);
     let is_create = first.eq_ignore_ascii_case("CREATE");
@@ -145,60 +146,44 @@ pub(super) fn execute(
     if !is_create && !is_drop {
         return Ok(false);
     }
-    let tokens = crate::lex::tokens(sql, true);
     let keyword = |i: usize, word: &str| {
         tokens
             .get(i)
             .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
     };
-    let mut table_index = 1;
-    let replace = is_create && keyword(table_index, "OR") && keyword(table_index + 1, "REPLACE");
-    if replace {
-        table_index += 2;
-    }
-    if keyword(table_index, "TABLE") {
-        table_index += 1;
-        let conditional = if is_create {
-            keyword(table_index, "IF")
-                && keyword(table_index + 1, "NOT")
-                && keyword(table_index + 2, "EXISTS")
-        } else {
-            keyword(table_index, "IF") && keyword(table_index + 1, "EXISTS")
+    if let Some(target) = crate::lex::ddl_table_target(tokens, project, default) {
+        let (p, d, t) = target.table;
+        let end = target.end;
+        let conditional = target.conditional;
+        let replace = target.replace;
+        let empty = match engine.is_empty_table(p, d, t) {
+            Ok(value) => value,
+            Err(Error::NotFound(_)) => false,
+            Err(error) => return Err(error),
         };
-        if conditional {
-            table_index += if is_create { 3 } else { 2 };
-        }
-        if let Some(((p, d, t), end)) =
-            crate::lex::table_reference(&tokens, table_index, project, default)
-        {
-            let empty = match engine.is_empty_table(p, d, t) {
-                Ok(value) => value,
-                Err(Error::NotFound(_)) => false,
-                Err(error) => return Err(error),
-            };
-            if empty {
-                if is_drop {
-                    let tail = &tokens[end..];
-                    if !tail.is_empty()
-                        && !(tail.len() == 1 && !tail[0].quoted && tail[0].text == ";")
-                    {
-                        return Err(Error::InvalidQuery("Invalid DROP TABLE statement".into()));
-                    }
-                    engine.delete_table(p, d, t)?;
-                    return Ok(true);
+        if empty {
+            if is_drop {
+                let tail = &tokens[end..];
+                if !tail.is_empty() && !(tail.len() == 1 && !tail[0].quoted && tail[0].text == ";")
+                {
+                    return Err(Error::InvalidQuery("Invalid DROP TABLE statement".into()));
                 }
-                if conditional && !replace {
-                    if tokens.iter().enumerate().any(|(i, token)| {
-                        !token.quoted && token.text == ";" && i + 1 != tokens.len()
-                    }) {
-                        return Err(Error::InvalidQuery("Expected a single statement".into()));
-                    }
-                    return Ok(true);
-                }
-                return Err(Error::Conflict(format!(
-                    "Already Exists: Table {p}:{d}.{t}"
-                )));
+                engine.delete_table(p, d, t)?;
+                return Ok(true);
             }
+            if conditional && !replace {
+                if tokens
+                    .iter()
+                    .enumerate()
+                    .any(|(i, token)| !token.quoted && token.text == ";" && i + 1 != tokens.len())
+                {
+                    return Err(Error::InvalidQuery("Expected a single statement".into()));
+                }
+                return Ok(true);
+            }
+            return Err(Error::Conflict(format!(
+                "Already Exists: Table {p}:{d}.{t}"
+            )));
         }
     }
     if keyword(1, "SCHEMA") {

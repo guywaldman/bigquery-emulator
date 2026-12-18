@@ -127,3 +127,54 @@ fn typeof_nested_and_logical_types() {
         .unwrap();
     assert_eq!(result.rows[0]["v"], "RANGE<DATE>");
 }
+
+#[test]
+fn range_constructor_and_table_function() {
+    let e = bq_engine::Engine::open(None).unwrap();
+    let result = e
+        .query(
+            "p",
+            "SELECT RANGE(DATE '2020-01-01', NULL) AS r",
+            &serde_json::json!({}),
+        )
+        .unwrap();
+    assert_eq!(result.schema["fields"][0]["type"], "RANGE");
+    assert!(
+        e.query(
+            "p",
+            "SELECT RANGE(DATE '2020-01-02', DATE '2020-01-01')",
+            &serde_json::json!({})
+        )
+        .is_err()
+    );
+    assert!(
+        e.query("p", "SELECT RANGE(1, 2)", &serde_json::json!({}))
+            .is_err()
+    );
+    for sql in [
+        "SELECT * FROM range(3)",
+        "SELECT * FROM range(1, 3)",
+        "SELECT * FROM range(1) a, range(1, 3) b",
+        "SELECT * FROM range(1) a JOIN range(1, 3) b ON true",
+        "SELECT * FROM /* comment */ range(1, 3)",
+        "SELECT (SELECT COUNT(*) FROM range(2)), RANGE(DATE '2020-01-01', NULL)",
+    ] {
+        e.query("p", sql, &serde_json::json!({}))
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+}
+
+#[test]
+fn composite_interval_literal_uses_parameter_validation() {
+    let e = bq_engine::Engine::open(None).unwrap();
+    let result = e.query("p", "SELECT EXTRACT(MONTH FROM INTERVAL '1-2 3 4:5:6.789012' YEAR TO SECOND) AS m, EXTRACT(DAY FROM INTERVAL '1-2 3 4:5:6.789012' YEAR TO SECOND) AS d", &serde_json::json!({})).unwrap();
+    assert_eq!(result.rows[0], serde_json::json!({"m":2,"d":3}));
+    assert!(
+        e.query(
+            "p",
+            "SELECT INTERVAL '1-99 3 4:5:6' YEAR TO SECOND",
+            &serde_json::json!({})
+        )
+        .is_err()
+    );
+}

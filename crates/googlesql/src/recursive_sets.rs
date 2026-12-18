@@ -428,6 +428,43 @@ fn parse(sql: &str, depth: usize) -> Result<Option<Relation>, &'static str> {
     {
         return parse(&chars[1..end - 1].iter().collect::<String>(), depth + 1);
     }
+    let words = tokens(&chars)?;
+    if words
+        .first()
+        .is_some_and(|word| word.depth == 0 && word.word == "WITH")
+    {
+        let mut cursor = words[0].end;
+        loop {
+            let Some(as_word) = words
+                .iter()
+                .find(|word| word.start >= cursor && word.depth == 0 && word.word == "AS")
+            else {
+                return Ok(None);
+            };
+            let mut open = as_word.end;
+            while chars.get(open).is_some_and(|c| c.is_whitespace()) {
+                open += 1;
+            }
+            if chars.get(open) != Some(&'(') {
+                return Ok(None);
+            }
+            let (_, end) = function_args(&chars, open)?;
+            cursor = end;
+            while chars.get(cursor).is_some_and(|c| c.is_whitespace()) {
+                cursor += 1;
+            }
+            if chars.get(cursor) != Some(&',') {
+                break;
+            }
+            cursor += 1;
+        }
+        let prefix: String = chars[..cursor].iter().collect();
+        let body: String = chars[cursor..].iter().collect();
+        return Ok(parse(&body, depth + 1)?.map(|mut relation| {
+            relation.sql = format!("{prefix}{}", relation.sql);
+            relation
+        }));
+    }
     let ops = operators(&chars)?;
     if ops.is_empty() {
         return Ok(columns(text)?.map(|columns| Relation {

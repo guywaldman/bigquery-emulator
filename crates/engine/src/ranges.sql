@@ -1,4 +1,11 @@
 CREATE OR REPLACE MACRO bq_internal.range_start(r) AS r.__bq_range_start;
+CREATE OR REPLACE MACRO bq_internal.range_construct(a, b) AS
+    CASE WHEN a IS NOT NULL AND b IS NOT NULL AND a >= b THEN error('Invalid range bounds')
+         ELSE struct_pack(__bq_range_start := a, __bq_range_end := b) END;
+CREATE OR REPLACE MACRO bq_internal.make_range
+    (a DATE, b DATE) AS bq_internal.range_construct(a, b),
+    (a TIMESTAMP, b TIMESTAMP) AS bq_internal.range_construct(a, b),
+    (a TIMESTAMPTZ, b TIMESTAMPTZ) AS bq_internal.range_construct(a, b);
 CREATE OR REPLACE MACRO bq_internal.range_end(r) AS r.__bq_range_end;
 CREATE OR REPLACE MACRO bq_internal.range_contains_value(r, v) AS
     CASE WHEN r IS NULL OR v IS NULL THEN NULL ELSE

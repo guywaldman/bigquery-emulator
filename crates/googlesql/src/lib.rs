@@ -9,6 +9,7 @@ mod comparisons;
 mod functions;
 mod lexer;
 mod literals;
+mod pipe;
 mod recursive_sets;
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -69,7 +70,8 @@ pub fn translate_typed(
                 .get(..prefix.len())
                 .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
         });
-    let sql = recursive_sets::rewrite(sql)?;
+    let sql = pipe::rewrite(sql)?;
+    let sql = recursive_sets::rewrite(&sql)?;
     let sql = coercion::rewrite(&sql)?;
     let (sql, numbered_parameters) = literals::type_numbers(&sql)?;
     let rewritten = rewrite_functions(&sql, 0)?;
@@ -281,6 +283,23 @@ pub fn translate_typed(
                 continue;
             }
             let prior = core::mem::replace(&mut last_word, upper.clone());
+            if table
+                && matches!(
+                    (prior.as_str(), upper.as_str()),
+                    ("INSERT", "INTO") | ("DELETE", "FROM")
+                )
+            {
+                continue;
+            }
+            if prior.is_empty() && matches!(upper.as_str(), "INSERT" | "DELETE") {
+                out.push_str(if upper == "INSERT" {
+                    "INSERT INTO"
+                } else {
+                    "DELETE FROM"
+                });
+                table = true;
+                continue;
+            }
             if table && prior == "MERGE" && upper == "INTO" {
                 continue;
             }
@@ -562,6 +581,81 @@ fn table_name(
 
 fn rewrite_functions(sql: &str, depth: usize) -> Result<String, &'static str> {
     rewrite_functions_mode(sql, depth, true)
+}
+
+fn range_table_position(chars: &[char], end: usize) -> bool {
+    let mut from = alloc::vec![false];
+    let mut last = "";
+    let mut i = 0;
+    while i < end {
+        if chars[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if let Some(next) = skip_comment(chars, i).ok().flatten() {
+            i = next;
+            continue;
+        }
+        if matches!(chars[i], '\'' | '"' | '`') {
+            i = skip_quoted(chars, i).unwrap_or(end).min(end);
+            last = "other";
+            continue;
+        }
+        if chars[i] == '(' {
+            from.push(false);
+            last = "other";
+            i += 1;
+            continue;
+        }
+        if chars[i] == ')' {
+            if from.len() > 1 {
+                from.pop();
+            }
+            last = "other";
+            i += 1;
+            continue;
+        }
+        if chars[i] == ',' {
+            last = ",";
+            i += 1;
+            continue;
+        }
+        if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
+            let start = i;
+            i += 1;
+            while i < end && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if word.eq_ignore_ascii_case("FROM") || word.eq_ignore_ascii_case("JOIN") {
+                *from.last_mut().unwrap() = true;
+                last = "from";
+            } else {
+                if [
+                    "SELECT",
+                    "WHERE",
+                    "GROUP",
+                    "HAVING",
+                    "ORDER",
+                    "LIMIT",
+                    "QUALIFY",
+                    "UNION",
+                    "EXCEPT",
+                    "INTERSECT",
+                ]
+                .iter()
+                .any(|keyword| word.eq_ignore_ascii_case(keyword))
+                {
+                    *from.last_mut().unwrap() = false;
+                }
+                last = "other";
+            }
+            continue;
+        }
+        last = "other";
+        i += 1;
+    }
+    last == "from" || last == "," && *from.last().unwrap()
 }
 
 fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<String, &'static str> {
@@ -951,6 +1045,55 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         sign = end;
                     } else {
                         break;
+                    }
+                }
+                if matches!(chars.get(sign), Some('\'' | '"')) {
+                    let literal_end =
+                        skip_quoted(&chars, sign).ok_or("unterminated interval literal")?;
+                    let mut unit = literal_end;
+                    while chars.get(unit).is_some_and(|c| c.is_whitespace()) {
+                        unit += 1;
+                    }
+                    let mut unit_end = unit;
+                    while chars.get(unit_end).is_some_and(|c| c.is_ascii_alphabetic()) {
+                        unit_end += 1;
+                    }
+                    let mut to = unit_end;
+                    while chars.get(to).is_some_and(|c| c.is_whitespace()) {
+                        to += 1;
+                    }
+                    let mut to_end = to;
+                    while chars.get(to_end).is_some_and(|c| c.is_ascii_alphabetic()) {
+                        to_end += 1;
+                    }
+                    let mut finish = to_end;
+                    while chars.get(finish).is_some_and(|c| c.is_whitespace()) {
+                        finish += 1;
+                    }
+                    let mut finish_end = finish;
+                    while chars
+                        .get(finish_end)
+                        .is_some_and(|c| c.is_ascii_alphabetic())
+                    {
+                        finish_end += 1;
+                    }
+                    if chars[unit..unit_end]
+                        .iter()
+                        .collect::<String>()
+                        .eq_ignore_ascii_case("YEAR")
+                        && chars[to..to_end]
+                            .iter()
+                            .collect::<String>()
+                            .eq_ignore_ascii_case("TO")
+                        && chars[finish..finish_end]
+                            .iter()
+                            .collect::<String>()
+                            .eq_ignore_ascii_case("SECOND")
+                    {
+                        let literal: String = chars[sign..literal_end].iter().collect();
+                        out.push_str(&format!("CAST(bq_parse_interval({literal}) AS INTERVAL)"));
+                        i = finish_end;
+                        continue;
                     }
                 }
                 if chars
@@ -1372,6 +1515,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
             }
             if chars.get(open) == Some(&'(')
                 && !(upper == "REPLACE" && out.trim_end().ends_with('*'))
+                && !(upper == "RANGE" && range_table_position(&chars, start))
                 && matches!(
                     upper.as_str(),
                     "CURRENT_DATE"
@@ -1428,6 +1572,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         | "ELEMENTWISE_SUM"
                         | "ELEMENTWISE_AVG"
                         | "ARRAY_ZIP"
+                        | "ARRAY_REDUCE"
                         | "ARRAY_FIND"
                         | "ARRAY_FIND_ALL"
                         | "ARRAY_OFFSET"
@@ -1477,6 +1622,9 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         | "CHAR_LENGTH"
                         | "CHARACTER_LENGTH"
                         | "ASCII"
+                        | "FROM_PROTO"
+                        | "STRING_TO_BYTES"
+                        | "BIT_CAST_TO_INT64"
                         | "SEC"
                         | "CSC"
                         | "SECH"
@@ -1487,6 +1635,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         | "TRANSLATE"
                         | "BIT_LENGTH"
                         | "TYPEOF"
+                        | "RANGE"
                         | "BIT_COUNT"
                         | "DATE_ADD"
                         | "DATE_SUB"
@@ -1555,7 +1704,19 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != '_');
                 let args: Vec<String> = args
                     .iter()
-                    .map(|s| rewrite_functions(s, depth + 1))
+                    .enumerate()
+                    .map(|(index, s)| {
+                        if upper == "ARRAY_REDUCE"
+                            && index == 2
+                            && let Some((parameters, body)) = s.split_once("->")
+                        {
+                            return Ok(format!(
+                                "{parameters}->{}",
+                                rewrite_functions(body, depth + 1)?
+                            ));
+                        }
+                        rewrite_functions(s, depth + 1)
+                    })
                     .collect::<Result<_, _>>()?;
                 let safe = out
                     .get(out.len().saturating_sub(5)..)
@@ -1753,6 +1914,11 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         format!("bq_scalar_length({value})")
                     }
                     ("ASCII", [value]) => format!("bq_scalar_ascii({value})"),
+                    ("FROM_PROTO", [value]) => format!("bq_from_proto_primitive({value})"),
+                    ("STRING_TO_BYTES", [value, encoding]) => {
+                        format!("bq_string_to_bytes({value}, {encoding})")
+                    }
+                    ("BIT_CAST_TO_INT64", [value]) => format!("bq_bit_cast_int64({value})"),
                     (name @ ("SEC" | "CSC" | "SECH" | "CSCH" | "COTH"), [value]) => format!(
                         "bq_scalar_{}(CAST({value} AS DOUBLE))",
                         name.to_ascii_lowercase()
@@ -1764,6 +1930,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     }
                     ("BIT_LENGTH", [value]) => format!("(bq_internal.`byte_length`({value}) * 8)"),
                     ("TYPEOF", [value]) => format!("bq_type_name(typeof({value}))"),
+                    ("RANGE", [start, end]) => format!("bq_internal.`make_range`({start}, {end})"),
                     ("BIT_COUNT", [value]) => format!("bq_bit_count({value})"),
                     (function @ ("LPAD" | "RPAD"), [value, length]) => {
                         let value = if value.trim().eq_ignore_ascii_case("NULL") {
@@ -1877,7 +2044,12 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                             "strftime(make_timestamp(bq_timezone_local(epoch_us({value}), {zone})), bq_temporal_format({fmt}))"
                         )
                     }
-                    ("TO_JSON_STRING", [value]) => format!("CAST(to_json({value}) AS VARCHAR)"),
+                    ("TO_JSON_STRING", [value]) | ("TO_JSON_STRING", [value, _]) => {
+                        let pretty = args.get(1).map_or("FALSE", String::as_str);
+                        format!(
+                            "(SELECT CASE WHEN bq_pretty IS NULL THEN NULL WHEN bq_json IN ('0.0', '-0.0') THEN '0' WHEN bq_pretty THEN bq_json_pretty(bq_json) ELSE bq_json END FROM (SELECT COALESCE(CAST(to_json({value}) AS VARCHAR), 'null') AS bq_json, {pretty} AS bq_pretty))"
+                        )
+                    }
                     ("CHR", [value]) => format!("chr(CAST({value} AS INTEGER))"),
                     ("NORMALIZE", [value]) => format!("bq_normalize({value}, 'NFC')"),
                     ("NORMALIZE", [value, mode]) => {
@@ -1952,6 +2124,7 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                     ("LOGICAL_AND", [value]) => format!("bool_and({value})"),
                     ("LOGICAL_OR", [value]) => format!("bool_or({value})"),
                     ("FORMAT", [_, ..]) => functions::grouped_format(&args)
+                        .or_else(|| functions::dynamic_format(&args))
                         .or_else(|| functions::text_format(&args))
                         .unwrap_or_else(|| format!("printf({})", args.join(", "))),
                     ("SPLIT", [value]) => format!("string_split({value}, ',')"),
@@ -2017,6 +2190,22 @@ fn rewrite_functions_mode(sql: &str, depth: usize, tuples: bool) -> Result<Strin
                         }
                     }
                     ("ARRAY_ZIP", _) => array_zip::render(&args, safe)?,
+                    ("ARRAY_REDUCE", [array, initial, lambda]) => {
+                        let (parameters, expression) = lambda
+                            .split_once("->")
+                            .ok_or("expected array reduce lambda")?;
+                        let parameters = parameters
+                            .trim()
+                            .strip_prefix('(')
+                            .and_then(|s| s.strip_suffix(')'))
+                            .ok_or("expected array reduce parameters")?;
+                        if parameters.split(',').count() != 2 {
+                            return Err("unsupported array reduce lambda");
+                        }
+                        format!(
+                            "(SELECT CASE WHEN typeof(list_extract(__bq_reduce_array, 1)) <> typeof(__bq_reduce_initial) OR starts_with(typeof(__bq_reduce_initial), 'STRUCT') THEN error('unsupported array reduce accumulator type') ELSE list_reduce(__bq_reduce_array, lambda {parameters}: CASE WHEN typeof(({expression})) <> typeof(__bq_reduce_initial) THEN error('invalid array reduce result type') ELSE ({expression}) END, __bq_reduce_initial) END FROM (SELECT {array} AS __bq_reduce_array, {initial} AS __bq_reduce_initial))"
+                        )
+                    }
                     ("ARRAY_FIND" | "ARRAY_FIND_ALL" | "ARRAY_OFFSET" | "ARRAY_OFFSETS", _) => {
                         array_search::render(&upper, &args)?
                     }

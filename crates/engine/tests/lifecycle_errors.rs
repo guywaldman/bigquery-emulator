@@ -43,6 +43,25 @@ fn dataset_and_routine_lifecycle_errors() {
 }
 
 #[test]
+fn table_valued_routine_executes_and_preserves_definition() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    let routine = json!({"routineReference":{"routineId":"r"},"routineType":"TABLE_VALUED_FUNCTION","arguments":[{"name":"threshold"}],"definitionBody":"SELECT x FROM UNNEST([1, 2, 3]) AS x WHERE x > threshold"});
+    e.create_routine("p", "d", routine.clone()).unwrap();
+    assert_eq!(
+        e.get_routine("p", "d", "r").unwrap()["definitionBody"],
+        routine["definitionBody"]
+    );
+    let result = e
+        .query("p", "SELECT x FROM `p.d.r`(1) ORDER BY x", &json!({}))
+        .unwrap();
+    assert_eq!(result.rows, vec![json!({"x":2}), json!({"x":3})]);
+    e.delete_routine("p", "d", "r").unwrap();
+    assert!(e.get_routine("p", "d", "r").is_err());
+}
+
+#[test]
 fn job_dispositions_and_schema_failures() {
     let e = Engine::open(None).unwrap();
     e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))

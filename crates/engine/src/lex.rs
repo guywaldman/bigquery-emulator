@@ -4,6 +4,49 @@ pub(super) struct Token {
     pub(super) text: String,
     pub(super) quoted: bool,
 }
+pub(super) struct DdlTableTarget<'a> {
+    pub(super) table: (&'a str, &'a str, &'a str),
+    pub(super) end: usize,
+    pub(super) conditional: bool,
+    pub(super) replace: bool,
+}
+
+pub(super) fn ddl_table_target<'a>(
+    tokens: &'a [Token],
+    project: &'a str,
+    default: Option<&'a str>,
+) -> Option<DdlTableTarget<'a>> {
+    let is = |i: usize, word: &str| {
+        tokens
+            .get(i)
+            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
+    };
+    let create = is(0, "CREATE");
+    if !create && !is(0, "DROP") {
+        return None;
+    }
+    let replace = create && is(1, "OR") && is(2, "REPLACE");
+    let mut index = if replace { 3 } else { 1 };
+    if !is(index, "TABLE") {
+        return None;
+    }
+    index += 1;
+    let conditional = if create {
+        is(index, "IF") && is(index + 1, "NOT") && is(index + 2, "EXISTS")
+    } else {
+        is(index, "IF") && is(index + 1, "EXISTS")
+    };
+    if conditional {
+        index += if create { 3 } else { 2 };
+    }
+    let (target, end) = table_reference(tokens, index, project, default)?;
+    Some(DdlTableTarget {
+        table: target,
+        end,
+        conditional,
+        replace,
+    })
+}
 
 pub(super) fn table_reference<'a>(
     tokens: &'a [Token],

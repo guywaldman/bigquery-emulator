@@ -127,6 +127,27 @@ fn ddl_dml_and_merge() {
         run("DELETE FROM `p.d.target` WHERE id = 2").dml_affected_rows,
         Some(1)
     );
+    assert_eq!(
+        run("INSERT `p.d.target` VALUES (3, NULL)").dml_affected_rows,
+        Some(1)
+    );
+    assert_eq!(
+        run("DELETE `p.d.target` WHERE id = 3").dml_affected_rows,
+        Some(1)
+    );
+    assert!(
+        engine
+            .query(
+                "p",
+                "INSERT `p.d.target` VALUES (4, 'ok'), ('bad', 'invalid')",
+                &json!({})
+            )
+            .is_err()
+    );
+    assert_eq!(
+        run("SELECT * FROM `p.d.target` ORDER BY id").rows,
+        vec![json!({"id":1,"value":"changed"})]
+    );
     run("CREATE OR REPLACE TABLE `p.d.target` AS SELECT 9 AS id");
     assert_eq!(
         run("SELECT * FROM `p.d.target`").rows,

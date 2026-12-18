@@ -112,6 +112,9 @@ pub(super) async fn query(
     let mut resource =
         json!({"kind":"bigquery#job", "jobReference":reference, "status":{"state":"DONE"}});
     resource["configuration"]["query"] = query_config;
+    if resource["configuration"]["query"]["priority"].is_null() {
+        resource["configuration"]["query"]["priority"] = json!("INTERACTIVE");
+    }
     resource["statistics"] = stats;
     if !batches.is_empty() {
         resource["configuration"]["query"]["destinationTable"] =
@@ -668,6 +671,11 @@ pub(super) async fn execute_job(
         }
     };
     let mut job = v;
+    if job["configuration"]["query"].is_object()
+        && job["configuration"]["query"]["priority"].is_null()
+    {
+        job["configuration"]["query"]["priority"] = json!("INTERACTIVE");
+    }
     normalize_parameter_values(&mut job["configuration"]["query"]["queryParameters"]);
     job["kind"] = json!("bigquery#job");
     job["jobReference"] = reference;

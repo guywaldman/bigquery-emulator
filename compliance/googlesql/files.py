@@ -10,7 +10,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from expected_values import Unsupported, compare_response, parse_expected, type_mapped
+from expected_values import (
+    Unsupported,
+    compare_response,
+    parse_dml_expected,
+    parse_expected,
+    type_mapped,
+)
 
 parser = argparse.ArgumentParser()
 parser.add_argument("checkout", type=pathlib.Path)
@@ -412,15 +418,44 @@ try:
                     record("failure_query_error", str((status, j))[:300])
                     continue
                 try:
-                    parsed = parse_expected(ex)
+                    if re.match(r"\s*STRUCT\s*<\s*num_rows_modified\b", ex, re.I):
+                        affected, parsed = parse_dml_expected(ex)
+                        target = re.match(
+                            r"\s*(?:INSERT(?:\s+INTO)?|UPDATE|DELETE(?:\s+FROM)?|MERGE(?:\s+INTO)?)\s+([A-Za-z_][A-Za-z_0-9]*)\b",
+                            sql,
+                            re.I,
+                        )
+                        if not target or "numDmlAffectedRows" not in j:
+                            raise Unsupported(
+                                "DML target or affected count unavailable"
+                            )
+                        state_status, state = req(
+                            url,
+                            {
+                                "query": "SELECT * FROM `" + target[1] + "`",
+                                "useLegacySql": False,
+                                "defaultDataset": {"projectId": "p", "datasetId": ds},
+                                "timeoutMs": 2000,
+                                "maxResults": 100,
+                            },
+                        )
+                        if state_status != 200 or state.get("errors"):
+                            raise Unsupported("DML state query failed")
+                        matches = int(
+                            j["numDmlAffectedRows"]
+                        ) == affected and compare_response(
+                            fetch_pages(url, state), parsed
+                        )
+                    else:
+                        parsed = parse_expected(ex)
+                        aliases = re.findall(
+                            r"\bAS\s+`?([A-Za-z_][A-Za-z_0-9]*)`?", sql, re.I
+                        )
+                        matches = compare_response(fetch_pages(url, j), parsed, aliases)
                     flags["mapped_numeric_type"] = type_mapped(*parsed)
                     flags["nondeterministic_golden"] = (
                         "NOTE: Reference implementation reports non-determinism." in ex
                     )
-                    aliases = re.findall(
-                        r"\bAS\s+`?([A-Za-z_][A-Za-z_0-9]*)`?", sql, re.I
-                    )
-                    matches = compare_response(fetch_pages(url, j), parsed, aliases)
                 except Unsupported as exc:
                     record("unverified_complex_expected", str(exc))
                     continue

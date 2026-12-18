@@ -27,6 +27,39 @@ async fn call(app: &axum::Router, method: &str, path: &str, body: Value) -> (Sta
 }
 
 #[tokio::test]
+async fn query_job_priority_defaults_to_interactive() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let (_, response) = call(
+        &app,
+        "POST",
+        "/bigquery/v2/projects/p/queries",
+        json!({"query":"SELECT 1"}),
+    )
+    .await;
+    let id = response["jobReference"]["jobId"].as_str().unwrap();
+    let (_, job) = call(
+        &app,
+        "GET",
+        &format!("/bigquery/v2/projects/p/jobs/{id}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(job["configuration"]["query"]["priority"], "INTERACTIVE");
+    let (_, job) = call(
+        &app,
+        "POST",
+        "/bigquery/v2/projects/p/jobs",
+        json!({"configuration":{"query":{"query":"SELECT 1"}}}),
+    )
+    .await;
+    assert_eq!(job["configuration"]["query"]["priority"], "INTERACTIVE");
+}
+
+#[tokio::test]
 async fn rejected_requests_have_api_error_envelopes() {
     let root = tempfile::tempdir().unwrap();
     let app = bq_rest::router(

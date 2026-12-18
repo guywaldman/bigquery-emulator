@@ -3,6 +3,7 @@
 import ast
 import base64
 import datetime
+import json
 import re
 import struct
 from dataclasses import dataclass
@@ -23,8 +24,48 @@ class Sequence:
     element_type: Type | None = None
 
 
+@dataclass(frozen=True)
+class JsonValue:
+    value: object
+
+
 class Unsupported(ValueError):
     pass
+
+
+def parse_json(text):
+    def invalid_constant(value):
+        raise ValueError(value)
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    return json.loads(
+        text,
+        parse_float=Decimal,
+        parse_int=Decimal,
+        parse_constant=invalid_constant,
+        object_pairs_hook=unique_object,
+    )
+
+
+def json_matches(actual, expected):
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            json_matches(a, b) for a, b in zip(actual, expected)
+        )
+    if isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            json_matches(actual[key], value) for key, value in expected.items()
+        )
+    return actual == expected
 
 
 def split_items(text):
@@ -97,6 +138,7 @@ def parse_type(text):
         "TIME",
         "DATETIME",
         "TIMESTAMP",
+        "JSON",
     }:
         raise Unsupported("unsupported scalar type")
     return Type(kind, name=name)
@@ -105,6 +147,11 @@ def parse_type(text):
 def parse_scalar(text, typ):
     if text == "NULL":
         return None
+    if typ.kind == "JSON":
+        try:
+            return JsonValue(parse_json(text))
+        except (ValueError, TypeError) as e:
+            raise Unsupported("JSON value") from e
     if typ.kind == "BOOL":
         if text.lower() not in ("true", "false"):
             raise Unsupported("boolean")
@@ -176,6 +223,27 @@ def parse_value(text, typ):
             actual_type,
         )
     return parse_scalar(text, typ)
+
+
+def parse_dml_expected(text):
+    match = re.fullmatch(
+        r"\s*STRUCT\s*<\s*num_rows_modified\s+INT64\s*,\s*all_rows\s+ARRAY\s*<>\s*>\s*\{(.*)\}\s*",
+        text,
+        re.I | re.S,
+    )
+    if not match:
+        raise Unsupported("DML result envelope")
+    values = split_items(match[1])
+    if len(values) != 2 or not re.fullmatch(r"\d+", values[0]):
+        raise Unsupported("DML result values")
+    rows = parse_value(values[1], Type("ARRAY"))
+    if (
+        not isinstance(rows, Sequence)
+        or rows.element_type is None
+        or rows.element_type.kind != "STRUCT"
+    ):
+        raise Unsupported("DML row type")
+    return int(values[0]), (rows.element_type, rows)
 
 
 def parse_expected(text):
@@ -297,6 +365,11 @@ def value_matches(actual, expected, typ, field):
     if typ.kind == "BYTES":
         try:
             return base64.b64decode(actual, validate=True) == expected
+        except (ValueError, TypeError):
+            return False
+    if typ.kind == "JSON":
+        try:
+            return json_matches(parse_json(actual), expected.value)
         except (ValueError, TypeError):
             return False
     if typ.kind == "BOOL":

@@ -1,6 +1,11 @@
 import unittest
 
-from expected_values import Unsupported, compare_response, parse_expected
+from expected_values import (
+    Unsupported,
+    compare_response,
+    parse_dml_expected,
+    parse_expected,
+)
 
 
 def response(fields, rows):
@@ -13,6 +18,41 @@ def response(fields, rows):
 
 
 class ExpectedValuesTest(unittest.TestCase):
+    def test_json_null_is_distinct_from_sql_null(self):
+        parsed = parse_expected("ARRAY<STRUCT<JSON, JSON>>[{null, NULL}]")
+        actual = response(
+            [{"type": "JSON"}, {"type": "JSON"}],
+            [{"f": [{"v": "null"}, {"v": None}]}],
+        )
+        self.assertTrue(compare_response(actual, parsed))
+        actual["rows"][0]["f"][0]["v"] = None
+        self.assertFalse(compare_response(actual, parsed))
+        parsed = parse_expected('ARRAY<STRUCT<JSON>>[{{"a":[true, 0]}}]')
+        actual = response([{"type": "JSON"}], [{"f": [{"v": '{"a":[1, false]}'}]}])
+        self.assertFalse(compare_response(actual, parsed))
+        actual["rows"][0]["f"][0]["v"] = '{"a":[true, NaN]}'
+        self.assertFalse(compare_response(actual, parsed))
+        with self.assertRaises(Unsupported):
+            parse_expected('ARRAY<STRUCT<JSON>>[{{"a": Infinity}}]')
+
+    def test_dml_state_checks_names_types_and_values(self):
+        count, parsed = parse_dml_expected(
+            "STRUCT<num_rows_modified INT64, all_rows ARRAY<>>{2, "
+            'ARRAY<STRUCT<id INT64, value STRING>>[unknown order: {1, "x"}, {2, NULL}]}'
+        )
+        self.assertEqual(count, 2)
+        actual = response(
+            [{"name": "id", "type": "INTEGER"}, {"name": "value", "type": "STRING"}],
+            [{"f": [{"v": "2"}, {"v": None}]}, {"f": [{"v": "1"}, {"v": "x"}]}],
+        )
+        self.assertTrue(compare_response(actual, parsed))
+        actual["schema"]["fields"][1]["name"] = "other"
+        self.assertFalse(compare_response(actual, parsed))
+        with self.assertRaises(Unsupported):
+            parse_dml_expected(
+                "STRUCT<num_rows_modified INT64, all_rows ARRAY<>>{0, NULL}"
+            )
+
     def test_scalar_and_type(self):
         parsed = parse_expected('ARRAY<STRUCT<INT64, STRING>>[{2, "a"}]')
         actual = response(

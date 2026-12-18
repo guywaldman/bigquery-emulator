@@ -382,7 +382,45 @@ macro_rules! scalar {
 scalar!(Local, true, false);
 scalar!(Absolute, false, false);
 scalar!(SafeAbsolute, false, true);
+struct ParseInterval;
+impl VArrowScalar for ParseInterval {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let mut output = Vec::with_capacity(values.len());
+        for index in 0..values.len() {
+            if values.is_null(index) {
+                output.push(None);
+                continue;
+            }
+            let value = crate::types::interval_parameter(values.value(index))?;
+            let text = match value {
+                duckdb::types::Value::Interval {
+                    months,
+                    days,
+                    nanos,
+                } => format!("{months} months {days} days {} microseconds", nanos / 1000),
+                duckdb::types::Value::Text(text) => text,
+                _ => return Err("invalid interval".into()),
+            };
+            output.push(Some(text));
+        }
+        Ok(Arc::new(StringArray::from(output)))
+    }
+}
+
 pub fn install(db: &Connection) -> duckdb::Result<()> {
+    db.register_scalar_function::<ParseInterval>("bq_parse_interval")?;
     db.register_scalar_function::<Parse>("bq_parse_timestamp")?;
     db.register_scalar_function::<ParsePicos>("bq_parse_pico_timestamp")?;
     db.register_scalar_function::<Format>("bq_temporal_format")?;

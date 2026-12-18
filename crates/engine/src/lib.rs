@@ -77,6 +77,7 @@ pub struct Engine {
     db: Arc<Mutex<Connection>>,
     anonymous_results: Arc<Mutex<AnonymousResults>>,
     history: Arc<Mutex<history::History>>,
+    table_creations: Arc<[Mutex<()>; 64]>,
     partitions_present: Arc<std::sync::atomic::AtomicBool>,
 }
 /// Immutable result batches shared by REST pages and Storage Read sessions.
@@ -261,6 +262,7 @@ impl Engine {
             anonymous_results: Arc::default(),
             history: Arc::default(),
             partitions_present: Arc::new(std::sync::atomic::AtomicBool::new(partitions_present)),
+            table_creations: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
         })
     }
     /// The job owns its snapshot. Eviction releases it without a second cache policy.
@@ -739,6 +741,22 @@ impl Engine {
         self.history_scope(history::Scope::Table((p.into(), d.into(), t.into())))
     }
 
+    fn table_creation_lock(
+        &self,
+        p: &str,
+        d: &str,
+        t: &str,
+    ) -> Result<std::sync::MutexGuard<'_, ()>> {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        p.hash(&mut hash);
+        d.hash(&mut hash);
+        t.to_ascii_lowercase().hash(&mut hash);
+        self.table_creations[hash.finish() as usize % self.table_creations.len()]
+            .lock()
+            .map_err(|_| Error::Internal("table creation lock unavailable".into()))
+    }
+
     pub fn ingestion_partition_source(&self, p: &str, d: &str, t: &str) -> Result<String> {
         let db = self.lock()?;
         let (generation, epoch) = partition::spans(&db, p, d, t)?;
@@ -803,6 +821,22 @@ impl Engine {
             .and_then(Value::as_str)
             .unwrap_or(p);
         let keyword = googlesql::first_keyword(sql).to_ascii_uppercase();
+        let ddl_tokens =
+            if mode == QueryMode::GoogleSql && matches!(keyword.as_str(), "CREATE" | "DROP") {
+                lex::tokens(sql, true)
+            } else {
+                Vec::new()
+            };
+        let _creation_guard = if keyword == "CREATE" {
+            lex::ddl_table_target(&ddl_tokens, default_project, default)
+                .map(|target| {
+                    let (p, d, t) = target.table;
+                    self.table_creation_lock(p, d, t)
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let _history_mutation = if mode == QueryMode::GoogleSql
             && (googlesql::is_dml(sql)
                 || matches!(
@@ -838,7 +872,8 @@ impl Engine {
         };
         let internal = mode == QueryMode::Native;
         if mode == QueryMode::GoogleSql
-            && ddl::execute(self, default_project, default, sql, config)?
+            && !ddl_tokens.is_empty()
+            && ddl::execute(self, default_project, default, sql, config, &ddl_tokens)?
         {
             return Ok(());
         }

@@ -28,3 +28,5 @@ Feature gates are not enforced. A passing result is evidence for the extracted c
 The internal-only `regexp_match` builtin is adapted to `REGEXP_CONTAINS` with absolute start/end anchors in `--upstream-aliases`. Its upstream testlib vectors specify full-match behavior and the builtin is marked unavailable for external SQL use. Arguments and expected booleans are unchanged.
 
 Binary `starts_with_collator`, `ends_with_collator`, and `strpos_with_collator` vectors map to their corresponding SQL functions with binary semantics. Their first testlib argument selects the binary collator. Other collations remain unsupported.
+
+`repeat` BYTES vectors use the same C++ `TestStringFunction<std::string>` byte comparison as padding. The emulator supports the primitive idempotent `from_proto` and INT64 `bit_cast_to_int64` overloads. Proto-wrapper, unsigned, and BYTES bit-cast overloads remain unsupported.

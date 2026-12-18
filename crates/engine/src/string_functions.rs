@@ -245,7 +245,11 @@ impl VArrowScalar for FormatGrouped {
             } else {
                 ("", unsigned)
             };
-            let end = unsigned.find(['.', 'e', 'E']).unwrap_or(unsigned.len());
+            let end = if groups.value(i).starts_with("hex") || groups.value(i) == "octal" {
+                unsigned.len()
+            } else {
+                unsigned.find(['.', 'e', 'E']).unwrap_or(unsigned.len())
+            };
             let (integer, rest) = unsigned.split_at(end);
             let group_size = if groups.value(i) == "decimal" { 3 } else { 4 };
             let separator = if groups.value(i) == "hex" { ':' } else { ',' };
@@ -1354,6 +1358,208 @@ impl VArrowScalar for Substr {
         }
     }
 }
+struct StringToBytes;
+impl VArrowScalar for StringToBytes {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8, DataType::Utf8],
+            DataType::Binary,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        use base64::Engine;
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let formats = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let mut output = Vec::with_capacity(values.len());
+        for i in 0..values.len() {
+            if values.is_null(i) || formats.is_null(i) {
+                output.push(None);
+                continue;
+            }
+            let value = values.value(i);
+            if value.len() > 16 * 1024 * 1024 {
+                return Err("Encoded input too large".into());
+            }
+            let format = formats.value(i).to_ascii_lowercase();
+            let decoded = match format.as_str() {
+                "utf8" | "utf-8" => value.as_bytes().to_vec(),
+                "ascii" if value.is_ascii() => value.as_bytes().to_vec(),
+                "ascii" => return Err("Invalid ASCII input".into()),
+                "base64" | "base64m" => {
+                    let text = if format == "base64m" {
+                        value
+                            .chars()
+                            .filter(|c| !c.is_ascii_whitespace())
+                            .collect::<String>()
+                    } else {
+                        value.to_owned()
+                    };
+                    base64::engine::general_purpose::STANDARD
+                        .decode(text)
+                        .map_err(|_| "Invalid base64 input")?
+                }
+                "base2" | "base8" | "base16" | "hex" => {
+                    let (radix, bits) = match format.as_str() {
+                        "base2" => (2, 1),
+                        "base8" => (8, 3),
+                        _ => (16, 4),
+                    };
+                    let total = value
+                        .len()
+                        .checked_mul(bits)
+                        .ok_or("Encoded input too large")?;
+                    if total.div_ceil(8) > 10 * 1024 * 1024 {
+                        return Err("Decoded result too large".into());
+                    }
+                    let mut bytes = Vec::with_capacity(total.div_ceil(8));
+                    let mut remaining = if total % 8 == 0 { 8 } else { total % 8 };
+                    let mut current = 0u8;
+                    for digit in value.bytes() {
+                        let n = char::from(digit)
+                            .to_digit(radix)
+                            .ok_or("Invalid encoded input")?;
+                        for shift in (0..bits).rev() {
+                            current = (current << 1) | ((n >> shift) & 1) as u8;
+                            remaining -= 1;
+                            if remaining == 0 {
+                                bytes.push(current);
+                                current = 0;
+                                remaining = 8;
+                            }
+                        }
+                    }
+                    bytes
+                }
+                _ => return Err("Unsupported byte format".into()),
+            };
+            if decoded.len() > 10 * 1024 * 1024 {
+                return Err("Decoded result too large".into());
+            }
+            output.push(Some(decoded));
+        }
+        Ok(Arc::new(BinaryArray::from_iter(
+            output.iter().map(|v| v.as_deref()),
+        )))
+    }
+}
+
+struct JsonPretty;
+impl VArrowScalar for JsonPretty {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let mut output = Vec::with_capacity(values.len());
+        for i in 0..values.len() {
+            if values.is_null(i) {
+                output.push(None);
+                continue;
+            }
+            let bytes = values.value(i).as_bytes();
+            let mut result = Vec::with_capacity(bytes.len().min(10 * 1024 * 1024));
+            let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+            for (index, &byte) in bytes.iter().enumerate() {
+                if quoted {
+                    result.push(byte);
+                    if escaped {
+                        escaped = false;
+                    } else if byte == b'\\' {
+                        escaped = true;
+                    } else if byte == b'"' {
+                        quoted = false;
+                    }
+                } else {
+                    match byte {
+                        b'"' => {
+                            quoted = true;
+                            result.push(byte);
+                        }
+                        b'{' | b'[' => {
+                            result.push(byte);
+                            depth += 1;
+                            if !matches!(bytes.get(index + 1), Some(b'}' | b']')) {
+                                result.push(b'\n');
+                                result.extend(std::iter::repeat_n(b' ', depth * 2));
+                            }
+                        }
+                        b'}' | b']' => {
+                            depth = depth.saturating_sub(1);
+                            if index > 0 && !matches!(bytes[index - 1], b'{' | b'[') {
+                                result.push(b'\n');
+                                result.extend(std::iter::repeat_n(b' ', depth * 2));
+                            }
+                            result.push(byte);
+                        }
+                        b',' => {
+                            result.push(byte);
+                            result.push(b'\n');
+                            result.extend(std::iter::repeat_n(b' ', depth * 2));
+                        }
+                        b':' => result.extend_from_slice(b": "),
+                        _ => result.push(byte),
+                    }
+                }
+                if result.len() > 10 * 1024 * 1024 {
+                    return Err("JSON result too large".into());
+                }
+            }
+            output.push(Some(String::from_utf8(result)?));
+        }
+        Ok(Arc::new(StringArray::from(output)))
+    }
+}
+
+struct FromProtoPrimitive;
+impl VArrowScalar for FromProtoPrimitive {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        [
+            DataType::Boolean,
+            DataType::Binary,
+            DataType::Utf8,
+            DataType::Int64,
+            DataType::Float64,
+        ]
+        .into_iter()
+        .map(|t| ArrowFunctionSignature::exact(vec![t.clone()], t))
+        .collect()
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        Ok(input.column(0).clone())
+    }
+}
+struct BitCastInt64;
+impl VArrowScalar for BitCastInt64 {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Int64],
+            DataType::Int64,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        Ok(input.column(0).clone())
+    }
+}
+
 struct ScalarSec;
 struct ScalarCsc;
 struct ScalarSech;
@@ -1702,6 +1908,10 @@ impl VArrowScalar for ScalarTranslate {
 }
 
 pub fn install(db: &Connection) -> duckdb::Result<()> {
+    db.register_scalar_function::<StringToBytes>("bq_string_to_bytes")?;
+    db.register_scalar_function::<JsonPretty>("bq_json_pretty")?;
+    db.register_scalar_function::<FromProtoPrimitive>("bq_from_proto_primitive")?;
+    db.register_scalar_function::<BitCastInt64>("bq_bit_cast_int64")?;
     db.register_scalar_function::<ScalarSec>("bq_scalar_sec")?;
     db.register_scalar_function::<ScalarCsc>("bq_scalar_csc")?;
     db.register_scalar_function::<ScalarSech>("bq_scalar_sech")?;

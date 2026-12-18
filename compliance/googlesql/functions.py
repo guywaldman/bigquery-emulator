@@ -234,7 +234,10 @@ with m.server(log_level="info") as (env, proc):
             c["actual"] = [typ, got]
             driver_bytes = (
                 options.upstream_aliases
-                and c["function"] in ("lpad_bytes", "rpad_bytes")
+                and (
+                    c["function"] in ("lpad_bytes", "rpad_bytes")
+                    or (c["function"] == "repeat" and c["args"][0][0] == "BYTES")
+                )
                 and t == "STRING"
             )
             if driver_bytes:

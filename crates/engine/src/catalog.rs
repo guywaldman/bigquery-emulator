@@ -247,6 +247,7 @@ impl Engine {
             .and_then(Value::as_str)
             .ok_or_else(|| Error::Invalid("missing tableId".into()))?
             .to_owned();
+        let _creation_guard = self.table_creation_lock(p, d, &t)?;
         let view = v.get("view").filter(|v| !v.is_null()).is_some();
         let empty = !view
             && v["externalDataConfiguration"].is_null()
@@ -694,12 +695,13 @@ pub(super) fn column_definition(field: &Value) -> Result<String> {
 }
 
 fn routine_sql(p: &str, d: &str, name: &str, value: &Value, replace: bool) -> Result<String> {
-    if value["routineType"].as_str().unwrap_or("SCALAR_FUNCTION") != "SCALAR_FUNCTION"
-        || value["language"].as_str().unwrap_or("SQL") != "SQL"
-    {
-        return Err(Error::Invalid(
-            "only SQL scalar functions are supported".into(),
-        ));
+    let table = match value["routineType"].as_str().unwrap_or("SCALAR_FUNCTION") {
+        "SCALAR_FUNCTION" => false,
+        "TABLE_VALUED_FUNCTION" => true,
+        _ => return Err(Error::Invalid("unsupported routine type".into())),
+    };
+    if value["language"].as_str().unwrap_or("SQL") != "SQL" {
+        return Err(Error::Invalid("only SQL routines are supported".into()));
     }
     let body = value["definitionBody"]
         .as_str()
@@ -724,10 +726,11 @@ fn routine_sql(p: &str, d: &str, name: &str, value: &Value, replace: bool) -> Re
         ));
     }
     Ok(format!(
-        "CREATE {}MACRO {}({}) AS ({})",
+        "CREATE {}MACRO {}({}) AS {}({})",
         if replace { "OR REPLACE " } else { "" },
         tbl(p, d, name),
         args.join(","),
+        if table { "TABLE " } else { "" },
         body
     ))
 }

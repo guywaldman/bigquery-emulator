@@ -15,6 +15,7 @@ impl Engine {
         let (t, decorator) = t
             .split_once('$')
             .map_or((t, None), |(base, day)| (base, Some(day)));
+        let _creation_guard = self.table_creation_lock(p, d, t)?;
         let existing = match self.get_table(p, d, t) {
             Ok(table) => Some(table),
             Err(Error::NotFound(_)) => None,
@@ -221,6 +222,7 @@ impl Engine {
             return Err(Error::Invalid("one to 128 source tables required".into()));
         }
         let (p, d, t) = destination;
+        let _creation_guard = self.table_creation_lock(p, d, t)?;
         self.get_dataset(p, d)?;
         let existing = match self.get_table(p, d, t) {
             Ok(table) => Some(table),

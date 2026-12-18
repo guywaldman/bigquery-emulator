@@ -111,3 +111,17 @@ fn implicit_aliases_in_nested_by_name() {
     let result = engine.query("p", sql, &json!({})).unwrap();
     assert_eq!(result.rows, vec![json!({"a":1}), json!({"a":2})]);
 }
+
+#[test]
+fn corresponding_with_cte_and_except() {
+    let engine = Engine::open(None).unwrap();
+    let sql = "WITH t AS (SELECT CAST(NULL AS INT64) AS a UNION ALL SELECT NULL) SELECT a FROM t FULL EXCEPT ALL CORRESPONDING BY (b, a) SELECT NULL AS b";
+    let result = engine.query("p", sql, &json!({})).unwrap();
+    assert_eq!(result.rows, vec![json!({"a":null,"b":null})]);
+    let sql = "WITH t AS (SELECT 1 AS a, 1 AS b UNION ALL SELECT 1, 1) (SELECT a, b FROM t EXCEPT ALL SELECT 1 AS b, 1 AS a) FULL UNION ALL CORRESPONDING SELECT 1 AS c, 1 AS b";
+    let result = engine.query("p", sql, &json!({})).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![json!({"a":1,"b":1,"c":null}), json!({"a":null,"b":1,"c":1})]
+    );
+}
