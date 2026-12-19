@@ -1,4 +1,4 @@
-#![cfg(all(feature = "bundled", feature = "rest", feature = "grpc"))]
+#![cfg(all(feature = "bundled", feature = "rest"))]
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -10,8 +10,12 @@ use std::{
 
 #[test]
 fn default_server_starts() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_bigquery-emulator"))
-        .args(["--port", "0", "--grpc-port", "0", "--log-level", "info"])
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bigquery-emulator"));
+    command.args(["--port", "0", "--log-level", "info"]);
+    if cfg!(feature = "grpc") {
+        command.args(["--grpc-port", "0"]);
+    }
+    let mut child = command
         .env_remove("BQ_EMULATOR_TOKEN")
         .env_remove("STORAGE_EMULATOR_HOST")
         .stderr(Stdio::piped())
@@ -29,7 +33,7 @@ fn default_server_starts() {
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let mut rest = None;
         let mut grpc = false;
-        for _ in 0..2 {
+        for _ in 0..if cfg!(feature = "grpc") { 2 } else { 1 } {
             let line = receive.recv_timeout(Duration::from_secs(15))??;
             if let Some(address) = line.strip_prefix("REST http://") {
                 rest = Some(address.to_owned());
@@ -48,7 +52,10 @@ fn default_server_starts() {
         )?;
         let mut response = String::new();
         stream.read_to_string(&mut response)?;
-        if !grpc || !response.starts_with("HTTP/1.1 200") || !response.contains("\"v\":\"1\"") {
+        if (cfg!(feature = "grpc") && !grpc)
+            || !response.starts_with("HTTP/1.1 200")
+            || !response.contains("\"v\":\"1\"")
+        {
             return Err("startup query failed".into());
         }
         Ok(())

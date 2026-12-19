@@ -9,7 +9,9 @@ edition = "2024"
 license = "MIT"
 
 [features]
-default = ["bundled", "rest", "grpc", "storage-compression", "csv", "json", "avro", "parquet", "gzip", "gcs", "geo", "collation"]
+default = ["full"]
+full = ["slim", "grpc", "storage-compression", "avro", "parquet", "gcs", "geo", "collation"]
+slim = ["bundled", "rest", "csv", "json", "gzip"]
 geo = ["bq-engine/geo", "bq-rest?/geo", "bq-storage?/geo"]
 collation = ["bq-engine/collation", "bq-rest?/collation"]
 rest = ["dep:bq-api", "dep:bq-rest", "dep:bq-export", "dep:axum"]
@@ -37,3 +39,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [profile.dev]
 debug = 0
+
+[profile.dist]
+inherits = "release"
+strip = "symbols"
+lto = "thin"

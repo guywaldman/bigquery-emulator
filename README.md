@@ -17,6 +17,9 @@ Logs go to stderr at `info` by default. Set `RUST_LOG` or pass `--log-level erro
 ```sh
 docker build -t bigquery-emulator .
 docker run --rm -p 127.0.0.1:9050:9050 -p 127.0.0.1:9060:9060 bigquery-emulator
+
+docker build --build-arg FEATURES=slim -t bigquery-emulator:slim .
+docker run --rm -p 127.0.0.1:9050:9050 bigquery-emulator:slim
 ```
 
 ## Supported flows
@@ -87,7 +90,14 @@ provider "google" {
 
 ## Build and test
 
-All API and export features are enabled by default. Select a subset with `--no-default-features --features bundled,rest,csv,gzip`. Available features are `rest`, `grpc`, `storage-compression`, `csv`, `json`, `avro`, `parquet`, `gzip`, `gcs`, `geo` and `collation`. For dynamic linking, omit `bundled` from your feature list and point `DUCKDB_LIB_DIR` and `DUCKDB_INCLUDE_DIR` at DuckDB 2.0.0.
+The default `full` preset enables all API and export features. The `slim` preset includes bundled DuckDB, REST, scripting and CSV and newline-delimited JSON exports with optional gzip compression. It maps `gs://` paths to local files and excludes Storage gRPC, GCS endpoints, Avro, Parquet, geography and collation.
+
+```sh
+cargo build --locked --profile dist
+cargo build --locked --profile dist --no-default-features --features slim
+```
+
+Both commands write `target/dist/bigquery-emulator`. Select a custom subset with `--no-default-features --features bundled,rest,csv,gzip`. Available features are `bundled`, `rest`, `grpc`, `storage-compression`, `csv`, `json`, `avro`, `parquet`, `gzip`, `gcs`, `geo` and `collation`. For dynamic linking, omit `bundled` from your feature list and point `DUCKDB_LIB_DIR` and `DUCKDB_INCLUDE_DIR` at DuckDB 2.0.0.
 
 HLL initialization supports INT64, STRING, and BYTES; NUMERIC and BIGNUMERIC are not supported. STRING and BYTES sketches share a type marker, so the emulator cannot reject merges between them. Some legacy sketches serialize differently after merging.
 
