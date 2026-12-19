@@ -22,6 +22,18 @@ docker build --build-arg FEATURES=slim -t bigquery-emulator:slim .
 docker run --rm -p 127.0.0.1:9050:9050 bigquery-emulator:slim
 ```
 
+## Releases
+
+The `Release` workflow builds full and slim binaries for macOS x86_64 and arm64, Windows x86_64, and Linux x86_64 and arm64. It produces `SHA256SUMS` for the binaries and Docker archives for Linux amd64 and arm64. Run it manually from GitHub Actions to build and check artifacts without publishing. Automatic releases are opt-in. Set the repository variable `RELEASE_ENABLED` to `true` and allow GitHub Actions to create and approve pull requests in repository settings. A push to `main` lets release-please prepare a release PR. Merging it creates a draft release that is published after the assets and image manifests succeed. By default, images publish to `ghcr.io/OWNER/REPOSITORY` using the GitHub token. To use another target, set `RELEASE_IMAGE` to an untagged image name such as `docker.io/USER/IMAGE` or `REGION-docker.pkg.dev/PROJECT/REPOSITORY/IMAGE`, and set `REGISTRY_USERNAME` and `REGISTRY_PASSWORD` secrets with push access.
+
+A release publishes multi-platform images tagged `x.y.z` and `x.y.z-slim`. Stable releases also update `latest` and `slim`. Prereleases do not update those aliases. To assemble and inspect the manifests locally from downloaded archives, install Podman and `jq`, then run in clean Podman storage.
+
+```sh
+scripts/publish-images.sh assemble 1.2.3 /path/to/artifacts
+podman manifest inspect localhost/bq-release-manifest:full
+podman manifest inspect localhost/bq-release-manifest:slim
+```
+
 ## Supported flows
 
 - List projects, filter datasets by label and manage tables, views and SQL scalar routines. Table and routine IAM policies support get/set with etags. Policies, dataset access and expiration are metadata only.

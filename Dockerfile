@@ -5,6 +5,7 @@ COPY src src
 COPY crates crates
 COPY vendor vendor
 ARG FEATURES=full
+ARG CARGO_BUILD_JOBS
 RUN --mount=type=cache,target=/src/target --mount=type=cache,target=/usr/local/cargo/registry \
     case "$FEATURES" in slim|full) ;; *) echo "FEATURES must be slim or full" >&2; exit 1;; esac && \
     cargo build --profile dist --locked --no-default-features --features "$FEATURES" && \
