@@ -51,6 +51,31 @@ async fn iam_policies_are_persistent_metadata_with_etags() {
             call(
                 &app,
                 &format!("{path}:testIamPermissions"),
+                json!({"permissions":[["bigquery.tables.get"]]})
+            )
+            .await,
+            (
+                StatusCode::OK,
+                json!({"permissions":["bigquery.tables.get"]})
+            )
+        );
+        for invalid in [
+            json!({"permissions":[[]]}),
+            json!({"permissions":[[["bigquery.tables.get"]]]}),
+            json!({"permissions":[["bigquery.tables.get"], "bigquery.tables.update"]}),
+            json!({"permissions":[["*"]]}),
+        ] {
+            assert_eq!(
+                call(&app, &format!("{path}:testIamPermissions"), invalid)
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(
+            call(
+                &app,
+                &format!("{path}:testIamPermissions"),
                 json!({"permissions":["*"]})
             )
             .await

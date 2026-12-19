@@ -53,6 +53,61 @@ fn typed_arrays_and_null_predicates() {
     }
 }
 
+#[cfg(feature = "collation")]
+#[test]
+fn search_collated_arrays_preserves_values() {
+    let e = Engine::open(None).unwrap();
+    let r = e.query("p", "SELECT ARRAY_OFFSET(ARRAY<STRING>[COLLATE('A','und:ci'), 'a', 'b'], 'a') AS first, ARRAY_OFFSETS([COLLATE('A','und:ci'), 'a', 'b'], x -> x = 'a') AS offsets", &json!({})).unwrap();
+    assert_eq!(r.rows, vec![json!({"first":0,"offsets":[0,1]})]);
+    assert!(
+        e.query(
+            "p",
+            "SELECT ARRAY_FIND([COLLATE('a','und:ci')], COLLATE('a','binary'))",
+            &json!({})
+        )
+        .is_err()
+    );
+    assert!(
+        e.query(
+            "p",
+            "SELECT ARRAY_FIND([COLLATE('A','und:ci')], 'a') = 'a'",
+            &json!({})
+        )
+        .is_err()
+    );
+}
+
+#[cfg(feature = "collation")]
+#[test]
+fn zipped_collated_fields_keep_scoped_comparison() {
+    let e = Engine::open(None).unwrap();
+    let r = e.query("p", "SELECT a = 'a' AS a_ok, b = 'B' AS b_ok FROM UNNEST(ARRAY_ZIP(['a','a'] AS a, [COLLATE('b','und:ci'), COLLATE('b','und:ci')] AS b)) WITH OFFSET ORDER BY OFFSET", &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            json!({"a_ok":true,"b_ok":true}),
+            json!({"a_ok":true,"b_ok":true})
+        ]
+    );
+    assert!(
+        e.query(
+            "p",
+            "SELECT b FROM UNNEST(ARRAY_ZIP([1] AS a, [COLLATE('B','und:ci')] AS b))",
+            &json!({})
+        )
+        .is_err()
+    );
+    assert!(
+        e.query(
+            "p",
+            "SELECT *, b = 'b' FROM UNNEST(ARRAY_ZIP([1] AS a, [COLLATE('B','und:ci')] AS b))",
+            &json!({})
+        )
+        .is_err()
+    );
+    assert!(e.query("p", "SELECT b = 'b' FROM UNNEST(ARRAY_ZIP([1] AS a, [COLLATE('B','und:ci')] AS b)) ORDER BY b", &json!({})).is_err());
+}
+
 #[test]
 fn hash_comments_inside_union_are_preserved_as_comments() {
     let engine = Engine::open(None).unwrap();

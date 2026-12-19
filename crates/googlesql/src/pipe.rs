@@ -25,6 +25,7 @@ fn nested(sql: &str, depth: usize) -> Result<Cow<'_, str>, &'static str> {
     let mut output = String::new();
     let mut last = 0;
     let mut i = 0;
+    let mut stage_start = 0;
     let mut changed = false;
     let mut next_cancel_check = 0;
     while i < chars.len() {
@@ -39,7 +40,14 @@ fn nested(sql: &str, depth: usize) -> Result<Cow<'_, str>, &'static str> {
         } else if chars[i] == '(' {
             let start = i;
             i = crate::lexer::parenthesis_end(&chars, start)?;
-            if chars[start + 1..i - 1].windows(2).any(|p| p == ['|', '>']) {
+            let has_pipe = chars[start + 1..i - 1].windows(2).any(|p| p == ['|', '>']);
+            let recursive_operand = has_pipe && {
+                let stage: String = chars[stage_start..start].iter().collect();
+                let (kind, rest) = super::split_keyword(stage.trim_start());
+                let (union, _) = super::split_keyword(rest);
+                kind.eq_ignore_ascii_case("RECURSIVE") && union.eq_ignore_ascii_case("UNION")
+            };
+            if has_pipe && !recursive_operand {
                 let inner: String = chars[start + 1..i - 1].iter().collect();
                 let rewritten = nested(&inner, depth + 1)?;
                 if rewritten != inner {
@@ -50,15 +58,18 @@ fn nested(sql: &str, depth: usize) -> Result<Cow<'_, str>, &'static str> {
                     changed = true;
                 }
             }
+        } else if chars[i] == '|' && chars.get(i + 1) == Some(&'>') {
+            i += 2;
+            stage_start = i;
         } else {
             i += 1;
         }
     }
     if changed {
         output.extend(chars[last..].iter());
-        Ok(Cow::Owned(rewrite_top(&output)?.into_owned()))
+        Ok(Cow::Owned(rewrite_top(&output, depth)?.into_owned()))
     } else {
-        rewrite_top(sql)
+        rewrite_top(sql, depth)
     }
 }
 
@@ -66,7 +77,7 @@ fn wrapper(prefix: String, suffix: String) -> (String, String) {
     (prefix, format!("\n) AS __bq_pipe{suffix}"))
 }
 
-fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
+fn rewrite_top(sql: &str, recursion_depth: usize) -> Result<Cow<'_, str>, &'static str> {
     crate::cancellation::check()?;
     if !sql.contains("|>") {
         return Ok(Cow::Borrowed(sql));
@@ -131,6 +142,7 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
         String::from(first)
     };
     let mut wrappers = Vec::new();
+    let mut recursive_aliases = Vec::new();
     for part in &parts[1..] {
         let stage = part.trim();
         const MATCH_RECOGNIZE: &str = "MATCH_RECOGNIZE";
@@ -160,7 +172,86 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
         if rest.is_empty() {
             return Ok(Cow::Borrowed(sql));
         }
-        if kind.eq_ignore_ascii_case("AGGREGATE") {
+        if kind.eq_ignore_ascii_case("ASSERT") {
+            let chars: Vec<char> = format!("({rest})").chars().collect();
+            let (items, _) = crate::lexer::function_args(&chars, 0)?;
+            let (condition, payload) = items.split_first().ok_or("invalid pipe assertion")?;
+            if condition.trim().is_empty() {
+                return Err("invalid pipe assertion");
+            }
+            let condition = if condition.trim().eq_ignore_ascii_case("NULL") {
+                "CAST(NULL AS BOOL)"
+            } else {
+                condition
+            };
+            let message = if payload.is_empty() {
+                "'Assertion failed'".to_string()
+            } else {
+                let args: Vec<String> = payload
+                    .iter()
+                    .map(|value| format!("COALESCE(CAST(({value}) AS STRING), 'NULL')"))
+                    .collect();
+                format!("CONCAT('Assertion failed: ', {})", args.join(", ' ', "))
+            };
+            // The limits preserve the filters on either side of the assertion.
+            wrappers.push((
+                String::from("WITH __bq_assert_input AS MATERIALIZED (SELECT * FROM ("),
+                format!(") AS __bq_pipe LIMIT 9223372036854775807), __bq_assert AS MATERIALIZED (SELECT * FROM __bq_assert_input WHERE CASE WHEN TYPEOF({condition}) <> 'BOOL' THEN ERROR('assertion requires a boolean') WHEN ({condition}) IS TRUE THEN TRUE ELSE ERROR({message}) END LIMIT 9223372036854775807) SELECT * FROM __bq_assert"),
+            ));
+        } else if kind.eq_ignore_ascii_case("RECURSIVE") {
+            let (union, rest) = super::split_keyword(rest);
+            let (mode, rest) = super::split_keyword(rest);
+            if !union.eq_ignore_ascii_case("UNION")
+                || !(mode.eq_ignore_ascii_case("ALL") || mode.eq_ignore_ascii_case("DISTINCT"))
+            {
+                return Ok(Cow::Borrowed(sql));
+            }
+            let rest = rest.trim();
+            if !rest.starts_with('(') {
+                return Ok(Cow::Borrowed(sql));
+            }
+            let chars: Vec<char> = rest.chars().collect();
+            let end = crate::lexer::parenthesis_end(&chars, 0)?;
+            let operand: String = chars[1..end - 1].iter().collect();
+            let tail: String = chars[end..].iter().collect();
+            let tail = tail.trim();
+            let alias = if tail.is_empty() {
+                "__bq_recursive"
+            } else {
+                let (keyword, name) = super::split_keyword(tail);
+                if !keyword.eq_ignore_ascii_case("AS") || !super::valid_struct_alias(name.trim()) {
+                    return Err("invalid recursive pipe alias");
+                }
+                name.trim()
+            };
+            let recursive = if operand.trim_start().starts_with("|>") {
+                format!("FROM {alias} {operand}")
+            } else {
+                operand
+            };
+            let recursive = nested(&recursive, recursion_depth + 1)?;
+            let recursive = recursive.trim();
+            let recursive = if recursive
+                .get(..4)
+                .is_some_and(|s| s.eq_ignore_ascii_case("FROM"))
+            {
+                format!("SELECT * {recursive}")
+            } else {
+                recursive.to_string()
+            };
+            let mode = if mode.eq_ignore_ascii_case("DISTINCT") {
+                ""
+            } else {
+                " ALL"
+            };
+            if !tail.is_empty() {
+                recursive_aliases.push((wrappers.len(), alias.to_string()));
+            }
+            wrappers.push((
+                format!("WITH RECURSIVE {alias} AS ("),
+                format!(" UNION{mode} ({recursive})) SELECT * FROM {alias}"),
+            ));
+        } else if kind.eq_ignore_ascii_case("AGGREGATE") {
             let ordered = super::clause(rest, "GROUP AND ORDER BY");
             let grouped = ordered.or_else(|| super::clause(rest, "GROUP BY"));
             let (aggregates, groups) = grouped.unwrap_or((rest, ""));
@@ -325,6 +416,13 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
             ));
         } else {
             return Ok(Cow::Borrowed(sql));
+        }
+    }
+    for (index, alias) in recursive_aliases {
+        if let Some((_, suffix)) = wrappers.get_mut(index + 1)
+            && let Some(rest) = suffix.strip_prefix("\n) AS __bq_pipe")
+        {
+            *suffix = format!("\n) AS {alias}{rest}");
         }
     }
     let mut output = String::new();

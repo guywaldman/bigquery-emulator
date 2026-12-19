@@ -68,6 +68,7 @@ CREATE OR REPLACE MACRO bq_internal.big_ceiling
     (n) AS main.ceiling(n);
 CREATE OR REPLACE MACRO bq_internal.big_sum
     (n BIGINT) AS CAST(main.sum(n) AS BIGINT),
+    (n UBIGINT) AS CAST(main.sum(n) AS UBIGINT),
     (n DECIMAL(38,9)) AS CAST(main.sum(n) AS DECIMAL(38,9)),
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(main.sum(CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM))),
     (n) AS main.sum(n);
@@ -97,6 +98,7 @@ CREATE OR REPLACE MACRO bq_internal.big_avg
     (n) AS main.avg(n);
 CREATE OR REPLACE MACRO bq_internal.big_sum_distinct
     (n BIGINT) AS CAST(main.sum(DISTINCT n) AS BIGINT),
+    (n UBIGINT) AS CAST(main.sum(DISTINCT n) AS UBIGINT),
     (n DECIMAL(38,9)) AS CAST(main.sum(DISTINCT n) AS DECIMAL(38,9)),
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(main.sum(DISTINCT CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM))),
     (n) AS main.sum(DISTINCT n);
@@ -195,6 +197,23 @@ CREATE OR REPLACE MACRO bq_internal.top_weight
 CREATE OR REPLACE MACRO bq_internal.percentile_respect_disc(values, q) AS
     CASE WHEN q IS NULL THEN NULL WHEN q < 0 OR q > 1 OR isnan(q) THEN error('invalid percentile')
     ELSE list_extract(values, greatest(1, CAST(ceil(main."*"(q, len(values))) AS BIGINT))) END;
+CREATE OR REPLACE MACRO bq_internal.percentile_numeric(values, q) AS
+    list_extract(list_transform([struct_pack(a := values, q := q)], lambda x:
+        CASE WHEN x.q IS NULL OR x.a IS NULL THEN NULL
+             WHEN main."<"(x.q, CAST(0 AS DECIMAL(38,9))) OR main.">"(x.q, CAST(1 AS DECIMAL(38,9))) THEN error('invalid percentile')
+             ELSE list_extract(list_transform([main."*"(x.q, CAST(main."-"(len(x.a), 1) AS DECIMAL(18,0)))], lambda p:
+               CASE WHEN list_extract(x.a, CAST(floor(p) AS BIGINT) + 1) IS NULL THEN list_extract(x.a, CAST(ceil(p) AS BIGINT) + 1)
+                    WHEN list_extract(x.a, CAST(ceil(p) AS BIGINT) + 1) IS NULL THEN list_extract(x.a, CAST(floor(p) AS BIGINT) + 1)
+                    ELSE CAST(bq_numeric_interpolate(CAST(list_extract(x.a, CAST(floor(p) AS BIGINT) + 1) AS VARCHAR), CAST(list_extract(x.a, CAST(ceil(p) AS BIGINT) + 1) AS VARCHAR), CAST(main."-"(p, CAST(floor(p) AS DECIMAL(38,9))) AS VARCHAR)) AS DECIMAL(38,9)) END), 1)
+        END), 1);
+CREATE OR REPLACE MACRO bq_internal.percentile_numeric_or_native
+    (n DECIMAL(38,9), q DECIMAL(38,9), native, values, floating) AS bq_internal.percentile_numeric(values, q),
+    (n DECIMAL(38,9), q DOUBLE, native, values, floating) AS floating,
+    (n DECIMAL(38,9), q FLOAT, native, values, floating) AS floating,
+    (n BIGINT, q, native, values, floating) AS native,
+    (n DOUBLE, q, native, values, floating) AS native,
+    (n FLOAT, q, native, values, floating) AS native,
+    (n, q, native, values, floating) AS native;
 CREATE OR REPLACE MACRO bq_internal.percentile_order_input
     (n BIGINT) AS n,
     (n DECIMAL(38,9)) AS n,

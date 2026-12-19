@@ -98,8 +98,30 @@ fn spec(sql: &str) -> Option<String> {
     }) {
         return None;
     }
+    let body = frame.trim_start().get(7..)?.trim_start();
+    let (first, second) = super::clause(body, "AND")?;
+    let descending = tail.iter().any(|word| word.eq_ignore_ascii_case("DESC"));
+    let bound = |value: &str| -> Option<String> {
+        let value = value.trim();
+        let (offset, direction) = value.rsplit_once(char::is_whitespace)?;
+        if !direction.eq_ignore_ascii_case("PRECEDING")
+            && !direction.eq_ignore_ascii_case("FOLLOWING")
+        {
+            return Some(value.into());
+        }
+        if offset.trim().eq_ignore_ascii_case("UNBOUNDED") {
+            return Some(value.into());
+        }
+        let subtracting = direction.eq_ignore_ascii_case("PRECEDING") != descending;
+        Some(format!(
+            "bq_internal.`range_frame_offset`({expr}, ({}), {subtracting}) {direction}",
+            offset.trim()
+        ))
+    };
     Some(format!(
-        "{prefix} ORDER BY bq_internal.`range_frame_key`({expr}) {} RANGE {frame}",
-        tail.join(" ")
+        "{prefix} ORDER BY bq_internal.`range_frame_key`({expr}) {} RANGE BETWEEN {} AND {}",
+        tail.join(" "),
+        bound(first)?,
+        bound(second)?
     ))
 }

@@ -82,6 +82,53 @@ impl VArrowScalar for NumericVariance {
     }
 }
 struct NumericArithmetic;
+struct NumericInterpolate;
+impl VArrowScalar for NumericInterpolate {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8; 3],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let columns: Vec<_> = input
+            .columns()
+            .iter()
+            .map(|c| c.as_any().downcast_ref::<StringArray>().unwrap())
+            .collect();
+        let scale = BigInt::from(10u8).pow(9);
+        let parse_scale = BigInt::from(10u8).pow(29);
+        let mut output = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if columns.iter().any(|c| c.is_null(i)) {
+                output.push(None);
+                continue;
+            }
+            let parse = |column: &StringArray| -> Result<BigInt, Box<dyn Error>> {
+                Ok(parse_scaled(column.value(i), true).ok_or("invalid NUMERIC")? / &parse_scale)
+            };
+            let a = parse(columns[0])?;
+            let b = parse(columns[1])?;
+            let fraction = parse(columns[2])?;
+            let result = rounded(a * (&scale - &fraction) + b * fraction, &scale);
+            let sign = if result.sign() == Sign::Minus {
+                "-"
+            } else {
+                ""
+            };
+            let digits = result.to_string();
+            let padded = format!("{:0>10}", digits.trim_start_matches('-'));
+            let split = padded.len() - 9;
+            output.push(Some(format!(
+                "{sign}{}.{}",
+                &padded[..split],
+                &padded[split..]
+            )));
+        }
+        Ok(Arc::new(StringArray::from(output)))
+    }
+}
 impl VArrowScalar for NumericArithmetic {
     type State = ();
     fn signatures() -> Vec<ArrowFunctionSignature> {
@@ -237,6 +284,7 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<NumericSquare>("bq_numeric_square")?;
     db.register_scalar_function::<NumericVariance>("bq_numeric_variance")?;
     db.register_scalar_function::<NumericArithmetic>("bq_numeric_arithmetic")?;
+    db.register_scalar_function::<NumericInterpolate>("bq_numeric_interpolate")?;
     db.register_scalar_function::<Arithmetic>("bq_big_arithmetic")?;
     db.register_scalar_function::<Cast>("bq_big_cast")?;
     db.register_scalar_function::<Scaled>("bq_big_scaled")?;

@@ -16,6 +16,30 @@ fn quantified_like_propagates_explicit_collation() {
         boundaries.rows,
         vec![json!({"a":true,"b":false,"c":false,"d":false,"e":true})]
     );
+    let arrays = engine.query("p", "SELECT COLLATE('AbC','und:ci') LIKE ANY UNNEST(['abc', NULL]) AS a, 'ABC' LIKE ALL UNNEST([COLLATE('a%', 'und:ci'), '%c']) AS b, COLLATE(NULL, 'und:ci') LIKE ANY UNNEST(CAST(NULL AS ARRAY<STRING>)) AS empty, COLLATE('abc','und:ci') NOT LIKE ALL UNNEST(['ABC', NULL]) AS f", &json!({})).unwrap();
+    assert_eq!(
+        arrays.rows,
+        vec![json!({"a":true,"b":true,"empty":false,"f":false})]
+    );
+    let subquery = engine.query("p", "SELECT x, COLLATE(x,'und:ci') LIKE ANY (SELECT p FROM UNNEST(['VALUE%', 'other']) p) AS v FROM UNNEST(['Value1', 'none']) x ORDER BY x", &json!({})).unwrap();
+    assert_eq!(
+        subquery.rows,
+        vec![
+            json!({"x":"Value1","v":true}),
+            json!({"x":"none","v":false})
+        ]
+    );
+    let mixed = engine.query("p", "SELECT 'ABC' LIKE ANY UNNEST(ARRAY_CONCAT([COLLATE('xyz','und:ci')], ['a%'])) AS a, 'Value1' LIKE ANY (SELECT COLLATE(p,'und:ci') FROM UNNEST(['VALUE%']) p) AS b, 'defA\u{070f}bCdef' LIKE ANY UNNEST([COLLATE('%ABC%','und:ci')]) AS c", &json!({})).unwrap();
+    assert_eq!(mixed.rows, vec![json!({"a":true,"b":true,"c":true})]);
+    assert!(
+        engine
+            .query(
+                "p",
+                "SELECT COLLATE('x','binary') LIKE ANY UNNEST([COLLATE('x','und:ci')])",
+                &json!({})
+            )
+            .is_err()
+    );
     assert!(
         engine
             .query(

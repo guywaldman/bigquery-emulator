@@ -36,3 +36,22 @@ fn strict_float64_from_json() {
         vec![json!({"a":true,"b":true,"c":true,"d":true,"e":true})]
     );
 }
+
+#[test]
+fn double_json_alias_supports_wide_number_modes_and_safe_errors() {
+    let e = bq_engine::Engine::open(None).unwrap();
+    let q = "SELECT DOUBLE(JSON '1.1') AS a, DOUBLE(JSON '18446744073709551615', wide_number_mode=>'round') AS b, SAFE.DOUBLE(JSON '18446744073709551615', wide_number_mode=>'exact') IS NULL AS c, TYPEOF(DOUBLE(JSON '1')) AS t";
+    assert_eq!(
+        e.query("p", q, &json!({})).unwrap().rows,
+        vec![json!({"a":1.1,"b":18446744073709551616.0,"c":true,"t":"FLOAT64"})]
+    );
+    assert!(
+        e.query(
+            "p",
+            "SELECT DOUBLE(JSON '18446744073709551615',wide_number_mode=>'exact')",
+            &json!({})
+        )
+        .is_err()
+    );
+    assert!(e.query("p", "SELECT DOUBLE('1')", &json!({})).is_err());
+}

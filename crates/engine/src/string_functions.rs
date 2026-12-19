@@ -1717,57 +1717,95 @@ impl VArrowScalar for Instr {
     }
 }
 struct RegexpContains;
+struct RegexpMatch;
 impl VArrowScalar for RegexpContains {
     type State = ();
     fn signatures() -> Vec<ArrowFunctionSignature> {
         prefix_signatures()
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let source = input.column(0);
-        let pattern = input.column(1);
-        let mut out = Vec::with_capacity(input.num_rows());
-        if let Some(values) = source.as_any().downcast_ref::<StringArray>() {
-            let patterns = pattern.as_any().downcast_ref::<StringArray>().unwrap();
-            let mut cache: Option<(String, regex::Regex)> = None;
-            for i in 0..input.num_rows() {
-                if source.is_null(i) || pattern.is_null(i) {
-                    out.push(None);
-                    continue;
-                }
-                let pat = patterns.value(i);
-                if cache.as_ref().is_none_or(|(previous, _)| previous != pat) {
-                    cache = Some((
-                        pat.to_owned(),
-                        regex::Regex::new(pat).map_err(|_| "Invalid regular expression")?,
-                    ));
-                }
-                out.push(Some(cache.as_ref().unwrap().1.is_match(values.value(i))));
-            }
-        } else {
-            let values = source.as_any().downcast_ref::<BinaryArray>().unwrap();
-            let patterns = pattern.as_any().downcast_ref::<BinaryArray>().unwrap();
-            let mut cache: Option<(String, regex::bytes::Regex)> = None;
-            for i in 0..input.num_rows() {
-                if source.is_null(i) || pattern.is_null(i) {
-                    out.push(None);
-                    continue;
-                }
-                let pat = std::str::from_utf8(patterns.value(i))
-                    .map_err(|_| "Invalid regular expression")?;
-                if cache.as_ref().is_none_or(|(previous, _)| previous != pat) {
-                    cache = Some((
-                        pat.to_owned(),
-                        regex::bytes::RegexBuilder::new(pat)
-                            .unicode(false)
-                            .build()
-                            .map_err(|_| "Invalid regular expression")?,
-                    ));
-                }
-                out.push(Some(cache.as_ref().unwrap().1.is_match(values.value(i))));
-            }
-        }
-        Ok(Arc::new(BooleanArray::from(out)))
+        regexp_test(input, false)
     }
+}
+impl VArrowScalar for RegexpMatch {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        prefix_signatures()
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        regexp_test(input, true)
+    }
+}
+fn regexp_test(input: RecordBatch, full: bool) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+    let source = input.column(0);
+    let pattern = input.column(1);
+    let mut out = Vec::with_capacity(input.num_rows());
+    if let Some(values) = source.as_any().downcast_ref::<StringArray>() {
+        let patterns = pattern.as_any().downcast_ref::<StringArray>().unwrap();
+        let mut cache: Option<(String, regex::Regex)> = None;
+        for i in 0..input.num_rows() {
+            if source.is_null(i) || pattern.is_null(i) {
+                out.push(None);
+                continue;
+            }
+            let pat = patterns.value(i);
+            if cache.as_ref().is_none_or(|(previous, _)| previous != pat) {
+                let expression = if full {
+                    format!(r"\A(?:{pat})\z")
+                } else {
+                    pat.to_owned()
+                };
+                cache = Some((
+                    pat.to_owned(),
+                    regex::Regex::new(&expression).map_err(|_| "Invalid regular expression")?,
+                ));
+            }
+            out.push(Some(cache.as_ref().unwrap().1.is_match(values.value(i))));
+        }
+    } else {
+        let values = source.as_any().downcast_ref::<BinaryArray>().unwrap();
+        let patterns = pattern.as_any().downcast_ref::<BinaryArray>().unwrap();
+        let mut cache: Option<(String, regex::bytes::Regex)> = None;
+        for i in 0..input.num_rows() {
+            if source.is_null(i) || pattern.is_null(i) {
+                out.push(None);
+                continue;
+            }
+            let raw = patterns.value(i);
+            let escaped;
+            let pat = if full && !raw.is_ascii() {
+                use std::fmt::Write;
+                let mut text = String::new();
+                for byte in raw {
+                    if byte.is_ascii() {
+                        text.push(*byte as char);
+                    } else {
+                        write!(text, "\\x{byte:02x}")?;
+                    }
+                }
+                escaped = text;
+                escaped.as_str()
+            } else {
+                std::str::from_utf8(raw).map_err(|_| "Invalid regular expression")?
+            };
+            if cache.as_ref().is_none_or(|(previous, _)| previous != pat) {
+                let expression = if full {
+                    format!(r"\A(?:{pat})\z")
+                } else {
+                    pat.to_owned()
+                };
+                cache = Some((
+                    pat.to_owned(),
+                    regex::bytes::RegexBuilder::new(&expression)
+                        .unicode(false)
+                        .build()
+                        .map_err(|_| "Invalid regular expression")?,
+                ));
+            }
+            out.push(Some(cache.as_ref().unwrap().1.is_match(values.value(i))));
+        }
+    }
+    Ok(Arc::new(BooleanArray::from(out)))
 }
 
 fn captures_from<'a>(
@@ -2860,20 +2898,6 @@ impl VArrowScalar for FromProtoPrimitive {
         Ok(input.column(0).clone())
     }
 }
-struct BitCastInt64;
-impl VArrowScalar for BitCastInt64 {
-    type State = ();
-    fn signatures() -> Vec<ArrowFunctionSignature> {
-        vec![ArrowFunctionSignature::exact(
-            vec![DataType::Int64],
-            DataType::Int64,
-        )]
-    }
-    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        Ok(input.column(0).clone())
-    }
-}
-
 struct ScalarLpad;
 struct ScalarRpad;
 fn pad_signatures() -> Vec<ArrowFunctionSignature> {
@@ -3176,7 +3200,6 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<SplitSubstr>("bq_split_substr")?;
     db.register_scalar_function::<JsonPretty>("bq_json_pretty")?;
     db.register_scalar_function::<FromProtoPrimitive>("bq_from_proto_primitive")?;
-    db.register_scalar_function::<BitCastInt64>("bq_bit_cast_int64")?;
     db.register_scalar_function::<ScalarLpad>("bq_scalar_lpad")?;
     db.register_scalar_function::<ScalarRpad>("bq_scalar_rpad")?;
     db.register_scalar_function::<ScalarUnicode>("bq_scalar_unicode")?;
@@ -3217,6 +3240,7 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<Initcap>("bq_initcap")?;
     db.register_scalar_function::<Instr>("bq_instr")?;
     db.register_scalar_function::<RegexpContains>("bq_regexp_contains")?;
+    db.register_scalar_function::<RegexpMatch>("bq_regexp_match")?;
     db.register_scalar_function::<RegexpReplace>("bq_regexp_replace")?;
     db.register_scalar_function::<RegexpExtract>("bq_regexp_extract")?;
     db.register_scalar_function::<RegexpExtractAllBytes>("bq_regexp_extract_all_bytes")?;

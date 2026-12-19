@@ -1,18 +1,41 @@
 CREATE OR REPLACE MACRO bq_internal.field_at(a, i) AS struct_extract_at(a, i + 1);
-CREATE OR REPLACE MACRO bq_internal.subscript(a JSON, i VARCHAR) AS
-    CASE WHEN json_type(a) = 'OBJECT' THEN main.json_extract(a, '/' || replace(replace(i, '~', '~0'), '/', '~1')) END,
-    (a, i BIGINT) AS
+CREATE OR REPLACE MACRO bq_internal.subscript(a, i BIGINT) AS
+    CASE WHEN starts_with(typeof(a), 'STRUCT(__bq_map ') THEN error('MAP subscript is not supported') ELSE
     a[CASE WHEN i IS NULL OR a IS NULL THEN NULL
            WHEN typeof(a) = 'JSON' THEN IF(i < 0, NULL, i)
            WHEN i < 0 OR i >= len(a) THEN error('array index out of bounds: ' || CAST(i AS VARCHAR))
-           ELSE i + 1 END],
-    (a, i VARCHAR) AS a[i];
+           ELSE i + 1 END] END,
+    (a, i VARCHAR) AS CASE WHEN typeof(a) = 'JSON' THEN
+        CASE WHEN json_type(a) = 'OBJECT' THEN main.json_extract(a, '/' || replace(replace(i, '~', '~0'), '/', '~1')) END
+        WHEN starts_with(typeof(a), 'STRUCT(__bq_map ') THEN error('MAP subscript is not supported') ELSE a[i] END;
 CREATE OR REPLACE MACRO bq_internal.range_frame_key
     (v BIGINT) AS CAST(v AS HUGEINT),
     (v INTEGER) AS CAST(v AS HUGEINT),
     (v UINTEGER) AS CAST(v AS HUGEINT),
     (v UBIGINT) AS CAST(v AS HUGEINT),
+    (v DECIMAL(38,9)) AS CAST(replace(CAST(v AS VARCHAR), '.', '') AS HUGEINT),
     (v) AS v;
+CREATE OR REPLACE MACRO bq_internal.range_frame_required(n) AS
+    CASE WHEN n IS NULL THEN cast_to_type('__bq_null_window_offset__', n) ELSE n END;
+CREATE OR REPLACE MACRO bq_internal.range_frame_offset
+    (v DECIMAL(38,9), n, subtracting) AS
+      list_extract(list_transform([struct_pack(
+        k := CAST(replace(CAST(v AS VARCHAR), '.', '') AS HUGEINT),
+        d := CAST(replace(CAST(CAST(bq_internal.range_frame_required(n) AS DECIMAL(38,9)) AS VARCHAR), '.', '') AS HUGEINT)
+      )], lambda x:
+        CASE WHEN main."<"(x.d, CAST(0 AS HUGEINT)) OR x.k IS NULL THEN x.d
+          WHEN subtracting AND main."<"(x.k, CAST(0 AS HUGEINT)) AND main.">"(x.d, main."+"(CAST('170141183460469231731687303715884105727' AS HUGEINT), x.k))
+            THEN main."+"(CAST('170141183460469231731687303715884105727' AS HUGEINT), x.k)
+          WHEN NOT subtracting AND main.">"(x.k, CAST(0 AS HUGEINT)) AND main.">"(x.d, main."-"(CAST('170141183460469231731687303715884105727' AS HUGEINT), x.k))
+            THEN main."-"(CAST('170141183460469231731687303715884105727' AS HUGEINT), x.k)
+          ELSE x.d END), 1),
+    (v BIGINT, n, subtracting) AS bq_internal.range_frame_required(n),
+    (v INTEGER, n, subtracting) AS bq_internal.range_frame_required(n),
+    (v UINTEGER, n, subtracting) AS bq_internal.range_frame_required(n),
+    (v UBIGINT, n, subtracting) AS bq_internal.range_frame_required(n),
+    (v FLOAT, n, subtracting) AS bq_internal.range_frame_required(n),
+    (v DOUBLE, n, subtracting) AS bq_internal.range_frame_required(n),
+    (v, n, subtracting) AS bq_internal.range_frame_required(n);
 CREATE OR REPLACE MACRO bq_internal.range_key(r) AS
     struct_pack(lower_present := r.__bq_range_start IS NOT NULL, lower_bound := r.__bq_range_start,
                 upper_missing := r.__bq_range_end IS NULL, upper_bound := r.__bq_range_end);

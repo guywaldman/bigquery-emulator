@@ -19,4 +19,8 @@ fn string_subscripts_are_literal_object_keys() {
         )
         .unwrap();
     assert!(r.rows.is_empty());
+    let r = e.query("p", "SELECT attributes FROM (SELECT JSON '{\"key\": \"value\"}' as attributes) WHERE attributes[''] IS NOT NULL", &json!({})).unwrap();
+    assert!(r.rows.is_empty());
+    let r = e.query("p", "SELECT attributes FROM (SELECT JSON '{\"\": \"value\"}' as attributes) WHERE attributes[''] IS NOT NULL", &json!({})).unwrap();
+    assert_eq!(r.rows.len(), 1);
 }

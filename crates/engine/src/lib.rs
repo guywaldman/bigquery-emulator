@@ -1,6 +1,7 @@
 mod aggregate;
 mod array_path;
 mod bignumeric;
+mod bit_cast;
 mod connection;
 mod external_arrow;
 mod nested_dml;
@@ -14,6 +15,7 @@ mod count_having;
 mod ddl;
 mod diagnostics;
 mod distance;
+mod dml_assert;
 mod dml_returning;
 mod generate_array;
 #[cfg(feature = "geo")]
@@ -24,10 +26,15 @@ mod hashes;
 mod history;
 mod hll;
 mod interval_functions;
+#[cfg(feature = "js")]
+mod javascript;
 mod jobs;
+mod json_contains;
 mod json_flatten;
 mod json_interval;
 mod json_mutation;
+mod json_object;
+mod json_query_lax;
 mod json_schema;
 mod kll;
 mod kll_local;
@@ -35,6 +42,7 @@ mod lex;
 mod nested_order;
 mod numeric_functions;
 mod partition;
+mod plan_stats;
 mod regex_extract;
 mod result_names;
 mod rows;
@@ -51,6 +59,7 @@ mod update_from;
 pub use jobs::schema_from_arrow;
 mod types;
 mod wildcard;
+mod window_diagnostic;
 use arrow_array::{Array, ArrayRef, StringArray};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use duckdb::Connection;
@@ -79,6 +88,7 @@ pub enum Error {
     InvalidQuery(String),
     NotFound(String),
     Conflict(String),
+    Precondition(String),
     Internal(String),
 }
 impl fmt::Display for Error {
@@ -89,6 +99,7 @@ impl fmt::Display for Error {
             | Self::InvalidQuery(s)
             | Self::NotFound(s)
             | Self::Conflict(s)
+            | Self::Precondition(s)
             | Self::Internal(s) => f.write_str(s),
         }
     }
@@ -415,24 +426,34 @@ impl Engine {
         distance::install(&db)?;
         regex_extract::install(&db)?;
         hashes::install(&db)?;
+        bit_cast::install(&db)?;
         temporal::install(&db)?;
         interval_functions::install(&db)?;
         hll::install(&db)?;
         kll::install(&db)?;
         string_functions::install(&db)?;
         json_mutation::install(&db)?;
+        json_object::install(&db)?;
+        json_query_lax::install(&db)?;
+        json_contains::install(&db)?;
         json_flatten::install(&db)?;
         type_names::install(&db)?;
+        #[cfg(feature = "js")]
+        javascript::install(&db)?;
         struct_eq::install(&db)?;
         db.execute_batch(include_str!("bignumeric.sql"))?;
         generate_array::install(&db)?;
         db.execute_batch(include_str!("operators.sql"))?;
+        db.execute_batch(include_str!("map.sql"))?;
+        db.execute_batch(include_str!("vector.sql"))?;
         db.execute_batch(include_str!("numeric_functions.sql"))?;
         db.execute_batch(include_str!("distance.sql"))?;
         db.execute_batch(include_str!("math.sql"))?;
         db.execute_batch(include_str!("json.sql"))?;
         db.execute_batch(include_str!("ranges.sql"))
             .map_err(|_| Error::Initialization("unable to initialize range functions"))?;
+        db.execute_batch(include_str!("hop_tumble.sql"))?;
+        db.execute_batch(include_str!("additional_temporal.sql"))?;
         #[cfg(feature = "geo")]
         geo::install(&db)?;
         #[cfg(not(feature = "geo"))]
@@ -838,6 +859,15 @@ impl Engine {
         )
     }
     pub fn describe_query(&self, p: &str, sql: &str, config: &Value) -> Result<(Value, u64)> {
+        let (schema, plan, width) = self.describe_with_plan(p, sql, config)?;
+        Ok((schema, plan_stats::scan_bytes(&plan, width)))
+    }
+    fn describe_with_plan(
+        &self,
+        p: &str,
+        sql: &str,
+        config: &Value,
+    ) -> Result<(Value, Value, u64)> {
         let default = config["defaultDataset"]["datasetId"].as_str();
         let project = config["defaultDataset"]["projectId"].as_str().unwrap_or(p);
         let (sql, values) = bind_sql(project, default, sql, config)?;
@@ -864,31 +894,8 @@ impl Engine {
         let mut explain = db.prepare(&format!("EXPLAIN (FORMAT JSON) {sql}"))?;
         let plan: String =
             explain.query_row(duckdb::params_from_iter(values.iter()), |row| row.get(1))?;
-        fn scan_rows(node: &Value) -> u64 {
-            let own = if node["name"]
-                .as_str()
-                .is_some_and(|name| matches!(name.trim(), "SEQ_SCAN" | "TABLE_SCAN"))
-            {
-                node["extra_info"]["Estimated Cardinality"]
-                    .as_str()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            node["children"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .fold(own, |sum, child| sum.saturating_add(scan_rows(child)))
-        }
         let plan: Value =
             serde_json::from_str(&plan).map_err(|e| Error::Internal(e.to_string()))?;
-        let rows = plan
-            .as_array()
-            .into_iter()
-            .flatten()
-            .fold(0u64, |sum, node| sum.saturating_add(scan_rows(node)));
         let width: u64 = columns
             .iter()
             .map(|(_, typ)| match typ.as_str() {
@@ -904,7 +911,22 @@ impl Engine {
                 _ => 16,
             })
             .sum();
-        Ok((json!({"fields":fields}), rows.saturating_mul(width)))
+        Ok((json!({"fields":fields}), plan, width))
+    }
+    pub fn estimate_query_plan(
+        &self,
+        p: &str,
+        sql: &str,
+        config: &Value,
+        start_ms: u128,
+        started: std::time::Instant,
+    ) -> Result<Value> {
+        let (_, plan, width) = self.describe_with_plan(p, sql, config)?;
+        let duration = started.elapsed().as_micros().div_ceil(1000);
+        let mut estimate =
+            plan_stats::estimate(&plan, width, start_ms, start_ms.saturating_add(duration));
+        estimate["elapsedMs"] = json!(duration.to_string());
+        Ok(estimate)
     }
     fn query_locations(&self, p: &str, sql: &str, config: &Value) -> Vec<String> {
         let default = config["defaultDataset"]["datasetId"].as_str();
@@ -1166,6 +1188,18 @@ impl Engine {
         if let Some(control) = &self.cancellation {
             control.check()?;
         }
+        let assertion = if mode != QueryMode::Native {
+            dml_assert::parse(sql)?
+        } else {
+            None
+        };
+        let sql = assertion.as_ref().map_or(sql, |a| a.sql.as_str());
+        let rewritten_returning = assertion.as_ref().and_then(|_| dml_returning::parse(sql));
+        let returning = if assertion.is_some() {
+            rewritten_returning.as_ref()
+        } else {
+            returning
+        };
         let default = config
             .pointer("/defaultDataset/datasetId")
             .and_then(Value::as_str);
@@ -1173,6 +1207,36 @@ impl Engine {
             .pointer("/defaultDataset/projectId")
             .and_then(Value::as_str)
             .unwrap_or(p);
+        if let Some(name) = assertion.as_ref().and_then(|a| a.parameter.as_deref()) {
+            let parameter = config["queryParameters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|parameter| parameter["name"].as_str() == Some(name));
+            if parameter.is_some_and(|p| {
+                !matches!(
+                    p["parameterType"]["type"].as_str(),
+                    Some("INT64" | "INTEGER")
+                )
+            }) {
+                return Err(Error::InvalidQuery(
+                    "ASSERT_ROWS_MODIFIED parameter must be INT64".into(),
+                ));
+            }
+        }
+        if let Some(a) = assertion.as_ref().filter(|a| a.expression.trim() == "?")
+            && let Some(parameter) = a
+                .positional_index
+                .and_then(|i| config["queryParameters"].get(i))
+            && !matches!(
+                parameter["parameterType"]["type"].as_str(),
+                Some("INT64" | "INTEGER")
+            )
+        {
+            return Err(Error::InvalidQuery(
+                "ASSERT_ROWS_MODIFIED parameter must be INT64".into(),
+            ));
+        }
         let keyword = googlesql::first_keyword(sql).to_ascii_uppercase();
         let big_target = if mode == QueryMode::GoogleSql
             && matches!(keyword.as_str(), "INSERT" | "UPDATE" | "MERGE")
@@ -1284,6 +1348,25 @@ impl Engine {
             return Ok(());
         }
         let location = config["location"].as_str().unwrap_or("US").to_owned();
+        let assertion_value = assertion
+            .as_ref()
+            .map(|a| {
+                let mut assertion_config = config.clone();
+                if let Some(index) = a.positional_index {
+                    let parameter = config["queryParameters"]
+                        .get(index)
+                        .cloned()
+                        .ok_or_else(|| Error::Invalid("missing positional parameter".into()))?;
+                    assertion_config["queryParameters"] = json!([parameter]);
+                }
+                bind_sql(
+                    default_project,
+                    default,
+                    &format!("SELECT CAST(({}) AS INT64)", a.expression),
+                    &assertion_config,
+                )
+            })
+            .transpose()?;
         let returning_transaction = mode == QueryMode::GoogleSql && returning.is_some();
         let original_sql = sql.to_owned();
         let direct_geography = if !internal
@@ -1727,7 +1810,20 @@ impl Engine {
             let mut stmt = if let Some(stmt) = candidate_stmt {
                 stmt
             } else {
-                match db.prepare(&prepared_sql) {
+                let mut initial = db.prepare(&prepared_sql);
+                if !internal
+                    && initial.is_err()
+                    && let Some(rewritten) = array_path::rewrite_implicit(
+                        db,
+                        &prepared_sql,
+                        self.cancellation.as_deref(),
+                    )?
+                    && let Ok(stmt) = db.prepare(&rewritten)
+                {
+                    prepared_sql = rewritten;
+                    initial = Ok(stmt);
+                }
+                match initial {
                     Err(error)
                         if !internal
                             && (error
@@ -1790,7 +1886,11 @@ impl Engine {
                             )
                         })?
                     }
-                    Err(error) if !internal && error.to_string().contains("(STRUCT(") => {
+                    Err(error)
+                        if !internal
+                            && error.to_string().contains("(STRUCT(")
+                            && !error.to_string().contains("__bq_map") =>
+                    {
                         prepared_sql = lex::struct_subscripts(db, &prepared_sql).ok_or(error)?;
                         db.prepare(&prepared_sql).map_err(|e| {
                             diagnostics::query(
@@ -1822,18 +1922,47 @@ impl Engine {
             if mode == QueryMode::DryRun {
                 return Ok(());
             }
-            let returning_transaction = if returning_transaction && session.is_none() {
-                Some(dml_returning::Transaction::begin(db)?)
+            let expected_count = if let Some((query, params)) = assertion_value {
+                let count: Option<i64> = db
+                    .query_row(&query, duckdb::params_from_iter(params.iter()), |row| {
+                        row.get(0)
+                    })
+                    .map_err(|e| {
+                        diagnostics::query(
+                            e,
+                            Some(&original_sql),
+                            default_project,
+                            default,
+                            &location,
+                        )
+                    })?;
+                Some(count.ok_or_else(|| {
+                    Error::InvalidQuery("ASSERT_ROWS_MODIFIED must have a non-NULL argument".into())
+                })?)
             } else {
                 None
             };
+            let returning_transaction =
+                if (returning_transaction && session.is_none()) || expected_count.is_some() {
+                    Some(dml_returning::Transaction::begin(db)?)
+                } else {
+                    None
+                };
             let json_types: Vec<_> = (0..stmt.column_count())
                 .map(|index| stmt.column_logical_type(index))
                 .collect();
             let batches = stmt
                 .stream_arrow(duckdb::params_from_iter(values.iter()))
                 .map_err(|e| {
-                    diagnostics::query(e, Some(&original_sql), default_project, default, &location)
+                    window_diagnostic::error(&e, &original_sql, config).unwrap_or_else(|| {
+                        diagnostics::query(
+                            e,
+                            Some(&original_sql),
+                            default_project,
+                            default,
+                            &location,
+                        )
+                    })
                 })?;
             let original_schema = batches.get_schema();
             let schema = if (!internal || json_types.iter().any(json_schema::contains))
@@ -1877,10 +2006,20 @@ impl Engine {
             #[cfg(feature = "geo")]
             let mut conversion_db = None;
             let mut any = false;
+            let mut asserted_batches = Vec::new();
+            let mut asserted_size = 0usize;
             for batch in batches {
                 any = true;
                 let batch = batch.map_err(|e| {
-                    diagnostics::query(e, Some(&original_sql), default_project, default, &location)
+                    window_diagnostic::error(&e, &original_sql, config).unwrap_or_else(|| {
+                        diagnostics::query(
+                            e,
+                            Some(&original_sql),
+                            default_project,
+                            default,
+                            &location,
+                        )
+                    })
                 })?;
                 let batch = if batch.schema() != schema {
                     let columns = batch
@@ -1915,16 +2054,55 @@ impl Engine {
                     }
                     batch
                 };
-                consume(batch)?;
+                if expected_count.is_some() {
+                    asserted_size = asserted_size.saturating_add(batch.get_array_memory_size());
+                    if asserted_size > 64 * 1024 * 1024 {
+                        return Err(Error::Invalid("asserted DML result exceeds 64 MiB".into()));
+                    }
+                    asserted_batches.push(batch);
+                } else {
+                    consume(batch)?;
+                }
             }
             if !any {
                 let batch = arrow_array::RecordBatch::new_empty(schema);
                 #[cfg(feature = "geo")]
                 let batch =
                     geo::result_batch(db, &mut conversion_db, self.cancellation.as_deref(), batch)?;
-                consume(batch)?;
+                if expected_count.is_some() {
+                    asserted_batches.push(batch);
+                } else {
+                    consume(batch)?;
+                }
             }
             drop(stmt);
+            if let Some(expected) = expected_count {
+                let actual = if returning.is_some() {
+                    asserted_batches
+                        .iter()
+                        .map(|batch| batch.num_rows() as i64)
+                        .sum()
+                } else {
+                    let [batch] = asserted_batches.as_slice() else {
+                        return Err(Error::Internal("invalid DML row count".into()));
+                    };
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<arrow_array::Int64Array>()
+                        .filter(|a| a.len() == 1 && !a.is_null(0))
+                        .map(|a| a.value(0))
+                        .ok_or_else(|| Error::Internal("invalid DML row count".into()))?
+                };
+                if expected != actual {
+                    return Err(Error::InvalidQuery(format!(
+                        "ASSERT_ROWS_MODIFIED expected {expected} rows modified, but found {actual}"
+                    )));
+                }
+                for batch in asserted_batches {
+                    consume(batch)?;
+                }
+            }
             if let Some(transaction) = returning_transaction {
                 if let Some(control) = &self.cancellation {
                     control.check()?;

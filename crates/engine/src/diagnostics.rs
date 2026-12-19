@@ -9,6 +9,21 @@ pub(crate) fn query(
 ) -> Error {
     let text = error.to_string();
 
+    if let Some(value) = text
+        .strip_prefix("Conversion Error: Type INT128 with value ")
+        .and_then(|s| {
+            s.split_once(
+                " can't be cast because the value is out of range for the destination type UINT64",
+            )
+        })
+        .and_then(|(value, _)| value.parse::<i128>().ok())
+        .filter(|value| {
+            *value > u64::MAX as i128 && text.contains("when casting from source column sum(")
+        })
+    {
+        return Error::InvalidQuery(format!("UINT64 sum overflow: {value}"));
+    }
+
     if let Some(encoded) = text
         .strip_prefix("Invalid Input Error: __bq_user_error_v1__")
         .and_then(|s| s.lines().next())
@@ -106,6 +121,23 @@ pub(crate) fn query(
         "Infinity is not a valid JSON number",
         "-Infinity is not a valid JSON number",
         "Invalid JSONPath",
+        "Cannot SET field of non-object JSON value",
+        "Cannot SET array offset of non-array JSON value",
+        "Cannot SET a NULL offset of JSON",
+        "MAP_FROM_ARRAY element is NULL",
+        "Window size cannot be null",
+        "Window size cannot contain months",
+        "Window size cannot be zero",
+        "Window size cannot be negative",
+        "Step size cannot be null",
+        "Step size cannot contain months",
+        "Step size cannot be zero",
+        "Step size cannot be negative",
+        "Origin cannot be null",
+        "Window size must be at least step size",
+        "Vector input cannot be empty",
+        "Vector input cannot contain NULL",
+        "Vector input must be finite",
         "JSON array index is too large",
         "JSON_ARRAY_INSERT path must end in an array index",
         "JSON_VALUE_ARRAY cannot return an array containing NULL",
@@ -157,6 +189,13 @@ pub(crate) fn query(
     } else if text.starts_with("Invalid Input Error: Unequal ARRAY_ZIP lengths") {
         "ARRAY_ZIP arrays must have equal lengths in STRICT mode".into()
     } else if let Some(index) = text
+        .strip_prefix("Invalid Input Error: Cannot SET negative offset of JSON array: ")
+        .and_then(|s| s.lines().next())
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|index| *index < 0)
+    {
+        format!("Cannot SET negative offset of JSON array: {index}")
+    } else if let Some(index) = text
         .strip_prefix("Invalid Input Error: array index out of bounds: ")
         .and_then(|s| s.lines().next())
         .and_then(|s| s.parse::<i64>().ok())
@@ -178,6 +217,8 @@ pub(crate) fn query(
         || text.starts_with("Binder Error: No function matches")
     {
         "No matching signature for function or operator".into()
+    } else if let Some(message) = vector_dimensions(&text) {
+        message
     } else if let Some(message) = integer_cast_range(&text) {
         message
     } else if text.starts_with("Conversion Error:") || text.starts_with("Out of Range Error:") {
@@ -186,6 +227,29 @@ pub(crate) fn query(
         "Invalid query".into()
     };
     Error::InvalidQuery(message)
+}
+
+fn vector_dimensions(text: &str) -> Option<String> {
+    let text = text.strip_prefix("Invalid Input Error: ")?.lines().next()?;
+    if let Some(rest) = text.strip_prefix("Input ARRAY does not have a matching array_length (") {
+        let (length, rest) = rest.split_once(") with the dims (")?;
+        let dims = rest.strip_suffix(')')?.parse::<i64>().ok()?;
+        let length = length.parse::<u64>().ok()?;
+        return Some(format!(
+            "Input ARRAY does not have a matching array_length ({length}) with the dims ({dims})"
+        ));
+    }
+    let rest = text.strip_prefix("VECTOR(")?;
+    let (dims, rest) = rest.split_once(") has dims ")?;
+    let (repeated, actual) = rest.split_once(" but got a vector with dims ")?;
+    let dims = dims.parse::<u64>().ok()?;
+    if repeated.parse::<u64>().ok()? != dims {
+        return None;
+    }
+    let actual = actual.parse::<u64>().ok()?;
+    Some(format!(
+        "VECTOR({dims}) has dims {dims} but got a vector with dims {actual}"
+    ))
 }
 
 fn integer_cast_range(text: &str) -> Option<String> {

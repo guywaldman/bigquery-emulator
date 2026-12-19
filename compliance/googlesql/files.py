@@ -13,16 +13,22 @@ import urllib.request
 
 from expected_values import (
     Unsupported,
+    Sequence,
+    Type,
     compare_response,
-    compare_null_array_response,
     explicit_aliases,
     parse_dml_expected,
     dml_state_projection,
     dml_affected_rows_match,
     parse_expected,
-    parse_null_array_expected,
     parameter_from_field,
+    select_array_projection,
+    null_array_probe_is_stable,
+    explicit_names,
+    schema_matches,
     type_mapped,
+    map_type_mapped,
+    logical_type_mapped,
     verified_error,
 )
 
@@ -281,7 +287,7 @@ try:
     with open(base / "final-cases.jsonl", "w") as out:
         for idx, f in enumerate(files):
             active_session = None
-            active_time_zone = None
+            active_time_zone = "America/Los_Angeles"
             ds = "f" + str(idx)
             c = collections.Counter()
             fixture = []
@@ -422,25 +428,10 @@ try:
                     continue
                 c["executed"] += 1
                 counts["executed"] += 1
-                null_array_type = None
-                query = sql
-                if "(NULL)" in ex:
-                    try:
-                        null_array_type = parse_null_array_expected(ex)
-                        statement = sql.strip().rstrip(";").strip()
-                        if re.match(r"^(?:SELECT|WITH)\b", statement, re.I):
-                            query = (
-                                "SELECT __bq_null_array IS NULL AS __bq_is_null, __bq_null_probe.* "
-                                "FROM (" + statement + ") AS __bq_null_probe(__bq_null_array)"
-                            )
-                        else:
-                            null_array_type = None
-                    except Unsupported:
-                        pass
                 status, j = req(
                     url,
                     {
-                        "query": query,
+                        "query": sql,
                         "useLegacySql": False,
                         "defaultDataset": {"projectId": "p", "datasetId": ds},
                         "timeoutMs": 2000,
@@ -474,11 +465,6 @@ try:
                     record("failure_query_error", str((status, j))[:300])
                     continue
                 try:
-                    if null_array_type is not None:
-                        matches = compare_null_array_response(j, null_array_type)
-                        flags["mapped_numeric_type"] = type_mapped(null_array_type, ())
-                        record("pass" if matches else "failure_result", str(j)[:300])
-                        continue
                     if re.match(r"\s*STRUCT\s*<\s*num_rows_modified\b", ex, re.I):
                         affected, parsed, returning = parse_dml_expected(ex)
                         target = re.match(
@@ -508,11 +494,59 @@ try:
                         if returning is not None:
                             matches = matches and compare_response(fetch_pages(url, j), returning)
                             flags["mapped_numeric_type"] = type_mapped(*returning)
+                            flags["mapped_map_type"] = map_type_mapped(*returning)
+                            flags["mapped_vector_type"] = logical_type_mapped(*returning, "VECTOR")
                     else:
-                        parsed = parse_expected(ex)
                         aliases = explicit_aliases(sql)
-                        matches = compare_response(fetch_pages(url, j), parsed, aliases)
+                        try:
+                            parsed = parse_expected(ex)
+                        except Unsupported:
+                            if "(NULL)" not in ex or not re.match(r"\s*(?:SELECT|WITH)\b", sql, re.I):
+                                raise
+                            if not null_array_probe_is_stable(sql, ex):
+                                raise Unsupported("null array requires a stable query for verification")
+                            parsed = parse_expected(ex, allow_null_arrays=True)
+                            columns, checks, projected = select_array_projection(parsed)
+                            original_fields = j.get("schema", {}).get("fields", [])
+                            expected_fields = explicit_names(parsed[0], {a.casefold() for a in aliases}).children
+                            projected_fields = projected[0].children[:len(columns)]
+                            if len(original_fields) != len(columns) or not all(
+                                schema_matches(Type(field.kind, resolved.children, field.name), actual)
+                                for field, resolved, actual in zip(expected_fields, projected_fields, original_fields)
+                            ):
+                                record("failure_result", "original result schema mismatch")
+                                continue
+                            original = fetch_pages(url, j)
+                            original = {**original, "schema": {**original["schema"], "fields": [
+                                {**field, "name": name} for field, name in zip(original_fields, columns)
+                            ]}}
+                            original_expected = (
+                                Type("STRUCT", tuple(projected_fields)),
+                                Sequence(tuple(row[:len(columns)] for row in projected[1].values), projected[1].unordered),
+                            )
+                            if not compare_response(original, original_expected):
+                                record("failure_result", str(j)[:300])
+                                continue
+                            statement = sql.strip().rstrip(";").strip()
+                            probe = "SELECT __bq_probe.*, " + ", ".join(checks) + " FROM (" + statement + ") AS __bq_probe(" + ", ".join(columns) + ")"
+                            probe_status, probe_response = req(url, {
+                                "query": probe,
+                                "useLegacySql": False,
+                                "defaultDataset": {"projectId": "p", "datasetId": ds},
+                                "timeoutMs": 2000,
+                                "maxResults": 100,
+                                "parameterMode": "NAMED",
+                                "queryParameters": params,
+                            })
+                            if probe_status != 200 or probe_response.get("errors"):
+                                raise Unsupported("null array projection failed")
+                            matches = compare_response(fetch_pages(url, probe_response), projected)
+                            j = probe_response
+                        else:
+                            matches = compare_response(fetch_pages(url, j), parsed, aliases)
                     flags["mapped_numeric_type"] = flags.get("mapped_numeric_type", False) or type_mapped(*parsed)
+                    flags["mapped_map_type"] = flags.get("mapped_map_type", False) or map_type_mapped(*parsed)
+                    flags["mapped_vector_type"] = flags.get("mapped_vector_type", False) or logical_type_mapped(*parsed, "VECTOR")
                     flags["nondeterministic_golden"] = (
                         "NOTE: Reference implementation reports non-determinism." in ex
                     )

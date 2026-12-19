@@ -1,5 +1,9 @@
 CREATE OR REPLACE MACRO bq_internal.json_query(value JSON, path VARCHAR) AS json_extract(value, path),
     (value VARCHAR, path VARCHAR) AS CASE WHEN json_valid(value) THEN CASE WHEN json_type(value, path) = 'NULL' THEN NULL ELSE CAST(json_extract(value, path) AS VARCHAR) END ELSE NULL END;
+CREATE OR REPLACE MACRO bq_internal.json_query_mode(value VARCHAR, path VARCHAR) AS
+    CASE WHEN left(path, 1) <> '$' THEN bq_json_query_lax(value, path)
+         ELSE CASE WHEN json_type(TRY_CAST(value AS JSON), path) = 'NULL' THEN NULL ELSE CAST(json_extract(TRY_CAST(value AS JSON), path) AS VARCHAR) END END,
+    (value JSON, path VARCHAR) AS CASE WHEN left(path, 1) <> '$' THEN CAST(bq_json_query_lax(CAST(value AS VARCHAR), path) AS JSON) ELSE json_extract(value, path) END;
 CREATE OR REPLACE MACRO bq_internal.json_value(value, path) AS
     list_extract(list_transform([struct_pack(v := value, p := path)], lambda x:
         CASE WHEN json_valid(x.v) THEN CASE WHEN json_type(x.v, x.p) IN ('OBJECT', 'ARRAY', 'NULL') THEN NULL ELSE json_extract_string(x.v, x.p) END ELSE NULL END), 1);
@@ -120,6 +124,12 @@ CREATE OR REPLACE MACRO bq_internal.to_json_value(v) AS
     list_extract(list_transform([v], lambda x:
         list_extract(list_transform([coalesce(to_json(x), CAST('null' AS JSON))], lambda j:
             CASE
+                WHEN contains(typeof(x), '__bq_bignumeric') THEN
+                    CAST(bq_parse_json(bq_json_validate_cast(
+                        CASE WHEN contains(typeof(x), 'GEOMETRY') OR contains(typeof(x), 'BLOB') THEN
+                            bq_json_special(CASE WHEN contains(typeof(x), 'DOUBLE') OR contains(typeof(x), 'FLOAT') THEN bq_json_quote_nonfinite(CAST(j AS VARCHAR)) ELSE CAST(j AS VARCHAR) END, typeof(x))
+                        WHEN contains(typeof(x), 'DOUBLE') OR contains(typeof(x), 'FLOAT') THEN bq_json_quote_nonfinite(CAST(j AS VARCHAR))
+                        ELSE CAST(j AS VARCHAR) END, typeof(x), false), 'exact', false) AS JSON)
                 WHEN contains(typeof(x), 'GEOMETRY') OR contains(typeof(x), 'BLOB') THEN
                     CAST(bq_json_special(
                         CASE WHEN contains(typeof(x), 'DOUBLE') OR contains(typeof(x), 'FLOAT')

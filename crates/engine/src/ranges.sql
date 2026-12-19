@@ -7,6 +7,10 @@ CREATE OR REPLACE MACRO bq_internal.make_range
     (a TIMESTAMP, b TIMESTAMP) AS bq_internal.range_construct(a, b),
     (a TIMESTAMPTZ, b TIMESTAMPTZ) AS bq_internal.range_construct(a, b);
 CREATE OR REPLACE MACRO bq_internal.range_end(r) AS r.__bq_range_end;
+CREATE OR REPLACE MACRO bq_internal.range_is_start_unbounded(r) AS
+    CASE WHEN r IS NULL THEN NULL ELSE r.__bq_range_start IS NULL END;
+CREATE OR REPLACE MACRO bq_internal.range_is_end_unbounded(r) AS
+    CASE WHEN r IS NULL THEN NULL ELSE r.__bq_range_end IS NULL END;
 CREATE OR REPLACE MACRO bq_internal.range_contains_value(r, v) AS
     CASE WHEN r IS NULL OR v IS NULL THEN NULL ELSE
         (r.__bq_range_start IS NULL OR r.__bq_range_start <= v) AND

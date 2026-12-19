@@ -114,21 +114,12 @@ fn promote(values: &mut [String], union: bool) -> Result<(), &'static str> {
                 if *kind != Kind::Float {
                     return true;
                 }
-                let value = value.trim_start_matches(['+', '-']);
-                let Some((integer, fraction)) = value.split_once('.') else {
-                    return false;
-                };
-                !integer.is_empty()
-                    && !fraction.is_empty()
-                    && integer.len() <= 29
-                    && fraction.len() <= 9
-                    && integer.bytes().all(|c| c.is_ascii_digit())
-                    && fraction.bytes().all(|c| c.is_ascii_digit())
+                numeric_literal_fits(value)
             })
         {
             for (value, kind) in values.iter_mut().zip(kinds) {
                 if kind == Kind::Float {
-                    *value = format!("CAST({value} AS NUMERIC)");
+                    *value = format!("CAST('{}' AS NUMERIC)", value.trim());
                 }
             }
         }
@@ -147,6 +138,40 @@ fn promote(values: &mut [String], union: bool) -> Result<(), &'static str> {
         }
     }
     Ok(())
+}
+
+fn numeric_literal_fits(value: &str) -> bool {
+    let value = value.trim().trim_start_matches(['+', '-']);
+    let (mantissa, exponent) = if let Some((mantissa, exponent)) = value.split_once(['e', 'E']) {
+        let Ok(exponent) = exponent.parse::<i32>() else {
+            return false;
+        };
+        (mantissa, exponent)
+    } else {
+        (value, 0)
+    };
+    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if integer.is_empty() && fraction.is_empty()
+        || !integer
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    let digits = format!("{integer}{fraction}");
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return true;
+    }
+    let trimmed = significant.trim_end_matches('0');
+    let Some(scale) = (fraction.len() as i64)
+        .checked_sub(i64::from(exponent))
+        .and_then(|n| n.checked_sub((significant.len() - trimmed.len()) as i64))
+    else {
+        return false;
+    };
+    scale <= 9 && (trimmed.len() as i64 - scale).max(0) <= 29
 }
 
 fn numeric_token(chars: &[char]) -> bool {

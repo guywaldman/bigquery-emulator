@@ -3,12 +3,46 @@ use duckdb::{OptionalExt, params};
 use googlesql::{ident, ns, tbl};
 use serde_json::{Value, json};
 
+fn new_etag() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!(
+        "\"{}-{}\"",
+        now_ms(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+fn check_etag(current: &Value, expected: Option<&str>) -> Result<()> {
+    if let Some(expected) = expected
+        && expected != "*"
+        && current["etag"].as_str() != Some(expected)
+    {
+        return Err(Error::Precondition("ETag does not match".into()));
+    }
+    Ok(())
+}
+
 fn validate_dataset_id(d: &str) -> Result<()> {
     if d.is_empty() || d.len() > 1024 || !d.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
     {
         return Err(Error::Invalid("Invalid dataset ID".into()));
     }
     Ok(())
+}
+
+fn validate_catalog_namespace(name: &str) -> Result<()> {
+    let Some((catalog, namespace)) = name.split_once('.') else {
+        return Err(Error::Invalid("Invalid catalog namespace".into()));
+    };
+    if catalog.is_empty()
+        || catalog.len() > 1024
+        || !catalog
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+    {
+        return Err(Error::Invalid("Invalid catalog name".into()));
+    }
+    validate_dataset_id(namespace)
 }
 
 pub fn validate_external_config(external: &Value) -> Result<()> {
@@ -54,7 +88,13 @@ impl Engine {
             .and_then(Value::as_str)
             .ok_or_else(|| Error::Invalid("missing datasetId".into()))?
             .to_owned();
-        validate_dataset_id(&d)?;
+        if v["externalCatalogDatasetOptions"].is_object() && d.contains('.') {
+            validate_catalog_namespace(&d)?;
+            v["catalogSource"] = json!("BIGLAKE");
+        } else {
+            validate_dataset_id(&d)?;
+            v.as_object_mut().unwrap().remove("catalogSource");
+        }
         v["datasetReference"] = json!({"projectId":p,"datasetId":d});
         v["id"] = json!(format!("{p}:{d}"));
         v["kind"] = json!("bigquery#dataset");
@@ -66,6 +106,7 @@ impl Engine {
         }
         v["creationTime"] = json!(now_ms());
         v["lastModifiedTime"] = v["creationTime"].clone();
+        v["etag"] = json!(new_etag());
         let db = self.lock()?;
         transaction(&db, || {
             let exists: i64 = db.query_row(
@@ -96,7 +137,18 @@ impl Engine {
         serde_json::from_str(&resource).map_err(|e| Error::Internal(e.to_string()))
     }
     pub fn update_dataset(&self, p: &str, d: &str, patch: Value, replace: bool) -> Result<Value> {
+        self.update_dataset_conditional(p, d, patch, replace, None)
+    }
+    pub fn update_dataset_conditional(
+        &self,
+        p: &str,
+        d: &str,
+        patch: Value,
+        replace: bool,
+        expected: Option<&str>,
+    ) -> Result<Value> {
         let current = self.get_dataset(p, d)?;
+        check_etag(&current, expected)?;
         let mut updated = if replace { json!({}) } else { current.clone() };
         merge(&mut updated, patch)?;
         updated["datasetReference"] = current["datasetReference"].clone();
@@ -105,8 +157,24 @@ impl Engine {
         updated["selfLink"] = current["selfLink"].clone();
         updated["location"] = current["location"].clone();
         updated["creationTime"] = current["creationTime"].clone();
+        if let Some(source) = current.get("catalogSource") {
+            updated["catalogSource"] = source.clone();
+        } else {
+            updated.as_object_mut().unwrap().remove("catalogSource");
+        }
         updated["lastModifiedTime"] = json!(now_ms());
+        updated["etag"] = json!(new_etag());
         let db = self.lock()?;
+        if expected.is_some() {
+            let raw: String = db.query_row(
+                "SELECT resource FROM bq_datasets WHERE project=? AND name=?",
+                params![p, d],
+                |r| r.get(0),
+            )?;
+            let actual: Value =
+                serde_json::from_str(&raw).map_err(|e| Error::Internal(e.to_string()))?;
+            check_etag(&actual, current["etag"].as_str())?;
+        }
         db.execute(
             "UPDATE bq_datasets SET resource=? WHERE project=? AND name=?",
             params![updated.to_string(), p, d],
@@ -130,7 +198,11 @@ impl Engine {
     pub fn delete_dataset(&self, p: &str, d: &str, cascade: bool) -> Result<()> {
         let _history_mutation =
             self.history_scope(super::history::Scope::Dataset(p.into(), d.into()))?;
-        validate_dataset_id(d)?;
+        if d.contains('.') {
+            validate_catalog_namespace(d)?;
+        } else {
+            validate_dataset_id(d)?;
+        }
         self.get_dataset(p, d)?;
         let db = self.lock()?;
         transaction(&db, || {
@@ -163,7 +235,24 @@ impl Engine {
             Ok(())
         })
     }
-    pub fn create_routine(&self, p: &str, d: &str, mut v: Value) -> Result<Value> {
+    pub fn create_routine(&self, p: &str, d: &str, v: Value) -> Result<Value> {
+        if v["importedLibraries"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+        {
+            return Err(Error::Invalid(
+                "JavaScript libraries must be resolved before creation".into(),
+            ));
+        }
+        self.create_routine_with_libraries(p, d, v, "")
+    }
+    pub fn create_routine_with_libraries(
+        &self,
+        p: &str,
+        d: &str,
+        mut v: Value,
+        libraries: &str,
+    ) -> Result<Value> {
         self.get_dataset(p, d)?;
         let name = v
             .pointer("/routineReference/routineId")
@@ -174,7 +263,7 @@ impl Engine {
         v["routineReference"] = json!({"projectId":p,"datasetId":d,"routineId":name});
         v["creationTime"] = json!(now_ms());
         v["lastModifiedTime"] = v["creationTime"].clone();
-        let sql = routine_sql(p, d, &name, &v, false)?;
+        let sql = routine_sql(p, d, &name, &v, libraries, false)?;
         let db = self.lock()?;
         let count: i64 = db.query_row(
             "SELECT count(*) FROM bq_routines WHERE project=? AND dataset=? AND name=?",
@@ -224,7 +313,25 @@ impl Engine {
         })
         .collect()
     }
-    pub fn update_routine(&self, p: &str, d: &str, name: &str, mut value: Value) -> Result<Value> {
+    pub fn update_routine(&self, p: &str, d: &str, name: &str, value: Value) -> Result<Value> {
+        if value["importedLibraries"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+        {
+            return Err(Error::Invalid(
+                "JavaScript libraries must be resolved before update".into(),
+            ));
+        }
+        self.update_routine_with_libraries(p, d, name, value, "")
+    }
+    pub fn update_routine_with_libraries(
+        &self,
+        p: &str,
+        d: &str,
+        name: &str,
+        mut value: Value,
+        libraries: &str,
+    ) -> Result<Value> {
         let current = self.get_routine(p, d, name)?;
         if !value.is_object() {
             return Err(Error::Invalid("resource must be an object".into()));
@@ -233,7 +340,7 @@ impl Engine {
         value["routineReference"] = current["routineReference"].clone();
         value["creationTime"] = current["creationTime"].clone();
         value["lastModifiedTime"] = json!(now_ms());
-        let sql = routine_sql(p, d, name, &value, true)?;
+        let sql = routine_sql(p, d, name, &value, libraries, true)?;
         let db = self.lock()?;
         transaction(&db, || {
             db.execute_batch(&sql)?;
@@ -345,6 +452,7 @@ impl Engine {
         }
         v["creationTime"] = json!(now_ms());
         v["lastModifiedTime"] = v["creationTime"].clone();
+        v["etag"] = json!(new_etag());
         let db = self.lock()?;
         let insensitive = dataset["isCaseInsensitive"].as_bool().unwrap_or(false);
         let exists: i64 = db.query_row(
@@ -597,10 +705,22 @@ impl Engine {
         patch: Value,
         replace: bool,
     ) -> Result<Value> {
+        self.update_table_conditional(p, d, t, patch, replace, None)
+    }
+    pub fn update_table_conditional(
+        &self,
+        p: &str,
+        d: &str,
+        t: &str,
+        patch: Value,
+        replace: bool,
+        expected: Option<&str>,
+    ) -> Result<Value> {
         if t.ends_with("$__PARTITIONS_SUMMARY__") {
             return Err(Error::Invalid("Partition summaries are read-only".into()));
         }
         let current = self.get_table(p, d, t)?;
+        check_etag(&current, expected)?;
         let _history_mutation = self.history_table_mutation(p, d, t)?;
         let t = current["tableReference"]["tableId"]
             .as_str()
@@ -647,8 +767,22 @@ impl Engine {
             updated[key] = current[key].clone();
         }
         updated["lastModifiedTime"] = json!(now_ms());
+        updated["etag"] = json!(new_etag());
         let db = self.lock()?;
         transaction(&db, || {
+            if expected.is_some() {
+                let raw: Option<String> = db.query_row("SELECT resource FROM bq_empty_tables WHERE project=? AND dataset=? AND name=?", params![p,d,t], |r| r.get(0)).optional()?;
+                let actual = if let Some(raw) = raw {
+                    Some(
+                        serde_json::from_str::<Value>(&raw)
+                            .map_err(|e| Error::Internal(e.to_string()))?,
+                    )
+                } else {
+                    table_resource(&db, p, d, t, current["type"] == "VIEW")?
+                }
+                .ok_or_else(|| Error::NotFound("Table not found".into()))?;
+                check_etag(&actual, current["etag"].as_str())?;
+            }
             let empty: i64 = db.query_row(
                 "SELECT count(*) FROM bq_empty_tables WHERE project=? AND dataset=? AND name=?",
                 params![p, d, t],
@@ -940,7 +1074,20 @@ pub(super) fn bignumeric_constraint(field: &Value) -> Result<Option<String>> {
     )))
 }
 
-fn routine_sql(p: &str, d: &str, name: &str, value: &Value, replace: bool) -> Result<String> {
+fn routine_sql(
+    p: &str,
+    d: &str,
+    name: &str,
+    value: &Value,
+    libraries: &str,
+    replace: bool,
+) -> Result<String> {
+    #[cfg(feature = "js")]
+    if value["language"].as_str() == Some("JAVASCRIPT") {
+        return crate::javascript::routine(p, d, name, value, libraries, replace);
+    }
+    #[cfg(not(feature = "js"))]
+    let _ = libraries;
     let table = match value["routineType"].as_str().unwrap_or("SCALAR_FUNCTION") {
         "SCALAR_FUNCTION" => false,
         "TABLE_VALUED_FUNCTION" => true,

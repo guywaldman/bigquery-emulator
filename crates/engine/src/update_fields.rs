@@ -5,12 +5,14 @@ use serde_json::Value;
 enum Part {
     Field(String),
     Index(u64),
+    Negative(i64),
+    Null,
 }
 impl Part {
     fn field(&self) -> &str {
         match self {
             Self::Field(v) => v,
-            Self::Index(_) => "",
+            Self::Index(_) | Self::Negative(_) | Self::Null => "",
         }
     }
 }
@@ -52,6 +54,8 @@ fn json_expression(base: &str, group: &[&Assignment], depth: usize) -> String {
             .map(|part| match part {
                 Part::Field(v) => Value::String(v.clone()),
                 Part::Index(v) => Value::from(*v),
+                Part::Negative(v) => Value::from(*v),
+                Part::Null => Value::Null,
             })
             .collect();
         let path = serde_json::to_string(&path).unwrap().replace('\'', "''");
@@ -64,7 +68,9 @@ fn json_expression(base: &str, group: &[&Assignment], depth: usize) -> String {
                 .map(|n| format!("${n} IS NULL"))
                 .collect::<Vec<_>>()
                 .join(" OR ");
-            format!("CASE WHEN {checks} THEN ERROR('Invalid JSON index') ELSE '{path}' END")
+            format!(
+                "CASE WHEN {checks} THEN ERROR('Cannot SET a NULL offset of JSON') ELSE '{path}' END"
+            )
         };
         result = format!(
             "CAST(NULLIF(bq_json_dml_set(COALESCE(CAST(({result}) AS VARCHAR), '__bq_sql_null__'), {path}, COALESCE(CAST(to_json(({})) AS VARCHAR), '__bq_sql_null__')), '__bq_sql_null__') AS JSON)",
@@ -135,6 +141,18 @@ pub(super) fn rewrite(
                 let Some(value) = original_tokens.get(cursor + 1) else {
                     return Ok(None);
                 };
+                let negative = if !value.quoted && value.text == "-" {
+                    let Some(number) = original_tokens.get(cursor + 2) else {
+                        return Ok(None);
+                    };
+                    let Ok(number) = format!("-{}", number.text).parse::<i64>() else {
+                        return Ok(None);
+                    };
+                    cursor += 1;
+                    Some(number)
+                } else {
+                    None
+                };
                 let parameter = if !value.quoted && value.text == "@" {
                     let Some(name) = original_tokens.get(cursor + 2) else {
                         return Ok(None);
@@ -169,23 +187,33 @@ pub(super) fn rewrite(
                 {
                     return Ok(None);
                 }
-                if let Some(entry) = parameter {
+                if let Some(number) = negative {
+                    path.push(Part::Negative(number));
+                } else if let Some(entry) = parameter {
                     let number =
                         crate::types::parameter(&entry["parameterType"], &entry["parameterValue"])?;
-                    let duckdb::types::Value::BigInt(number) = number else {
-                        return Err(Error::InvalidQuery(
-                            "JSON index parameter must be INT64".into(),
-                        ));
-                    };
-                    let index = u64::try_from(number)
-                        .map_err(|_| Error::InvalidQuery("Invalid JSON index".into()))?;
-                    path.push(Part::Index(index));
+                    match number {
+                        duckdb::types::Value::BigInt(number) if number < 0 => {
+                            path.push(Part::Negative(number))
+                        }
+                        duckdb::types::Value::BigInt(number) => {
+                            path.push(Part::Index(number as u64))
+                        }
+                        duckdb::types::Value::Null => path.push(Part::Null),
+                        _ => {
+                            return Err(Error::InvalidQuery(
+                                "JSON index parameter must be INT64".into(),
+                            ));
+                        }
+                    }
                     dynamic_count += 1;
                 } else if value.quoted && matches!(original.as_bytes()[value.start], b'\'' | b'"') {
                     if original[value.start..value.end].contains('\\') {
                         return Ok(None);
                     }
                     path.push(Part::Field(value.text.clone()));
+                } else if !value.quoted && value.text.eq_ignore_ascii_case("NULL") {
+                    path.push(Part::Null);
                 } else if !value.quoted {
                     let Ok(index) = value.text.parse::<u64>() else {
                         return Ok(None);

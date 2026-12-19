@@ -35,7 +35,7 @@ fixture download is performed during the sandboxed run.
 The runner starts an ephemeral loopback bucket service sharing the emulator's
 temporary object directory. It supports bucket creation and deletion and object
 upload, listing, download, and deletion; single uploads are limited to 64 MiB.
-It implements the operations used by these tests, not the full GCS API.
+The harness also runs local in-memory Resource Manager and Data Catalog tag services for the operations used by this suite. BigQuery metadata is handled by the emulator.
 
 ```sh
 BQ_COMPLIANCE_SANDBOX=1 sandbox-exec -f compliance/bigquery/loopback.sb /tmp/bq-compliance-venv/bin/python compliance/bigquery/run.py /tmp/google-cloud-python --fixtures /path/to/fixture-data --output /tmp/bq-compliance-results
@@ -52,3 +52,5 @@ For the upstream reconnect test, run a separate Storage report with
 `--abort-append-after 10`. This opt-in loopback gRPC proxy forwards writes to
 the real emulator and aborts each append stream on its eleventh request. Keep
 the default report as well, since it represents ordinary server behavior.
+
+Uncached SELECT jobs report approximate local plan and byte statistics. See the repository README for their meaning.

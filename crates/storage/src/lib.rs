@@ -107,6 +107,7 @@ fn status(e: bq_engine::Error) -> Status {
             Status::invalid_argument(s)
         }
         bq_engine::Error::NotFound(s) => Status::not_found(s),
+        bq_engine::Error::Precondition(s) => tonic::Status::failed_precondition(s),
         bq_engine::Error::Conflict(s) => Status::already_exists(s),
         bq_engine::Error::Internal(_) | bq_engine::Error::Initialization(_) => {
             Status::internal("Internal error")

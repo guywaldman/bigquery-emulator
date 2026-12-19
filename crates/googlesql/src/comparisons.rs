@@ -935,6 +935,21 @@ pub(super) fn lower_lambda_between(predicate: &str, variable: &str) -> Option<St
     if !atom(low) || !atom(high) {
         return None;
     }
+    let coerce_literal = |value: &str| {
+        let value = value.trim();
+        let literal = value
+            .strip_prefix("CAST(")
+            .and_then(|v| v.strip_suffix(" AS DOUBLE)"));
+        if literal.is_some_and(|v| v.trim().parse::<f64>().is_ok()) {
+            format!(
+                "(CASE WHEN typeof({variable}) = 'FLOAT' THEN CAST({value} AS FLOAT) ELSE {value} END)"
+            )
+        } else {
+            value.to_string()
+        }
+    };
+    let low = coerce_literal(low);
+    let high = coerce_literal(high);
     Some(format!(
         "(bq_internal.`ge`({variable}, {low}) AND bq_internal.`le`({variable}, {high}))"
     ))
@@ -1284,7 +1299,7 @@ fn rewrite_membership(sql: String) -> Result<String, &'static str> {
             }
             let word: String = chars[i..end].iter().collect();
             let before = out.trim_end();
-            let negated = word.eq_ignore_ascii_case("IN")
+            let negated = (word.eq_ignore_ascii_case("IN") || word.eq_ignore_ascii_case("BETWEEN"))
                 && before
                     .get(before.len().saturating_sub(3)..)
                     .is_some_and(|s| s.eq_ignore_ascii_case("NOT"))
@@ -1544,6 +1559,41 @@ fn rewrite_membership(sql: String) -> Result<String, &'static str> {
                         "{}(SELECT {predicate} FROM (SELECT {}))",
                         if negated { "NOT " } else { "" },
                         values.join(", ")
+                    ));
+                    i = finish;
+                    continue;
+                }
+                if !left.eq_ignore_ascii_case("NOT")
+                    && word.eq_ignore_ascii_case("BETWEEN")
+                    && operands.len() == 2
+                    && !operands
+                        .iter()
+                        .all(|operand| operand.trim().eq_ignore_ascii_case("NULL"))
+                    && !operands
+                        .iter()
+                        .any(|operand| operand.trim_start().starts_with('\''))
+                    && !prefix.split_whitespace().last().is_some_and(|word| {
+                        ["DATE", "DATETIME", "TIME", "TIMESTAMP"]
+                            .iter()
+                            .any(|kind| word.eq_ignore_ascii_case(kind))
+                    })
+                    && ![
+                        " AS DATE)",
+                        " AS DATETIME)",
+                        " AS TIME)",
+                        " AS TIMESTAMP)",
+                        " AS TIMESTAMPTZ)",
+                    ]
+                    .iter()
+                    .any(|suffix| {
+                        left.get(left.len().saturating_sub(suffix.len())..)
+                            .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+                    })
+                {
+                    out.truncate(start);
+                    out.push_str(&format!(
+                        "{}list_extract(list_transform([struct_pack(v := {left}, lo := {}, hi := {})], lambda __bq_between: bq_internal.`ge`(__bq_between.v, __bq_between.lo) AND bq_internal.`le`(__bq_between.v, __bq_between.hi)), 1)",
+                        if negated { "NOT " } else { "" }, operands[0], operands[1]
                     ));
                     i = finish;
                     continue;

@@ -1,5 +1,9 @@
 use crate::RewriteNames;
-use alloc::{format, string::String, vec::Vec};
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
 
 fn lambda<'a>(value: &'a str, arity: &[usize]) -> Result<(Vec<&'a str>, &'a str), &'static str> {
     let (parameters, body) = value
@@ -81,9 +85,31 @@ pub(super) fn render(
         format!("list_extract({reduce_array}, 1)")
     };
     let result_name = format!("{initial_name}_result");
-    let body = format!(
+    let mut body = format!(
         "list_extract(list_transform([({expression})], lambda {result_name}: CASE WHEN can_cast_implicitly({result_name}, {expected}) AND (typeof({expected}) NOT LIKE 'STRUCT(%' OR typeof({result_name}) = typeof({expected})) THEN cast_to_type({result_name}, {expected}) ELSE error('invalid array reduce result type') END), 1)"
     );
+    if let Some(initial) = initial
+        && let (Some(initial_fields), Some(result_fields)) =
+            (struct_fields(initial), struct_fields(expression))
+        && initial_fields.len() == result_fields.len()
+        && initial_fields
+            .iter()
+            .all(|(_, value)| !value.trim_start().starts_with("struct_pack("))
+    {
+        let mut fields = Vec::new();
+        let mut checks = Vec::new();
+        for (index, (name, _)) in initial_fields.iter().enumerate() {
+            let target = format!("struct_extract_at({expected}, {})", index + 1);
+            let source = format!("struct_extract_at({result_name}, {})", index + 1);
+            checks.push(format!("(can_cast_implicitly({source}, {target}) AND (typeof({target}) NOT LIKE 'STRUCT(%' OR typeof({source}) = typeof({target})))"));
+            fields.push(format!("{name} := cast_to_type({source}, {target})"));
+        }
+        body = format!(
+            "list_extract(list_transform([({expression})], lambda {result_name}: CASE WHEN {} THEN struct_pack({}) ELSE error('invalid array reduce result type') END), 1)",
+            checks.join(" AND "),
+            fields.join(", ")
+        );
+    }
     let (params, body) = if indexed_ignore {
         let pair = format!("{initial_name}_pair");
         (
@@ -162,4 +188,23 @@ pub(super) fn render(
             "(SELECT CASE WHEN {array_name} IS NULL{empty} THEN NULL ELSE {value} END FROM (SELECT {bindings}))"
         ))
     }
+}
+
+fn struct_fields(value: &str) -> Option<Vec<(String, String)>> {
+    let value = value.trim();
+    if !value.starts_with("struct_pack(") {
+        return None;
+    }
+    let chars: Vec<char> = value.chars().collect();
+    let (fields, end) = crate::lexer::function_args(&chars, "struct_pack".len()).ok()?;
+    if end != chars.len() {
+        return None;
+    }
+    fields
+        .into_iter()
+        .map(|field| {
+            let (name, value) = field.split_once(":=")?;
+            Some((name.trim().to_string(), value.trim().to_string()))
+        })
+        .collect()
 }

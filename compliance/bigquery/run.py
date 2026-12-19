@@ -18,6 +18,26 @@ REVISION = "d5b2d83c7f7401c01184ee3498a842055424bc33"
 
 
 @contextmanager
+def tag_services_process():
+    process = subprocess.Popen(
+        [sys.executable, str(HERE / "tag_services.py")],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        address = process.stdout.readline().strip()
+        if not address:
+            raise RuntimeError("Tag services failed to start")
+        yield address
+    finally:
+        process.stdin.close()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+@contextmanager
 def fault_proxy_process(endpoint, abort_after):
     process = subprocess.Popen(
         [sys.executable, str(HERE / "fault_proxy.py"), endpoint, str(abort_after)],
@@ -89,6 +109,7 @@ def main():
             module.server(export_dir=objects, log_level="info", log_path=output / "server.log")
         )
         env["STORAGE_EMULATOR_HOST"] = bucket_endpoint
+        env["BQ_TAG_SERVICES_ENDPOINT"] = stack.enter_context(tag_services_process())
         if args.abort_append_after is not None:
             env["BIGQUERY_STORAGE_WRITE_ENDPOINT"] = stack.enter_context(
                 fault_proxy_process(

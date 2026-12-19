@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
+js = ["bq-engine/js"]
 collation = ["bq-engine/collation"]
 geo = ["bq-engine/geo"]
 default = ["csv", "json", "avro", "parquet", "gzip", "gcs"]

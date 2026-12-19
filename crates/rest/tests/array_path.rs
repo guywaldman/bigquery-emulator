@@ -46,3 +46,65 @@ async fn nested_struct_paths_preserve_values_and_schema() {
         }
     }
 }
+
+#[tokio::test]
+async fn correlated_struct_array_paths_preserve_rows_and_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let query = "SELECT id,v,o FROM (SELECT 1 AS id,[STRUCT(2 AS x),STRUCT(3 AS x)] AS a UNION ALL SELECT 2,[STRUCT(7 AS x)]) t CROSS JOIN UNNEST(t.a.x) v WITH OFFSET o ORDER BY id,o";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"query":query}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(
+        body["schema"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["INTEGER", "INTEGER", "INTEGER"]
+    );
+    assert_eq!(
+        body["rows"],
+        json!([{"f":[{"v":"1"},{"v":"2"},{"v":"0"}]},{"f":[{"v":"1"},{"v":"3"},{"v":"1"}]},{"f":[{"v":"2"},{"v":"7"},{"v":"0"}]}])
+    );
+}
+
+#[tokio::test]
+async fn implicit_array_sources_expand_per_outer_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let query = "SELECT id,element FROM (SELECT 1 id,[2,3] arr UNION ALL SELECT 2,[7]) t, t.arr element ORDER BY id,element";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"query":query}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(body["schema"]["fields"][1]["type"], "INTEGER");
+    assert_eq!(
+        body["rows"],
+        json!([{"f":[{"v":"1"},{"v":"2"}]},{"f":[{"v":"1"},{"v":"3"}]},{"f":[{"v":"2"},{"v":"7"}]}])
+    );
+}

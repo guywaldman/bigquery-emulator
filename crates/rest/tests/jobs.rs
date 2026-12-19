@@ -2043,3 +2043,76 @@ async fn parameterized_bignumeric_insert_dry_run_and_duplicate_job() {
     assert_eq!(rows["schema"]["fields"][0]["type"], "BIGNUMERIC");
     assert_eq!(rows["rows"][0]["f"][0]["v"], "1.13");
 }
+
+#[tokio::test]
+async fn uncached_queries_include_sanitized_estimates() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    engine.create_table("p", "d", json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"v","type":"INTEGER"}]}})).unwrap();
+    engine
+        .query("p", "INSERT INTO d.t VALUES (1), (2)", &json!({}))
+        .unwrap();
+    let app = bq_rest::router(
+        engine,
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let base = "/bigquery/v2/projects/p";
+    let sql = "SELECT SUM(v) AS private_alias FROM d.t";
+    for enabled in [true, false] {
+        let (status, result) = call(
+            &app,
+            "POST",
+            &format!("{base}/queries"),
+            json!({"query":sql,"useQueryCache":enabled}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let id = result["jobReference"]["jobId"].as_str().unwrap();
+        let (_, job) = call(&app, "GET", &format!("{base}/jobs/{id}"), Value::Null).await;
+        let stats = &job["statistics"]["query"];
+        if enabled {
+            assert!(stats.get("queryPlan").is_none());
+        } else {
+            assert!(
+                stats["queryPlan"].as_array().is_some_and(|p| !p.is_empty()),
+                "{stats}"
+            );
+            assert!(
+                stats["totalBytesProcessed"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+                    > 0
+            );
+            assert!(!stats["queryPlan"].to_string().contains("private_alias"));
+        }
+    }
+    let (_, session) = call(
+        &app,
+        "POST",
+        &format!("{base}/queries"),
+        json!({"query":"SELECT 1", "createSession":true}),
+    )
+    .await;
+    let id = session["jobReference"]["jobId"].as_str().unwrap();
+    let (_, job) = call(&app, "GET", &format!("{base}/jobs/{id}"), Value::Null).await;
+    let session_id = job["statistics"]["sessionInfo"]["sessionId"]
+        .as_str()
+        .unwrap();
+    let connection = json!([{"key":"session_id", "value":session_id}]);
+    let (status, _) = call(&app, "POST", &format!("{base}/queries"), json!({"query":"SELECT ERROR('test')", "useQueryCache":false, "connectionProperties":connection})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, result) = call(
+        &app,
+        "POST",
+        &format!("{base}/queries"),
+        json!({"query":"SELECT 42", "useQueryCache":false, "connectionProperties":connection}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["rows"][0]["f"][0]["v"], "42");
+}

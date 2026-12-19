@@ -18,6 +18,9 @@ pub(crate) fn name(value: &str) -> String {
     if value == "STRUCT(__bq_timestamp_picos HUGEINT)" {
         return "TIMESTAMP".into();
     }
+    if value == "STRUCT(__bq_vector FLOAT[])" {
+        return "VECTOR".into();
+    }
     if let Some(fields) = value
         .strip_prefix("STRUCT(")
         .and_then(|s| s.strip_suffix(')'))

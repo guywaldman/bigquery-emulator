@@ -93,3 +93,34 @@ async fn update_json_inside_ctas_struct() {
     assert_eq!(body["schema"]["fields"][0]["type"], "JSON");
     assert_eq!(body["rows"][0]["f"][0]["v"], "{\"x\":2}");
 }
+
+#[tokio::test]
+async fn json_update_reports_the_failed_path_and_rolls_back() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        engine,
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(&app, "CREATE TABLE `p.d.j` AS SELECT 1 AS id, JSON '{\"a\":{}}' AS j UNION ALL SELECT 2, JSON '{\"a\":1}'").await;
+    assert!(status.is_success(), "{body}");
+    let (status, body) = query(&app, "UPDATE `p.d.j` SET j.a.b = 8 WHERE TRUE").await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["error"]["message"],
+        "Cannot SET field of non-object JSON value"
+    );
+    let (status, body) = query(
+        &app,
+        "SELECT TO_JSON_STRING(j) AS j FROM `p.d.j` ORDER BY id",
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(
+        body["rows"],
+        json!([{"f":[{"v":"{\"a\":{}}"}]},{"f":[{"v":"{\"a\":1}"}]}])
+    );
+}

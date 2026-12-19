@@ -2,6 +2,28 @@ use bq_engine::Engine;
 use serde_json::json;
 
 #[test]
+fn recursive_pipe_union() {
+    let engine = Engine::open(None).unwrap();
+    for sql in [
+        "SELECT 1 AS x |> RECURSIVE UNION ALL (FROM t |> SELECT x + 1 AS x |> WHERE x < 4) AS t |> ORDER BY x",
+        "SELECT 1 AS x |> RECURSIVE UNION ALL (|> SELECT x + 1 AS x |> WHERE x < 4) |> ORDER BY x",
+        "SELECT 1 AS x |> RECURSIVE UNION DISTINCT (SELECT x + 1 AS x FROM t WHERE x < 3) AS t |> ORDER BY x",
+        "SELECT 1 AS x |> RECURSIVE UNION ALL (FROM t |> SELECT x + 1 AS x |> WHERE x < 4) AS t |> SELECT t.x |> ORDER BY x",
+    ] {
+        assert_eq!(
+            engine.query("p", sql, &json!({})).unwrap().rows,
+            vec![json!({"x":1}), json!({"x":2}), json!({"x":3})],
+            "{sql}"
+        );
+    }
+    let mut nested = "SELECT 1 AS x".to_string();
+    for _ in 0..70 {
+        nested = format!("SELECT 1 AS x |> RECURSIVE UNION ALL ({nested} |> SELECT x) AS t");
+    }
+    assert!(engine.query("p", &nested, &json!({})).is_err());
+}
+
+#[test]
 fn basic_pipe_stages() {
     let engine = Engine::open(None).unwrap();
     let result = engine.query("p", "FROM UNNEST([3, 1, 2]) AS x |> WHERE x > 1 |> EXTEND x * 10 AS y |> ORDER BY x |> LIMIT 1", &json!({})).unwrap();

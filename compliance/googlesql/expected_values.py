@@ -4,6 +4,7 @@ import ast
 import base64
 import datetime
 import json
+import math
 import re
 import struct
 from dataclasses import dataclass
@@ -68,6 +69,11 @@ class JsonValue:
     value: object
 
 
+@dataclass(frozen=True)
+class MapValue:
+    entries: tuple
+
+
 class Unsupported(ValueError):
     pass
 
@@ -82,11 +88,74 @@ def verified_error(expected, status, response):
     ):
         return False
     message = error.get("message", "")
+    assertion = re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*(ASSERT_ROWS_MODIFIED (?:expected -?\d+ rows modified, but found \d+|must have a non-NULL argument))\s*",
+        expected,
+    )
+    if assertion:
+        return message == assertion[1]
+    frame = re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*Window frame offset for PRECEDING or FOLLOWING must be non-negative, but was (-[0-9]+(?:\.[0-9]+)?)\s*",
+        expected,
+    )
+    if frame:
+        actual = re.fullmatch(r"Window frame offset for PRECEDING or FOLLOWING must be non-negative, but was (-[0-9]+(?:\.[0-9]+)?)", message)
+        return bool(actual and Decimal(actual[1]) == Decimal(frame[1]))
+    if re.fullmatch(r"ERROR:\s*generic::out_of_range:\s*The boundary offset value cannot be null\s*", expected):
+        return message == "The boundary offset value cannot be null"
+    json_update = re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*(Cannot SET (?:field of non-object|array offset of non-array) JSON value)\.?\s*",
+        expected,
+    )
+    if json_update:
+        return message == json_update[1]
+    json_offset = re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*(Cannot SET (?:a NULL offset of JSON|negative offset of JSON array: -\d+))\s*",
+        expected,
+    )
+    if json_offset:
+        return message == json_offset[1]
+    if re.fullmatch(r"ERROR:\s*generic::out_of_range:\s*Struct element in MAP_FROM_ARRAY must not be NULL\s*", expected):
+        return message == "MAP_FROM_ARRAY element is NULL"
+    window_errors = {
+        "Window size cannot be null.": "Window size cannot be null",
+        "Window size cannot be zero.": "Window size cannot be zero",
+        "Window size cannot be negative.": "Window size cannot be negative",
+        "Window size cannot contain MONTH or YEAR parts.": "Window size cannot contain months",
+        "Step size cannot be null.": "Step size cannot be null",
+        "Step size cannot be zero.": "Step size cannot be zero",
+        "Step size cannot be negative.": "Step size cannot be negative",
+        "Step size cannot contain MONTH or YEAR parts.": "Step size cannot contain months",
+        "Origin cannot be null.": "Origin cannot be null",
+        "Window size must be greater than or equal to step size.": "Window size must be at least step size",
+    }
+    expected_window = re.fullmatch(r"ERROR:\s*generic::out_of_range:\s*(.*?)\s*", expected)
+    if expected_window and expected_window[1] in window_errors:
+        return message == window_errors[expected_window[1]]
+    vector_errors = {
+        "The input ARRAY to ENCODE_VECTOR must not be empty": "Vector input cannot be empty",
+        "NULL values are not permitted in ENCODE_VECTOR": "Vector input cannot contain NULL",
+        "NaN, +inf, or -inf values are not permitted in ENCODE_VECTOR": "Vector input must be finite",
+    }
+    if expected_window and expected_window[1] in vector_errors:
+        return message == vector_errors[expected_window[1]]
+    vector_dimensions = re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*((?:Input ARRAY does not have a matching array_length \(\d+\) with the dims \(-?\d+\)|VECTOR\(\d+\) has dims \d+ but got a vector with dims \d+))\s*",
+        expected,
+    )
+    if vector_dimensions:
+        return message == vector_dimensions[1]
     if re.fullmatch(r"ERROR:\s*generic::out_of_range:\s*int64 overflow\s*", expected, re.I):
         match = re.fullmatch(r"INT64 cast out of range: ([+-]?\d+)", message)
         if match:
             value = int(match[1])
             return value < -(1 << 63) or value > (1 << 63) - 1
+        return False
+    if re.fullmatch(r"ERROR:\s*generic::out_of_range:\s*uint64 overflow\s*", expected, re.I):
+        match = re.fullmatch(r"UINT64 sum overflow: (\d+)", message)
+        if match:
+            value = int(match[1])
+            return value > (1 << 64) - 1
         return False
     empty_array = re.fullmatch(
         r"ERROR:\s*generic::out_of_range:\s*(ARRAY_FIRST cannot get the first element of an empty array|ARRAY_LAST cannot get the last element of an empty array)\s*",
@@ -282,6 +351,17 @@ def parameter_from_field(field, cell, directive):
             }}
         if isinstance(value, (list, dict)):
             raise Unsupported("scalar parameter value")
+        if field.get("type") == "TIMESTAMP":
+            try:
+                micros = Decimal(str(value)) * 1_000_000
+                if not micros.is_finite() or micros != micros.to_integral_value():
+                    raise Unsupported("timestamp parameter precision")
+                instant = datetime.datetime(
+                    1970, 1, 1, tzinfo=datetime.timezone.utc
+                ) + datetime.timedelta(microseconds=int(micros))
+            except (InvalidOperation, ValueError, OverflowError):
+                raise Unsupported("timestamp parameter value")
+            value = instant.isoformat(timespec="microseconds")
         return {"value": value}
 
     return {
@@ -364,6 +444,31 @@ def split_items(text):
     return pieces
 
 
+def split_map_entry(text):
+    quote = None
+    escaped = False
+    stack = []
+    pairs = {"<": ">", "[": "]", "{": "}", "(": ")"}
+    for i, c in enumerate(text):
+        if quote:
+            if escaped:
+                escaped = False
+            elif c == "\\":
+                escaped = True
+            elif c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c
+        elif c in pairs:
+            stack.append(pairs[c])
+        elif c in ">]})":
+            if not stack or stack.pop() != c:
+                raise Unsupported("map entry")
+        elif c == ":" and not stack and i + 1 < len(text) and text[i + 1].isspace():
+            return text[:i].strip(), text[i + 1:].strip()
+    raise Unsupported("map entry")
+
+
 def parse_type(text):
     text = text.strip()
     # Field names precede the type; nested type expressions never contain a
@@ -385,6 +490,11 @@ def parse_type(text):
         return Type(kind, tuple(parse_type(x) for x in split_items(inner)), name)
     if kind == "ARRAY" and inner is not None:
         return Type(kind, (parse_type(inner),) if inner.strip() else (), name)
+    if kind == "MAP" and inner is not None:
+        children = tuple(parse_type(x) for x in split_items(inner))
+        if len(children) != 2:
+            raise Unsupported("map type")
+        return Type(kind, children, name)
     if kind == "RANGE" and inner is not None:
         child = parse_type(inner)
         if child.kind not in {"DATE", "DATETIME", "TIMESTAMP"} or child.name:
@@ -410,6 +520,7 @@ def parse_type(text):
         "TIMESTAMP",
         "JSON",
         "INTERVAL",
+        "VECTOR",
     }:
         raise Unsupported("unsupported scalar type")
     return Type(kind, name=name)
@@ -461,10 +572,22 @@ def parse_scalar(text, typ):
     raise Unsupported("scalar")
 
 
-def parse_value(text, typ, allow_null_arrays=False):
+def parse_value(text, typ, allow_null_arrays=False, literal_containers=False):
     text = text.strip()
     if text == "NULL":
         return None
+    if typ.kind == "VECTOR":
+        match = re.fullmatch(r"VECTOR\(\[(.*)\]\)", text, re.S)
+        if not match:
+            raise Unsupported("vector value")
+        return Sequence(tuple(parse_scalar(value, Type("FLOAT")) for value in split_items(match[1])), element_type=Type("FLOAT"))
+    if typ.kind == "MAP":
+        if not text.startswith("{") or not text.endswith("}"):
+            raise Unsupported("map value")
+        return MapValue(tuple(
+            tuple(parse_value(value, child, allow_null_arrays, True) for value, child in zip(split_map_entry(entry), typ.children))
+            for entry in split_items(text[1:-1])
+        ))
     if typ.kind == "RANGE":
         match = re.fullmatch(r"\[\s*(.*?)\s*,\s*(.*?)\s*\)", text, re.S)
         if not match:
@@ -485,8 +608,10 @@ def parse_value(text, typ, allow_null_arrays=False):
         cells = split_items(text[1:-1])
         if len(cells) != len(typ.children):
             raise Unsupported("struct arity")
-        return tuple(parse_value(v, t, allow_null_arrays) for v, t in zip(cells, typ.children))
+        return tuple(parse_value(v, t, allow_null_arrays, literal_containers) for v, t in zip(cells, typ.children))
     if typ.kind == "ARRAY":
+        if literal_containers and text.startswith("[") and text.endswith("]") and typ.children:
+            return Sequence(tuple(parse_value(v, typ.children[0], allow_null_arrays, True) for v in split_items(text[1:-1])), element_type=typ.children[0])
         m = re.fullmatch(r"ARRAY<(.*?)>\s*(\[.*\]|\(NULL\))", text, re.S)
         if not m:
             raise Unsupported("null or untyped array")
@@ -508,7 +633,7 @@ def parse_value(text, typ, allow_null_arrays=False):
                 body = body[len(prefix) :].strip()
                 break
         return Sequence(
-            tuple(parse_value(v, actual_type, allow_null_arrays) for v in split_items(body)),
+            tuple(parse_value(v, actual_type, allow_null_arrays, literal_containers) for v in split_items(body)),
             unordered,
             actual_type,
         )
@@ -624,7 +749,7 @@ def compare_null_array_response(response, expected):
     )
 
 
-def parse_expected(text):
+def parse_expected(text, allow_null_arrays=False):
     text = text.strip()
     while text.startswith("#"):
         _, separator, text = text.partition("\n")
@@ -676,9 +801,31 @@ def parse_expected(text):
             break
     row_type = envelope.children[0]
     rows = Sequence(
-        tuple(parse_value(v, row_type) for v in split_items(body)), unordered
+        tuple(parse_value(v, row_type, allow_null_arrays) for v in split_items(body)), unordered
     )
     return row_type, rows
+
+
+def null_array_probe_is_stable(sql, expected):
+    if "NOTE: Reference implementation reports non-determinism." in expected:
+        return False
+    return not re.search(
+        r"\b(?:RAND|GENERATE_UUID|CURRENT_TIMESTAMP|CURRENT_DATE|CURRENT_TIME|CURRENT_DATETIME|CURRENT_USER|SESSION_USER)\b",
+        sql,
+        re.I,
+    )
+
+
+def select_array_projection(parsed):
+    row_type, rows = parsed
+    fields = tuple(
+        Type(field.kind, field.children, f"__bq_col_{index}")
+        for index, field in enumerate(row_type.children)
+    )
+    checks, projected = dml_state_projection((Type("STRUCT", fields), rows))
+    if not checks:
+        raise Unsupported("no top-level arrays")
+    return [field.name for field in fields], checks, projected
 
 
 def schema_matches(typ, field):
@@ -694,6 +841,19 @@ def schema_matches(typ, field):
     }
     if typ.name is not None and field.get("name", "").casefold() != typ.name.casefold():
         return False
+    if typ.kind == "VECTOR":
+        fields = field.get("fields", [])
+        return field.get("type", "").upper() in {"RECORD", "STRUCT"} and field.get("mode") != "REPEATED" and len(fields) == 1 and fields[0].get("name") == "__bq_vector" and schema_matches(Type("ARRAY", (Type("FLOAT"),)), fields[0])
+    if typ.kind == "MAP":
+        if field.get("type", "").upper() not in {"RECORD", "STRUCT"} or field.get("mode") == "REPEATED":
+            return False
+        fields = field.get("fields", [])
+        if len(fields) != 1 or fields[0].get("name") != "__bq_map" or fields[0].get("mode") != "REPEATED" or fields[0].get("type", "").upper() not in {"RECORD", "STRUCT"}:
+            return False
+        entries = fields[0].get("fields", [])
+        return len(entries) == 2 and [f.get("name") for f in entries] == ["key", "value"] and all(
+            schema_matches(child, entry) for child, entry in zip(typ.children, entries)
+        )
     if typ.kind == "ARRAY":
         if typ.children and typ.children[0].kind == "ARRAY":
             raise Unsupported(
@@ -734,6 +894,28 @@ def value_matches(actual, expected, typ, field):
         return actual is None
     if actual is None:
         return False
+    if typ.kind == "VECTOR":
+        if not isinstance(actual, dict):
+            return False
+        cells = actual.get("f", [])
+        return len(cells) == 1 and isinstance(expected, Sequence) and value_matches(cells[0].get("v"), expected, Type("ARRAY", (Type("FLOAT"),)), field["fields"][0])
+    if typ.kind == "MAP":
+        if not isinstance(actual, dict) or not isinstance(expected, MapValue):
+            return False
+        cells = actual.get("f", [])
+        if len(cells) != 1 or not isinstance(cells[0].get("v"), list):
+            return False
+        entries = cells[0]["v"]
+        entry_fields = field["fields"][0]["fields"]
+        def entry_matches(actual_entry, expected_entry):
+            if not isinstance(actual_entry, dict) or not isinstance(actual_entry.get("v"), dict):
+                return False
+            values = actual_entry["v"].get("f", [])
+            return len(values) == 2 and all(
+                value_matches(cell.get("v"), value, child, entry_field)
+                for cell, value, child, entry_field in zip(values, expected_entry, typ.children, entry_fields)
+            )
+        return sequence_matches(entries, Sequence(expected.entries, unordered=True), entry_matches)
     if typ.kind == "INTERVAL":
         try:
             return isinstance(actual, str) and parse_interval(actual) == expected
@@ -864,20 +1046,35 @@ def value_matches(actual, expected, typ, field):
                 and value.is_finite()
                 and expected.is_finite()
             ):
-                return abs(value - expected) <= max(
-                    Decimal("1e-12"), abs(expected) * Decimal("1e-12")
-                )
+                x, y = float(value), float(expected)
+                if x == y:
+                    return True
+                if not math.isfinite(x) or not math.isfinite(y):
+                    return False
+                epsilon, min_exponent = (2.0**-23, -125) if typ.kind == "FLOAT" else (2.0**-52, -1021)
+                zero_margin = 16 * epsilon
+                magnitude = max(abs(x), abs(y))
+                margin = zero_margin if magnitude <= zero_margin else 16 * math.ldexp(epsilon, max(min_exponent, math.frexp(magnitude)[1] - 1))
+                return abs(x - y) <= margin
             return value == expected
         except InvalidOperation:
             return False
     if typ.kind == "TIMESTAMP":
         try:
-            a = datetime.datetime.fromtimestamp(float(actual), datetime.timezone.utc)
+            micros = Decimal(str(actual)) * 1_000_000
+            if not micros.is_finite() or micros != micros.to_integral_value():
+                raise Unsupported("timestamp precision")
+            a = datetime.datetime(
+                1970, 1, 1, tzinfo=datetime.timezone.utc
+            ) + datetime.timedelta(microseconds=int(micros))
+            fraction = re.search(r"\.(\d+)", expected)
+            if fraction and any(c != "0" for c in fraction[1][6:]):
+                raise Unsupported("timestamp precision")
             b = datetime.datetime.fromisoformat(expected.replace("Z", "+00:00"))
             if b.tzinfo is None:
                 raise Unsupported("timestamp timezone")
             return a == b.astimezone(datetime.timezone.utc)
-        except (ValueError, OverflowError, OSError):
+        except (InvalidOperation, ValueError, OverflowError, OSError):
             raise Unsupported("timestamp representation")
     if typ.kind in {"TIME", "DATETIME"}:
 
@@ -923,6 +1120,22 @@ def type_mapped(typ, values):
             type_mapped(child, value) for child, value in zip(typ.children, values)
         )
     return False
+
+
+def logical_type_mapped(typ, values, kind):
+    if typ.kind == kind or any(logical_type_mapped(child, (), kind) for child in typ.children):
+        return True
+    if isinstance(values, Sequence):
+        return (values.element_type is not None and logical_type_mapped(values.element_type, (), kind)) or any(
+            logical_type_mapped(typ, value, kind) for value in values.values
+        )
+    if isinstance(values, tuple):
+        return any(logical_type_mapped(child, value, kind) for child, value in zip(typ.children, values))
+    return False
+
+
+def map_type_mapped(typ, values):
+    return logical_type_mapped(typ, values, "MAP")
 
 
 def explicit_aliases(sql):

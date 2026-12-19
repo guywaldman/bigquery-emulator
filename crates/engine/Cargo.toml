@@ -4,11 +4,13 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
+js = ["dep:rquickjs"]
 geo = ["googlesql/geo"]
 collation = ["dep:libloading"]
 bundled = ["duckdb/bundled", "duckdb/json"]
 
 [dependencies]
+rquickjs = { version = "=0.15.0", optional = true }
 googlesql = { path = "../googlesql", features = ["std"] }
 tracing = "0.1"
 duckdb = { version = "=1.20000.1", features = ["vscalar", "vscalar-arrow"] }

@@ -16,6 +16,11 @@ fn reduce_basic_and_null() {
         )
         .unwrap();
     assert_eq!(result.rows[0]["result"], json!({"s":3}));
+    let result = engine.query("p", "SELECT ARRAY_REDUCE([10,20,30], STRUCT(0 AS total, 0 AS n), (a,x)->STRUCT(a.total+x, a.n+1)) AS result, ARRAY_REDUCE([10,20,30], STRUCT(0 AS total, 0 AS n), (a,x)->STRUCT(a.total+x, a.n+1), a->a.total/a.n) AS average", &json!({})).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![json!({"result":{"total":60,"n":3},"average":20.0})]
+    );
     assert!(
         engine
             .query(

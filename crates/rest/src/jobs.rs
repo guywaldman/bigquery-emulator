@@ -760,6 +760,13 @@ fn execute_query(
     if statement_type == "SELECT" && !(write_destination && q.get("destinationTable").is_some()) {
         let mut batches = Vec::new();
         let mut bytes = 0usize;
+        let timing = (q["useQueryCache"] == false).then(|| {
+            let start = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            (start, std::time::Instant::now())
+        });
         engine.stream(project, sql, q, |batch| {
             if !googlesql_results {
                 crate::result_arrays::validate(&batch)?;
@@ -776,9 +783,18 @@ fn execute_query(
             .map(|b| bq_engine::schema_from_arrow(&b.schema()))
             .unwrap_or_else(|| json!({"fields":[]}));
         let total: usize = batches.iter().map(|b| b.num_rows()).sum();
+        let mut stats = json!({"query":{"totalBytesProcessed":"0","statementType":statement_type}});
+        if let Some((start, elapsed)) = timing
+            && let Ok(plan) = engine.estimate_query_plan(project, sql, q, start, elapsed)
+        {
+            stats["query"]["totalBytesProcessed"] = plan["bytes"].clone();
+            stats["query"]["totalBytesBilled"] = plan["bytes"].clone();
+            stats["query"]["totalSlotMs"] = plan["elapsedMs"].clone();
+            stats["query"]["queryPlan"] = plan["queryPlan"].clone();
+        }
         return Ok((
             json!({"schema":schema,"totalRows":total.to_string(),"jobComplete":true}),
-            json!({"query":{"totalBytesProcessed":"0","statementType":statement_type}}),
+            stats,
             batches,
         ));
     }

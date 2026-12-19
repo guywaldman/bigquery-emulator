@@ -71,3 +71,75 @@ fn literal_array_paths_follow_struct_types_and_nulls() {
         "SELECT FLATTEN([STRUCT(STRUCT(1 AS a) AS x), STRUCT((SELECT STRUCT(2 AS b)) AS x)].x.a)";
     assert!(engine.query("p", ambiguous, &json!({})).is_err());
 }
+
+#[test]
+fn paths_from_struct_expressions_and_typed_empty_arrays() {
+    let engine = Engine::open(None).unwrap();
+    for (sql, expected) in [
+        (
+            "SELECT v, o FROM UNNEST(STRUCT([STRUCT(2 AS y),STRUCT(1)] AS x).x.y) v WITH OFFSET o ORDER BY o",
+            vec![json!({"v":2,"o":0}), json!({"v":1,"o":1})],
+        ),
+        (
+            "SELECT FLATTEN(ARRAY<STRUCT<x INT64>>[].x) AS v",
+            vec![json!({"v":[]})],
+        ),
+        (
+            "SELECT FLATTEN(STRUCT([STRUCT([1,2] AS b),STRUCT([3] AS b)] AS a).a.b) AS v",
+            vec![json!({"v":[1,2,3]})],
+        ),
+    ] {
+        assert_eq!(
+            engine.query("p", sql, &json!({})).unwrap().rows,
+            expected,
+            "{sql}"
+        );
+    }
+    assert!(
+        engine
+            .query(
+                "p",
+                "SELECT FLATTEN(STRUCT([STRUCT(1 AS x)] AS a).a.missing)",
+                &json!({})
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn correlated_array_paths_use_each_outer_row() {
+    let engine = Engine::open(None).unwrap();
+    let sql = "SELECT id,v,o FROM (SELECT 1 AS id,[STRUCT(2 AS x),STRUCT(3 AS x)] AS a UNION ALL SELECT 2,[STRUCT(7 AS x)]) t CROSS JOIN UNNEST(t.a.x) v WITH OFFSET o ORDER BY id,o";
+    assert_eq!(
+        engine.query("p", sql, &json!({})).unwrap().rows,
+        vec![
+            json!({"id":1,"v":2,"o":0}),
+            json!({"id":1,"v":3,"o":1}),
+            json!({"id":2,"v":7,"o":0})
+        ]
+    );
+    let sql = "SELECT a,v FROM (SELECT 1 AS a, ARRAY<STRUCT<x INT64>>[] AS b) LEFT JOIN UNNEST(FLATTEN(b.x)) v ON TRUE";
+    assert_eq!(
+        engine.query("p", sql, &json!({})).unwrap().rows,
+        vec![json!({"a":1,"v":null})]
+    );
+}
+
+#[test]
+fn implicit_array_from_items_follow_outer_rows() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT id,element FROM (SELECT 1 id,[2,3] arr UNION ALL SELECT 2,[7]) t, t.arr element ORDER BY id,element";
+    assert_eq!(
+        e.query("p", sql, &json!({})).unwrap().rows,
+        vec![
+            json!({"id":1,"element":2}),
+            json!({"id":1,"element":3}),
+            json!({"id":2,"element":7})
+        ]
+    );
+    let sql = "SELECT t.id FROM (SELECT 2 id UNION ALL SELECT 1) t ORDER BY t.id";
+    assert_eq!(
+        e.query("p", sql, &json!({})).unwrap().rows,
+        vec![json!({"id":1}), json!({"id":2})]
+    );
+}

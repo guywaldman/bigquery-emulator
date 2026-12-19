@@ -7,6 +7,7 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Clone)]
 pub(crate) struct LocalSketch {
     floating: bool,
+    unsigned: bool,
     sketch: KllSketch<i64>,
     bounds: Option<(i64, i64)>,
 }
@@ -21,9 +22,16 @@ impl LocalSketch {
             .clamp(8, u64::from(u16::MAX));
         Ok(Self {
             floating,
+            unsigned: false,
             sketch: KllSketch::new(k as u16).map_err(|_| "invalid KLL precision")?,
             bounds: None,
         })
+    }
+
+    pub(crate) fn new_unsigned(precision: i64) -> Result<Self, &'static str> {
+        let mut sketch = Self::new(false, precision)?;
+        sketch.unsigned = true;
+        Ok(sketch)
     }
 
     pub(crate) fn add(&mut self, value: i64, weight: i64) -> Result<(), &'static str> {
@@ -54,7 +62,7 @@ impl LocalSketch {
     }
 
     pub(crate) fn merge(&mut self, other: &Self) -> Result<(), &'static str> {
-        if self.floating != other.floating {
+        if self.floating != other.floating || self.unsigned != other.unsigned {
             return Err("KLL sketch type mismatch");
         }
         if self
@@ -81,7 +89,11 @@ impl LocalSketch {
             self.sketch.min_item() != Some(&min) || self.sketch.max_item() != Some(&max)
         });
         let mut bytes = Vec::from(if has_external_bounds { TAG_BOUNDS } else { TAG });
-        bytes.push(u8::from(self.floating));
+        bytes.push(if self.unsigned {
+            2
+        } else {
+            u8::from(self.floating)
+        });
         if has_external_bounds {
             let (min, max) = bounds.unwrap();
             bytes.extend(min.to_le_bytes());
@@ -104,7 +116,7 @@ impl LocalSketch {
             )
         };
         let (&kind, bytes) = bytes.split_first().ok_or("invalid KLL sketch")?;
-        if kind > 1 {
+        if kind > 2 {
             return Err("invalid KLL sketch");
         }
         let (bytes, bounds) = if external_bounds {
@@ -140,6 +152,7 @@ impl LocalSketch {
         }
         Ok(Self {
             floating: kind == 1,
+            unsigned: kind == 2,
             sketch,
             bounds: bounds.or(actual),
         })
@@ -175,6 +188,10 @@ impl LocalSketch {
         self.floating
     }
 
+    pub(crate) fn unsigned(&self) -> bool {
+        self.unsigned
+    }
+
     pub(crate) fn rank(&self, value: i64, inclusive: bool) -> Option<f64> {
         self.sketch.rank(
             &value,
@@ -208,12 +225,14 @@ pub(crate) fn key_float(key: i64) -> f64 {
 }
 
 #[derive(Default)]
-pub(crate) struct Init<const FLOATING: bool> {
+pub(crate) struct Init<const FLOATING: bool, const UNSIGNED: bool = false> {
     sketch: Option<LocalSketch>,
     precision: Option<i64>,
 }
 
-impl<const FLOATING: bool> crate::aggregate::Aggregate for Init<FLOATING> {
+impl<const FLOATING: bool, const UNSIGNED: bool> crate::aggregate::Aggregate
+    for Init<FLOATING, UNSIGNED>
+{
     fn input_budget() -> Option<usize> {
         Some(256 * 1024 * 1024)
     }
@@ -241,7 +260,8 @@ impl<const FLOATING: bool> crate::aggregate::Aggregate for Init<FLOATING> {
         }
         let value = match args.first() {
             Some(Value::Null) => return Ok(()),
-            Some(Value::Int(value)) if !FLOATING => *value,
+            Some(Value::Int(value)) if !FLOATING && !UNSIGNED => *value,
+            Some(Value::UInt(value)) if UNSIGNED => (*value ^ (1_u64 << 63)) as i64,
             Some(Value::Float(value)) if FLOATING => float_key(*value),
             _ => return Err("invalid KLL input type"),
         };
@@ -260,7 +280,11 @@ impl<const FLOATING: bool> crate::aggregate::Aggregate for Init<FLOATING> {
                 return Err("KLL precision must be constant");
             }
         } else {
-            self.sketch = Some(LocalSketch::new(FLOATING, precision)?);
+            self.sketch = Some(if UNSIGNED {
+                LocalSketch::new_unsigned(precision)?
+            } else {
+                LocalSketch::new(FLOATING, precision)?
+            });
             self.precision = Some(precision);
         }
         self.sketch.as_mut().unwrap().add(value, weight)
@@ -350,6 +374,13 @@ pub(crate) unsafe fn install(connection: duckdb::ffi::duckdb_connection) -> crat
         unsafe {
             registration.install(connection)?;
         }
+    }
+    let mut unsigned = Registration::new("bq_kll_init_uint64")?;
+    unsigned.add::<Init<false, true>>(&[Type::UInt], Type::Bytes)?;
+    unsigned.add::<Init<false, true>>(&[Type::UInt, Type::Int], Type::Bytes)?;
+    unsigned.add::<Init<false, true>>(&[Type::UInt, Type::Int, Type::Int], Type::Bytes)?;
+    unsafe {
+        unsigned.install(connection)?;
     }
     let mut merge = Registration::new("bq_kll_merge_partial")?;
     merge.add::<Merge>(&[Type::Bytes], Type::Bytes)?;

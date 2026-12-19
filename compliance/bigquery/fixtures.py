@@ -45,6 +45,21 @@ def seed(rest_endpoint):
             if errors:
                 raise RuntimeError(f"Fixture insert failed: {errors}")
 
+    # Metadata-only subset of Google's documented public Iceberg catalog.
+    catalog = bigquery.Dataset(bigquery.DatasetReference(
+        "bigquery-public-data", "biglake-public-nyc-taxi-iceberg.public_data"
+    ))
+    catalog._properties["externalCatalogDatasetOptions"] = {
+        "defaultStorageLocationUri": "gs://biglake-public-nyc-taxi-iceberg"
+    }
+    client.create_dataset(catalog, exists_ok=True)
+    taxi = bigquery.Table(
+        catalog.reference.table("nyc_taxicab"),
+        schema=[bigquery.SchemaField("passenger_count", "INTEGER"),
+                bigquery.SchemaField("trip_distance", "FLOAT")],
+    )
+    client.create_table(taxi, exists_ok=True)
+
     blocks = source / "ethereum-blocks.csv"
     if blocks.exists():
         if hashlib.sha256(blocks.read_bytes()).hexdigest() != "ef6a014a40f3a8f195f8b4fcacfca1a94214a951bbb6269f9713e873779ee5d5":

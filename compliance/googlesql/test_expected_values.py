@@ -1,4 +1,5 @@
 import unittest
+import math
 
 from expected_values import (
     Unsupported,
@@ -12,6 +13,9 @@ from expected_values import (
     parse_null_array_expected,
     parameter_from_field,
     schema_matches,
+    select_array_projection,
+    null_array_probe_is_stable,
+    map_type_mapped,
     verified_error,
 )
 
@@ -26,6 +30,127 @@ def response(fields, rows):
 
 
 class ExpectedValuesTest(unittest.TestCase):
+    def test_tagged_vector_checks_float_elements_and_type(self):
+        parsed = parse_expected("ARRAY<STRUCT<VECTOR>>[{VECTOR([1, 2])}]")
+        field = {"name":"v", "type":"RECORD", "fields":[{"name":"__bq_vector", "type":"FLOAT", "mode":"REPEATED"}]}
+        actual = response([field], [{"f":[{"v":{"f":[{"v":[{"v":"1"},{"v":"2"}]}]}}]}])
+        self.assertTrue(compare_response(actual, parsed))
+        actual["rows"][0]["f"][0]["v"]["f"][0]["v"][1]["v"] = "3"
+        self.assertFalse(compare_response(actual, parsed))
+        field["fields"][0]["type"] = "INTEGER"
+        self.assertFalse(compare_response(actual, parsed))
+
+    def test_tagged_map_requires_exact_schema_and_unordered_entries(self):
+        parsed = parse_expected('ARRAY<STRUCT<MAP<STRING, INT64>>>[{{"a": 1, "b": 2}}]')
+        self.assertTrue(map_type_mapped(*parsed))
+        field = {"name":"m", "type":"RECORD", "fields":[{"name":"__bq_map", "type":"RECORD", "mode":"REPEATED", "fields":[{"name":"key", "type":"STRING"}, {"name":"value", "type":"INTEGER"}]}]}
+        actual = response([field], [{"f":[{"v":{"f":[{"v":[{"v":{"f":[{"v":"b"},{"v":"2"}]}},{"v":{"f":[{"v":"a"},{"v":"1"}]}}]}]}}]}])
+        self.assertTrue(compare_response(actual, parsed))
+        actual["rows"][0]["f"][0]["v"]["f"][0]["v"][0]["v"]["f"][1]["v"] = "3"
+        self.assertFalse(compare_response(actual, parsed))
+        field["fields"][0]["name"] = "unrelated"
+        self.assertFalse(compare_response(actual, parsed))
+
+    def test_tagged_map_array_values_and_null_maps(self):
+        parsed = parse_expected('ARRAY<STRUCT<MAP<STRING, ARRAY<INT64>>>>[{{"a": [1, 2]}}]')
+        field = {"name":"m", "type":"RECORD", "fields":[{"name":"__bq_map", "type":"RECORD", "mode":"REPEATED", "fields":[{"name":"key", "type":"STRING"}, {"name":"value", "type":"INTEGER", "mode":"REPEATED"}]}]}
+        actual = response([field], [{"f":[{"v":{"f":[{"v":[{"v":{"f":[{"v":"a"},{"v":[{"v":"1"},{"v":"2"}]}]}}]}]}}]}])
+        self.assertTrue(compare_response(actual, parsed))
+        null = parse_expected('ARRAY<STRUCT<MAP<STRING, ARRAY<INT64>>>>[{NULL}]')
+        self.assertTrue(compare_response(response([field], [{"f":[{"v":None}]}]), null))
+        self.assertFalse(compare_response(actual, null))
+
+    def test_float_comparison_uses_upstream_ulp_margin(self):
+        parsed = parse_expected("ARRAY<STRUCT<DOUBLE>>[{1}]")
+        field = [{"name": "v", "type": "FLOAT"}]
+        actual = 1.0
+        for _ in range(16):
+            actual = math.nextafter(actual, math.inf)
+        self.assertTrue(compare_response(response(field, [{"f": [{"v": repr(actual)}]}]), parsed))
+        actual = math.nextafter(actual, math.inf)
+        self.assertFalse(compare_response(response(field, [{"f": [{"v": repr(actual)}]}]), parsed))
+        zero = parse_expected("ARRAY<STRUCT<DOUBLE>>[{0}]")
+        self.assertTrue(compare_response(response(field, [{"f": [{"v": "3e-15"}]}]), zero))
+        self.assertFalse(compare_response(response(field, [{"f": [{"v": "1e-13"}]}]), zero))
+
+    def test_assert_rows_modified_requires_exact_counts(self):
+        expected = "ERROR: generic::out_of_range: ASSERT_ROWS_MODIFIED expected 1 rows modified, but found 2"
+        actual = {"error": {"message": "ASSERT_ROWS_MODIFIED expected 1 rows modified, but found 2", "errors": [{"reason": "invalidQuery"}]}}
+        self.assertTrue(verified_error(expected, 400, actual))
+        actual["error"]["message"] = "ASSERT_ROWS_MODIFIED expected 1 rows modified, but found 3"
+        self.assertFalse(verified_error(expected, 400, actual))
+        actual["error"]["message"] = "Invalid query"
+        self.assertFalse(verified_error(expected, 400, actual))
+
+    def test_negative_window_error_requires_exact_value(self):
+        expected = "ERROR: generic::out_of_range: Window frame offset for PRECEDING or FOLLOWING must be non-negative, but was -1"
+        actual = {"error": {"message": "Window frame offset for PRECEDING or FOLLOWING must be non-negative, but was -1", "errors": [{"reason": "invalidQuery"}]}}
+        self.assertTrue(verified_error(expected, 400, actual))
+        actual["error"]["message"] = "Window frame offset for PRECEDING or FOLLOWING must be non-negative, but was -2"
+        self.assertFalse(verified_error(expected, 400, actual))
+
+    def test_json_update_error_requires_the_same_container_type(self):
+        expected = "ERROR: generic::out_of_range: Cannot SET field of non-object JSON value."
+        actual = {"error": {"message": "Cannot SET field of non-object JSON value", "errors": [{"reason": "invalidQuery"}]}}
+        self.assertTrue(verified_error(expected, 400, actual))
+        actual["error"]["message"] = "Cannot SET array offset of non-array JSON value"
+        self.assertFalse(verified_error(expected, 400, actual))
+
+    def test_map_null_element_error_is_not_a_duplicate_key(self):
+        expected = "ERROR: generic::out_of_range: Struct element in MAP_FROM_ARRAY must not be NULL"
+        actual = {"error": {"message": "MAP_FROM_ARRAY element is NULL", "errors": [{"reason": "invalidQuery"}]}}
+        self.assertTrue(verified_error(expected, 400, actual))
+        actual["error"]["message"] = "Duplicate map key"
+        self.assertFalse(verified_error(expected, 400, actual))
+
+    def test_time_window_errors_distinguish_argument_and_cause(self):
+        expected = "ERROR: generic::out_of_range: Window size cannot be zero."
+        actual = {"error": {"message": "Window size cannot be zero", "errors": [{"reason": "invalidQuery"}]}}
+        self.assertTrue(verified_error(expected, 400, actual))
+        for message in ("Window size cannot be negative", "Step size cannot be zero", "Invalid query"):
+            actual["error"]["message"] = message
+            self.assertFalse(verified_error(expected, 400, actual))
+
+    def test_json_negative_offset_requires_exact_offset(self):
+        expected = "ERROR: generic::out_of_range: Cannot SET negative offset of JSON array: -1"
+        actual = {"error": {"message": "Cannot SET negative offset of JSON array: -1", "errors": [{"reason": "invalidQuery"}]}}
+        self.assertTrue(verified_error(expected, 400, actual))
+        actual["error"]["message"] = "Cannot SET negative offset of JSON array: -2"
+        self.assertFalse(verified_error(expected, 400, actual))
+        actual["error"]["message"] = "Invalid query"
+        self.assertFalse(verified_error(expected, 400, actual))
+
+    def test_null_array_probe_requires_stable_queries(self):
+        expected = "ARRAY<STRUCT<ARRAY<INT64>>>[{ARRAY<INT64>(NULL)}]"
+        self.assertTrue(null_array_probe_is_stable("SELECT CAST(NULL AS ARRAY<INT64>)", expected))
+        for expression in ("RAND()", "GENERATE_UUID()", "CURRENT_TIMESTAMP()", "CURRENT_DATE", "SESSION_USER()"):
+            self.assertFalse(null_array_probe_is_stable("SELECT " + expression, expected))
+        self.assertFalse(null_array_probe_is_stable("SELECT [1]", expected + "\nNOTE: Reference implementation reports non-determinism."))
+
+    def test_select_array_projection_verifies_each_row_and_type(self):
+        parsed = parse_expected(
+            "ARRAY<STRUCT<id INT64, ARRAY<>>>[unknown order: "
+            "{1, ARRAY<INT64>(NULL)}, {2, ARRAY<INT64>[]}, {3, ARRAY<INT64>[4]}]",
+            allow_null_arrays=True,
+        )
+        columns, checks, projected = select_array_projection(parsed)
+        self.assertEqual(columns, ["__bq_col_0", "__bq_col_1"])
+        self.assertEqual(checks, ["`__bq_col_1` IS NULL AS `__bq_array_null_1`"])
+        actual = response(
+            [{"name": "__bq_col_0", "type": "INTEGER"},
+             {"name": "__bq_col_1", "type": "INTEGER", "mode": "REPEATED"},
+             {"name": "__bq_array_null_1", "type": "BOOLEAN"}],
+            [{"f": [{"v": "1"}, {"v": []}, {"v": "true"}]},
+             {"f": [{"v": "2"}, {"v": []}, {"v": "false"}]},
+             {"f": [{"v": "3"}, {"v": [{"v": "4"}]}, {"v": "false"}]}],
+        )
+        self.assertTrue(compare_response(actual, projected))
+        actual["rows"][0]["f"][2]["v"] = "false"
+        self.assertFalse(compare_response(actual, projected))
+        actual["rows"][0]["f"][2]["v"] = "true"
+        actual["schema"]["fields"][1]["type"] = "STRING"
+        self.assertFalse(compare_response(actual, projected))
+
     def test_error_verification_requires_matching_category_and_reason(self):
         response = {
             "error": {
@@ -126,6 +251,11 @@ class ExpectedValuesTest(unittest.TestCase):
         self.assertFalse(verified_error(expected, 400, actual("Invalid query")))
         self.assertFalse(verified_error(expected, 500, actual("INT64 cast out of range: 9223372036854775808")))
         self.assertFalse(verified_error(expected.replace("out_of_range", "invalid_argument"), 400, actual("INT64 cast out of range: 9223372036854775808")))
+        expected = "ERROR: generic::out_of_range: uint64 overflow"
+        self.assertTrue(verified_error(expected, 400, actual("UINT64 sum overflow: 18446744073709551616")))
+        self.assertFalse(verified_error(expected, 400, actual("UINT64 cast out of range: -1")))
+        self.assertFalse(verified_error(expected, 400, actual("UINT64 sum overflow: 18446744073709551615")))
+        self.assertFalse(verified_error(expected, 400, actual("INT64 cast out of range: -1")))
 
     def test_civil_time_preserves_precision(self):
         parsed = parse_expected(
@@ -324,6 +454,26 @@ class ExpectedValuesTest(unittest.TestCase):
         self.assertTrue(compare_response(actual, parsed))
         actual["schema"]["fields"][0]["type"] = "FLOAT"
         self.assertFalse(compare_response(actual, parsed))
+
+    def test_timestamp_parameter_converts_epoch_seconds_exactly(self):
+        field = {"name": "t", "type": "TIMESTAMP"}
+        for value, expected in [
+            ("0.123456000", "1970-01-01T00:00:00.123456+00:00"),
+            ("-0.000001000", "1969-12-31T23:59:59.999999+00:00"),
+            ("-62135596800.000000000", "0001-01-01T00:00:00.000000+00:00"),
+        ]:
+            parameter = parameter_from_field(field, {"v": value}, "unused")
+            self.assertEqual(parameter["parameterValue"], {"value": expected})
+        with self.assertRaises(Unsupported):
+            parameter_from_field(field, {"v": "0.000000001"}, "unused")
+
+    def test_timestamp_comparison_keeps_microseconds_at_datetime_limits(self):
+        field = [{"type": "TIMESTAMP"}]
+        expected = parse_expected("ARRAY<STRUCT<TIMESTAMP>>[{9999-12-31 23:59:59.999999+00}]")
+        self.assertTrue(compare_response(response(field, [{"f": [{"v": "253402300799.999999"}]}]), expected))
+        self.assertFalse(compare_response(response(field, [{"f": [{"v": "253402300799.999998"}]}]), expected))
+        expected = parse_expected("ARRAY<STRUCT<TIMESTAMP>>[{1969-12-31 23:59:59.999999+00}]")
+        self.assertTrue(compare_response(response(field, [{"f": [{"v": "-0.000001"}]}]), expected))
 
     def test_interval_components_and_precision_are_exact(self):
         parsed = parse_expected("ARRAY<STRUCT<INTERVAL, INTERVAL>>[{-1-2 3 -0:0:0.000000001, 0-0 0 24:0:0}]")

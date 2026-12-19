@@ -69,6 +69,11 @@ def main():
         "https://www.ncei.noaa.gov/data/global-summary-of-the-day/access/2014/72306013722.csv",
         target / "gsod2014.csv",
     )
+    fetch(
+        "https://storage.googleapis.com/cloud-samples-data/bigquery/udfs/max-value.js",
+        target / "cloud-samples-data/bigquery/udfs/max-value.js",
+        "cb3b51c2a0325e5f024e15153553cd03d4e34dc671bc7f6edb08c2a2a45133f3",
+    )
     sample_url = "https://storage.googleapis.com/cloud-samples-data/bigquery/federated-formats-reference-file-schema"
     for extension in ("avro", "parquet"):
         for prefix in ("a", "b", "c"):

@@ -135,14 +135,58 @@ fn updates_json_fields_and_rejects_incompatible_paths() {
         )
         .unwrap();
     assert_eq!(r.rows[0], json!({"v":"{\"a\":{\"b\":7},\"x\":true}"}));
-    assert!(
-        e.query(
+    let error = e
+        .query(
             "p",
             "UPDATE `p.d.j` SET j.a.b = 8 WHERE id IN (1,2)",
-            &json!({})
+            &json!({}),
         )
-        .is_err()
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "Cannot SET field of non-object JSON value"
     );
+    let error = e
+        .query("p", "UPDATE `p.d.j` SET j[0] = 8 WHERE id = 1", &json!({}))
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "Cannot SET array offset of non-array JSON value"
+    );
+    for (sql, expected) in [
+        (
+            "UPDATE `p.d.j` SET j[NULL] = 8 WHERE id = 1",
+            "Cannot SET a NULL offset of JSON",
+        ),
+        (
+            "UPDATE `p.d.j` SET j[-1] = 8 WHERE id = 1",
+            "Cannot SET negative offset of JSON array: -1",
+        ),
+    ] {
+        assert_eq!(
+            e.query("p", sql, &json!({})).err().unwrap().to_string(),
+            expected
+        );
+    }
+    e.query("p", "UPDATE `p.d.j` SET j[-1] = 8 WHERE FALSE", &json!({}))
+        .unwrap();
+    for (value, expected) in [
+        (json!(null), "Cannot SET a NULL offset of JSON"),
+        (json!("-2"), "Cannot SET negative offset of JSON array: -2"),
+    ] {
+        let config = json!({"queryParameters":[{"name":"offset", "parameterType":{"type":"INT64"}, "parameterValue":{"value":value}}]});
+        let error = e
+            .query(
+                "p",
+                "UPDATE `p.d.j` SET j[@offset] = 8 WHERE id = 1",
+                &config,
+            )
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), expected);
+    }
     let r = e
         .query(
             "p",

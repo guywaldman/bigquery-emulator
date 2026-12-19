@@ -12,6 +12,20 @@ use std::{collections::HashMap, error::Error, sync::Arc};
 
 struct Euclidean;
 struct Cosine;
+struct SafeEuclidean;
+struct SafeCosine;
+struct DotProduct;
+struct Manhattan;
+struct SafeDotProduct;
+struct SafeManhattan;
+
+#[derive(Clone, Copy)]
+enum Operation {
+    Euclidean,
+    Cosine,
+    DotProduct,
+    Manhattan,
+}
 
 fn list_type(element: DataType) -> DataType {
     DataType::List(Arc::new(Field::new("item", element, true)))
@@ -68,9 +82,27 @@ fn sparse(values: &StructArray) -> Result<HashMap<Dimension, f64>, Box<dyn Error
 
 fn calculate(
     pairs: impl Iterator<Item = (f64, f64)> + Clone,
-    cosine: bool,
+    operation: Operation,
 ) -> Result<f64, Box<dyn Error>> {
-    if cosine {
+    if matches!(operation, Operation::DotProduct | Operation::Manhattan) {
+        let mut total = 0.0_f64;
+        for (a, b) in pairs {
+            let value = if matches!(operation, Operation::DotProduct) {
+                a * b
+            } else {
+                (a - b).abs()
+            };
+            if a.is_finite() && b.is_finite() && !value.is_finite() {
+                return Err("vector operation overflow".into());
+            }
+            let next = total + value;
+            if total.is_finite() && value.is_finite() && !next.is_finite() {
+                return Err("vector operation overflow".into());
+            }
+            total = next;
+        }
+        Ok(total)
+    } else if matches!(operation, Operation::Cosine) {
         let norm_a = pairs.clone().fold(0.0_f64, |n, (a, _)| n.hypot(a));
         let norm_b = pairs.clone().fold(0.0_f64, |n, (_, b)| n.hypot(b));
         if norm_a == 0.0 || norm_b == 0.0 {
@@ -104,7 +136,11 @@ fn calculate(
     }
 }
 
-fn distance(input: RecordBatch, cosine: bool) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+fn distance(
+    input: RecordBatch,
+    operation: Operation,
+    safe: bool,
+) -> Result<Arc<dyn Array>, Box<dyn Error>> {
     let a = input
         .column(0)
         .as_any()
@@ -123,56 +159,76 @@ fn distance(input: RecordBatch, cosine: bool) -> Result<Arc<dyn Array>, Box<dyn 
         }
         let av = a.value(row);
         let bv = b.value(row);
-        let result = if let (Some(a), Some(b)) = (
-            av.as_any().downcast_ref::<Float64Array>(),
-            bv.as_any().downcast_ref::<Float64Array>(),
-        ) {
-            if a.len() != b.len() {
-                return Err("Vector dimensions differ".into());
-            }
-            if a.null_count() != 0 || b.null_count() != 0 {
-                return Err("NULL vector magnitude".into());
-            }
-            calculate((0..a.len()).map(|i| (a.value(i), b.value(i))), cosine)?
-        } else if let (Some(a), Some(b)) = (
-            av.as_any().downcast_ref::<StructArray>(),
-            bv.as_any().downcast_ref::<StructArray>(),
-        ) {
-            let right = sparse(b)?;
-            let left = sparse(a)?;
-            let pairs = left
-                .iter()
-                .map(|(key, value)| (*value, right.get(key).copied().unwrap_or(0.0)))
-                .chain(
-                    right
+        let result = (|| -> Result<f64, Box<dyn Error>> {
+            Ok(
+                if let (Some(a), Some(b)) = (
+                    av.as_any().downcast_ref::<Float64Array>(),
+                    bv.as_any().downcast_ref::<Float64Array>(),
+                ) {
+                    if a.len() != b.len() {
+                        return Err("Vector dimensions differ".into());
+                    }
+                    if a.null_count() != 0 || b.null_count() != 0 {
+                        return Err("NULL vector magnitude".into());
+                    }
+                    calculate((0..a.len()).map(|i| (a.value(i), b.value(i))), operation)?
+                } else if let (Some(a), Some(b)) = (
+                    av.as_any().downcast_ref::<StructArray>(),
+                    bv.as_any().downcast_ref::<StructArray>(),
+                ) {
+                    let right = sparse(b)?;
+                    let left = sparse(a)?;
+                    let pairs = left
                         .iter()
-                        .filter(|(key, _)| !left.contains_key(*key))
-                        .map(|(_, value)| (0.0, *value)),
-                );
-            calculate(pairs, cosine)?
-        } else {
-            return Err("Incompatible vector types".into());
-        };
-        output.push(Some(result));
+                        .map(|(key, value)| (*value, right.get(key).copied().unwrap_or(0.0)))
+                        .chain(
+                            right
+                                .iter()
+                                .filter(|(key, _)| !left.contains_key(*key))
+                                .map(|(_, value)| (0.0, *value)),
+                        );
+                    calculate(pairs, operation)?
+                } else {
+                    return Err("Incompatible vector types".into());
+                },
+            )
+        })();
+        output.push(match result {
+            Ok(value) => Some(value),
+            Err(_) if safe => None,
+            Err(error) => return Err(error),
+        });
     }
     Ok(Arc::new(Float64Array::from(output)))
 }
 macro_rules! implementation {
-    ($name:ident, $cosine:expr) => {
+    ($name:ident, $operation:expr, $safe:expr) => {
         impl VArrowScalar for $name {
             type State = ();
             fn signatures() -> Vec<ArrowFunctionSignature> {
                 signatures()
             }
             fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-                distance(input, $cosine)
+                distance(input, $operation, $safe)
             }
         }
     };
 }
-implementation!(Euclidean, false);
-implementation!(Cosine, true);
+implementation!(Euclidean, Operation::Euclidean, false);
+implementation!(Cosine, Operation::Cosine, false);
+implementation!(SafeEuclidean, Operation::Euclidean, true);
+implementation!(SafeCosine, Operation::Cosine, true);
+implementation!(DotProduct, Operation::DotProduct, false);
+implementation!(Manhattan, Operation::Manhattan, false);
+implementation!(SafeDotProduct, Operation::DotProduct, true);
+implementation!(SafeManhattan, Operation::Manhattan, true);
 pub(crate) fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<Euclidean>("bq_euclidean_distance")?;
-    db.register_scalar_function::<Cosine>("bq_cosine_distance")
+    db.register_scalar_function::<Cosine>("bq_cosine_distance")?;
+    db.register_scalar_function::<SafeEuclidean>("bq_safe_euclidean_distance")?;
+    db.register_scalar_function::<SafeCosine>("bq_safe_cosine_distance")?;
+    db.register_scalar_function::<DotProduct>("bq_dot_product")?;
+    db.register_scalar_function::<Manhattan>("bq_manhattan_distance")?;
+    db.register_scalar_function::<SafeDotProduct>("bq_safe_dot_product")?;
+    db.register_scalar_function::<SafeManhattan>("bq_safe_manhattan_distance")
 }

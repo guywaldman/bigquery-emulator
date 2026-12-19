@@ -194,12 +194,29 @@ pub(super) async fn update_dataset(
     State(a): State<App>,
     Path((p, d)): Path<(String, String)>,
     method: axum::http::Method,
+    headers: axum::http::HeaderMap,
     Json(v): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    let expected = headers
+        .get(axum::http::header::IF_MATCH)
+        .map(|v| v.to_str().map(str::to_owned))
+        .transpose()
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "Invalid If-Match header",
+            )
+        })?;
     Ok(Json(
         run(move || {
-            a.engine
-                .update_dataset(&p, &d, v, method == axum::http::Method::PUT)
+            a.engine.update_dataset_conditional(
+                &p,
+                &d,
+                v,
+                method == axum::http::Method::PUT,
+                expected.as_deref(),
+            )
         })
         .await?,
     ))
@@ -209,8 +226,20 @@ pub(super) async fn update_table(
     Path((p, d, t)): Path<(String, String, String)>,
     Query(q): Query<Params>,
     method: axum::http::Method,
+    headers: axum::http::HeaderMap,
     Json(mut v): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    let expected = headers
+        .get(axum::http::header::IF_MATCH)
+        .map(|v| v.to_str().map(str::to_owned))
+        .transpose()
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "Invalid If-Match header",
+            )
+        })?;
     Ok(Json(
         run(move || {
             if method == axum::http::Method::PATCH && v["externalDataConfiguration"].is_object() {
@@ -231,8 +260,14 @@ pub(super) async fn update_table(
                 }
             }
             external_schema(&a.exports, &mut v, q.autodetect_schema)?;
-            a.engine
-                .update_table(&p, &d, &t, v, method == axum::http::Method::PUT)
+            a.engine.update_table_conditional(
+                &p,
+                &d,
+                &t,
+                v,
+                method == axum::http::Method::PUT,
+                expected.as_deref(),
+            )
         })
         .await?,
     ))
@@ -247,12 +282,59 @@ pub(super) async fn routines(
     let (routines, next) = page(&routines, &q);
     Ok(Json(json!({"routines":routines,"nextPageToken":next})))
 }
+#[cfg(feature = "js")]
+fn routine_libraries(app: &App, value: &Value) -> bq_engine::Result<String> {
+    use std::io::Read;
+    if value["language"].as_str() != Some("JAVASCRIPT") || value["importedLibraries"].is_null() {
+        return Ok(String::new());
+    }
+    let libraries = value["importedLibraries"]
+        .as_array()
+        .ok_or_else(|| bq_engine::Error::Invalid("Invalid JavaScript libraries".into()))?;
+    if libraries.len() > 16 {
+        return Err(bq_engine::Error::Invalid(
+            "Too many JavaScript libraries".into(),
+        ));
+    }
+    let mut source = Vec::new();
+    for library in libraries {
+        let uri = library
+            .as_str()
+            .ok_or_else(|| bq_engine::Error::Invalid("Invalid JavaScript library URI".into()))?;
+        let reader = app.exports.open_source(uri)?;
+        reader
+            .take(16 * 1024 + 1)
+            .read_to_end(&mut source)
+            .map_err(|_| bq_engine::Error::Invalid("Unable to read JavaScript library".into()))?;
+        if source.len() > 16 * 1024 {
+            return Err(bq_engine::Error::Invalid(
+                "JavaScript libraries exceed size limit".into(),
+            ));
+        }
+        source.push(b'\n');
+    }
+    String::from_utf8(source)
+        .map_err(|_| bq_engine::Error::Invalid("Invalid JavaScript library encoding".into()))
+}
+
 pub(super) async fn create_routine(
     State(a): State<App>,
     Path((p, d)): Path<(String, String)>,
     Json(v): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(run(move || a.engine.create_routine(&p, &d, v)).await?))
+    Ok(Json(
+        run(move || {
+            #[cfg(feature = "js")]
+            {
+                let libraries = routine_libraries(&a, &v)?;
+                a.engine
+                    .create_routine_with_libraries(&p, &d, v, &libraries)
+            }
+            #[cfg(not(feature = "js"))]
+            a.engine.create_routine(&p, &d, v)
+        })
+        .await?,
+    ))
 }
 pub(super) async fn routine(
     State(a): State<App>,
@@ -266,7 +348,17 @@ pub(super) async fn update_routine(
     Json(v): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     Ok(Json(
-        run(move || a.engine.update_routine(&p, &d, &r, v)).await?,
+        run(move || {
+            #[cfg(feature = "js")]
+            {
+                let libraries = routine_libraries(&a, &v)?;
+                a.engine
+                    .update_routine_with_libraries(&p, &d, &r, v, &libraries)
+            }
+            #[cfg(not(feature = "js"))]
+            a.engine.update_routine(&p, &d, &r, v)
+        })
+        .await?,
     ))
 }
 pub(super) async fn delete_routine(
@@ -292,6 +384,11 @@ async fn iam(
             .ok_or_else(|| {
                 ApiError::new(StatusCode::BAD_REQUEST, "invalid", "missing permissions")
             })?;
+        // Some official SDK versions wrap the repeated field in one extra array.
+        let permissions = match permissions.as_slice() {
+            [Value::Array(inner)] if !inner.is_empty() => inner,
+            _ => permissions,
+        };
         if permissions
             .iter()
             .any(|v| v.as_str().is_none_or(|s| s.is_empty() || s.contains('*')))
@@ -383,6 +480,7 @@ pub(super) async fn dataset_post(
         State(a),
         Path((p, d)),
         axum::http::Method::PATCH,
+        headers,
         Json(parse_body(&body)?),
     )
     .await
@@ -399,6 +497,7 @@ pub(super) async fn table_post(
             Path((p, d, name)),
             Query(Params::default()),
             axum::http::Method::PATCH,
+            headers,
             Json(parse_body(&body)?),
         )
         .await;

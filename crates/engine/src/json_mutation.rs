@@ -1133,6 +1133,12 @@ fn update_json_object(
     let Some((part, tail)) = path.split_first() else {
         return Ok(value.unwrap_or("null").to_owned());
     };
+    if part.is_null() {
+        return Err("Cannot SET a NULL offset of JSON".into());
+    }
+    if let Some(index) = part.as_i64().filter(|index| *index < 0) {
+        return Err(format!("Cannot SET negative offset of JSON array: {index}").into());
+    }
     if let Some(key) = part.as_str() {
         let mut object: std::collections::BTreeMap<String, Box<RawValue>> = if root.trim() == "null"
         {
@@ -1164,7 +1170,8 @@ fn update_json_object(
             }
             Vec::new()
         } else {
-            serde_json::from_str(root).map_err(|_| "Cannot SET index of non-array JSON value")?
+            serde_json::from_str(root)
+                .map_err(|_| "Cannot SET array offset of non-array JSON value")?
         };
         if index >= array.len() {
             if value.is_none() {
@@ -1400,11 +1407,19 @@ impl VArrowScalar for JsonArrayMutation {
         Ok(Arc::new(StringArray::from(output)))
     }
 }
-enum Path {
+pub(crate) enum Path {
     Key(String),
     Index(usize),
 }
-fn parse_path(path: &str) -> Option<Vec<Path>> {
+pub(crate) fn parse_path(path: &str) -> Option<Vec<Path>> {
+    parse_path_impl(path, false)
+}
+
+pub(crate) fn parse_strict_path(path: &str) -> Option<Vec<Path>> {
+    parse_path_impl(path, true)
+}
+
+fn parse_path_impl(path: &str, strict: bool) -> Option<Vec<Path>> {
     let chars: Vec<char> = path.chars().collect();
     if chars.first() != Some(&'$') {
         return None;
@@ -1417,18 +1432,32 @@ fn parse_path(path: &str) -> Option<Vec<Path>> {
                 i += 1;
                 let start = i;
                 if chars.get(i) == Some(&'"') {
-                    i += 1;
                     let start = i;
-                    while chars.get(i).is_some_and(|c| *c != '"') {
+                    i += 1;
+                    while let Some(c) = chars.get(i) {
+                        if *c == '\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if *c == '"' {
+                            break;
+                        }
                         i += 1;
                     }
                     if chars.get(i) != Some(&'"') {
                         return None;
                     }
-                    parts.push(Path::Key(chars[start..i].iter().collect()));
+                    let quoted: String = chars[start..=i].iter().collect();
+                    parts.push(Path::Key(serde_json::from_str(&quoted).ok()?));
                     i += 1;
                 } else {
-                    while chars.get(i).is_some_and(|c| *c != '.' && *c != '[') {
+                    while chars.get(i).is_some_and(|c| {
+                        if strict {
+                            c.is_alphanumeric() || *c == '_'
+                        } else {
+                            *c != '.' && *c != '['
+                        }
+                    }) {
                         i += 1;
                     }
                     if i == start {
@@ -1439,16 +1468,24 @@ fn parse_path(path: &str) -> Option<Vec<Path>> {
             }
             '[' => {
                 i += 1;
+                while chars.get(i).is_some_and(|c| c.is_whitespace()) {
+                    i += 1;
+                }
                 let start = i;
                 while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
                     i += 1;
                 }
-                if i == start || chars.get(i) != Some(&']') {
+                if i == start {
                     return None;
                 }
-                parts.push(Path::Index(
-                    chars[start..i].iter().collect::<String>().parse().ok()?,
-                ));
+                let index = chars[start..i].iter().collect::<String>().parse().ok()?;
+                while chars.get(i).is_some_and(|c| c.is_whitespace()) {
+                    i += 1;
+                }
+                if chars.get(i) != Some(&']') {
+                    return None;
+                }
+                parts.push(Path::Index(index));
                 i += 1;
             }
             _ => return None,

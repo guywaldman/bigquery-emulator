@@ -234,6 +234,7 @@ pub(super) fn type_numbers(sql: &str) -> Result<(String, bool), &'static str> {
                             | "STRING"
                             | "BYTES"
                             | "TIMESTAMP"
+                            | "VECTOR"
                     )
                     || type_depth.last().copied().unwrap_or(false),
             );
@@ -412,6 +413,97 @@ fn decode_literal(
         }
     }
     Ok(bytes)
+}
+
+pub(super) fn normalize_triple(sql: &str) -> Result<alloc::borrow::Cow<'_, str>, &'static str> {
+    if !sql.contains("'''") && !sql.contains("\"\"\"") {
+        return Ok(alloc::borrow::Cow::Borrowed(sql));
+    }
+    use core::fmt::Write;
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if i.is_multiple_of(1024) {
+            crate::cancellation::check()?;
+        }
+        if let Some(end) = super::skip_comment(&chars, i)? {
+            out.extend(&chars[i..end]);
+            i = end;
+            continue;
+        }
+        let quote = chars[i];
+        if !matches!(quote, '\'' | '"' | '`') {
+            out.push(quote);
+            i += 1;
+            continue;
+        }
+        if quote == '`' || chars.get(i + 1) != Some(&quote) || chars.get(i + 2) != Some(&quote) {
+            let end =
+                super::skip_quoted(&chars, i).ok_or("unterminated quoted string or identifier")?;
+            out.extend(&chars[i..end]);
+            i = end;
+            continue;
+        }
+        let mut prefix = i;
+        while prefix > 0 && i - prefix < 2 && matches!(chars[prefix - 1], 'r' | 'R' | 'b' | 'B') {
+            prefix -= 1;
+        }
+        if prefix > 0 && (chars[prefix - 1].is_ascii_alphanumeric() || chars[prefix - 1] == '_') {
+            prefix = i;
+        }
+        let flags: String = chars[prefix..i].iter().collect();
+        let raw = flags.eq_ignore_ascii_case("r")
+            || flags.eq_ignore_ascii_case("br")
+            || flags.eq_ignore_ascii_case("rb");
+        let bytes = flags.eq_ignore_ascii_case("b")
+            || flags.eq_ignore_ascii_case("br")
+            || flags.eq_ignore_ascii_case("rb");
+        if !flags.is_empty() && !raw && !bytes {
+            prefix = i;
+        }
+        out.truncate(out.len() - (i - prefix));
+        let start = i + 3;
+        i = start;
+        while i < chars.len() {
+            if i.is_multiple_of(1024) {
+                crate::cancellation::check()?;
+            }
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                i += 2;
+            } else if chars[i] == quote
+                && chars.get(i + 1) == Some(&quote)
+                && chars.get(i + 2) == Some(&quote)
+            {
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        if i == chars.len() {
+            return Err("unterminated quoted string or identifier");
+        }
+        let value: String = chars[start..i].iter().collect();
+        if bytes {
+            let decoded = decode_bytes(&value, '\0', raw)?;
+            out.push_str("b'");
+            for byte in decoded {
+                write!(out, "\\x{byte:02x}").map_err(|_| "invalid bytes literal")?;
+            }
+        } else {
+            let decoded = decode_string(&value, '\0', raw)?;
+            out.push('\'');
+            for c in decoded.chars() {
+                if c == '\\' || c == '\'' {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+        }
+        out.push('\'');
+        i += 3;
+    }
+    Ok(alloc::borrow::Cow::Owned(out))
 }
 
 #[cfg(test)]

@@ -468,6 +468,9 @@ impl From<bq_engine::Error> for ApiError {
             bq_engine::Error::InvalidQuery(_) => (StatusCode::BAD_REQUEST, "invalidQuery"),
             bq_engine::Error::NotFound(_) => (StatusCode::NOT_FOUND, "notFound"),
             bq_engine::Error::Conflict(_) => (StatusCode::CONFLICT, "duplicate"),
+            bq_engine::Error::Precondition(_) => {
+                (StatusCode::PRECONDITION_FAILED, "conditionNotMet")
+            }
             bq_engine::Error::Internal(_) | bq_engine::Error::Initialization(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "internalError")
             }

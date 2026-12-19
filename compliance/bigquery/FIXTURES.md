@@ -18,3 +18,7 @@ Fetch the inputs before entering the sandbox with `python compliance/bigquery/fe
 - `stackoverflow-questions.json` is a [public Stack Exchange API sample](https://api.stackexchange.com/docs/questions) of up to 100 Stack Overflow questions tagged `google-bigquery`. It supplies question ID, view count and tags as a subset of `stackoverflow.posts_questions`; contents change over time.
 
 For the partition-listing test, `python compliance/bigquery/fetch_ethereum.py /path/to/fixtures` downloads under 25 MB from the public [Ethereum blockchain parquet dataset](https://huggingface.co/datasets/vnegi10/Ethereum_blockchain_parquet) at revision `d933c7485c86068c8ef2281f4bbb2c2c43f4dc50` (GPL-3.0). It verifies the source hashes and keeps the lowest numbered sampled block for each observed UTC day. The resulting optional CSV is loaded as a day-partitioned table through the BigQuery API. It is a sample, not the complete public table.
+
+- `biglake-public-nyc-taxi-iceberg.public_data.nyc_taxicab` is a metadata-only subset of the [documented public Iceberg catalog](https://docs.cloud.google.com/lakehouse/docs/public-datasets). It exposes the documented `passenger_count` and `trip_distance` fields and contains no rows.
+
+- `cloud-samples-data/bigquery/udfs/max-value.js` is Google's public JavaScript UDF sample. The fetcher verifies SHA-256 `cb3b51c2a0325e5f024e15153553cd03d4e34dc671bc7f6edb08c2a2a45133f3`.

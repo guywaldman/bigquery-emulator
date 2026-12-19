@@ -155,6 +155,15 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                 }
             }
             let mut literal_contents = None;
+            if op.contains("LIKE")
+                && !tuple
+                && let Some((plain_lhs, plain_contents, spec)) =
+                    collated_like_source(&lhs, &contents, unnest)?
+            {
+                lhs = Cow::Owned(plain_lhs);
+                literal_contents = Some(plain_contents);
+                collation = Some(spec);
+            }
             if !op.contains("LIKE")
                 && let Some((plain_lhs, plain_contents, spec)) =
                     collated_literals(&lhs, &contents, tuple, unnest)?
@@ -232,6 +241,190 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     } else {
         Ok(Cow::Borrowed(sql))
     }
+}
+
+pub(super) fn collated_like_source(
+    lhs: &str,
+    source: &str,
+    unnest: bool,
+) -> Result<Option<(String, String, String)>, &'static str> {
+    fn has_collate(s: &str) -> bool {
+        s.as_bytes()
+            .windows(7)
+            .any(|w| w.eq_ignore_ascii_case(b"COLLATE"))
+    }
+    fn merge(spec: &mut Option<String>, next: &str) -> Result<bool, &'static str> {
+        if !string_literal(next) {
+            return Ok(false);
+        }
+        let name = next.trim().trim_matches(['\'', '"']);
+        if name.is_empty() {
+            return Ok(true);
+        }
+        if spec.as_ref().is_some_and(|old| {
+            !old.trim()
+                .trim_matches(['\'', '"'])
+                .eq_ignore_ascii_case(name)
+        }) {
+            return Err("Conflicting collations");
+        }
+        *spec = Some(next.to_string());
+        Ok(true)
+    }
+    fn value(
+        s: &str,
+        spec: &mut Option<String>,
+        depth: usize,
+    ) -> Result<Option<String>, &'static str> {
+        if depth >= 64 {
+            return Err("collation nesting limit exceeded");
+        }
+        let s = s.trim();
+        if let Some((plain, next)) = crate::functions::unwrap_collation(s) {
+            if has_collate(&plain) || !merge(spec, &next)? {
+                return Ok(None);
+            }
+            return Ok(Some(plain));
+        }
+        let chars: Vec<char> = s.chars().collect();
+        if s.starts_with('(') && crate::lexer::parenthesis_end(&chars, 0).ok() == Some(chars.len())
+        {
+            let body = s[1..s.len() - 1].trim();
+            if crate::first_keyword(body).eq_ignore_ascii_case("SELECT") {
+                return Ok(query(body, spec, depth + 1)?.map(|q| format!("({q})")));
+            }
+        }
+        if has_collate(s) {
+            Ok(None)
+        } else {
+            Ok(Some(s.to_string()))
+        }
+    }
+    fn array(
+        s: &str,
+        spec: &mut Option<String>,
+        depth: usize,
+    ) -> Result<Option<String>, &'static str> {
+        if depth >= 64 {
+            return Err("collation nesting limit exceeded");
+        }
+        let s = s.trim();
+        if !has_collate(s) {
+            return Ok(Some(s.to_string()));
+        }
+        if s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("CAST")) {
+            let chars: Vec<char> = s.chars().collect();
+            let mut open = 4;
+            while chars.get(open).is_some_and(|c| c.is_whitespace()) {
+                open += 1;
+            }
+            if chars.get(open) != Some(&'(') {
+                return Ok(None);
+            }
+            let (args, end) = function_args(&chars, open)?;
+            if end != chars.len() || args.len() != 1 {
+                return Ok(None);
+            }
+            let Some((input, typ)) = crate::clause(&args[0], "AS") else {
+                return Ok(None);
+            };
+            if !typ.trim().eq_ignore_ascii_case("VARCHAR[]")
+                && !typ.trim().eq_ignore_ascii_case("ARRAY<STRING>")
+            {
+                return Ok(None);
+            }
+            let Some(input) = array(input, spec, depth + 1)? else {
+                return Ok(None);
+            };
+            return Ok(Some(format!("CAST({input} AS {})", typ.trim())));
+        }
+        if s.get(..12)
+            .is_some_and(|p| p.eq_ignore_ascii_case("ARRAY_CONCAT"))
+        {
+            let chars: Vec<char> = s.chars().collect();
+            let mut open = 12;
+            while chars.get(open).is_some_and(|c| c.is_whitespace()) {
+                open += 1;
+            }
+            if chars.get(open) != Some(&'(') {
+                return Ok(None);
+            }
+            let (args, end) = function_args(&chars, open)?;
+            if end != chars.len() {
+                return Ok(None);
+            }
+            let mut rewritten = Vec::new();
+            for arg in args {
+                let Some(arg) = array(&arg, spec, depth + 1)? else {
+                    return Ok(None);
+                };
+                rewritten.push(arg);
+            }
+            return Ok(Some(format!("ARRAY_CONCAT({})", rewritten.join(", "))));
+        }
+        let Some(open) = s.find('[') else {
+            return Ok(None);
+        };
+        let prefix = s[..open].trim();
+        if !prefix.is_empty() && !prefix.eq_ignore_ascii_case("ARRAY<STRING>") {
+            return Ok(None);
+        }
+        let chars: Vec<char> = s[open..].chars().collect();
+        let (items, end) = function_args(&chars, 0)?;
+        if end != chars.len() {
+            return Ok(None);
+        }
+        let mut rewritten = Vec::new();
+        for item in items {
+            let Some(item) = value(&item, spec, depth + 1)? else {
+                return Ok(None);
+            };
+            rewritten.push(item);
+        }
+        Ok(Some(format!("{prefix}[{}]", rewritten.join(", "))))
+    }
+    fn query(
+        s: &str,
+        spec: &mut Option<String>,
+        depth: usize,
+    ) -> Result<Option<String>, &'static str> {
+        if depth >= 64 {
+            return Err("collation nesting limit exceeded");
+        }
+        let rest = s.trim().get(6..).unwrap_or("").trim();
+        let (projection, from) =
+            crate::clause(rest, "FROM").map_or((rest, None), |(p, f)| (p, Some(f)));
+        if from.is_some_and(has_collate) {
+            return Ok(None);
+        }
+        let chars: Vec<char> = format!("({projection})").chars().collect();
+        let (items, _) = function_args(&chars, 0)?;
+        if items.len() != 1 {
+            return Ok(None);
+        }
+        let Some(projection) = value(&items[0], spec, depth + 1)? else {
+            return Ok(None);
+        };
+        Ok(Some(match from {
+            Some(from) => format!("SELECT {projection} FROM {from}"),
+            None => format!("SELECT {projection}"),
+        }))
+    }
+    let mut spec = None;
+    let Some(lhs) = value(lhs, &mut spec, 0)? else {
+        return Ok(None);
+    };
+    let source = if unnest {
+        array(source, &mut spec, 0)?
+    } else if crate::first_keyword(source).eq_ignore_ascii_case("SELECT") {
+        query(source, &mut spec, 0)?
+    } else {
+        None
+    };
+    let (Some(source), Some(spec)) = (source, spec) else {
+        return Ok(None);
+    };
+    Ok(Some((lhs, source, spec)))
 }
 
 fn collated_literals(

@@ -9,6 +9,7 @@ use std::{
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Type {
     Int,
+    UInt,
     Float,
     String,
     Bytes,
@@ -16,6 +17,7 @@ pub(crate) enum Type {
 pub(crate) enum Value<'a> {
     Null,
     Int(i64),
+    UInt(u64),
     Float(f64),
     String(&'a str),
     Bytes(&'a [u8]),
@@ -114,6 +116,7 @@ unsafe extern "C" fn update<A: Aggregate>(
                 }
                 args.push(match kind {
                     Type::Int => Value::Int(*data.cast::<i64>().add(row)),
+                    Type::UInt => Value::UInt(*data.cast::<u64>().add(row)),
                     Type::Float => Value::Float(*data.cast::<f64>().add(row)),
                     Type::String | Type::Bytes => {
                         let string = data.cast::<f::duckdb_string_t>().add(row);
@@ -236,6 +239,7 @@ fn logical(t: Type) -> f::duckdb_logical_type {
     unsafe {
         f::duckdb_create_logical_type(match t {
             Type::Int => f::DUCKDB_TYPE_DUCKDB_TYPE_BIGINT,
+            Type::UInt => f::DUCKDB_TYPE_DUCKDB_TYPE_UBIGINT,
             Type::Float => f::DUCKDB_TYPE_DUCKDB_TYPE_DOUBLE,
             Type::String => f::DUCKDB_TYPE_DUCKDB_TYPE_VARCHAR,
             Type::Bytes => f::DUCKDB_TYPE_DUCKDB_TYPE_BLOB,

@@ -110,7 +110,7 @@ pub(super) fn function_args(
             }
             let name: String = chars[word..end].iter().collect();
             if type_depth > 0
-                || ["STRUCT", "ARRAY", "RANGE"]
+                || ["STRUCT", "ARRAY", "RANGE", "MAP"]
                     .iter()
                     .any(|kind| name.eq_ignore_ascii_case(kind))
             {

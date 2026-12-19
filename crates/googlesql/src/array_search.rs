@@ -1,6 +1,6 @@
 use alloc::{format, string::String};
 
-pub(super) fn render(name: &str, args: &[String]) -> Result<String, &'static str> {
+pub(super) fn render(name: &str, args: &[String], consumed: bool) -> Result<String, &'static str> {
     let (array, lambda, mode) = match (name, args) {
         ("ARRAY_FIND" | "ARRAY_OFFSET", [array, lambda]) => (array, lambda, "'FIRST'"),
         ("ARRAY_FIND" | "ARRAY_OFFSET", [array, lambda, mode]) => (array, lambda, mode.as_str()),
@@ -17,6 +17,57 @@ pub(super) fn render(name: &str, args: &[String]) -> Result<String, &'static str
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_')
     });
+    let array_collation = crate::quantified::collated_like_source("NULL", array, true)?;
+    let mut array_value = array.clone();
+    let mut lambda_value = lambda.clone();
+    if let Some((_, plain_array, _)) = array_collation {
+        if !consumed && matches!(name, "ARRAY_FIND" | "ARRAY_FIND_ALL") {
+            return Err("collation on returned array values is unsupported");
+        }
+        if is_lambda {
+            let (variable, predicate) = lambda
+                .split_once("->")
+                .ok_or("invalid array search lambda")?;
+            let variable = variable.trim();
+            let predicate = predicate.trim();
+            if predicate.eq_ignore_ascii_case(&format!("{variable} IS NULL"))
+                || predicate.eq_ignore_ascii_case(&format!("{variable} IS NOT NULL"))
+            {
+                array_value = plain_array;
+            } else {
+                let (left, op, right) =
+                    simple_comparison(predicate).ok_or("unsupported collated array predicate")?;
+                let (other, variable_left) = if left.trim().eq_ignore_ascii_case(variable) {
+                    (right, true)
+                } else if right.trim().eq_ignore_ascii_case(variable) {
+                    (left, false)
+                } else {
+                    return Err("unsupported collated array predicate");
+                };
+                let Some((plain_other, checked_array, checked_spec)) =
+                    crate::quantified::collated_like_source(other, array, true)?
+                else {
+                    return Err("unsupported collated array predicate");
+                };
+                array_value = checked_array;
+                lambda_value = if variable_left {
+                    format!("{variable} -> {variable} {op} COLLATE({plain_other}, {checked_spec})")
+                } else {
+                    format!("{variable} -> COLLATE({plain_other}, {checked_spec}) {op} {variable}")
+                };
+            }
+        } else {
+            let Some((needle, checked_array, checked_spec)) =
+                crate::quantified::collated_like_source(lambda, array, true)?
+            else {
+                return Err("unsupported collated array search");
+            };
+            array_value = checked_array;
+            lambda_value = format!("COLLATE({needle}, {checked_spec})");
+        }
+    }
+    let array = &array_value;
+    let lambda = &lambda_value;
     if !is_lambda {
         let collated = crate::functions::unwrap_collation(lambda);
         let predicate = if collated.is_some() {
@@ -101,6 +152,41 @@ pub(super) fn render(name: &str, args: &[String]) -> Result<String, &'static str
     }
 }
 
+fn simple_comparison(s: &str) -> Option<(&str, &str, &str)> {
+    let chars: alloc::vec::Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if matches!(chars[i], '\'' | '"' | '`') {
+            i = crate::lexer::skip_quoted(&chars, i)?;
+        } else if chars[i] == '(' || chars[i] == '[' {
+            i = crate::lexer::parenthesis_end(&chars, i).ok()?;
+        } else if matches!(chars[i], '=' | '<' | '>' | '!') {
+            let mut end = i + 1;
+            if chars
+                .get(end)
+                .is_some_and(|c| *c == '=' || chars[i] == '<' && *c == '>')
+            {
+                end += 1;
+            }
+            let left = chars[..i].iter().collect::<String>();
+            let op = chars[i..end].iter().collect::<String>();
+            let right = chars[end..].iter().collect::<String>();
+            // Return slices of the original UTF-8 string, not character offsets.
+            let start_byte = left.len();
+            let end_byte = start_byte + op.len();
+            if !matches!(op.as_str(), "=" | "!=" | "<>" | "<" | "<=" | ">" | ">=")
+                || right.trim().is_empty()
+            {
+                return None;
+            }
+            return Some((&s[..start_byte], &s[start_byte..end_byte], &s[end_byte..]));
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 fn bytes_literals(value: &str) -> Result<String, &'static str> {
     let chars: alloc::vec::Vec<char> = value.chars().collect();
     let mut output = String::new();
@@ -126,4 +212,58 @@ fn bytes_literals(value: &str) -> Result<String, &'static str> {
         }
     }
     Ok(output)
+}
+
+pub(crate) fn indexed_lambda(
+    array: &str,
+    lambda: &str,
+    filter: bool,
+) -> Result<Option<String>, &'static str> {
+    let Some((parameters, expression)) = lambda.split_once("->") else {
+        return Ok(None);
+    };
+    let parameters = parameters.trim();
+    let Some(parameters) = parameters
+        .strip_prefix('(')
+        .and_then(|p| p.strip_suffix(')'))
+    else {
+        return Ok(None);
+    };
+    let mut parameters = parameters.split(',').map(str::trim);
+    let (Some(value), Some(offset), None) =
+        (parameters.next(), parameters.next(), parameters.next())
+    else {
+        return Ok(None);
+    };
+    let valid = |name: &str| {
+        name.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if !valid(value)
+        || !valid(offset)
+        || value.eq_ignore_ascii_case(offset)
+        || lambda.to_ascii_lowercase().contains("__bq_array_index")
+        || array.to_ascii_uppercase().contains("COLLATE")
+    {
+        return Err("invalid indexed array lambda");
+    }
+    let expression = if expression.trim().eq_ignore_ascii_case("NULL") {
+        if filter {
+            "CAST(NULL AS BOOLEAN)"
+        } else {
+            "CAST(NULL AS BIGINT)"
+        }
+    } else {
+        expression
+    };
+    let function = if filter {
+        "list_filter"
+    } else {
+        "list_transform"
+    };
+    Ok(Some(format!(
+        "{function}({array}, lambda {value}, __bq_array_index: list_extract(list_transform([main.`-`(__bq_array_index, 1)], lambda {offset}: {expression}), 1))"
+    )))
 }

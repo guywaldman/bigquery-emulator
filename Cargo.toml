@@ -10,8 +10,9 @@ license = "MIT"
 
 [features]
 default = ["full"]
-full = ["slim", "grpc", "storage-compression", "avro", "parquet", "gcs", "geo", "collation"]
+full = ["slim", "grpc", "storage-compression", "avro", "parquet", "gcs", "geo", "collation", "js"]
 slim = ["bundled", "rest", "csv", "json", "gzip"]
+js = ["bq-engine/js", "bq-rest?/js"]
 geo = ["bq-engine/geo", "bq-rest?/geo", "bq-storage?/geo"]
 collation = ["bq-engine/collation", "bq-rest?/collation"]
 rest = ["dep:bq-api", "dep:bq-rest", "dep:bq-export", "dep:axum"]

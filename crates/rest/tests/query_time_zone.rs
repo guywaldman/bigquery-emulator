@@ -41,6 +41,27 @@ async fn query_timezone_is_scoped_and_validated() {
 }
 
 #[tokio::test]
+async fn timezone_casts_work_in_error_handlers_and_distinct_aggregates() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let properties = json!([{"key":"time_zone","value":"America/Los_Angeles"}]);
+    let sql = "SELECT IFERROR(CAST('a' AS DATE), NULL) AS a, ISERROR(CAST('a' AS DATE)) AS b, ISERROR(ISERROR(CAST('inner' AS DATE))) AS c, NULLIFERROR(NULLIFERROR(CAST('inner' AS DATE))) AS d, CAST(TIMESTAMP '2024-01-01 01:00:00+00' AS DATE) AS local_date";
+    let (status, body) = query(&app, json!({"query":sql,"connectionProperties":properties})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["rows"][0]["f"],
+        json!([{"v":null},{"v":"true"},{"v":"false"},{"v":null},{"v":"2023-12-31"}])
+    );
+    let sql = "SELECT STRING_AGG(DISTINCT 'a', ',' ORDER BY CAST('a' AS STRING)) AS s FROM (SELECT 1 AS x)";
+    let (status, body) = query(&app, json!({"query":sql,"connectionProperties":properties})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"][0]["f"][0]["v"], "a");
+}
+
+#[tokio::test]
 async fn system_timezone_persists_only_in_its_session() {
     let dir = tempfile::tempdir().unwrap();
     let app = bq_rest::router(
