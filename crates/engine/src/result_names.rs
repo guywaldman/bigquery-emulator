@@ -1,6 +1,88 @@
 use arrow_schema::Schema;
 use std::collections::{HashMap, HashSet};
 
+fn projection_field_names(sql: &str, count: usize) -> Vec<Option<String>> {
+    let tokens = crate::lex::tokens(sql, true);
+    if !tokens
+        .first()
+        .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("SELECT"))
+    {
+        return vec![];
+    }
+    let mut items = Vec::new();
+    let mut start = 1;
+    let mut depth = 0usize;
+    for (i, token) in tokens.iter().enumerate().skip(1) {
+        if token.quoted {
+            continue;
+        }
+        match token.text.as_str() {
+            "(" | "[" => depth += 1,
+            ")" | "]" => depth = depth.saturating_sub(1),
+            "," if depth == 0 => {
+                items.push(&tokens[start..i]);
+                start = i + 1;
+            }
+            ";" if depth == 0 => {
+                items.push(&tokens[start..i]);
+                start = tokens.len();
+                break;
+            }
+            "<" | ">" if depth == 0 => return vec![],
+            _ if depth == 0 && token.text.eq_ignore_ascii_case("FROM") => {
+                items.push(&tokens[start..i]);
+                start = tokens.len();
+                break;
+            }
+            _ => {}
+        }
+    }
+    if start < tokens.len() {
+        items.push(&tokens[start..]);
+    }
+    if items.len() != count {
+        return vec![];
+    }
+    items
+        .into_iter()
+        .map(|item| {
+            let [.., dot, name] = item else {
+                return None;
+            };
+            if dot.text != "." || name.text.is_empty() {
+                return None;
+            }
+            let mut depth = 0usize;
+            for token in &item[..item.len() - 2] {
+                if token.quoted {
+                    continue;
+                }
+                match token.text.as_str() {
+                    "(" | "[" => depth += 1,
+                    ")" | "]" => depth = depth.saturating_sub(1),
+                    "." => {}
+                    text if depth == 0
+                        && (!text.chars().all(|c| c.is_alphanumeric() || c == '_')
+                            || ["AS", "OR", "AND", "NOT", "IS", "IN"]
+                                .iter()
+                                .any(|word| text.eq_ignore_ascii_case(word))) =>
+                    {
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
+            let valid = name
+                .text
+                .chars()
+                .enumerate()
+                .all(|(i, c)| c == '_' || c.is_alphanumeric() && (i > 0 || !c.is_numeric()));
+            ((!name.quoted && valid) || (name.quoted && sql.as_bytes()[name.start] == b'`'))
+                .then(|| name.text.clone())
+        })
+        .collect()
+}
+
 fn pivot_star(sql: &str) -> bool {
     let tokens = crate::lex::tokens(sql, false);
     let mut depth = 0usize;
@@ -50,6 +132,7 @@ pub(crate) fn names(schema: &Schema, sql: &str) -> Vec<String> {
     let mut quoted = None;
     let has_quoted_names = sql.contains('`');
     let mut generated_pivot_names = None;
+    let mut projection_names = None;
     let base: Vec<String> = schema
         .fields()
         .iter()
@@ -83,7 +166,15 @@ pub(crate) fn names(schema: &Schema, sql: &str) -> Vec<String> {
             if identifier || quoted_name || pivot_name {
                 name.clone()
             } else {
-                format!("f{i}_")
+                sql.contains('.')
+                    .then(|| {
+                        projection_names.get_or_insert_with(|| {
+                            projection_field_names(sql, schema.fields().len())
+                        })
+                    })
+                    .and_then(|names| names.get(i))
+                    .and_then(|name| name.clone())
+                    .unwrap_or_else(|| format!("f{i}_"))
             }
         })
         .collect();

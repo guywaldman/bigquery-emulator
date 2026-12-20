@@ -218,6 +218,7 @@ pub fn translate_typed(
     let mut raw_string = false;
     let mut bytes_string = false;
     let mut from_depths = BTreeSet::new();
+    let mut cast_depths = BTreeSet::new();
     while i < chars.len() {
         if i >= next_cancel_check {
             cancellation::check()?;
@@ -556,7 +557,7 @@ pub fn translate_typed(
                 cte_next = false;
             }
             if table {
-                if chars.get(i) == Some(&'(') {
+                if chars.get(i) == Some(&'(') && !(create_table && prior == "TABLE") {
                     out.push_str(&word);
                 } else {
                     out.push_str(&table_name(project, default, &word, &cte_names));
@@ -599,6 +600,7 @@ pub fn translate_typed(
                     "TIMESTAMP"
                         if (create_table && prior != "AS")
                             || (prior == "AS"
+                                && cast_depths.contains(&depth)
                                 && chars[i..].iter().find(|c| !c.is_whitespace())
                                     == Some(&')'))
                             || matches!(
@@ -674,11 +676,15 @@ pub fn translate_typed(
         i += 1;
         if c == '(' {
             depth += 1;
+            if matches!(last_word.as_str(), "CAST" | "SAFE_CAST" | "TRY_CAST") {
+                cast_depths.insert(depth);
+            }
             if depth > 512 {
                 return Err("SQL nesting limit exceeded");
             }
         } else if c == ')' {
             unnest_alias = false;
+            cast_depths.remove(&depth);
             depth = depth.saturating_sub(1);
             while ctes.last().is_some_and(|(_, level)| *level > depth) {
                 let (name, _) = ctes.pop().unwrap();
@@ -1125,7 +1131,7 @@ fn rewrite_typed_array(
             };
             if struct_type && !null_only {
                 let fields = struct_type_fields(&ty[7..ty.len() - 1], 0)?;
-                let converted = struct_cast_inline("__bq_array_item", &fields)?;
+                let converted = struct_cast_inline("__bq_array_item", &fields, false)?;
                 out.push_str(&format!(
                     "list_transform({value}, lambda __bq_array_item: {converted})"
                 ));
@@ -5836,6 +5842,25 @@ fn rewrite_cast(
                 }
                 return Ok(Some(end));
             }
+            if upper == "SAFE_CAST"
+                && (upper_type.starts_with("ARRAY<") || upper_type.starts_with("STRUCT<"))
+                && upper_type
+                    .split("VECTOR")
+                    .skip(1)
+                    .any(|rest| rest.trim_start().starts_with('('))
+            {
+                let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
+                if upper_type.starts_with("ARRAY<") {
+                    let target = structured_type(typ, 0)?;
+                    let binding = names.get(false)?;
+                    out.push_str(&format!("list_extract(list_transform([({value})], lambda {binding}: TRY(CAST({binding} AS {target}))), 1)"));
+                } else {
+                    let target = typ.trim();
+                    let fields = struct_type_fields(&target[7..target.len() - 1], 0)?;
+                    out.push_str(&struct_cast(&value, &fields, true)?);
+                }
+                return Ok(Some(end));
+            }
             if upper == "SAFE_CAST" && upper_type.starts_with("ARRAY<") && upper_type.ends_with('>')
             {
                 let element = typ[6..typ.len() - 1].trim();
@@ -6028,7 +6053,7 @@ fn rewrite_cast(
             {
                 let fields = struct_type_fields(&typ[13..typ.len() - 2], 0)?;
                 let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
-                let converted = struct_cast_inline("__bq_array_item", &fields)?;
+                let converted = struct_cast_inline("__bq_array_item", &fields, false)?;
                 out.push_str(&format!(
                     "list_transform({value}, lambda __bq_array_item: {converted})"
                 ));
@@ -6056,7 +6081,7 @@ fn rewrite_cast(
             let target = typ.trim();
             let fields = struct_type_fields(&target[7..target.len() - 1], 0)?;
             let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
-            out.push_str(&struct_cast(&value, &fields)?);
+            out.push_str(&struct_cast(&value, &fields, false)?);
             return Ok(Some(end));
         }
         if let [arg] = args.as_slice()
@@ -6898,6 +6923,10 @@ fn struct_type_fields(input: &str, depth: usize) -> Result<Vec<(String, String)>
         .collect())
 }
 
+pub fn translate_structured_type(ty: &str) -> Result<String, &'static str> {
+    structured_type(ty, 0)
+}
+
 fn structured_type(ty: &str, depth: usize) -> Result<String, &'static str> {
     let ty = ty.trim();
     if depth > 64 {
@@ -6951,6 +6980,20 @@ fn structured_type(ty: &str, depth: usize) -> Result<String, &'static str> {
             "{}[]",
             structured_type(&ty[6..ty.len() - 1], depth + 1)?
         ))
+    } else if ty.eq_ignore_ascii_case("VECTOR") {
+        Ok("STRUCT(__bq_vector FLOAT[])".into())
+    } else if ty
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("VECTOR("))
+        && ty.ends_with(')')
+    {
+        let dims = ty[7..ty.len() - 1]
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or("invalid VECTOR dimensions")?;
+        Ok(format!("STRUCT(__bq_vector FLOAT[{dims}])"))
     } else {
         struct_scalar_type(ty)
             .map(str::to_string)
@@ -7048,12 +7091,18 @@ fn map_cast_field(
     rewrite_functions_nested(&format!("CAST({value} AS {target})"), depth + 1, names)
 }
 
-fn struct_cast_inline(value: &str, fields: &[(String, String)]) -> Result<String, &'static str> {
+fn struct_cast_inline(
+    value: &str,
+    fields: &[(String, String)],
+    safe: bool,
+) -> Result<String, &'static str> {
     let mut output = Vec::new();
     for (index, (name, ty)) in fields.iter().enumerate() {
         let field = format!("struct_extract_at({value}, {})", index + 1);
         let converted = if ty == "STRUCT(__bq_bignumeric VARCHAR)" {
             format!("bq_internal.`big_cast`({field}, false, false, false)")
+        } else if safe && ty.starts_with("STRUCT(__bq_vector FLOAT[") {
+            format!("TRY(CAST({field} AS {ty}))")
         } else if ty.starts_with("STRUCT(") && ty.ends_with(')') {
             let chars: Vec<char> = ty[6..].chars().collect();
             let (parts, _) = function_args(&chars, 0)?;
@@ -7067,9 +7116,12 @@ fn struct_cast_inline(value: &str, fields: &[(String, String)]) -> Result<String
                     Ok((name.to_string(), ty.to_string()))
                 })
                 .collect::<Result<Vec<_>, &'static str>>()?;
-            struct_cast_inline(&field, &nested)?
+            struct_cast_inline(&field, &nested, safe)?
         } else {
-            format!("CAST({field} AS {ty})")
+            format!(
+                "{}({field} AS {ty})",
+                if safe { "TRY_CAST" } else { "CAST" }
+            )
         };
         output.push(format!("`{name}` := {converted}"));
     }
@@ -7088,8 +7140,12 @@ fn struct_cast_inline(value: &str, fields: &[(String, String)]) -> Result<String
     ))
 }
 
-fn struct_cast(value: &str, fields: &[(String, String)]) -> Result<String, &'static str> {
-    let expression = struct_cast_inline("__bq_cast_value", fields)?;
+fn struct_cast(
+    value: &str,
+    fields: &[(String, String)],
+    safe: bool,
+) -> Result<String, &'static str> {
+    let expression = struct_cast_inline("__bq_cast_value", fields, safe)?;
     Ok(format!(
         "(SELECT {expression} FROM (SELECT {value} AS __bq_cast_value))"
     ))

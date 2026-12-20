@@ -140,6 +140,14 @@ pub(super) fn execute(
     config: &Value,
     tokens: &[crate::lex::Token],
 ) -> Result<bool> {
+    if tokens
+        .iter()
+        .take(4)
+        .any(|t| !t.quoted && t.text.eq_ignore_ascii_case("PROPERTY"))
+        && graph::execute(engine, project, default, sql)?
+    {
+        return Ok(true);
+    }
     let first = googlesql::first_keyword(sql);
     let is_create = first.eq_ignore_ascii_case("CREATE");
     let is_drop = first.eq_ignore_ascii_case("DROP");
@@ -326,6 +334,14 @@ pub(super) fn execute(
             words.push((sql.len(), sql.len(), "END"));
             words.len() - 1
         }
+        None if tokens
+            .iter()
+            .any(|token| !token.quoted && token.text.eq_ignore_ascii_case("VECTOR"))
+            && !words.iter().any(|(_, _, kind)| *kind == "AS") =>
+        {
+            words.push((sql.len(), sql.len(), "END"));
+            words.len() - 1
+        }
         None if tokens.windows(2).any(|tokens| {
             !tokens[0].quoted
                 && (tokens[0].text.eq_ignore_ascii_case("STRING")
@@ -440,11 +456,15 @@ pub(super) fn execute(
     let mut range_types = Vec::new();
     let mut constraints = Vec::new();
     let mut depth = 0usize;
+    let mut vector_type_end = 0;
     for (index, token) in tokens
         .iter()
         .enumerate()
         .filter(|(_, token)| token.start >= name_end && token.end <= ddl_sql.len())
     {
+        if token.start < vector_type_end {
+            continue;
+        }
         if token.text == "(" && !token.quoted {
             depth += 1;
             continue;
@@ -452,6 +472,69 @@ pub(super) fn execute(
         if token.text == ")" && !token.quoted {
             depth = depth.saturating_sub(1);
             continue;
+        }
+        if depth == 1
+            && !token.quoted
+            && (token.text.eq_ignore_ascii_case("ARRAY")
+                || token.text.eq_ignore_ascii_case("STRUCT"))
+            && tokens.get(index + 1).is_some_and(|t| t.text == "<")
+        {
+            let mut nesting = 0usize;
+            let mut end = None;
+            for item in &tokens[index + 1..] {
+                if item.start >= ddl_sql.len() {
+                    break;
+                }
+                if item.quoted {
+                    continue;
+                }
+                if item.text == "<" {
+                    nesting += 1;
+                }
+                if item.text == ">" && nesting > 0 {
+                    nesting -= 1;
+                    if nesting == 0 {
+                        end = Some(item.end);
+                        break;
+                    }
+                }
+            }
+            let end = end.ok_or_else(|| invalid("invalid nested type"))?;
+            let typ = &sql[token.start..end];
+            if typ.to_ascii_uppercase().contains("VECTOR") {
+                let physical = googlesql::translate_structured_type(typ).map_err(invalid)?;
+                let mut marker = format!("__bq_declared_vector_{}", range_types.len());
+                while sql.to_ascii_lowercase().contains(&marker) {
+                    marker.push('_');
+                }
+                range_types.push((marker.clone(), physical));
+                replacements.push((token.start, end, marker));
+                vector_type_end = end;
+                continue;
+            }
+        }
+        if depth == 1
+            && !token.quoted
+            && token.text.eq_ignore_ascii_case("VECTOR")
+            && index >= 2
+            && matches!(tokens[index - 2].text.as_str(), "(" | ",")
+        {
+            let end = if tokens.get(index + 1).is_some_and(|t| t.text == "(") {
+                if !tokens.get(index + 3).is_some_and(|t| t.text == ")") {
+                    return Err(invalid("invalid VECTOR type"));
+                }
+                tokens[index + 3].end
+            } else {
+                token.end
+            };
+            let physical =
+                googlesql::translate_structured_type(&sql[token.start..end]).map_err(invalid)?;
+            let mut marker = format!("__bq_declared_vector_{}", range_types.len());
+            while sql.to_ascii_lowercase().contains(&marker) {
+                marker.push('_');
+            }
+            range_types.push((marker.clone(), physical));
+            replacements.push((token.start, end, marker));
         }
         if !token.quoted
             && ["NUMERIC", "DECIMAL"]

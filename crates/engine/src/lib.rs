@@ -23,6 +23,9 @@ mod generate_array;
 mod geo;
 #[cfg(feature = "geo")]
 mod geo_info;
+mod graph;
+mod graph_pipeline;
+mod graph_query;
 mod grouping_order;
 mod hashes;
 mod history;
@@ -424,6 +427,7 @@ impl Engine {
             db.execute_batch("SET GLOBAL TimeZone='UTC'")?;
         }
         db.execute_batch("SET enable_external_access=false; SET GLOBAL default_null_order='NULLS_FIRST_ON_ASC_LAST_ON_DESC'; SET lock_configuration=true; CREATE TABLE IF NOT EXISTS bq_datasets (project VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,name)); CREATE TABLE IF NOT EXISTS bq_routines (project VARCHAR, dataset VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,dataset,name)); CREATE TABLE IF NOT EXISTS bq_empty_tables (project VARCHAR, dataset VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,dataset,name))")?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS bq_property_graphs (project VARCHAR, dataset VARCHAR, name VARCHAR, definition VARCHAR, PRIMARY KEY(project,dataset,name))")?;
         let partitions_present = partition::initialize(&db)?;
         bignumeric::install(&db)?;
         numeric_functions::install(&db)?;
@@ -1211,6 +1215,29 @@ impl Engine {
             .pointer("/defaultDataset/projectId")
             .and_then(Value::as_str)
             .unwrap_or(p);
+        let has_graph = mode == QueryMode::GoogleSql
+            && sql.as_bytes().windows(5).enumerate().any(|(i, w)| {
+                let bytes = sql.as_bytes();
+                let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+                w.eq_ignore_ascii_case(b"GRAPH")
+                    && (i == 0 || !ident(bytes[i - 1]))
+                    && (bytes.get(i + 5).is_none_or(|b| !ident(*b))
+                        || bytes[i..]
+                            .get(..11)
+                            .is_some_and(|v| v.eq_ignore_ascii_case(b"GRAPH_TABLE")))
+            });
+        let pipeline_sql = if has_graph {
+            graph_pipeline::rewrite(sql)
+        } else {
+            None
+        };
+        let sql = pipeline_sql.as_deref().unwrap_or(sql);
+        let graph_sql = if has_graph {
+            graph_query::rewrite(self, default_project, default, sql)?
+        } else {
+            None
+        };
+        let sql = graph_sql.as_deref().unwrap_or(sql);
         if let Some(name) = assertion.as_ref().and_then(|a| a.parameter.as_deref()) {
             let parameter = config["queryParameters"]
                 .as_array()

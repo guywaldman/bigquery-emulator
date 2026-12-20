@@ -155,7 +155,9 @@ fn arrow_field_inner(field: &arrow_schema::Field, nested: bool) -> Value {
     }
     .unwrap_or_else(|| field.name().clone());
     let (typ, mode) = match field.data_type() {
-        DataType::List(child) | DataType::LargeList(child) => (child.data_type(), "REPEATED"),
+        DataType::List(child) | DataType::LargeList(child) | DataType::FixedSizeList(child, _) => {
+            (child.data_type(), "REPEATED")
+        }
         other => (other, "NULLABLE"),
     };
     if let DataType::Struct(fields) = typ
@@ -179,7 +181,9 @@ fn arrow_field_inner(field: &arrow_schema::Field, nested: bool) -> Value {
         return serde_json::json!({"name":name_out,"type":"RANGE","mode":mode,"rangeElementType":{"type":element["type"]}});
     }
     let logical_field = match field.data_type() {
-        DataType::List(child) | DataType::LargeList(child) => child.as_ref(),
+        DataType::List(child) | DataType::LargeList(child) | DataType::FixedSizeList(child, _) => {
+            child.as_ref()
+        }
         _ => field,
     };
     let name = if let Some(name) = logical_field
@@ -309,6 +313,12 @@ fn parameter_inner(typ: &Value, value: &Value, depth: usize) -> Result<duckdb::t
         return Ok(V::Null);
     }
     let invalid = || Error::Invalid(format!("Invalid {name} parameter value"));
+    if name == "FLOAT32" && raw.is_number() {
+        return raw
+            .as_f64()
+            .map(|value| V::Float(value as f32))
+            .ok_or_else(invalid);
+    }
     if matches!(name.as_str(), "FLOAT64" | "FLOAT") && raw.is_number() {
         return raw.as_f64().map(Into::into).ok_or_else(invalid);
     }
@@ -316,6 +326,7 @@ fn parameter_inner(typ: &Value, value: &Value, depth: usize) -> Result<duckdb::t
     match name.as_str() {
         "INT64" | "INTEGER" => value.parse::<i64>().map(Into::into).map_err(|_| invalid()),
         "UINT64" => value.parse::<u64>().map(Into::into).map_err(|_| invalid()),
+        "FLOAT32" => value.parse::<f32>().map(V::Float).map_err(|_| invalid()),
         "FLOAT64" | "FLOAT" => value.parse::<f64>().map(Into::into).map_err(|_| invalid()),
         "BOOL" | "BOOLEAN" => {
             if value.eq_ignore_ascii_case("true") {
@@ -668,6 +679,7 @@ fn scalar_sql_type(name: &str) -> Option<&'static str> {
         "BYTES" => "BLOB",
         "INTEGER" | "INT64" => "BIGINT",
         "UINT64" => "UBIGINT",
+        "FLOAT32" => "FLOAT",
         "FLOAT" | "FLOAT64" => "DOUBLE",
         "BOOLEAN" | "BOOL" => "BOOLEAN",
         "DATE" => "DATE",

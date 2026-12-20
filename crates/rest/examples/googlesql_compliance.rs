@@ -22,6 +22,7 @@ async fn main() {
         .unwrap();
     eprintln!("GOOGLESQL_NULL_ARRAYS=1");
     eprintln!("GOOGLESQL_UINT64_PARAMETERS=1");
+    eprintln!("GOOGLESQL_FLOAT32_PARAMETERS=1");
     eprintln!("REST http://{}", listener.local_addr().unwrap());
     axum::serve(listener, app).await.unwrap();
 }

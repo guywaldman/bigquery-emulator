@@ -244,3 +244,5 @@ fn read_only_engine() -> bq_engine::Engine {
     }
     ENGINE.with(Clone::clone)
 }
+
+mod graph_query;

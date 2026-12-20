@@ -214,12 +214,24 @@ impl Engine {
             if empty_tables > 0 && !cascade {
                 return Err(Error::Conflict("Dataset is not empty".into()));
             }
+            let graphs: i64 = db.query_row(
+                "SELECT count(*) FROM bq_property_graphs WHERE project=? AND dataset=?",
+                params![p, d],
+                |row| row.get(0),
+            )?;
+            if graphs > 0 && !cascade {
+                return Err(Error::Conflict("Dataset is not empty".into()));
+            }
             db.execute_batch(&format!(
                 "DROP SCHEMA {} {}",
                 ident(&ns(p, d)),
                 if cascade { "CASCADE" } else { "RESTRICT" }
             ))?;
             super::partition::remove_dataset(&db, p, d)?;
+            db.execute(
+                "DELETE FROM bq_property_graphs WHERE project=? AND dataset=?",
+                params![p, d],
+            )?;
             db.execute(
                 "DELETE FROM bq_empty_tables WHERE project=? AND dataset=?",
                 params![p, d],

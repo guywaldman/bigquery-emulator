@@ -12,6 +12,8 @@ import urllib.parse
 import urllib.request
 
 from query_request import fetch_pages, query, query_failed
+from fixture_names import depends_on_failed_fixture, fixture_name
+from proto_fixture import eligible_query, fixture_reference, map_fixture
 
 from expected_values import (
     Unsupported,
@@ -46,6 +48,7 @@ parser.add_argument("checkout", type=pathlib.Path)
 parser.add_argument("--output-dir", type=pathlib.Path, required=True)
 parser.add_argument("--server-binary", type=pathlib.Path)
 parser.add_argument("--file", action="append", default=[])
+parser.add_argument("--mapped-proto-fixtures", action="store_true")
 options = parser.parse_args()
 root = options.checkout
 revision = subprocess.check_output(
@@ -156,38 +159,7 @@ def safety(sql):
     return None
 
 
-def fixture_name(sql):
-    match = re.match(
-        r"\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(?:AGGREGATE\s+)?(?:TABLE\s+FUNCTION|TABLE|VIEW|FUNCTION|CONSTANT)\s+(?:IF\s+NOT\s+EXISTS\s+)?(`[^`]+`|[\w.]+)",
-        sql,
-        re.I,
-    )
-    return match.group(1).strip("`").split(".")[-1] if match else None
-
-
-def depends_on_failed_fixture(sql, fixtures):
-    failed = [
-        f
-        for f in fixtures
-        if f.get("failed")
-        or f["status"] == "skip"
-        or f["status"] == 0
-        or isinstance(f["status"], int)
-        and f["status"] >= 400
-    ]
-    names = {f["name"] for f in failed if f.get("name")}
-    if any(
-        re.search(r"(?<![\w])" + re.escape(name) + r"(?![\w])", sql, re.I)
-        for name in names
-    ):
-        return True
-    # An unnamed failed setup cannot be attributed to a specific referenced object.
-    return any(not f.get("name") for f in failed) and bool(
-        re.search(r"\b(?:FROM|JOIN|UPDATE|INTO|TABLE)\b", sql, re.I)
-    )
-
-
-def prepare_fixture(url, dataset, setup_ok, sql):
+def prepare_fixture(url, dataset, setup_ok, sql, contents=""):
     reason = safety(sql)
     entry = {"sql": sql[:200], "name": fixture_name(sql)}
     if not setup_ok or reason or not sql:
@@ -202,12 +174,19 @@ def prepare_fixture(url, dataset, setup_ok, sql):
             "maxResults": 100,
         },
     )
-    return {
+    entry = {
         **entry,
         "status": status,
         "error": str(result.get("error") or result.get("errors") or "")[:200],
         "failed": query_failed(url, status, result) is not False,
     }
+    if status == 400 and entry["failed"] and options.mapped_proto_fixtures:
+        mapped = map_fixture(sql, contents, root)
+        if mapped:
+            adapted = prepare_fixture(url, dataset, setup_ok, mapped[0])
+            if adapted.get("failed") is False:
+                return {**adapted, "native_failure": entry, "mapped_proto_fields": mapped[1]}
+    return entry
 
 
 def may_mutate(sql):
@@ -254,6 +233,7 @@ try:
     url = m[1] + "/bigquery/v2/projects/p/queries"
     null_arrays_visible = "GOOGLESQL_NULL_ARRAYS=1" in (base / "final-server.log").read_text()
     unsigned_parameters_supported = "GOOGLESQL_UINT64_PARAMETERS=1" in (base / "final-server.log").read_text()
+    float32_parameters_supported = "GOOGLESQL_FLOAT32_PARAMETERS=1" in (base / "final-server.log").read_text()
     counts = collections.Counter()
     verification_flags = collections.Counter()
     per = {}
@@ -300,7 +280,7 @@ try:
                         active_session = start_session(url)
                         setup_ok = setup_ok and active_session is not None
                     fixture = [
-                        prepare_fixture(url, ds, setup_ok, statement)
+                        prepare_fixture(url, ds, setup_ok, statement, contents)
                         for statement in fixture_sql
                     ]
                     dirty = False
@@ -320,7 +300,7 @@ try:
                             + "\n"
                         )
                     fixture_sql.append(sql)
-                    fixture.append(prepare_fixture(url, ds, setup_ok, sql))
+                    fixture.append(prepare_fixture(url, ds, setup_ok, sql, contents))
                     continue
                 if not n:
                     continue
@@ -328,8 +308,12 @@ try:
                 counts["extracted"] += 1
 
                 flags = {}
+                adapted = [f for f in fixture if f.get("mapped_proto_fields") and
+                           fixture_reference(sql, f["name"]) is not None]
 
                 def record(k, detail=""):
+                    if adapted:
+                        k = "adapted_" + k
                     c[k] += 1
                     counts[k] += 1
                     row = {
@@ -396,7 +380,7 @@ try:
                     else:
                         try:
                             params = [
-                                parameter_from_field(field, value, pd, unsigned_parameters_supported)
+                                parameter_from_field(field, value, pd, unsigned_parameters_supported, float32_parameters_supported)
                                 for field, value in zip(fs, rr[0]["f"])
                             ]
                         except Unsupported as exc:
@@ -407,6 +391,11 @@ try:
                     continue
                 if not ex:
                     record("skip_no_expected")
+                    continue
+                if adapted and (ex.startswith("ERROR:") or may_mutate(sql) or
+                                not all(fixture_reference(sql, f["name"]) for f in adapted) or
+                                not all(eligible_query(sql, ex, f["mapped_proto_fields"], f["name"]) for f in adapted)):
+                    record("unverified_ineligible", "mapped proto fixture: successful scalar or populated-field SELECT only")
                     continue
                 c["executed"] += 1
                 counts["executed"] += 1
@@ -605,13 +594,14 @@ try:
                 "fixture_history": fixture_history,
                 "dataset_resets": reset_count,
             }
-            print("[adapter]" if options.server_binary else "[rest]", f.name, dict(c), "fixtures", len(fixture), flush=True)
+            print("[adapter]" if null_arrays_visible else "[rest]", f.name, dict(c), "fixtures", len(fixture), flush=True)
     (base / "final-report.json").write_text(
         json.dumps(
             {
                 "files": len(files),
                 "null_arrays_visible": null_arrays_visible,
                 "unsigned_parameters_supported": unsigned_parameters_supported,
+                "float32_parameters_supported": float32_parameters_supported,
                 "counts": counts,
                 "verification_flags": verification_flags,
                 "per_file": per,

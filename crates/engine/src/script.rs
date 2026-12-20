@@ -870,13 +870,13 @@ impl Runner<'_> {
             let Some(target) = tokens.get(index) else {
                 continue;
             };
+            let create_target = is_create && i == 2;
             if tokens
                 .get(index + 1)
-                .is_some_and(|t| !t.quoted && (t.text == "." || t.text == "("))
+                .is_some_and(|t| !t.quoted && (t.text == "." || t.text == "(" && !create_target))
             {
                 continue;
             }
-            let create_target = is_create && i == 2;
             let key = target.text.to_ascii_lowercase();
             if (!create_target && !tables.contains(&key))
                 || (!session

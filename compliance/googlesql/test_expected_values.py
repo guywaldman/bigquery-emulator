@@ -36,6 +36,16 @@ def response(fields, rows):
 
 
 class ExpectedValuesTest(unittest.TestCase):
+    def test_float32_array_parameter_requires_adapter_capability(self):
+        field = {"name": "arr_param", "type": "FLOAT", "mode": "REPEATED"}
+        cell = {"v": [{"v": "7"}, {"v": "8"}]}
+        directive = "ARRAY<FLOAT>[7.0, 8.0] AS arr_param"
+        fallback = parameter_from_field(field, cell, directive)
+        self.assertEqual(fallback["parameterType"]["arrayType"]["type"], "FLOAT64")
+        param = parameter_from_field(field, cell, directive, float32_literals=True)
+        self.assertEqual(param["parameterType"], {"type": "ARRAY", "arrayType": {"type": "FLOAT32"}})
+        ordinary = parameter_from_field(field, cell, "ARRAY<FLOAT64>[7,8] AS arr_param", float32_literals=True)
+        self.assertEqual(ordinary["parameterType"]["arrayType"]["type"], "FLOAT64")
     def test_function_errors_require_matching_reason_and_function(self):
         def error(message, reason="invalidQuery"):
             return {"error": {"message": message, "errors": [{"reason": reason}]}}

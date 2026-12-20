@@ -560,7 +560,7 @@ def verified_error(expected, status, response, sql=""):
     return bool(match and message == f"Array index {int(match[1])} is out of bounds")
 
 
-def parameter_from_field(field, cell, directive, unsigned_literals=False):
+def parameter_from_field(field, cell, directive, unsigned_literals=False, float32_literals=False):
     aliases = {"INTEGER": "INT64", "FLOAT": "FLOAT64", "BOOLEAN": "BOOL", "RECORD": "STRUCT"}
     scalars = {
         "INT64", "FLOAT64", "BOOL", "STRING", "BYTES", "NUMERIC", "BIGNUMERIC",
@@ -655,11 +655,18 @@ def parameter_from_field(field, cell, directive, unsigned_literals=False):
             or (field.get("type") == "INTEGER" and len(explicit) == 1
                 and (value is None or integer is not None and 0 <= integer < (1 << 64)))):
             return {"name": field["name"], "parameterType": {"type": "UINT64"}, "parameterValue": {"value": None if value is None else str(integer)}}
-    return {
+    result = {
         "name": field["name"],
         "parameterType": parameter_type(field),
         "parameterValue": parameter_value(field, cell),
     }
+    if float32_literals and field.get("type") == "FLOAT" and field.get("mode") == "REPEATED":
+        name = re.escape(field.get("name", ""))
+        matches = [re.fullmatch(r"\s*ARRAY\s*<\s*FLOAT\s*>\s*\[(.*?)\]\s+(?:AS\s+)?`?" + name + r"`?\s*", part, re.I | re.S) for part in split_items(directive)]
+        matches = [match for match in matches if match]
+        if len(matches) == 1 and all(re.fullmatch(r"\s*(?:NULL|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*", item, re.I) for item in split_items(matches[0][1])):
+            result["parameterType"]["arrayType"] = {"type": "FLOAT32"}
+    return result
 
 
 def string_array_literal_parameter(directive):

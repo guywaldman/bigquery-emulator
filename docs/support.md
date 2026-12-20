@@ -7,6 +7,7 @@ The emulator implements a subset of BigQuery. API discovery includes methods tha
 | REST API | Projects, datasets, tables, views, routines, row insertion and query, load, copy and extract jobs | Dataset undelete and models |
 | Storage API | Storage Read and Write over gRPC with Arrow and Avro reads and protobuf and Arrow writes in the full build | Historical reads use retained in-memory snapshots |
 | GoogleSQL | Parameters, arrays, structs, joins, CTEs, windows, scripts, sessions, `MERGE` and wildcard tables with `_TABLE_SUFFIX` | Persistent DDL with script variables or transactions is unsupported. Wildcards match at most 1,000 tables |
+| Property graphs | Graph DDL, node and fixed multi-hop matching, repeated node variables, single and anchored optional matches, filters and basic projections | Reused edge variables, optional match chains, dynamic labels, graph element values and most GQL pipeline operations are unsupported |
 | Security | IAM and row access policy metadata | Policies do not enforce access and permission checks do not evaluate them |
 | External tables | Metadata and some schema detection | Reading or querying external tables |
 | Table layout | Time and integer-range partitioning and up to four clustering columns | Partition-scoped `WRITE_TRUNCATE` |

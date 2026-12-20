@@ -735,27 +735,27 @@ fn execute_query(
     write_destination: bool,
     googlesql_results: bool,
 ) -> bq_engine::Result<(Value, Value, Vec<arrow_array::RecordBatch>)> {
-    fn unsigned_parameter(typ: &Value, depth: usize) -> bool {
+    fn adapter_parameter(typ: &Value, depth: usize) -> bool {
         if depth > 32 {
             return false;
         }
         typ["type"]
             .as_str()
-            .is_some_and(|t| t.eq_ignore_ascii_case("UINT64"))
+            .is_some_and(|t| t.eq_ignore_ascii_case("UINT64") || t.eq_ignore_ascii_case("FLOAT32"))
             || typ
                 .get("arrayType")
-                .is_some_and(|child| unsigned_parameter(child, depth + 1))
+                .is_some_and(|child| adapter_parameter(child, depth + 1))
             || typ["structTypes"].as_array().is_some_and(|fields| {
                 fields
                     .iter()
-                    .any(|field| unsigned_parameter(&field["type"], depth + 1))
+                    .any(|field| adapter_parameter(&field["type"], depth + 1))
             })
     }
     if !googlesql_results
         && q["queryParameters"].as_array().is_some_and(|params| {
             params
                 .iter()
-                .any(|param| unsigned_parameter(&param["parameterType"], 0))
+                .any(|param| adapter_parameter(&param["parameterType"], 0))
         })
     {
         return Err(bq_engine::Error::InvalidQuery(
