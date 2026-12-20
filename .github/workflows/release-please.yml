@@ -68,32 +68,33 @@ jobs:
         with:
           ref: ${{ needs.release-please.outputs.sha || github.sha }}
           persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          cache-dependency-glob: uv.lock
       - name: Build and package Linux image and binary
         if: runner.os == 'Linux'
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.release-please.outputs.tag }}
-          PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
           FLAVOR: ${{ matrix.flavor }}
           TARGET: ${{ matrix.platform.target }}
           ARCH: ${{ matrix.platform.arch }}
         run: |
           image="localhost/bq-release:$FLAVOR-$ARCH"
           docker buildx build --load --provenance=false --build-arg "FEATURES=$FLAVOR" --build-arg CARGO_BUILD_JOBS=2 --tag "$image" .
-          "$PYTHON" scripts/release.py --version "$RELEASE_TAG" --flavor "$FLAVOR" --target "$TARGET" --output dist --image "$image"
+          uv run --locked --no-dev scripts/release.py --version "$RELEASE_TAG" --flavor "$FLAVOR" --target "$TARGET" --output dist --image "$image"
       - name: Build and package native binary
         if: runner.os != 'Linux'
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.release-please.outputs.tag }}
-          PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
           FLAVOR: ${{ matrix.flavor }}
           TARGET: ${{ matrix.platform.target }}
         run: |
           cargo build --locked --profile dist --no-default-features --features "$FLAVOR"
           binary=target/dist/bigquery-emulator
           if [ "$RUNNER_OS" = Windows ]; then binary="$binary.exe"; fi
-          "$PYTHON" scripts/release.py --version "$RELEASE_TAG" --flavor "$FLAVOR" --target "$TARGET" --output dist --binary "$binary"
+          uv run --locked --no-dev scripts/release.py --version "$RELEASE_TAG" --flavor "$FLAVOR" --target "$TARGET" --output dist --binary "$binary"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-${{ matrix.platform.target }}-${{ matrix.flavor }}
@@ -111,6 +112,9 @@ jobs:
         with:
           ref: ${{ needs.release-please.outputs.sha || github.sha }}
           persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          cache-dependency-glob: uv.lock
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-*-*-*
@@ -118,7 +122,7 @@ jobs:
           merge-multiple: true
       - name: Verify assets and image manifests
         run: |
-          version=$(python3 scripts/release-assets.py dist)
+          version=$(uv run --locked --no-dev scripts/release-assets.py dist)
           (cd dist && sha256sum --check SHA256SUMS)
           scripts/publish-images.sh assemble "$version" dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

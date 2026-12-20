@@ -21,7 +21,7 @@ options = parser.parse_args()
 revision = subprocess.check_output(
     ["git", "-C", str(options.checkout), "rev-parse", "HEAD"], text=True
 ).strip()
-if revision != "0a80a3b976a6e2e3f892ed615e63ee9c72ea8a3e":
+if revision != Path(__file__).with_name("REVISION").read_text().strip():
     raise SystemExit(f"Unexpected GoogleSQL revision: {revision}")
 import base64
 import collections

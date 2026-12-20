@@ -39,7 +39,7 @@ proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(24))]
     #[test]
     fn interval_roundtrip(days in -1000i32..1000, hours in 0u32..24, minutes in 0u32..60, seconds in 0u32..60) {
-        let engine = bq_engine::Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let value = format!("0-0 {days} {hours}:{minutes}:{seconds}");
         let config = json!({"queryParameters":[{"name":"i","parameterType":{"type":"INTERVAL"},"parameterValue":{"value":value}}]});
         let result = engine.query("p", "SELECT @i AS i", &config).unwrap();
@@ -308,7 +308,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(24))]
     #[test]
     fn bignumeric_integer_product_matches_i128(a in any::<i64>(), b in any::<i32>()) {
-        let engine = bq_engine::Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let config = json!({"queryParameters":[
             {"name":"a","parameterType":{"type":"BIGNUMERIC"},"parameterValue":{"value":a.to_string()}},
             {"name":"b","parameterType":{"type":"INT64"},"parameterValue":{"value":b.to_string()}}
@@ -339,7 +339,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
     #[test]
     fn bignumeric_full_precision_identity(fraction in 1u128..10u128.pow(38), negative in any::<bool>()) {
-        let engine = bq_engine::Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let input = format!("{}0.{fraction:038}", if negative { "-" } else { "" });
         let config = json!({"queryParameters":[{"name":"n","parameterType":{"type":"BIGNUMERIC"},"parameterValue":{"value":input}}]});
         let result = engine.query("p", "SELECT @n * 1 AS p, @n / 1 AS q", &config).unwrap();
@@ -353,7 +353,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(12))]
     #[test]
     fn bignumeric_generated_overflow(ulp in 1u16..1000, negative in any::<bool>()) {
-        let engine = bq_engine::Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let limit = if negative { "-578960446186580977117854925043439539266.34992332820282019728792003956564819968" } else { "578960446186580977117854925043439539266.34992332820282019728792003956564819967" };
         let step = format!("{}0.{ulp:038}", if negative { "-" } else { "" });
         let config = json!({"queryParameters":[

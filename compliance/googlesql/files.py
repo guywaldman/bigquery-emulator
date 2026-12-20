@@ -49,7 +49,7 @@ root = options.checkout
 revision = subprocess.check_output(
     ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
 ).strip()
-if revision != "0a80a3b976a6e2e3f892ed615e63ee9c72ea8a3e":
+if revision != pathlib.Path(__file__).with_name("REVISION").read_text().strip():
     raise SystemExit(f"Unexpected GoogleSQL revision: {revision}")
 base = options.output_dir
 base.mkdir(parents=True, exist_ok=True)
@@ -637,7 +637,7 @@ try:
                 "fixture_history": fixture_history,
                 "dataset_resets": reset_count,
             }
-            print(f.name, dict(c), "fixtures", len(fixture), flush=True)
+            print("[adapter]" if options.server_binary else "[rest]", f.name, dict(c), "fixtures", len(fixture), flush=True)
     (base / "final-report.json").write_text(
         json.dumps(
             {

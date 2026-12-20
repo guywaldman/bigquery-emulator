@@ -1,10 +1,40 @@
 # bigquery-emulator
 
-Run BigQuery-style queries and test client integrations locally with REST and Storage gRPC APIs. The emulator implements a subset of BigQuery. See [feature support](docs/support.md) for coverage and limitations.
+A local BigQuery emulator for development and testing. The goal is fast queries and full BigQuery compatibility.
 
-## Install
+Binaries and Docker images will be available with the first stable release. Until then, [build from source](#build-from-source).
 
-### Source
+The slim build includes REST, scripts, CSV and NDJSON with gzip. The default full build includes everything in slim plus Storage gRPC, Avro, Parquet, GCS, geography, collation and JavaScript support. See the [support overview](./docs/support.md) for details.
+
+## Binary
+
+**Homebrew**
+
+```sh
+brew install guywaldman/tap/bigquery-emulator
+```
+
+**Installer**
+
+```sh
+curl -fsSL https://github.com/guywaldman/bigquery-emulator/releases/latest/download/install.sh | sh
+```
+
+The Linux and macOS installer verifies checksums and installs the full build by default. For the slim build, use `sh -s -- slim`. Add `~/.local/bin` to your `PATH` if needed.
+
+Download archives directly from [GitHub Releases](https://github.com/guywaldman/bigquery-emulator/releases). Builds target Linux and macOS on x86-64 and ARM64, and Windows on x86-64.
+
+## Docker Image
+
+Run the full image.
+
+```sh
+docker run --rm -p 127.0.0.1:9050:9050 -p 127.0.0.1:9060:9060 ghcr.io/guywaldman/bigquery-emulator:latest
+```
+
+> Use the `slim` tag for the lightweight build.
+
+## Build from Source
 
 Install Rust, Cargo and a C++ compiler, then run
 
@@ -12,44 +42,11 @@ Install Rust, Cargo and a C++ compiler, then run
 cargo run --locked --release
 ```
 
-Release packages and images become available after the first stable release.
-
-### Homebrew
-
-Install the full build on Linux and macOS from the [Homebrew tap](https://github.com/guywaldman/homebrew-tap).
-
-```sh
-brew install guywaldman/tap/bigquery-emulator
-```
-
-### Installer
-
-On Linux and macOS, install the full build to `~/.local/bin` with checksum verification.
-
-```sh
-curl -fsSL https://github.com/guywaldman/bigquery-emulator/releases/latest/download/install.sh | sh
-```
-
-For the slim build, append `-s -- slim` to `sh`. Add `~/.local/bin` to your `PATH` if needed.
-
-### Archives
-
-[Release archives and checksums](https://github.com/guywaldman/bigquery-emulator/releases/latest) include full and slim builds for Linux and macOS on x86-64 and ARM64, and Windows on x86-64. Verify downloads with `SHA256SUMS`.
-
-### Docker
-
-Run the full image with loopback port bindings.
-
-```sh
-docker run --rm -p 127.0.0.1:9050:9050 -p 127.0.0.1:9060:9060 ghcr.io/guywaldman/bigquery-emulator:latest
-```
-
-Use `ghcr.io/guywaldman/bigquery-emulator:slim` for REST without Storage gRPC.
-To build locally, run `docker build -t bigquery-emulator .` and use that image name.
+Build the Docker image with `docker build -t bigquery-emulator .` and substitute `bigquery-emulator` for the image name in the `docker run` command above.
 
 ## Run a query
 
-Start `bigquery-emulator` after installation. State is in memory by default. Use `bigquery-emulator --database local.db` to persist it. The source command accepts the same options after `--`.
+After installing a binary, start it with `bigquery-emulator`. The `docker run` and `cargo run` commands above already start the server. State is in memory by default. Use `bigquery-emulator --database local.db` to persist it. The source command accepts the same options after `--`.
 
 REST listens at `http://127.0.0.1:9050/bigquery/v2/` and Storage gRPC at `127.0.0.1:9060` in the full build.
 
@@ -63,7 +60,7 @@ Use trusted clients and SQL. Listeners are plaintext and anonymous by default. `
 
 ## Development
 
-Run `cargo test --locked --workspace` for Rust tests and `python3 e2e/run.py` for SDK tests. The latter requires uv, Go and Cargo. See the [GoogleSQL](compliance/googlesql/README.md) and [BigQuery and Storage](compliance/bigquery/README.md) compliance suites and [release setup](docs/releasing.md).
+See [CONTRIBUTING.md](./CONTRIBUTING.md).
 
 ## Architecture
 

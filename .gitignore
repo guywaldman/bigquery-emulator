@@ -1,3 +1,4 @@
 target/
+.venv/
 /exports/
 **/__pycache__/

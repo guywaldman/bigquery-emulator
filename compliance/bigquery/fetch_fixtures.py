@@ -2,10 +2,18 @@
 
 import argparse
 import hashlib
+import gzip
 import tempfile
 import json
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
+
+
+def open_url(url):
+    return urlopen(
+        Request(url, headers={"User-Agent": "bigquery-emulator fixture fetcher", "Accept": "*/*"}),
+        timeout=60,
+    )
 
 
 def fetch(url, path, sha256=None):
@@ -19,8 +27,9 @@ def fetch(url, path, sha256=None):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
         temporary = Path(output.name)
         try:
-            with urlopen(url, timeout=60) as response:
-                while chunk := response.read(1024 * 1024):
+            with open_url(url) as response:
+                source = gzip.GzipFile(fileobj=response) if response.headers.get("Content-Encoding") == "gzip" else response
+                while chunk := source.read(1024 * 1024):
                     output.write(chunk)
         except BaseException:
             temporary.unlink(missing_ok=True)
@@ -36,7 +45,9 @@ def fetch(url, path, sha256=None):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
-    target = parser.parse_args().directory
+    parser.add_argument("--storage", action="store_true")
+    args = parser.parse_args()
+    target = args.directory
     fetch(
         "https://gist.githubusercontent.com/zross/ab72ba3250a3ee58e4e7/raw/shakespeare.csv",
         target / "shakespeare.csv",
@@ -46,15 +57,19 @@ def main():
         "https://raw.githubusercontent.com/arcee123/GIS_GEOJSON_CENSUS_TRACTS/be37b84671cdedc632ae732fd3a01d9a9f970659/10.geojson",
         target / "tracts.geojson",
     )
-    with urlopen("https://gbfs.citibikenyc.com/gbfs/gbfs.json", timeout=60) as response:
-        feeds = json.load(response)["data"]["en"]["feeds"]
-    for name in ("station_information", "station_status"):
-        url = next(feed["url"] for feed in feeds if feed["name"] == name)
-        fetch(url, target / f"{name}.json")
+    stations = ("station_information", "station_status")
+    if any(not (target / f"{name}.json").exists() for name in stations):
+        with open_url("https://gbfs.citibikenyc.com/gbfs/gbfs.json") as response:
+            feeds = json.load(response)["data"]["en"]["feeds"]
+        for name in stations:
+            url = next(feed["url"] for feed in feeds if feed["name"] == name)
+            fetch(url, target / f"{name}.json")
     fetch(
         "https://huggingface.co/datasets/snad-space/us-names-by-state/resolve/e60f3ca36aa4108a04b5317d4161c01be622c452/DE.csv",
         target / "ssa-DE.csv",
     )
+    if args.storage:
+        return
     fetch("https://www.openintro.org/data/csv/ncbirths.csv", target / "ncbirths.csv")
     fetch("https://www.openintro.org/data/csv/births14.csv", target / "births14.csv")
     fetch(

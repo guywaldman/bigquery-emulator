@@ -2,6 +2,11 @@
 name = "bq-rest"
 version = "0.1.0"
 edition = "2024"
+autotests = false
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [features]
 js = ["bq-engine/js"]

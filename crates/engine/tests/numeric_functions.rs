@@ -118,7 +118,7 @@ proptest::proptest! {
     #[test]
     fn exact_aggregate_and_rounding(values in proptest::collection::vec(-100_000i64..100_000, 1..8), places in 0u32..2) {
         use num_bigint::BigInt;
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let rows = values.iter().map(|v| format!("SELECT BIGNUMERIC '{}.{:02}' AS x", v / 100, v.abs() % 100).replace("BIGNUMERIC '0.", if *v < 0 { "BIGNUMERIC '-0." } else { "BIGNUMERIC '0." })).collect::<Vec<_>>().join(" UNION ALL ");
         let sql = format!("SELECT SUM(x) AS s, AVG(x) AS a, MIN(x) AS lo, MAX(x) AS hi FROM ({rows})");
         let result = engine.query("p", &sql, &json!({})).unwrap();

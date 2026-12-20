@@ -14,7 +14,7 @@ import buckets
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-REVISION = "d5b2d83c7f7401c01184ee3498a842055424bc33"
+REVISION = (HERE / "REVISION").read_text().strip()
 
 
 @contextmanager
@@ -130,7 +130,7 @@ def main():
                 [
                     sys.executable,
                     "-c",
-                    "import os; from fixtures import seed; seed(os.environ['BIGQUERY_ENDPOINT'])",
+                    f"import os; from fixtures import seed; seed(os.environ['BIGQUERY_ENDPOINT'], storage={args.suite == 'storage'})",
                 ],
                 env=env,
                 check=True,

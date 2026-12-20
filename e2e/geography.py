@@ -1,6 +1,3 @@
-# /// script
-# dependencies = ["google-cloud-bigquery", "google-auth"]
-# ///
 import os
 import json
 import uuid

@@ -1,0 +1,23 @@
+[project]
+name = "bigquery-emulator-tests"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.uv]
+exclude-newer = "3 days"
+
+[dependency-groups]
+dev = [
+    "fastavro",
+    "google-api-core",
+    "google-auth",
+    "google-cloud-bigquery",
+    "google-cloud-bigquery-storage",
+    "grpcio",
+    "pandas",
+    "protobuf",
+    "pyarrow",
+    "python-snappy",
+    "requests",
+]

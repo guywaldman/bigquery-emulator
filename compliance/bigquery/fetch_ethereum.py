@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pyarrow.parquet as parquet
 
+EXPECTED_SHA256 = "ef6a014a40f3a8f195f8b4fcacfca1a94214a951bbb6269f9713e873779ee5d5"
 REVISION = "d933c7485c86068c8ef2281f4bbb2c2c43f4dc50"
 BASE = "https://huggingface.co/datasets/vnegi10/Ethereum_blockchain_parquet"
 TREE = f"https://huggingface.co/api/datasets/vnegi10/Ethereum_blockchain_parquet/tree/{REVISION}/blocks?recursive=false&expand=false&limit=80"
@@ -18,6 +19,9 @@ TREE = f"https://huggingface.co/api/datasets/vnegi10/Ethereum_blockchain_parquet
 
 def main():
     output = Path(sys.argv[1]) / "ethereum-blocks.csv"
+    if output.exists() and hashlib.sha256(output.read_bytes()).hexdigest() == EXPECTED_SHA256:
+        print(output)
+        return
     with urllib.request.urlopen(TREE, timeout=30) as response:
         items = json.load(response)
     if len(items) != 80 or sum(item["size"] for item in items) >= 25_000_000:
@@ -39,7 +43,7 @@ def main():
     writer.writerow(["block_number", "block_timestamp"])
     writer.writerows(days[day] for day in sorted(days))
     data = content.getvalue().encode()
-    if hashlib.sha256(data).hexdigest() != "ef6a014a40f3a8f195f8b4fcacfca1a94214a951bbb6269f9713e873779ee5d5":
+    if hashlib.sha256(data).hexdigest() != EXPECTED_SHA256:
         raise ValueError("Unexpected fixture checksum")
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(data)

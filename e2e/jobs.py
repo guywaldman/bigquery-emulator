@@ -1,6 +1,3 @@
-# /// script
-# dependencies = ["google-cloud-bigquery", "google-auth", "pandas", "pyarrow", "requests"]
-# ///
 import io
 import os
 import socket

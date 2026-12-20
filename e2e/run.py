@@ -102,7 +102,7 @@ if __name__ == "__main__":
         subprocess.run(["cargo", "build", "--locked"], check=True)
     with emulator() as env:
         for script in ["python.py", "analytics.py", "geography.py", "jobs.py", "exports.py", "storage.py"]:
-            subprocess.run(["uv", "run", f"e2e/{script}"], env=env, check=True)
+            subprocess.run([sys.executable, f"e2e/{script}"], env=env, check=True)
         subprocess.run(["go", "test", "-count=1", "./..."], cwd="e2e/go", env=env, check=True)
         subprocess.run(
             ["cargo", "run", "--locked", "--manifest-path", "e2e/rust/Cargo.toml"], env=env, check=True
@@ -111,9 +111,9 @@ if __name__ == "__main__":
         if args.heavy:
             stress.append("--heavy")
         subprocess.run(stress, env=env, check=True)
-    subprocess.run(["uv", "run", "e2e/chaos.py"], check=True)
+    subprocess.run([sys.executable, "e2e/chaos.py"], check=True)
     subprocess.run([sys.executable, "e2e/gcs.py"], check=True)
     with emulator("local-emulator-token") as env:
-        subprocess.run(["uv", "run", "e2e/auth.py"], env=env, check=True)
+        subprocess.run([sys.executable, "e2e/auth.py"], env=env, check=True)
         if args.terraform:
             subprocess.run([sys.executable, "e2e/terraform/run.py"], env=env, check=True)

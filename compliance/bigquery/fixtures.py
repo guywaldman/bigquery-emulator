@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 
-def seed(rest_endpoint):
+def seed(rest_endpoint, storage=False):
     from google.auth.credentials import AnonymousCredentials
     from google.cloud import bigquery
     import pycountry
@@ -45,32 +45,33 @@ def seed(rest_endpoint):
             if errors:
                 raise RuntimeError(f"Fixture insert failed: {errors}")
 
-    # Metadata-only subset of Google's documented public Iceberg catalog.
-    catalog = bigquery.Dataset(bigquery.DatasetReference(
-        "bigquery-public-data", "biglake-public-nyc-taxi-iceberg.public_data"
-    ))
-    catalog._properties["externalCatalogDatasetOptions"] = {
-        "defaultStorageLocationUri": "gs://biglake-public-nyc-taxi-iceberg"
-    }
-    client.create_dataset(catalog, exists_ok=True)
-    taxi = bigquery.Table(
-        catalog.reference.table("nyc_taxicab"),
-        schema=[bigquery.SchemaField("passenger_count", "INTEGER"),
-                bigquery.SchemaField("trip_distance", "FLOAT")],
-    )
-    client.create_table(taxi, exists_ok=True)
+    if not storage:
+        # Metadata-only subset of Google's documented public Iceberg catalog.
+        catalog = bigquery.Dataset(bigquery.DatasetReference(
+            "bigquery-public-data", "biglake-public-nyc-taxi-iceberg.public_data"
+        ))
+        catalog._properties["externalCatalogDatasetOptions"] = {
+            "defaultStorageLocationUri": "gs://biglake-public-nyc-taxi-iceberg"
+        }
+        client.create_dataset(catalog, exists_ok=True)
+        taxi = bigquery.Table(
+            catalog.reference.table("nyc_taxicab"),
+            schema=[bigquery.SchemaField("passenger_count", "INTEGER"),
+                    bigquery.SchemaField("trip_distance", "FLOAT")],
+        )
+        client.create_table(taxi, exists_ok=True)
 
-    blocks = source / "ethereum-blocks.csv"
-    if blocks.exists():
-        if hashlib.sha256(blocks.read_bytes()).hexdigest() != "ef6a014a40f3a8f195f8b4fcacfca1a94214a951bbb6269f9713e873779ee5d5":
-            raise ValueError("Unexpected Ethereum fixture checksum")
-        with blocks.open(newline="") as f:
-            table(
-                "bigquery-public-data", "ethereum_blockchain", "blocks",
-                [("block_number", "INTEGER"), ("block_timestamp", "TIMESTAMP")],
-                ({"block_number": int(r["block_number"]), "block_timestamp": r["block_timestamp"]} for r in csv.DictReader(f)),
-                partition_field="block_timestamp",
-            )
+        blocks = source / "ethereum-blocks.csv"
+        if blocks.exists():
+            if hashlib.sha256(blocks.read_bytes()).hexdigest() != "ef6a014a40f3a8f195f8b4fcacfca1a94214a951bbb6269f9713e873779ee5d5":
+                raise ValueError("Unexpected Ethereum fixture checksum")
+            with blocks.open(newline="") as f:
+                table(
+                    "bigquery-public-data", "ethereum_blockchain", "blocks",
+                    [("block_number", "INTEGER"), ("block_timestamp", "TIMESTAMP")],
+                    ({"block_number": int(r["block_number"]), "block_timestamp": r["block_timestamp"]} for r in csv.DictReader(f)),
+                    partition_field="block_timestamp",
+                )
 
     shakespeare = source / "shakespeare.csv"
     if (
@@ -101,78 +102,79 @@ def seed(rest_endpoint):
             rows,
         )
 
-    def birth_rows():
-        for filename, year, state, sex_field in (
-            ("ncbirths.csv", None, "NC", "gender"),
-            ("births14.csv", 2014, None, "sex"),
-        ):
-            path = source / filename
-            if not path.exists():
-                continue
-            with path.open(newline="") as f:
-                for row in csv.DictReader(f):
-                    sex = row[sex_field]
-                    yield {
-                        "state": state,
-                        "gender": sex if sex in ("male", "female") else None,
-                        "is_male": sex == "male" if sex in ("male", "female") else None,
-                        "year": year,
-                        "source_year": year,
+    if not storage:
+        def birth_rows():
+            for filename, year, state, sex_field in (
+                ("ncbirths.csv", None, "NC", "gender"),
+                ("births14.csv", 2014, None, "sex"),
+            ):
+                path = source / filename
+                if not path.exists():
+                    continue
+                with path.open(newline="") as f:
+                    for row in csv.DictReader(f):
+                        sex = row[sex_field]
+                        yield {
+                            "state": state,
+                            "gender": sex if sex in ("male", "female") else None,
+                            "is_male": sex == "male" if sex in ("male", "female") else None,
+                            "year": year,
+                            "source_year": year,
+                        }
+
+        if (source / "ncbirths.csv").exists() or (source / "births14.csv").exists():
+            table(
+                "bigquery-public-data",
+                "samples",
+                "natality",
+                [
+                    ("state", "STRING"),
+                    ("gender", "STRING"),
+                    ("is_male", "BOOLEAN"),
+                    ("year", "INTEGER"),
+                    ("source_year", "INTEGER"),
+                ],
+                birth_rows(),
+            )
+
+        def weather_rows():
+            for filename in ("gsod.csv", "gsod2014.csv"):
+                path = source / filename
+                if not path.exists():
+                    continue
+                with path.open(newline="") as f:
+                    for row in csv.DictReader(f):
+                        yield {
+                            "year": int(row["DATE"][:4]),
+                            "wban_number": int(row["STATION"][-5:]),
+                        }
+
+        if (source / "gsod.csv").exists() or (source / "gsod2014.csv").exists():
+            table(
+                "bigquery-public-data",
+                "samples",
+                "gsod",
+                [("year", "INTEGER"), ("wban_number", "INTEGER")],
+                weather_rows(),
+            )
+        questions = source / "stackoverflow-questions.json"
+        if questions.exists():
+            with questions.open() as f:
+                items = json.load(f)["items"]
+            table(
+                "bigquery-public-data",
+                "stackoverflow",
+                "posts_questions",
+                [("id", "INTEGER"), ("view_count", "INTEGER"), ("tags", "STRING")],
+                (
+                    {
+                        "id": item["question_id"],
+                        "view_count": item["view_count"],
+                        "tags": "|".join(item["tags"]),
                     }
-
-    if (source / "ncbirths.csv").exists() or (source / "births14.csv").exists():
-        table(
-            "bigquery-public-data",
-            "samples",
-            "natality",
-            [
-                ("state", "STRING"),
-                ("gender", "STRING"),
-                ("is_male", "BOOLEAN"),
-                ("year", "INTEGER"),
-                ("source_year", "INTEGER"),
-            ],
-            birth_rows(),
-        )
-
-    def weather_rows():
-        for filename in ("gsod.csv", "gsod2014.csv"):
-            path = source / filename
-            if not path.exists():
-                continue
-            with path.open(newline="") as f:
-                for row in csv.DictReader(f):
-                    yield {
-                        "year": int(row["DATE"][:4]),
-                        "wban_number": int(row["STATION"][-5:]),
-                    }
-
-    if (source / "gsod.csv").exists() or (source / "gsod2014.csv").exists():
-        table(
-            "bigquery-public-data",
-            "samples",
-            "gsod",
-            [("year", "INTEGER"), ("wban_number", "INTEGER")],
-            weather_rows(),
-        )
-    questions = source / "stackoverflow-questions.json"
-    if questions.exists():
-        with questions.open() as f:
-            items = json.load(f)["items"]
-        table(
-            "bigquery-public-data",
-            "stackoverflow",
-            "posts_questions",
-            [("id", "INTEGER"), ("view_count", "INTEGER"), ("tags", "STRING")],
-            (
-                {
-                    "id": item["question_id"],
-                    "view_count": item["view_count"],
-                    "tags": "|".join(item["tags"]),
-                }
-                for item in items
-            ),
-        )
+                    for item in items
+                ),
+            )
     dataset("local-test-project", "public_samples_copy")
     client.query(
         "CREATE TABLE public_samples_copy.shakespeare AS SELECT * FROM `bigquery-public-data.samples.shakespeare`"
@@ -232,43 +234,44 @@ def seed(rest_endpoint):
         ({"tract_geom": shape(r["geometry"]).wkt} for r in tracts),
     )
 
-    import pyarrow.parquet as parquet
+    if not storage:
+        import pyarrow.parquet as parquet
 
-    hn_files = sorted((source / "hn").glob("*.parquet"))
-    if (
-        not hn_files
-        or hn_files[0].stem != "2006-10"
-        or not any(p.stem == "2008-01" for p in hn_files)
-    ):
-        raise ValueError("Missing Hacker News monthly fixture files")
+        hn_files = sorted((source / "hn").glob("*.parquet"))
+        if (
+            not hn_files
+            or hn_files[0].stem != "2006-10"
+            or not any(p.stem == "2008-01" for p in hn_files)
+        ):
+            raise ValueError("Missing Hacker News monthly fixture files")
 
-    def hacker_news_rows():
-        for path in hn_files:
-            if path.stem > "2008-01":
-                break
-            for batch in parquet.ParquetFile(path).iter_batches(
-                columns=["id", "by", "time", "dead"]
-            ):
-                for row in batch.to_pylist():
-                    yield {
-                        "id": row["id"],
-                        "by": row["by"],
-                        "timestamp": row["time"].isoformat(),
-                        "dead": bool(row["dead"]),
-                    }
+        def hacker_news_rows():
+            for path in hn_files:
+                if path.stem > "2008-01":
+                    break
+                for batch in parquet.ParquetFile(path).iter_batches(
+                    columns=["id", "by", "time", "dead"]
+                ):
+                    for row in batch.to_pylist():
+                        yield {
+                            "id": row["id"],
+                            "by": row["by"],
+                            "timestamp": row["time"].isoformat(),
+                            "dead": bool(row["dead"]),
+                        }
 
-    table(
-        "bigquery-public-data",
-        "hacker_news",
-        "full",
-        [
-            ("id", "INTEGER"),
-            ("by", "STRING"),
-            ("timestamp", "TIMESTAMP"),
-            ("dead", "BOOLEAN"),
-        ],
-        hacker_news_rows(),
-    )
+        table(
+            "bigquery-public-data",
+            "hacker_news",
+            "full",
+            [
+                ("id", "INTEGER"),
+                ("by", "STRING"),
+                ("timestamp", "TIMESTAMP"),
+                ("dead", "BOOLEAN"),
+            ],
+            hacker_news_rows(),
+        )
 
     with (source / "ssa-DE.csv").open(newline="") as f:
         names = (

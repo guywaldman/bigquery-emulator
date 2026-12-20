@@ -1,6 +1,3 @@
-# /// script
-# dependencies = ["google-cloud-bigquery", "google-cloud-bigquery-storage", "google-auth", "grpcio", "protobuf", "requests"]
-# ///
 """Exercise failure recovery against isolated local servers."""
 
 import datetime

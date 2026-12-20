@@ -10,12 +10,12 @@ git -C "$tmp/googleapis" sparse-checkout set google/cloud/bigquery/storage/v1 go
 mkdir "$tmp/protos"
 git -C "$tmp/googleapis" rev-parse HEAD > "$tmp/protos/REVISION"
 curl -fsSL 'https://bigquery.googleapis.com/$discovery/rest?version=v2' -o "$tmp/bigquery-v2.json"
-python3 - "$tmp/bigquery-v2.json" <<'PYJSON'
+uv run --project "$root" --locked --no-dev python - "$tmp/bigquery-v2.json" <<'PYJSON'
 import json, pathlib, sys
 path = pathlib.Path(sys.argv[1])
 path.write_text(json.dumps(json.loads(path.read_text()), sort_keys=True, indent=2) + "\n")
 PYJSON
-python3 - "$tmp/googleapis" "$tmp/protos" <<'PY'
+uv run --project "$root" --locked --no-dev python - "$tmp/googleapis" "$tmp/protos" <<'PY'
 import pathlib, re, shutil, sys
 source, dest = map(pathlib.Path, sys.argv[1:])
 todo = [path for version in ('v1', 'v1beta2') for path in (source / 'google/cloud/bigquery/storage' / version).glob('*.proto')]

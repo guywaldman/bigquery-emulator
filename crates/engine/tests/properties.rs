@@ -20,7 +20,7 @@ proptest! {
 
     #[test]
     fn integer_operators(a in -10000i64..10000, b in 1i64..10000) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("SELECT {a} + {b} AS add, {a} - {b} AS sub, {a} * {b} AS mul, {a} < {b} AS lt, {a} = {b} AS eq, \
             {a} & {b} AS bit_and, {a} | {b} AS bit_or, {a} ^ {b} AS bit_xor");
         let result = engine.query("p", &sql, &json!({})).unwrap();
@@ -37,7 +37,7 @@ proptest! {
 
     #[test]
     fn parameter_arithmetic(a in -10000i64..10000, b in -10000i64..10000) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let options = json!({"queryParameters":[
             {"name":"a", "parameterType":{"type":"INT64"}, "parameterValue":{"value":a.to_string()}},
             {"name":"b", "parameterType":{"type":"INT64"}, "parameterValue":{"value":b.to_string()}}
@@ -49,7 +49,7 @@ proptest! {
 
     #[test]
     fn parameter_shapes(n in 1..28u32, s in "[a-zé]{1,8}", flag in any::<bool>()) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let date = format!("2024-02-{n:02}");
         let scalars = [
             ("STRING", s), ("BOOL", flag.to_string()), ("INT64", n.to_string()),
@@ -104,7 +104,7 @@ proptest! {
 
     #[test]
     fn null_logic_and_comparisons(a in any::<bool>(), b in any::<bool>(), n in -100i64..100) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("SELECT {a} AND NULL AS x, {a} OR NULL AS y, NOT {b} AS z, {n} BETWEEN -10 AND 10 AS inside, {n} IN (1, \
             2, 3) AS member, NULL = {n} AS unknown");
         let rows = engine.query("p", &sql, &json!({})).unwrap().rows;
@@ -119,7 +119,7 @@ proptest! {
 
     #[test]
     fn aggregate_cte_window_and_sets(a in -100i64..100, b in -100i64..100, c in -100i64..100) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("WITH t AS (SELECT {a} AS x UNION ALL SELECT {b} UNION ALL SELECT {c}) SELECT COUNT(*) AS n, \
             SUM(x) AS total, MIN(x) AS lo, MAX(x) AS hi FROM t");
         let rows = engine.query("p", &sql, &json!({})).unwrap().rows;
@@ -140,7 +140,7 @@ proptest! {
 
     #[test]
     fn numeric_average_and_window_sum(a in 0i64..1000, b in 0i64..1000) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("SELECT AVG(x) AS v FROM UNNEST([NUMERIC '0.{a:09}', NUMERIC '0.{b:09}']) x");
         let result = engine.query("p", &sql, &json!({})).unwrap();
         prop_assert_eq!(&result.rows[0]["v"], &json!(format!("0.{:09}", (a + b + 1) / 2)));
@@ -153,7 +153,7 @@ proptest! {
 
     #[test]
     fn joins_and_subqueries(a in -10i64..10, b in -10i64..10) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("WITH l AS (SELECT {a} AS x UNION ALL SELECT {b}), \
             r AS (SELECT {a} AS x) SELECT COUNT(*) AS n FROM l JOIN r ON l.x = r.x WHERE l.x IN (SELECT x FROM r)");
         let rows = engine.query("p", &sql, &json!({})).unwrap().rows;
@@ -162,7 +162,7 @@ proptest! {
 
     #[test]
     fn json_and_string_functions(n in -1000i64..1000, s in "[a-z]{0,12}") {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("SELECT JSON_VALUE(JSON '{{\"n\":{n}}}', '$.n') AS n, LENGTH('{s}') AS len, UPPER('{s}') AS upper, \
             CONCAT('{s}', '{s}') AS doubled");
         let rows = engine.query("p", &sql, &json!({})).unwrap().rows;
@@ -174,7 +174,7 @@ proptest! {
 
     #[test]
     fn date_arithmetic(days in -300i64..300) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("SELECT DATE_DIFF(DATE_ADD(DATE '2020-01-01', INTERVAL {days} DAY), DATE '2020-01-01', DAY) AS days");
         let rows = engine.query("p", &sql, &json!({})).unwrap().rows;
         prop_assert_eq!(&rows[0]["days"], &json!(days));
@@ -182,7 +182,7 @@ proptest! {
 
     #[test]
     fn arrays_and_structs(a in 0i64..100, b in 0i64..100) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("SELECT ARRAY_LENGTH([{a}, {b}]) AS len, [{a}, {b}][OFFSET(1)] AS element, STRUCT({a} AS x, {b} AS y).x AS field");
         let rows = engine.query("p", &sql, &json!({})).unwrap().rows;
         prop_assert_eq!(&rows[0]["len"], &json!(2));
@@ -207,7 +207,7 @@ proptest! {
 
     #[test]
     fn quantified_like(s in "[ab]{1,8}") {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("SELECT '{s}' LIKE ANY ('a%', '%a') AS any_match, '{s}' LIKE ALL ('a%', '%a') AS all_match, \
             BYTE_LENGTH(b'{s}') AS bytes, BIT_LENGTH(b'{s}') AS bits");
         let rows = engine.query("p", &sql, &json!({})).unwrap().rows;
@@ -219,7 +219,7 @@ proptest! {
 
     #[test]
     fn set_distinct(a in -10i64..10, b in -10i64..10) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("SELECT {a} AS x UNION DISTINCT SELECT {b} ORDER BY x");
         let rows = engine.query("p", &sql, &json!({})).unwrap().rows;
         let mut expected = vec![a, b];
@@ -231,7 +231,7 @@ proptest! {
     #[cfg(feature = "geo")]
     #[test]
     fn geography_point_roundtrip(lon in -180i32..180, lat in -90i32..91) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("SELECT ST_X(ST_GEOGPOINT({lon}, {lat})) AS x, ST_Y(ST_GEOGPOINT({lon}, {lat})) AS y, \
             ST_DISTANCE(ST_GEOGPOINT({lon}, {lat}), ST_GEOGPOINT({lon}, {lat})) AS distance");
         let rows = engine.query("p", &sql, &json!({})).unwrap().rows;
@@ -258,7 +258,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
     #[test]
     fn shifts_unary_and_conditionals(a in 0i64..10000, shift in 0u32..8, flag in any::<bool>()) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("SELECT {a} << {shift} AS l, {a} >> {shift} AS r, -{a} AS neg, ~{a} AS inverted, IF({flag}, {a}, \
             0) AS chosen, COALESCE(NULL, {a}) AS present");
         let rows = engine.query("p", &sql, &json!({})).unwrap().rows;
@@ -273,7 +273,7 @@ proptest! {
 
     #[test]
     fn qualify_selects_smallest(a in -50i64..50, b in -50i64..50) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("WITH t AS (SELECT {a} AS x UNION ALL SELECT {b}) SELECT x FROM t QUALIFY ROW_NUMBER() OVER (ORDER BY x) = 1");
         let rows = engine.query("p", &sql, &json!({})).unwrap().rows;
         prop_assert_eq!(rows.len(), 1);
@@ -300,7 +300,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
     #[test]
     fn comparison_and_membership(a in -10i64..10, b in -10i64..10) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("SELECT {a}>{b} AS gt, {a}>={b} AS ge, {a}<={b} AS le, {a}!={b} AS ne, {a}<>{b} AS ne2, \
             {a} NOT BETWEEN -2 AND 2 AS outside, {a} NOT IN UNNEST([1,2,3]) AS absent, \
             {a} IS DISTINCT FROM {b} AS distinct_value, {a} IS NOT DISTINCT FROM {b} AS same");
@@ -318,7 +318,7 @@ proptest! {
     }
     #[test]
     fn grouping_and_pagination(a in 0i64..10, b in 0i64..10) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("WITH t AS (SELECT {a} x UNION ALL SELECT {b} UNION ALL SELECT {a}) SELECT x, \
             COUNT(*) n FROM t GROUP BY x HAVING COUNT(*) >= 1 ORDER BY x LIMIT 1 OFFSET 0");
         let rows = engine.query("p", &sql, &json!({})).unwrap().rows;
@@ -327,7 +327,7 @@ proptest! {
     }
     #[test]
     fn division_concat_and_predicates(a in 0i64..100, b in 1i64..100, flag in any::<bool>()) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("SELECT {a} / {b} AS quotient, 'a' || 'b' AS text, [1] || [2] AS arr, {flag} IS TRUE AS truth, \
             {flag} IS NOT FALSE AS not_false, NULL IS UNKNOWN AS unknown, NULL IS NOT NULL AS nonnull, '{a}' NOT LIKE 'x%' AS not_like");
         let rows = engine.query("p", &sql, &json!({})).unwrap().rows;
@@ -343,7 +343,7 @@ proptest! {
     }
     #[test]
     fn intersect_and_except(a in 0i64..10, b in 0i64..10) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("SELECT {a} AS x INTERSECT DISTINCT SELECT {b}");
         let rows = engine.query("p", &sql, &json!({})).unwrap().rows;
         prop_assert_eq!(rows.len(), usize::from(a==b));
@@ -353,7 +353,7 @@ proptest! {
     }
     #[test]
     fn recursive_cte(n in 1i64..12) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("WITH RECURSIVE t AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM t WHERE x < {n}) SELECT MAX(x) AS m, COUNT(*) AS n FROM t");
         let rows = engine.query("p", &sql, &json!({})).unwrap().rows;
         prop_assert_eq!(&rows[0]["m"], &json!(n));
@@ -361,7 +361,7 @@ proptest! {
     }
     #[test]
     fn json_subscripts_and_array_bounds(n in 0i64..100) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("SELECT JSON_VALUE(JSON '{{\"x\":[{n}]}}'.x[0], '$') AS x, [1,2][SAFE_OFFSET(5)] AS missing");
         let rows = engine.query("p", &sql, &json!({})).unwrap().rows;
         prop_assert_eq!(&rows[0]["x"], &json!(n.to_string()));
@@ -382,7 +382,7 @@ proptest! {
     }
     #[test]
     fn pivot_values(a in 0i64..50, b in 0i64..50) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("SELECT * FROM (SELECT 'a' AS k, {a} AS v UNION ALL SELECT 'b', {b}) PIVOT (MAX(v) FOR k IN ('a', 'b'))");
         let rows = engine.query("p", &sql, &json!({})).unwrap().rows;
         prop_assert_eq!(&rows[0]["a"], &json!(a));
@@ -403,7 +403,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
     #[test]
     fn bytes_operators(a in 0u8..=255, b in 0u8..=255) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("SELECT TO_HEX(FROM_HEX('{a:02x}') & FROM_HEX('{b:02x}')) AS a, \
             TO_HEX(FROM_HEX('{a:02x}') | FROM_HEX('{b:02x}')) AS o, \
             TO_HEX(FROM_HEX('{a:02x}') ^ FROM_HEX('{b:02x}')) AS x, \
@@ -424,7 +424,7 @@ proptest! {
 
     #[test]
     fn safe_array_indices(index in 0usize..6) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("SELECT [10,20][SAFE_OFFSET({index})] AS off, \
             [10,20][SAFE_ORDINAL({index})] AS ord");
         let rows = engine.query("p", &sql, &json!({})).unwrap().rows;
@@ -435,7 +435,7 @@ proptest! {
 
     #[test]
     fn correlated_subquery_and_precedence(a in 0i64..20, b in 0i64..20) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("WITH t AS (SELECT {a} AS x UNION ALL SELECT {b}) \
             SELECT x FROM t WHERE EXISTS (SELECT 1 FROM t AS u WHERE u.x = t.x AND u.x > 5) \
             ORDER BY x");
@@ -452,7 +452,7 @@ proptest! {
 
     #[test]
     fn temporal_intervals(n in 0i64..100) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("SELECT DATETIME_DIFF(DATETIME '2020-01-01 00:00:00' + INTERVAL {n} DAY, \
             DATETIME '2020-01-01 00:00:00', DAY) AS days, \
             TIMESTAMP_DIFF(TIMESTAMP '2020-01-01 00:00:00+00' + INTERVAL {n} SECOND, \
@@ -466,7 +466,7 @@ proptest! {
     }
     #[test]
     fn quantified_not_like_and_unicode(s in "[ab]{1,8}", count in 0usize..8) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let unicode = "é🐝".repeat(count);
         let sql = format!("SELECT '{s}' NOT LIKE ANY ('a%', '%a') AS any_match, \
             '{s}' NOT LIKE ALL ('a%', '%a') AS all_match, \
@@ -503,7 +503,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
     #[test]
     fn interval_scaling_and_null_shift(n in 1i64..20, factor in 1i64..5) {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("SELECT (INTERVAL {n} DAY * {factor}) = INTERVAL {} DAY AS product, \
             (INTERVAL {} DAY / {factor}) = INTERVAL {n} DAY AS quotient, \
             {n} << NULL AS nil", n * factor, n * factor);
@@ -520,7 +520,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
     #[test]
     fn remaining_scalar_operators(n in 0i64..100, flag in any::<bool>(), s in "[ab]{1,8}") {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("SELECT +{n} AS positive, '{s}' LIKE 'a%' AS matches, \
             NULL IS NULL AS nil, {flag} IS NOT TRUE AS not_true, {flag} IS FALSE AS is_false, \
             [{n}, {n} + 1][ORDINAL(1)] AS element, \
@@ -541,7 +541,7 @@ proptest! {
 
     #[test]
     fn bytes_shifts_and_json_key(n in 0u8..=255, shift in 0u32..8, key in "[a-z]{1,6}") {
-        let engine = Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("WITH t AS (SELECT '{key}' AS k) SELECT TO_HEX(FROM_HEX('{n:02x}') << {shift}) AS l, \
             TO_HEX(FROM_HEX('{n:02x}') >> {shift}) AS r, \
             JSON_VALUE(JSON '{{\"{key}\":{n}}}'[k], '$') AS field FROM t");

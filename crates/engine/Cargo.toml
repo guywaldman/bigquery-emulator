@@ -2,6 +2,15 @@
 name = "bq-engine"
 version = "0.1.0"
 edition = "2024"
+autotests = false
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[[test]]
+name = "compatibility"
+path = "tests/compatibility/main.rs"
 
 [features]
 js = ["dep:rquickjs"]

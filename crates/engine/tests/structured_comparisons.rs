@@ -51,7 +51,7 @@ proptest::proptest! {
         let sql = format!("SELECT STRUCT({} AS n, STRUCT({} AS b, {} AS s) AS sub) = STRUCT({} AS z, STRUCT({} AS c, {} AS t) AS nested) AS v", sql_num(a), sql_bool(x), sql_str(&s), sql_num(b), sql_bool(y), sql_str(&t));
         let unequal = matches!((a,b), (Some(l),Some(r)) if l != r) || matches!((x,y), (Some(l),Some(r)) if l != r) || matches!((&s,&t), (Some(l),Some(r)) if l != r);
         let expected = if unequal { json!(false) } else if a.is_none() || b.is_none() || x.is_none() || y.is_none() || s.is_none() || t.is_none() { json!(null) } else { json!(true) };
-        let engine = bq_engine::Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let result = engine.query("p", &sql, &json!({})).unwrap();
         proptest::prop_assert_eq!(&result.rows[0]["v"], &expected);
     }
@@ -59,7 +59,7 @@ proptest::proptest! {
     #[test]
     fn scalar_join_and_order(a in -20i32..20, b in -20i32..20) {
         let sql = format!("SELECT l.x AS x FROM (SELECT {a} AS x UNION ALL SELECT {b} AS x) l JOIN (SELECT {a} AS y) r ON l.x = r.y ORDER BY l.x");
-        let engine = bq_engine::Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let result = engine.query("p", &sql, &json!({})).unwrap();
         proptest::prop_assert_eq!(result.rows.len(), if a == b { 2 } else { 1 });
         for row in result.rows { proptest::prop_assert_eq!(&row["x"], &json!(a)); }
@@ -67,7 +67,7 @@ proptest::proptest! {
 
     #[test]
     fn json_comparisons_error(n in -100i32..100) {
-        let engine = bq_engine::Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         for op in ["=", "!=", "<", ">="] {
             let sql = format!("SELECT JSON '{n}' {op} JSON '{n}'");
             proptest::prop_assert!(engine.query("p", &sql, &json!({})).is_err(), "{sql}");
@@ -132,7 +132,7 @@ proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(8))]
     #[test]
     fn mixed_numeric_operators(a in -100i32..100, b in 1i32..100, is_null in proptest::bool::ANY) {
-        let engine = bq_engine::Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         for left in ["INT64", "NUMERIC", "FLOAT64"] {
             for right in ["INT64", "NUMERIC", "FLOAT64"] {
                 for (x, y) in [(a, b), (b, a)] {
@@ -159,7 +159,7 @@ proptest::proptest! {
 
     #[test]
     fn day_intervals_across_temporal_types(days in -300i32..300) {
-        let engine = bq_engine::Engine::open(None).unwrap();
+        let engine = crate::read_only_engine();
         let sql = format!("SELECT DATE_DIFF(DATE '2020-01-01' + INTERVAL {days} DAY, DATE '2020-01-01', DAY) AS d, DATETIME_DIFF(DATETIME '2020-01-01 12:00:00' + INTERVAL {days} DAY, DATETIME '2020-01-01 12:00:00', DAY) AS dt, TIMESTAMP_DIFF(TIMESTAMP '2020-01-01 12:00:00+00' + INTERVAL {days} DAY, TIMESTAMP '2020-01-01 12:00:00+00', DAY) AS ts");
         let result = engine.query("p", &sql, &json!({})).unwrap_or_else(|e| panic!("{sql}: {e}"));
         for name in ["d", "dt", "ts"] { proptest::prop_assert_eq!(&result.rows[0][name], &json!(days)); }

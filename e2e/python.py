@@ -1,6 +1,3 @@
-# /// script
-# dependencies = ["google-cloud-bigquery", "google-cloud-bigquery-storage", "google-auth", "protobuf", "pyarrow", "fastavro"]
-# ///
 import os
 import io
 import json

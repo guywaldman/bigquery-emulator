@@ -1,6 +1,3 @@
-# /// script
-# dependencies = ["google-cloud-bigquery", "google-cloud-bigquery-storage", "google-auth", "protobuf", "grpcio", "pyarrow", "fastavro"]
-# ///
 import os
 from decimal import Decimal
 

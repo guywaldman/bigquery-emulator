@@ -1,6 +1,3 @@
-# /// script
-# dependencies = ["grpcio", "requests"]
-# ///
 import os
 
 import grpc

@@ -1,6 +1,3 @@
-# /// script
-# dependencies = ["google-cloud-bigquery", "google-auth", "pyarrow", "fastavro", "python-snappy"]
-# ///
 import csv
 import gzip
 import json
