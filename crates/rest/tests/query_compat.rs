@@ -769,6 +769,16 @@ async fn base32_chr_and_edit_distance_options() {
             .collect::<Vec<_>>(),
         ["STRING", "BYTES", "STRING", "INTEGER"]
     );
+    let (status, result) = query(&app, "SELECT EDIT_DISTANCE('🦀é', '🦀e', 9223372036854775807) AS d, FROM_BASE32('74AA====') AS b, EDIT_DISTANCE('a', 'b', CAST(NULL AS INT64)) AS n").await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["rows"][0]["f"],
+        json!([{"v":"1"},{"v":"/wA="},{"v":null}])
+    );
+    for input in ["MY======MY======", "MZ======"] {
+        let (status, result) = query(&app, &format!("SELECT FROM_BASE32('{input}')")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+    }
 }
 
 #[tokio::test]

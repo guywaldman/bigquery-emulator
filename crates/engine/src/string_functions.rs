@@ -1424,60 +1424,35 @@ impl VArrowScalar for EditDistance {
                 Some(limit) => usize::try_from(limit.value(i)).unwrap_or(usize::MAX),
                 None => usize::MAX,
             };
-            let values = |column: &Arc<dyn Array>| -> Vec<u32> {
-                if let Some(text) = column.as_any().downcast_ref::<StringArray>() {
-                    text.value(i).chars().map(u32::from).collect()
-                } else {
-                    column
-                        .as_any()
-                        .downcast_ref::<BinaryArray>()
-                        .unwrap()
-                        .value(i)
-                        .iter()
-                        .copied()
-                        .map(u32::from)
-                        .collect()
-                }
+            let distance = if let Some(left) = a.as_any().downcast_ref::<StringArray>() {
+                let right = b.as_any().downcast_ref::<StringArray>().unwrap();
+                edit_distance(left.value(i).chars(), right.value(i).chars(), bound)
+            } else {
+                let left = a.as_any().downcast_ref::<BinaryArray>().unwrap();
+                let right = b.as_any().downcast_ref::<BinaryArray>().unwrap();
+                edit_distance(
+                    left.value(i).iter().copied(),
+                    right.value(i).iter().copied(),
+                    bound,
+                )
             };
-            let left = values(a);
-            let right = values(b);
-            out.push(Some(edit_distance(&left, &right, bound) as i64));
+            out.push(Some(distance as i64));
         }
         Ok(Arc::new(Int64Array::from(out)))
     }
 }
-fn edit_distance(a: &[u32], b: &[u32], limit: usize) -> usize {
-    let (a, b) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    if b.len() - a.len() >= limit {
-        return limit;
+fn edit_distance<I>(a: I, b: I, limit: usize) -> usize
+where
+    I: DoubleEndedIterator + Clone,
+    I::Item: Copy + rapidfuzz::HashableChar + PartialEq,
+{
+    use rapidfuzz::distance::levenshtein;
+    if limit == usize::MAX {
+        levenshtein::distance(a, b)
+    } else {
+        levenshtein::distance_with_args(a, b, &levenshtein::Args::default().score_cutoff(limit))
+            .unwrap_or(limit)
     }
-    let cap = limit.min(b.len());
-    let infinity = cap.saturating_add(1);
-    let mut previous: Vec<usize> = (0..=a.len()).map(|i| i.min(infinity)).collect();
-    let mut current = vec![infinity; a.len() + 1];
-    for (j, c) in b.iter().enumerate() {
-        let j = j + 1;
-        current[0] = j.min(infinity);
-        let from = j.saturating_sub(cap).max(1);
-        let to = j.saturating_add(cap).min(a.len());
-        if from <= to {
-            if from > 1 {
-                current[from - 1] = infinity;
-            }
-            for i in from..=to {
-                current[i] = previous[i]
-                    .saturating_add(1)
-                    .min(current[i - 1].saturating_add(1))
-                    .min(previous[i - 1].saturating_add(usize::from(*c != a[i - 1])))
-                    .min(infinity);
-            }
-            if to < a.len() {
-                current[to + 1] = infinity;
-            }
-        }
-        std::mem::swap(&mut previous, &mut current);
-    }
-    previous[a.len()].min(cap)
 }
 
 struct Soundex;
@@ -2514,32 +2489,12 @@ impl VArrowScalar for StringToBytes {
                 "ascii" if value.is_ascii() => value.as_bytes().to_vec(),
                 "ascii" => return Err("Invalid ASCII input".into()),
                 "base32" => {
-                    let text = value.trim_end_matches('=');
-                    if value.len() % 8 != 0 || value.len() - text.len() != (8 - text.len() % 8) % 8
-                    {
+                    if value.trim_end_matches('=').contains('=') {
                         return Err("Invalid base32 input".into());
                     }
-                    let mut decoded = Vec::with_capacity(text.len() * 5 / 8);
-                    let mut accumulator = 0u32;
-                    let mut bits = 0;
-                    for c in text.bytes() {
-                        let digit = match c {
-                            b'A'..=b'Z' => c - b'A',
-                            b'2'..=b'7' => c - b'2' + 26,
-                            _ => return Err("Invalid base32 input".into()),
-                        };
-                        accumulator = (accumulator << 5) | u32::from(digit);
-                        bits += 5;
-                        if bits >= 8 {
-                            bits -= 8;
-                            decoded.push((accumulator >> bits) as u8);
-                            accumulator &= (1 << bits) - 1;
-                        }
-                    }
-                    if bits >= 5 || accumulator != 0 {
-                        return Err("Invalid base32 input".into());
-                    }
-                    decoded
+                    data_encoding::BASE32
+                        .decode(value.as_bytes())
+                        .map_err(|_| "Invalid base32 input")?
                 }
                 "base64" | "base64m" => {
                     let text = if format == "base64m" {
@@ -2652,28 +2607,7 @@ impl VArrowScalar for BytesToString {
                     .to_owned(),
                 "ascii" if value.is_ascii() => std::str::from_utf8(value)?.to_owned(),
                 "ascii" => return Err("Invalid ASCII input".into()),
-                "base32" => {
-                    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-                    let mut result = String::with_capacity(length);
-                    let mut accumulator = 0u32;
-                    let mut bits = 0;
-                    for byte in value {
-                        accumulator = (accumulator << 8) | u32::from(*byte);
-                        bits += 8;
-                        while bits >= 5 {
-                            bits -= 5;
-                            result.push(alphabet[((accumulator >> bits) & 31) as usize] as char);
-                        }
-                        accumulator &= (1 << bits) - 1;
-                    }
-                    if bits != 0 {
-                        result.push(alphabet[(accumulator << (5 - bits)) as usize] as char);
-                    }
-                    while !result.len().is_multiple_of(8) {
-                        result.push('=');
-                    }
-                    result
-                }
+                "base32" => data_encoding::BASE32.encode(value),
                 format @ ("base64" | "base64m") => {
                     let encoded = base64::engine::general_purpose::STANDARD.encode(value);
                     if format == "base64m" {

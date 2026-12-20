@@ -1,5 +1,7 @@
 #[cfg(feature = "avro")]
 pub mod avro;
+#[cfg(any(feature = "csv", feature = "avro"))]
+use bq_engine::is_bignumeric_type as bignumeric_type;
 use bq_engine::{Engine, Error, Result};
 use serde_json::Value;
 #[cfg(any(feature = "csv", feature = "json"))]
@@ -352,26 +354,7 @@ fn write_data(
                 "NEWLINE_DELIMITED_JSON" | "JSON" => {
                     let mut buffered = std::io::BufWriter::new(&mut out);
                     stream(engine, project, sql, config, native, |batch| {
-                        let mut writer = bq_engine::json_rows_writer();
-                        writer
-                            .write(&batch)
-                            .map_err(|e| Error::Internal(e.to_string()))?;
-                        writer
-                            .finish()
-                            .map_err(|e| Error::Internal(e.to_string()))?;
-                        let mut rows: Vec<Value> = serde_json::from_slice(&writer.into_inner())
-                            .map_err(|e| Error::Internal(e.to_string()))?;
-                        for row in &mut rows {
-                            for field in batch.schema().fields() {
-                                if let Some(value) = row.get_mut(field.name()) {
-                                    json_scalars(value, field.data_type());
-                                }
-                            }
-                            serde_json::to_writer(&mut buffered, row)
-                                .map_err(|e| Error::Internal(e.to_string()))?;
-                            buffered.write_all(b"\n").map_err(io_error)?;
-                        }
-                        Ok(())
+                        bq_engine::write_json_export_batch(&mut buffered, &batch)
                     })?;
                     buffered.flush().map_err(io_error)?;
                 }
@@ -384,34 +367,6 @@ fn write_data(
     }
     Ok(())
 }
-#[cfg(feature = "json")]
-fn json_scalars(value: &mut Value, data_type: &arrow_schema::DataType) {
-    use arrow_schema::DataType;
-    match data_type {
-        DataType::Int64 | DataType::UInt64 if value.is_number() => {
-            *value = Value::String(value.to_string())
-        }
-        DataType::Struct(fields) if bignumeric_type(fields) => {
-            *value = value.get("__bq_bignumeric").cloned().unwrap_or(Value::Null);
-        }
-        DataType::Struct(fields) => {
-            for field in fields {
-                if let Some(child) = value.get_mut(field.name()) {
-                    json_scalars(child, field.data_type());
-                }
-            }
-        }
-        DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
-            if let Some(values) = value.as_array_mut() {
-                for child in values {
-                    json_scalars(child, field.data_type());
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 #[cfg(any(
     feature = "csv",
     feature = "json",
@@ -554,9 +509,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[cfg(all(feature = "json", feature = "avro"))]
+    #[cfg(feature = "avro")]
     #[test]
-    fn nested_values_encode_as_avro_and_json() {
+    fn nested_values_encode_as_avro() {
         use arrow_schema::{DataType, Field};
         use std::sync::Arc;
         let nested = DataType::Struct(
@@ -570,7 +525,7 @@ mod tests {
             ]
             .into(),
         );
-        let mut value = json!({"n":9007199254740993_i64,"items":[1,2]});
+        let value = json!({"n":9007199254740993_i64,"items":[1,2]});
         let mut counter = 0;
         let schema_json = json!({"type":"record","name":"row","fields":[{"name":"nested","type":["null",avro::avro_type(&nested,&mut counter).unwrap()]}]});
         let schema = apache_avro::Schema::parse_str(&schema_json.to_string()).unwrap();
@@ -589,8 +544,6 @@ mod tests {
                 .unwrap(),
             record
         );
-        json_scalars(&mut value, &nested);
-        assert_eq!(value, json!({"n":"9007199254740993","items":["1","2"]}));
     }
     #[cfg(all(feature = "json", feature = "avro"))]
     #[test]
@@ -710,6 +663,19 @@ mod tests {
                 std::fs::read_to_string(root.path().join("bucket/out-000000000000.csv")).unwrap(),
                 "{\"n\":\"42\"}\n"
             );
+            #[cfg(feature = "gzip")]
+            {
+                use std::io::Read;
+                config["compression"] = json!("GZIP");
+                destination.extract(&engine, "p", &config).unwrap();
+                let mut decoded = String::new();
+                flate2::read::GzDecoder::new(
+                    std::fs::File::open(root.path().join("bucket/out-000000000000.csv")).unwrap(),
+                )
+                .read_to_string(&mut decoded)
+                .unwrap();
+                assert_eq!(decoded, "{\"n\":\"42\"}\n");
+            }
         }
         let sql =
             "EXPORT DATA OPTIONS(uri='gs://bucket/query-*.csv', format='CSV') AS\nSELECT 42 AS n";
@@ -746,16 +712,142 @@ mod tests {
 
 mod source;
 
-#[cfg(any(feature = "csv", feature = "json", feature = "avro"))]
-fn bignumeric_type(fields: &arrow_schema::Fields) -> bool {
-    fields.len() == 1
-        && fields[0].name() == "__bq_bignumeric"
-        && matches!(
-            fields[0].data_type(),
-            arrow_schema::DataType::Utf8
-                | arrow_schema::DataType::LargeUtf8
-                | arrow_schema::DataType::Utf8View
-        )
+#[cfg(all(test, feature = "json"))]
+mod json_tests {
+    use arrow_array::{
+        Array, ArrayRef, BinaryArray, Decimal128Array, Float64Array, Int64Array, RecordBatch,
+        StringArray, StructArray,
+        builder::{Int64Builder, ListBuilder, StringBuilder, StructBuilder},
+    };
+    use arrow_schema::{DataType, Field};
+    use serde_json::{Value, json};
+    use std::{
+        io::{self, Write},
+        sync::Arc,
+    };
+
+    #[test]
+    fn streaming_json_values_and_errors() {
+        let fields = vec![Arc::new(Field::new(
+            "__bq_bignumeric",
+            DataType::Utf8,
+            true,
+        ))];
+        let big = StructArray::new(
+            fields.into(),
+            vec![Arc::new(StringArray::from(vec![Some("123.456"), None]))],
+            None,
+        );
+        let fields = match big.data_type() {
+            DataType::Struct(fields) => fields.clone(),
+            _ => unreachable!(),
+        };
+        let item_type = big.data_type().clone();
+        let mut big_list = ListBuilder::new(StructBuilder::from_fields(fields, 2))
+            .with_field(Field::new("", item_type, true));
+        big_list
+            .values()
+            .field_builder::<StringBuilder>(0)
+            .unwrap()
+            .append_value("42.1");
+        big_list.values().append(true);
+        big_list.append(true);
+        big_list.append(false);
+        let nested = StructArray::from(vec![
+            (
+                Arc::new(Field::new("bytes", DataType::Binary, true)),
+                Arc::new(BinaryArray::from(vec![Some(&b"\0\xff"[..]), None])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("big", big.data_type().clone(), true)),
+                Arc::new(big.clone()) as ArrayRef,
+            ),
+        ]);
+        let mut list = ListBuilder::new(Int64Builder::new());
+        list.values().append_value(9007199254740993);
+        list.values().append_null();
+        list.append(true);
+        list.append(false);
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "id",
+                Arc::new(Int64Array::from(vec![Some(9007199254740993), None])) as ArrayRef,
+            ),
+            (
+                "bytes",
+                Arc::new(BinaryArray::from(vec![Some(&b"\0\xff"[..]), None])),
+            ),
+            (
+                "decimal",
+                Arc::new(
+                    Decimal128Array::from(vec![Some(12345), None])
+                        .with_precision_and_scale(10, 2)
+                        .unwrap(),
+                ),
+            ),
+            (
+                "float",
+                Arc::new(Float64Array::from(vec![
+                    Some(f64::NAN),
+                    Some(f64::INFINITY),
+                ])),
+            ),
+            ("big", Arc::new(big)),
+            ("nested", Arc::new(nested)),
+            ("list", Arc::new(list.finish())),
+            ("big_list", Arc::new(big_list.finish())),
+        ])
+        .unwrap();
+        let mut bytes = Vec::new();
+        bq_engine::write_json_export_batch(&mut bytes, &batch.slice(0, 1)).unwrap();
+        bq_engine::write_json_export_batch(&mut bytes, &batch.slice(1, 1)).unwrap();
+        let rows: Vec<Value> = bytes
+            .split(|&b| b == b'\n')
+            .filter(|s| !s.is_empty())
+            .map(|s| serde_json::from_slice(s).unwrap())
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                json!({"id":"9007199254740993", "bytes":"AP8=", "decimal":"123.45", "float":"NaN", "big":"123.456", "nested":{"bytes":"AP8=", "big":"123.456"}, "list":["9007199254740993", null], "big_list":["42.1"]}),
+                json!({"id":null, "bytes":null, "decimal":null, "float":"Infinity", "big":null, "nested":{"bytes":null, "big":null}, "list":null, "big_list":null}),
+            ]
+        );
+        struct Fails;
+        impl Write for Fails {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("failed"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(bq_engine::write_json_export_batch(Fails, &batch).is_err());
+        let batch = RecordBatch::try_from_iter(vec![(
+            "__bq_bignumeric",
+            Arc::new(StringArray::from(vec!["ordinary"])) as ArrayRef,
+        )])
+        .unwrap();
+        let mut bytes = Vec::new();
+        bq_engine::write_json_export_batch(&mut bytes, &batch).unwrap();
+        assert_eq!(bytes, b"{\"__bq_bignumeric\":\"ordinary\"}\n");
+
+        let value = 271.0_f64 / 3.0;
+        let batch = RecordBatch::try_from_iter(vec![(
+            "score",
+            Arc::new(Float64Array::from(vec![value])) as ArrayRef,
+        )])
+        .unwrap();
+        let mut bytes = Vec::new();
+        bq_engine::write_json_export_batch(&mut bytes, &batch).unwrap();
+        let json = std::str::from_utf8(&bytes).unwrap();
+        let score = json
+            .strip_prefix("{\"score\":")
+            .unwrap()
+            .strip_suffix("}\n")
+            .unwrap();
+        assert_eq!(score.parse::<f64>().unwrap().to_bits(), value.to_bits());
+    }
 }
 
 #[cfg(feature = "csv")]

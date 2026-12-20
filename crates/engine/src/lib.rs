@@ -2393,20 +2393,55 @@ fn transaction(db: &Connection, operation: impl FnOnce() -> Result<()>) -> Resul
 
 /// Preserve decimal precision and non-finite floating-point values in JSON.
 pub fn json_rows_writer() -> arrow_json::ArrayWriter<Vec<u8>> {
-    json_rows_writer_impl(false)
+    json_writer_builder(JsonEncoder::Rows).build(Vec::new())
 }
 pub fn json_load_writer() -> arrow_json::ArrayWriter<Vec<u8>> {
-    json_rows_writer_impl(true)
+    json_writer_builder(JsonEncoder::Load).build(Vec::new())
 }
 
-fn json_rows_writer_impl(base64_binary: bool) -> arrow_json::ArrayWriter<Vec<u8>> {
+pub fn write_json_export_batch<W: std::io::Write>(
+    writer: W,
+    batch: &arrow_array::RecordBatch,
+) -> Result<()> {
+    // Arrow wraps the batch in a root struct, which can resemble the BIGNUMERIC marker.
+    let mode = if is_bignumeric_type(batch.schema().fields()) {
+        JsonEncoder::Load
+    } else {
+        JsonEncoder::Export
+    };
+    let mut writer =
+        json_writer_builder(mode).build::<_, arrow_json::writer::LineDelimited>(writer);
+    writer
+        .write(batch)
+        .and_then(|_| writer.finish())
+        .map_err(|e| Error::Internal(e.to_string()))
+}
+
+pub fn is_bignumeric_type(fields: &arrow_schema::Fields) -> bool {
+    use arrow_schema::DataType;
+    fields.len() == 1
+        && fields[0].name() == "__bq_bignumeric"
+        && matches!(
+            fields[0].data_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        )
+}
+
+use json_encoder::{JsonEncoder, json_writer_builder};
+
+mod json_encoder {
+    use super::*;
+    #[derive(Debug)]
+    pub(super) enum JsonEncoder {
+        Rows,
+        Load,
+        Export,
+    }
     use arrow_json::writer::{
         Encoder, EncoderFactory, EncoderOptions, NullableEncoder, make_encoder,
     };
     use arrow_schema::{ArrowError, DataType, FieldRef};
 
-    #[derive(Debug)]
-    struct Numbers(bool);
     struct Float<'a>(&'a arrow_array::Float64Array, NullableEncoder<'a>);
     impl Encoder for Float<'_> {
         fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
@@ -2463,27 +2498,49 @@ fn json_rows_writer_impl(base64_binary: bool) -> arrow_json::ArrayWriter<Vec<u8>
             out.push(b'"');
         }
     }
-    impl EncoderFactory for Numbers {
+    struct Child<'a>(NullableEncoder<'a>);
+    impl Encoder for Child<'_> {
+        fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+            if self.0.is_null(idx) {
+                out.extend_from_slice(b"null");
+            } else {
+                self.0.encode(idx, out);
+            }
+        }
+    }
+    impl EncoderFactory for JsonEncoder {
         fn make_default_encoder<'a>(
             &self,
             field: &'a FieldRef,
             array: &'a dyn Array,
-            _: &'a EncoderOptions,
+            options: &'a EncoderOptions,
         ) -> std::result::Result<Option<NullableEncoder<'a>>, ArrowError> {
             static OPTIONS: std::sync::LazyLock<EncoderOptions> =
                 std::sync::LazyLock::new(EncoderOptions::default);
+            let export = matches!(self, JsonEncoder::Export);
             let encoder: Box<dyn Encoder + 'a> = match array.data_type() {
-                DataType::Binary if self.0 => {
+                DataType::Binary if !matches!(self, JsonEncoder::Rows) => {
                     Box::new(Binary::Normal(array.as_any().downcast_ref().unwrap()))
                 }
-                DataType::LargeBinary if self.0 => {
+                DataType::LargeBinary if !matches!(self, JsonEncoder::Rows) => {
                     Box::new(Binary::Large(array.as_any().downcast_ref().unwrap()))
                 }
-                DataType::BinaryView if self.0 => {
+                DataType::BinaryView if !matches!(self, JsonEncoder::Rows) => {
                     Box::new(Binary::View(array.as_any().downcast_ref().unwrap()))
                 }
                 DataType::Decimal128(..) | DataType::Decimal256(..) => {
                     Box::new(Quoted(make_encoder(field, array, &OPTIONS)?))
+                }
+                DataType::Int64 | DataType::UInt64 if export => {
+                    Box::new(Quoted(make_encoder(field, array, &OPTIONS)?))
+                }
+                DataType::Struct(fields) if export && is_bignumeric_type(fields) => {
+                    let child = array
+                        .as_any()
+                        .downcast_ref::<arrow_array::StructArray>()
+                        .unwrap()
+                        .column(0);
+                    Box::new(Child(make_encoder(&fields[0], child.as_ref(), options)?))
                 }
                 DataType::Float32 => Box::new(Float32(array.as_any().downcast_ref().unwrap())),
                 DataType::Float64 => Box::new(Float(
@@ -2495,14 +2552,15 @@ fn json_rows_writer_impl(base64_binary: bool) -> arrow_json::ArrayWriter<Vec<u8>
             Ok(Some(NullableEncoder::new(encoder, array.nulls().cloned())))
         }
     }
-    arrow_json::WriterBuilder::new()
-        .with_encoder_factory(Arc::new(Numbers(base64_binary)))
-        .with_explicit_nulls(true)
-        .build(Vec::new())
+    pub(super) fn json_writer_builder(encoder: JsonEncoder) -> arrow_json::WriterBuilder {
+        arrow_json::WriterBuilder::new()
+            .with_encoder_factory(Arc::new(encoder))
+            .with_explicit_nulls(true)
+    }
 }
 
 pub fn encode_json_rows(batch: &arrow_array::RecordBatch) -> Result<Vec<u8>> {
-    let mut writer = json_rows_writer_impl(true);
+    let mut writer = json_load_writer();
     let batch = external_arrow::anonymous_names_batch(batch)?;
     let batch = json_batch(&batch)?;
     writer

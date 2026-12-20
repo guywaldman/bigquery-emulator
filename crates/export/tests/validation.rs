@@ -2,6 +2,7 @@ use bq_engine::Engine;
 use bq_export::Destinations;
 use serde_json::json;
 
+#[cfg(feature = "csv")]
 #[test]
 fn quoted_options_and_no_clobber() {
     let root = tempfile::tempdir().unwrap();
@@ -92,14 +93,18 @@ fn extract_config_validation_and_avro() {
     ] {
         assert!(dest.extract(&engine, "p", &config).is_err());
     }
-    let config = json!({"sourceTable":{"datasetId":"d","tableId":"t"},"destinationUris":["gs://bucket/out.avro"],"destinationFormat":"AVRO"});
-    dest.extract(&engine, "p", &config).unwrap();
-    let data = std::fs::read(root.path().join("bucket/out.avro")).unwrap();
-    let rows: Vec<_> = apache_avro::Reader::new(&data[..]).unwrap().collect();
-    assert_eq!(rows.len(), 1);
-    assert!(rows[0].is_ok());
+    #[cfg(feature = "avro")]
+    {
+        let config = json!({"sourceTable":{"datasetId":"d","tableId":"t"},"destinationUris":["gs://bucket/out.avro"],"destinationFormat":"AVRO"});
+        dest.extract(&engine, "p", &config).unwrap();
+        let data = std::fs::read(root.path().join("bucket/out.avro")).unwrap();
+        let rows: Vec<_> = apache_avro::Reader::new(&data[..]).unwrap().collect();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_ok());
+    }
 }
 
+#[cfg(feature = "avro")]
 #[test]
 fn avro_schema_rejects_unsupported_arrow_types() {
     use arrow_schema::{DataType, Field, Schema};
@@ -136,13 +141,24 @@ fn invalid_query_preserves_overwritten_destination() {
 
 #[test]
 fn export_bignumeric_formats() {
+    #[cfg(feature = "parquet")]
     use arrow_array::{Array, Decimal256Array};
+    #[cfg(feature = "parquet")]
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     let root = tempfile::tempdir().unwrap();
     let dest = Destinations::new(root.path().to_owned(), None);
     let engine = Engine::open(None).unwrap();
     let n = "12345678901234567890123456789012345678.12345678901234567890123456789012345678";
-    for format in ["CSV", "JSON", "AVRO", "PARQUET"] {
+    for format in [
+        #[cfg(feature = "csv")]
+        "CSV",
+        #[cfg(feature = "json")]
+        "JSON",
+        #[cfg(feature = "avro")]
+        "AVRO",
+        #[cfg(feature = "parquet")]
+        "PARQUET",
+    ] {
         let sql = format!(
             "EXPORT DATA OPTIONS(uri='gs://bucket/{format}-*', format='{format}') AS SELECT BIGNUMERIC '{n}' AS n"
         );
@@ -155,6 +171,7 @@ fn export_bignumeric_formats() {
                     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
                 assert_eq!(r["n"], n);
             }
+            #[cfg(feature = "avro")]
             "AVRO" => {
                 let data = std::fs::read(path).unwrap();
                 let mut reader = apache_avro::Reader::new(&data[..]).unwrap();
@@ -167,7 +184,8 @@ fn export_bignumeric_formats() {
                 );
                 assert!(reader.next().unwrap().is_ok());
             }
-            _ => {
+            #[cfg(feature = "parquet")]
+            "PARQUET" => {
                 let reader =
                     ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(path).unwrap())
                         .unwrap()
@@ -182,6 +200,7 @@ fn export_bignumeric_formats() {
                 assert!(!a.is_null(0));
                 assert_eq!(a.value_as_string(0), n);
             }
+            _ => unreachable!(),
         }
     }
 }
@@ -192,7 +211,14 @@ fn export_max_bignumeric_text_and_avro() {
     let dest = Destinations::new(root.path().to_owned(), None);
     let engine = Engine::open(None).unwrap();
     let n = "578960446186580977117854925043439539266.34992332820282019728792003956564819967";
-    for format in ["CSV", "JSON", "AVRO"] {
+    for format in [
+        #[cfg(feature = "csv")]
+        "CSV",
+        #[cfg(feature = "json")]
+        "JSON",
+        #[cfg(feature = "avro")]
+        "AVRO",
+    ] {
         let sql = format!(
             "EXPORT DATA OPTIONS(uri='gs://bucket/{format}-*', format='{format}') AS SELECT BIGNUMERIC '{n}' AS n"
         );
@@ -205,7 +231,8 @@ fn export_max_bignumeric_text_and_avro() {
                 serde_json::from_slice::<serde_json::Value>(&data).unwrap()["n"],
                 n
             ),
-            _ => {
+            #[cfg(feature = "avro")]
+            "AVRO" => {
                 let row = apache_avro::Reader::new(&data[..])
                     .unwrap()
                     .next()
@@ -213,10 +240,12 @@ fn export_max_bignumeric_text_and_avro() {
                     .unwrap();
                 assert!(format!("{row:?}").contains("Decimal"));
             }
+            _ => unreachable!(),
         }
     }
 }
 
+#[cfg(feature = "avro")]
 #[test]
 fn storage_avro_bignumeric_wire_value() {
     use apache_avro::types::Value;
