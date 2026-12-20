@@ -4,7 +4,8 @@ use duckdb::{
     Connection,
     arrow::{
         array::{
-            Array, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, StructArray,
+            Array, BooleanArray, Float64Array, Int64Array, ListArray, RecordBatch, StringArray,
+            StructArray,
         },
         datatypes::{DataType, Field, Fields},
     },
@@ -245,6 +246,81 @@ impl VArrowScalar for NumericVariance {
         Ok(Arc::new(Float64Array::from(output)))
     }
 }
+struct BigPercentile;
+impl VArrowScalar for BigPercentile {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                DataType::Utf8,
+            ],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let lists = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap();
+        let quantiles = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let scale = BigInt::from(10u8).pow(38);
+        let max = (BigInt::from(1u8) << 255usize) - 1;
+        let min = -(BigInt::from(1u8) << 255usize);
+        let mut output = Vec::with_capacity(lists.len());
+        for row in 0..lists.len() {
+            if lists.is_null(row) || quantiles.is_null(row) {
+                output.push(None);
+                continue;
+            }
+            let q = parse_scaled(quantiles.value(row), false).ok_or("invalid percentile")?;
+            if q < BigInt::from(0) || q > scale {
+                return Err("invalid percentile".into());
+            }
+            let array = lists.value(row);
+            let values = array
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or("invalid percentile input")?;
+            if values.is_empty() {
+                output.push(None);
+                continue;
+            }
+            let rank = q * BigInt::from(values.len() - 1);
+            let index: usize = (&rank / &scale).to_string().parse()?;
+            let fraction = &rank % &scale;
+            let next = if fraction == BigInt::from(0) {
+                index
+            } else {
+                index + 1
+            };
+            let parse = |i| -> Result<Option<BigInt>, Box<dyn Error>> {
+                if values.is_null(i) {
+                    Ok(None)
+                } else {
+                    Ok(Some(
+                        parse_scaled(values.value(i), false).ok_or("invalid BIGNUMERIC")?,
+                    ))
+                }
+            };
+            let value = match (parse(index)?, parse(next)?) {
+                (None, None) => None,
+                (Some(value), None) | (None, Some(value)) => Some(value),
+                (Some(a), Some(b)) => {
+                    Some(rounded(a * (&scale - &fraction) + b * &fraction, &scale))
+                }
+            };
+            output.push(value.map(|v| format_scaled(&v, &min, &max)).transpose()?);
+        }
+        Ok(Arc::new(StringArray::from(output)))
+    }
+}
+
 struct NumericArithmetic;
 struct NumericInterpolate;
 impl VArrowScalar for NumericInterpolate {
@@ -452,6 +528,7 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<NumericVariance>("bq_numeric_variance")?;
     db.register_scalar_function::<NumericArithmetic>("bq_numeric_arithmetic")?;
     db.register_scalar_function::<NumericInterpolate>("bq_numeric_interpolate")?;
+    db.register_scalar_function::<BigPercentile>("bq_big_percentile")?;
     db.register_scalar_function::<Arithmetic>("bq_big_arithmetic")?;
     db.register_scalar_function::<Cast>("bq_big_cast")?;
     db.register_scalar_function::<Scaled>("bq_big_scaled")?;

@@ -36,6 +36,7 @@ mod interval_expression;
 mod lexer;
 mod literals;
 mod match_recognize;
+mod multi_level;
 mod offset_ident;
 mod pipe;
 mod pipe_if;
@@ -149,7 +150,8 @@ pub fn translate_typed(
             .get(..prefix.len())
             .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
     });
-    let sql = query_blocks::rewrite(sql, struct_star::rewrite)?;
+    let sql = query_blocks::rewrite(sql, multi_level::rewrite)?;
+    let sql = query_blocks::rewrite(&sql, struct_star::rewrite)?;
     let sql = group_rows::rewrite_scoped(&sql)?;
     let sql = query_blocks::rewrite(&sql, rewrite_aliases)?;
     let sql = grouping_ordinals::rewrite(&sql)?;
@@ -3636,6 +3638,19 @@ fn rewrite_function_dispatch(
         ("NORMALIZE_AND_CASEFOLD", [value]) => {
             format!("bq_normalize_casefold({value}, 'NFC')")
         }
+        ("COVAR_POP" | "COVAR_SAMP" | "CORR", [a, b])
+            if window
+                && [a, b].iter().all(|v| {
+                    !v.is_empty()
+                        && v.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+                }) =>
+        {
+            let function = upper.to_ascii_lowercase();
+            format!(
+                "bq_window_{function}(bq_internal.`window_stat_pair_input`({a}, {b}), bq_internal.`window_stat_pair_input`({b}, {a}))"
+            )
+        }
         ("COVAR_POP" | "COVAR_SAMP", [a, b])
             if !window
                 && [a, b].iter().all(|v| stat_aggregation::safe_operand(v))
@@ -3719,6 +3734,25 @@ fn rewrite_function_dispatch(
                 if safe { "safe_" } else { "" },
                 upper.to_ascii_lowercase()
             )
+        }
+        (
+            "VAR_POP" | "VAR_SAMP" | "VARIANCE" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP",
+            [value],
+        ) if window => {
+            let distinct = starts_distinct(value);
+            let value = if distinct {
+                value.trim_start()[8..].trim_start()
+            } else {
+                value
+            };
+            let qualifier = if distinct { "DISTINCT " } else { "" };
+            let function = match upper {
+                "VAR_POP" => "var_pop",
+                "VAR_SAMP" | "VARIANCE" => "var_samp",
+                "STDDEV_POP" => "stddev_pop",
+                _ => "stddev_samp",
+            };
+            format!("bq_window_{function}({qualifier}bq_internal.`window_stat_input`({value}))")
         }
         (
             "VAR_POP" | "VAR_SAMP" | "VARIANCE" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP",
@@ -5117,7 +5151,40 @@ fn rewrite_function_dispatch(
             }
         }
         ("PERCENTILE_CONT" | "PERCENTILE_DISC", [value, quantile]) => {
-            if let Some((q, suffix)) = clause(quantile, "RESPECT NULLS") {
+            if !window && stat_aggregation::safe_operand(value) {
+                let (q, respect) = if let Some((q, suffix)) = clause(quantile, "RESPECT NULLS") {
+                    if !suffix.trim().is_empty() {
+                        return Err("invalid percentile argument");
+                    }
+                    (q, true)
+                } else if let Some((q, suffix)) = clause(quantile, "IGNORE NULLS") {
+                    if !suffix.trim().is_empty() {
+                        return Err("invalid percentile argument");
+                    }
+                    (q, false)
+                } else {
+                    (quantile.as_str(), false)
+                };
+                let q = percentile_argument(q);
+                let order = format!("bq_internal.`sort_key`({value}) NULLS FIRST");
+                let values = if respect {
+                    format!("list({value} ORDER BY {order})")
+                } else {
+                    format!("list({value} ORDER BY {order}) FILTER (WHERE {value} IS NOT NULL)")
+                };
+                let body = if upper == "PERCENTILE_CONT" {
+                    let native = "bq_internal.`percentile_respect_cont`(list_transform(__bq_pct.v, lambda __bq_p: bq_internal.`percentile_as_double`(__bq_p)), bq_internal.`percentile_as_double`(__bq_pct.q))";
+                    let floating = native;
+                    format!(
+                        "bq_internal.`percentile_numeric_or_native`(__bq_pct.sample, __bq_pct.q, {native}, __bq_pct.v, {floating})"
+                    )
+                } else {
+                    "bq_internal.`percentile_respect_disc`(__bq_pct.v, __bq_pct.q)".to_string()
+                };
+                format!(
+                    "list_extract(list_transform([struct_pack(v := {values}, q := {q}, sample := first({value}))], lambda __bq_pct: {body}), 1)"
+                )
+            } else if let Some((q, suffix)) = clause(quantile, "RESPECT NULLS") {
                 if !suffix.trim().is_empty() || !window {
                     return Err("invalid percentile window");
                 }

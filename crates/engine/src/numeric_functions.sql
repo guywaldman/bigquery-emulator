@@ -298,7 +298,22 @@ CREATE OR REPLACE MACRO bq_internal.percentile_numeric(values, q) AS
                     WHEN list_extract(x.a, CAST(ceil(p) AS BIGINT) + 1) IS NULL THEN list_extract(x.a, CAST(floor(p) AS BIGINT) + 1)
                     ELSE CAST(bq_numeric_interpolate(CAST(list_extract(x.a, CAST(floor(p) AS BIGINT) + 1) AS VARCHAR), CAST(list_extract(x.a, CAST(ceil(p) AS BIGINT) + 1) AS VARCHAR), CAST(main."-"(p, CAST(floor(p) AS DECIMAL(38,9))) AS VARCHAR)) AS DECIMAL(38,9)) END), 1)
         END), 1);
+CREATE OR REPLACE MACRO bq_internal.percentile_as_double
+    (n STRUCT(__bq_bignumeric VARCHAR)) AS CAST(n.__bq_bignumeric AS DOUBLE),
+    (n) AS CAST(n AS DOUBLE);
+CREATE OR REPLACE MACRO bq_internal.percentile_big(values, q) AS
+    list_extract(list_transform([bq_big_percentile(
+        list_transform(values, lambda v: bq_internal.aggregate_numeric_text(v)),
+        bq_internal.aggregate_numeric_text(q))], lambda v:
+        CASE WHEN v IS NULL THEN NULL ELSE struct_pack(__bq_bignumeric := v) END), 1);
 CREATE OR REPLACE MACRO bq_internal.percentile_numeric_or_native
+    (n STRUCT(__bq_bignumeric VARCHAR), q STRUCT(__bq_bignumeric VARCHAR), native, values, floating) AS bq_internal.percentile_big(values, q),
+    (n STRUCT(__bq_bignumeric VARCHAR), q DECIMAL(38,9), native, values, floating) AS bq_internal.percentile_big(values, q),
+    (n STRUCT(__bq_bignumeric VARCHAR), q BIGINT, native, values, floating) AS bq_internal.percentile_big(values, q),
+    (n STRUCT(__bq_bignumeric VARCHAR), q DOUBLE, native, values, floating) AS floating,
+    (n STRUCT(__bq_bignumeric VARCHAR), q FLOAT, native, values, floating) AS floating,
+    (n DECIMAL(38,9), q STRUCT(__bq_bignumeric VARCHAR), native, values, floating) AS bq_internal.percentile_big(values, q),
+    (n BIGINT, q STRUCT(__bq_bignumeric VARCHAR), native, values, floating) AS bq_internal.percentile_big(values, q),
     (n DECIMAL(38,9), q DECIMAL(38,9), native, values, floating) AS bq_internal.percentile_numeric(values, q),
     (n DECIMAL(38,9), q DOUBLE, native, values, floating) AS floating,
     (n DECIMAL(38,9), q FLOAT, native, values, floating) AS floating,
@@ -354,3 +369,32 @@ CREATE OR REPLACE MACRO bq_internal.checked_interval(value INTERVAL) AS
              WHEN bq_interval_check(date_part('year', v) * 12 + date_part('month', v),
                  date_part('day', v), date_part('hour', v) * 3600000000 + date_part('minute', v) * 60000000 + date_part('microsecond', v))
              THEN v END), 1);
+
+CREATE OR REPLACE MACRO bq_internal.window_stat_input
+    (n BIGINT) AS CAST(n AS DOUBLE),
+    (n INTEGER) AS CAST(n AS DOUBLE),
+    (n UINTEGER) AS CAST(n AS DOUBLE),
+    (n UBIGINT) AS CAST(n AS DOUBLE),
+    (n FLOAT) AS CAST(n AS DOUBLE),
+    (n DOUBLE) AS n,
+    (n DECIMAL(38,9)) AS CAST(n AS VARCHAR),
+    (n STRUCT(__bq_bignumeric VARCHAR)) AS n.__bq_bignumeric,
+    (n) AS CAST(n AS DOUBLE);
+CREATE OR REPLACE MACRO bq_internal.window_stat_pair_input
+    (a BIGINT, b BIGINT) AS CAST(a AS DOUBLE),
+    (a BIGINT, b DOUBLE) AS CAST(a AS DOUBLE),
+    (a DOUBLE, b BIGINT) AS a,
+    (a DECIMAL(38,9), b DECIMAL(38,9)) AS CAST(a AS VARCHAR),
+    (a DECIMAL(38,9), b STRUCT(__bq_bignumeric VARCHAR)) AS CAST(a AS VARCHAR),
+    (a STRUCT(__bq_bignumeric VARCHAR), b DECIMAL(38,9)) AS a.__bq_bignumeric,
+    (a STRUCT(__bq_bignumeric VARCHAR), b STRUCT(__bq_bignumeric VARCHAR)) AS a.__bq_bignumeric,
+    (a BIGINT, b DECIMAL(38,9)) AS CAST(a AS VARCHAR),
+    (a DECIMAL(38,9), b BIGINT) AS CAST(a AS VARCHAR),
+    (a BIGINT, b STRUCT(__bq_bignumeric VARCHAR)) AS CAST(a AS VARCHAR),
+    (a STRUCT(__bq_bignumeric VARCHAR), b BIGINT) AS a.__bq_bignumeric,
+    (a DOUBLE, b DOUBLE) AS a,
+    (a DECIMAL(38,9), b DOUBLE) AS CAST(a AS DOUBLE),
+    (a DOUBLE, b DECIMAL(38,9)) AS a,
+    (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CAST(a.__bq_bignumeric AS DOUBLE),
+    (a DOUBLE, b STRUCT(__bq_bignumeric VARCHAR)) AS a,
+    (a, b) AS CAST(bq_internal.unwrap_bignumeric(a) AS DOUBLE);

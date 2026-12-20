@@ -47,3 +47,61 @@ fn numeric_percentile_preserves_precision_and_null_rules() {
         .is_err()
     );
 }
+
+#[test]
+fn aggregate_percentile_respects_nulls_nan_and_exact_numeric() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT PERCENTILE_CONT(x, 0.5 RESPECT NULLS) AS c, PERCENTILE_DISC(x, 0.5 RESPECT NULLS) AS d, PERCENTILE_CONT(x, 0.5 IGNORE NULLS) AS i FROM UNNEST([CAST(NULL AS FLOAT64), 2.0, 4.0, 6.0]) x";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(r.rows, vec![json!({"c":3.0,"d":2.0,"i":4.0})]);
+    let sql = "SELECT IS_NAN(PERCENTILE_CONT(x, 0.0)) AS first_nan, PERCENTILE_CONT(x, 0.5) AS median FROM UNNEST([CAST('NaN' AS FLOAT64), 1.0, 3.0]) x";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(r.rows, vec![json!({"first_nan":true,"median":1.0})]);
+    let sql = "SELECT PERCENTILE_CONT(x, NUMERIC '0.5') AS p FROM UNNEST([NUMERIC '9007199254740992', NUMERIC '9007199254740994']) x";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(r.schema["fields"][0]["type"], "NUMERIC");
+    assert_eq!(r.rows, vec![json!({"p":"9007199254740993.000000000"})]);
+}
+
+#[test]
+fn aggregate_bignumeric_percentile_preserves_exact_scale_and_type() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT PERCENTILE_CONT(x, BIGNUMERIC '0.5') AS p FROM UNNEST([BIGNUMERIC '9007199254740992.00000000000000000000000000000000000001', BIGNUMERIC '9007199254740992.00000000000000000000000000000000000003']) x";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(r.schema["fields"][0]["type"], "BIGNUMERIC");
+    assert_eq!(
+        r.rows[0]["p"]["__bq_bignumeric"],
+        "9007199254740992.00000000000000000000000000000000000002"
+    );
+    for (values, expected) in [
+        (
+            "BIGNUMERIC '-0.00000000000000000000000000000000000001', BIGNUMERIC '0'",
+            "-0.00000000000000000000000000000000000001",
+        ),
+        (
+            "BIGNUMERIC '0.00000000000000000000000000000000000001', BIGNUMERIC '0'",
+            "0.00000000000000000000000000000000000001",
+        ),
+        (
+            "CAST(NULL AS BIGNUMERIC), BIGNUMERIC '-2', BIGNUMERIC '4', BIGNUMERIC '8'",
+            "1",
+        ),
+    ] {
+        let sql = format!(
+            "SELECT PERCENTILE_CONT(x, BIGNUMERIC '0.5' RESPECT NULLS) AS p FROM UNNEST([{values}]) x"
+        );
+        let r = e.query("p", &sql, &json!({})).unwrap();
+        assert_eq!(r.schema["fields"][0]["type"], "BIGNUMERIC");
+        assert_eq!(r.rows[0]["p"]["__bq_bignumeric"], expected, "{sql}");
+    }
+    let sql = "SELECT PERCENTILE_CONT(x, 0.5) AS p FROM UNNEST([BIGNUMERIC '1', BIGNUMERIC '3']) x";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(r.schema["fields"][0]["type"], "FLOAT");
+    assert_eq!(r.rows, vec![json!({"p":2.0})]);
+    let sql = "SELECT PERCENTILE_CONT(x, BIGNUMERIC '1.1') FROM UNNEST([BIGNUMERIC '1']) x";
+    assert!(e.query("p", sql, &json!({})).is_err());
+    let sql = "SELECT PERCENTILE_CONT(x, BIGNUMERIC '0.5') AS p FROM UNNEST([CAST(NULL AS BIGNUMERIC)]) x";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(r.schema["fields"][0]["type"], "BIGNUMERIC");
+    assert_eq!(r.rows[0]["p"], json!(null));
+}

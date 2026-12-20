@@ -130,6 +130,7 @@ mod map_error_reasons;
 mod match_recognize;
 mod match_recognize_properties;
 mod math_specials;
+mod multi_level_aggregate;
 mod multiway_unnest;
 mod nan_semantics;
 mod nested_bytes;
@@ -233,6 +234,7 @@ mod window_composition_reported;
 mod window_diagnostic;
 mod window_float_order;
 mod window_range_overflow;
+mod window_statistics_exact;
 mod window_uint64_sum;
 mod with_expression;
 
