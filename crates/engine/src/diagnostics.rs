@@ -8,6 +8,8 @@ pub(crate) fn query(
     region: &str,
 ) -> Error {
     let text = error.to_string();
+    #[cfg(test)]
+    eprintln!("DuckDB error: {text}");
 
     if let Some(value) = text
         .strip_prefix("Conversion Error: Type INT128 with value ")
