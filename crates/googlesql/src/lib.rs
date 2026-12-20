@@ -2913,11 +2913,18 @@ fn rewrite_function_dispatch(
             let upper_value = value.to_ascii_uppercase();
             if upper_value.contains("WINDOW_NUMERIC_SUM") {
                 format!("list_transform([{value}], lambda v: bq_internal.`big_{name}`(v))[1]")
-            } else if ["COVAR_POP(", "COVAR_SAMP(", "CORR("]
-                .iter()
-                .any(|function| upper_value.contains(function))
+            } else if stat_aggregation::has_checked_binary(&upper_value)
+                || ["COVAR_POP(", "COVAR_SAMP(", "CORR("]
+                    .iter()
+                    .any(|function| upper_value.contains(function))
             {
-                format!("{name}(CAST({value} AS DOUBLE))")
+                if upper == "SIGN" {
+                    format!(
+                        "list_transform([CAST({value} AS DOUBLE)], lambda v: CASE WHEN isnan(v) THEN v ELSE CAST(sign(v) AS DOUBLE) END)[1]"
+                    )
+                } else {
+                    format!("abs(CAST({value} AS DOUBLE))")
+                }
             } else if value.starts_with("CAST(list_transform([struct_pack(")
                 && value.ends_with(" AS DOUBLE)")
             {

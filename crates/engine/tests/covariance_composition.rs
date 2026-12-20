@@ -22,3 +22,19 @@ fn covariance_comparison_and_arithmetic_preserve_float() {
         vec![json!({"gt":true,"rev":true})]
     );
 }
+
+#[test]
+fn sign_of_correlation_preserves_float_and_nan() {
+    let e = Engine::open(None).unwrap();
+    let result = e.query("p", "SELECT SIGN(CORR(x,x)) AS s, IS_NAN(SIGN(CORR(x,x))) AS n FROM UNNEST([1.0,CAST('inf' AS FLOAT64)]) x", &json!({})).unwrap();
+    assert_eq!(result.schema["fields"][0]["type"], "FLOAT");
+    assert_eq!(result.rows[0]["n"], true);
+    let result = e
+        .query(
+            "p",
+            "SELECT SIGN(CORR(x,x)) AS s FROM UNNEST([1.0]) x",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(result.rows[0]["s"], serde_json::Value::Null);
+}

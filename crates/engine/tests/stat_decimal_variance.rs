@@ -58,10 +58,14 @@ fn decimal_covariance_and_correlation_use_exact_complete_pairs() {
             "{ty}: {row}"
         );
         let sql = format!(
-            "SELECT COVAR_POP(x,x)+1 AS p, 1<COVAR_SAMP(x,x) AS s, CORR(x,x)*2 AS c FROM UNNEST([{ty} '9007199254740992',{ty} '9007199254740994']) x"
+            "SELECT COVAR_POP(x,x)+1 AS p, 1<COVAR_SAMP(x,x) AS s, CORR(x,x)*2 AS c, ABS(COVAR_POP(x,x)) AS a, SIGN(CORR(x,x)) AS z FROM UNNEST([{ty} '9007199254740992',{ty} '9007199254740994']) x"
         );
         let result = e.query("p", &sql, &json!({})).unwrap();
-        assert_eq!(result.rows[0], json!({"p":2.0,"s":true,"c":2.0}), "{ty}");
+        assert_eq!(
+            result.rows[0],
+            json!({"p":2.0,"s":true,"c":2.0,"a":1.0,"z":1.0}),
+            "{ty}"
+        );
         let sql = format!(
             "SELECT COVAR_POP(x,x) p, COVAR_SAMP(x,x) s, CORR(x,x) c FROM UNNEST([{ty} '1']) x"
         );
