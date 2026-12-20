@@ -1,29 +1,11 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
-use serde_json::{Value, json};
-use tower::ServiceExt;
+use axum::http::StatusCode;
+use serde_json::json;
 #[tokio::test]
 async fn order_by_composed_aggregates() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let sql = "SELECT k, SUM(v) AS total FROM UNNEST([STRUCT('a' AS k, 10 AS v), ('b', 1), ('b', 2)]) GROUP BY k ORDER BY SUM(v)+COUNT(*)";
-    let response = app
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(json!({"query":sql}).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let body: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    let (status, body) = super::common::query_json(app, json!({"query":sql})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body["schema"]["fields"]

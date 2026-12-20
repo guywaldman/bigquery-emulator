@@ -8,20 +8,9 @@ use tower::ServiceExt;
 #[tokio::test]
 async fn timestamp_operations_return_values_and_types() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let sql = "SELECT EXTRACT(MONTH FROM TIMESTAMP '2024-03-01 00:30:00+00') AS utc_month, EXTRACT(MONTH FROM TIMESTAMP '2024-03-01 00:30:00+00' AT TIME ZONE 'America/Los_Angeles') AS local_month, DATETIME_DIFF(TIMESTAMP '2024-01-02 00:00:00+00', TIMESTAMP '2024-01-01 23:00:00+00', DAY) AS elapsed, INTERVAL 1 SECOND + TIMESTAMP '1999-12-31 23:59:59.123456+00' AS added";
-    let response = app
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(json!({"query":sql}).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = super::common::query(app, json!({"query":sql})).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
@@ -43,20 +32,9 @@ async fn timestamp_operations_return_values_and_types() {
 #[tokio::test]
 async fn date_add_and_datetime_add_preserve_input_types() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let sql = "SELECT DATE_SUB(DATE '2000-03-31', INTERVAL 1 MONTH) AS d, DATE_ADD(DATETIME '2000-01-01 12:34:56.123456', INTERVAL 1 HOUR) AS dt, DATETIME_ADD(TIMESTAMP '2000-01-01 00:00:00+00', INTERVAL 1 SECOND) AS ts";
-    let response = app
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(json!({"query": sql}).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = super::common::query(app, json!({"query": sql})).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
@@ -78,10 +56,7 @@ async fn date_add_and_datetime_add_preserve_input_types() {
 #[tokio::test]
 async fn timestamp_range_bounds_use_query_time_zone() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let response = app.oneshot(Request::post("/bigquery/v2/projects/p/queries")
         .header("content-type", "application/json")
         .body(Body::from(json!({"query":"SELECT RANGE<TIMESTAMP> '[2020-01-01, 2020-01-02)' AS r", "connectionProperties":[{"key":"time_zone","value":"America/Los_Angeles"}]}).to_string())).unwrap()).await.unwrap();
@@ -102,10 +77,7 @@ async fn timestamp_range_bounds_use_query_time_zone() {
 #[tokio::test]
 async fn date_trunc_keeps_datetime_type() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let response = app
         .oneshot(
             Request::post("/bigquery/v2/projects/p/queries")
@@ -128,10 +100,7 @@ async fn date_trunc_keeps_datetime_type() {
 #[tokio::test]
 async fn datetime_cast_accepts_lowercase_t_separator() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let response = app
         .oneshot(
             Request::post("/bigquery/v2/projects/p/queries")
@@ -154,13 +123,8 @@ async fn datetime_cast_accepts_lowercase_t_separator() {
 #[tokio::test]
 async fn civil_leap_seconds_and_safe_casts() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
-    let response = app.oneshot(Request::post("/bigquery/v2/projects/p/queries")
-        .header("content-type", "application/json")
-        .body(Body::from(json!({"query":"SELECT TIME '23:59:60.123456' AS t, DATETIME '2015-11-06 23:59:60.5' AS d, SAFE_CAST('12:59:60.1234567' AS TIME) AS invalid"}).to_string())).unwrap()).await.unwrap();
+    let app = super::common::router(root.path());
+    let response = super::common::query(app, json!({"query":"SELECT TIME '23:59:60.123456' AS t, DATETIME '2015-11-06 23:59:60.5' AS d, SAFE_CAST('12:59:60.1234567' AS TIME) AS invalid"})).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
@@ -182,20 +146,9 @@ async fn civil_leap_seconds_and_safe_casts() {
 #[tokio::test]
 async fn civil_cast_to_string_pads_fraction() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let sql = "SELECT CAST(TIME '01:02:03.12' AS STRING) AS t, CAST(DATETIME '2006-01-02 01:02:03.12345' AS STRING) AS d";
-    let response = app
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(json!({"query":sql}).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = super::common::query(app, json!({"query":sql})).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
@@ -215,13 +168,8 @@ async fn civil_cast_to_string_pads_fraction() {
 #[tokio::test]
 async fn string_timestamp_uses_requested_zone() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
-    let response = app.oneshot(Request::post("/bigquery/v2/projects/p/queries")
-        .header("content-type", "application/json")
-        .body(Body::from(json!({"query":"SELECT STRING(TIMESTAMP '2024-03-10 10:30:45+00', 'America/Los_Angeles') AS v"}).to_string())).unwrap()).await.unwrap();
+    let app = super::common::router(root.path());
+    let response = super::common::query(app, json!({"query":"SELECT STRING(TIMESTAMP '2024-03-10 10:30:45+00', 'America/Los_Angeles') AS v"})).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
@@ -232,20 +180,9 @@ async fn string_timestamp_uses_requested_zone() {
 #[tokio::test]
 async fn civil_format_includes_iso_year_and_zone() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let sql = "SELECT FORMAT_DATE('%j %g %%g', DATE '2021-01-01') AS iso, FORMAT_DATETIME('%D %T', TIMESTAMP '2001-02-03 12:05:06+00', 'America/New_York') AS local";
-    let response = app
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(json!({"query":sql}).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = super::common::query(app, json!({"query":sql})).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();

@@ -60,33 +60,18 @@ pub(crate) fn has_bignumeric(field: &Value) -> bool {
             .is_some_and(|f| f.iter().any(has_bignumeric))
 }
 
-pub(crate) fn has_repeated(field: &Value) -> bool {
-    repeated(field)
-        || field["fields"]
-            .as_array()
-            .is_some_and(|fields| fields.iter().any(has_repeated))
-}
-
 pub(crate) fn is_pico_timestamp(field: &Value) -> bool {
     field["type"] == "TIMESTAMP"
         && (field["timestampPrecision"].as_str() == Some("12") || field["timestampPrecision"] == 12)
 }
 
-pub(crate) fn has_pico_timestamp(field: &Value) -> bool {
-    is_pico_timestamp(field)
+pub(crate) fn needs_normalization(field: &Value, nested: bool) -> bool {
+    repeated(field)
+        || is_pico_timestamp(field)
+        || (nested && (field["type"] == "BYTES" || field["type"] == "TIMESTAMP"))
         || field["fields"]
             .as_array()
-            .is_some_and(|fields| fields.iter().any(has_pico_timestamp))
-}
-
-pub(crate) fn has_nested_timestamp(field: &Value) -> bool {
-    (repeated(field) && field["type"] == "TIMESTAMP" && !is_pico_timestamp(field))
-        || field["fields"].as_array().is_some_and(|fields| {
-            fields.iter().any(|child| {
-                (child["type"] == "TIMESTAMP" && !is_pico_timestamp(child))
-                    || has_nested_timestamp(child)
-            })
-        })
+            .is_some_and(|fields| fields.iter().any(|field| needs_normalization(field, true)))
 }
 
 pub(crate) fn timestamp_micros(value: &Value) -> Result<i64> {
@@ -107,53 +92,43 @@ pub(crate) fn timestamp_micros(value: &Value) -> Result<i64> {
     Ok(micros.round() as i64)
 }
 
-pub(crate) fn normalize_nested_timestamp(
-    value: &mut Value,
-    field: &Value,
-    repeated: bool,
-) -> Result<()> {
-    if value.is_null() {
-        return Ok(());
-    }
-    if repeated {
-        for item in value
-            .as_array_mut()
-            .ok_or_else(|| Error::Invalid("expected array".into()))?
-        {
-            normalize_nested_timestamp(item, field, false)?;
+pub(crate) fn normalize_record(row: &mut Value, fields: &[Value]) -> Result<()> {
+    normalize_fields(row, fields, false)
+}
+
+fn normalize_fields(row: &mut Value, fields: &[Value], nested: bool) -> Result<()> {
+    let object = row
+        .as_object_mut()
+        .ok_or_else(|| Error::Invalid("row must be an object".into()))?;
+    for field in fields {
+        let Some(name) = field["name"].as_str() else {
+            continue;
+        };
+        let is_repeated = repeated(field);
+        if is_repeated && object.get(name).is_none_or(Value::is_null) {
+            object.insert(name.to_owned(), Value::Array(Vec::new()));
         }
-    } else if field["type"] == "TIMESTAMP" && !is_pico_timestamp(field) {
-        let micros = timestamp_micros(value)?;
-        let timestamp = chrono::DateTime::from_timestamp_micros(micros)
-            .ok_or_else(|| Error::Invalid("Invalid timestamp value".into()))?;
-        *value = Value::String(timestamp.format("%Y-%m-%d %H:%M:%S%.6f").to_string());
-    } else if let Some(fields) = field["fields"].as_array() {
-        let object = value
-            .as_object_mut()
-            .ok_or_else(|| Error::Invalid("expected record".into()))?;
-        for child in fields {
-            if let Some(value) = child["name"].as_str().and_then(|name| object.get_mut(name)) {
-                normalize_nested_timestamp(value, child, self::repeated(child))?;
-            }
+        if let Some(value) = object.get_mut(name) {
+            normalize_value(value, field, is_repeated, nested)?;
         }
     }
     Ok(())
 }
 
-pub(crate) fn normalize_pico_timestamp(
+fn normalize_value(
     value: &mut Value,
     field: &Value,
     is_repeated: bool,
+    nested: bool,
 ) -> Result<()> {
     if value.is_null() {
         return Ok(());
     }
     if is_repeated {
-        for item in value
-            .as_array_mut()
-            .ok_or_else(|| Error::Invalid("expected array".into()))?
-        {
-            normalize_pico_timestamp(item, field, false)?;
+        if let Some(items) = value.as_array_mut() {
+            for item in items {
+                normalize_value(item, field, false, true)?;
+            }
         }
     } else if is_pico_timestamp(field) {
         let text = match value {
@@ -164,45 +139,13 @@ pub(crate) fn normalize_pico_timestamp(
         let timestamp = crate::temporal::parse_pico_timestamp(&text)
             .ok_or_else(|| Error::Invalid("Invalid timestamp value".into()))?;
         *value = serde_json::json!({"__bq_timestamp_picos":timestamp.to_string()});
-    } else if let Some(fields) = field["fields"].as_array() {
-        let object = value
-            .as_object_mut()
-            .ok_or_else(|| Error::Invalid("expected record".into()))?;
-        for child in fields {
-            if let Some(value) = child["name"].as_str().and_then(|name| object.get_mut(name)) {
-                normalize_pico_timestamp(value, child, repeated(child))?;
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn has_nested_bytes(field: &Value) -> bool {
-    (repeated(field) && field["type"] == "BYTES")
-        || field["fields"].as_array().is_some_and(|fields| {
-            fields
-                .iter()
-                .any(|field| field["type"] == "BYTES" || has_nested_bytes(field))
-        })
-}
-
-pub(crate) fn normalize_nested_bytes(
-    value: &mut Value,
-    field: &Value,
-    is_repeated: bool,
-) -> Result<()> {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-    if value.is_null() {
-        return Ok(());
-    }
-    if is_repeated {
-        for value in value
-            .as_array_mut()
-            .ok_or_else(|| Error::Invalid("expected array".into()))?
-        {
-            normalize_nested_bytes(value, field, false)?;
-        }
-    } else if field["type"] == "BYTES" {
+    } else if nested && field["type"] == "TIMESTAMP" {
+        let micros = timestamp_micros(value)?;
+        let timestamp = chrono::DateTime::from_timestamp_micros(micros)
+            .ok_or_else(|| Error::Invalid("Invalid timestamp value".into()))?;
+        *value = Value::String(timestamp.format("%Y-%m-%d %H:%M:%S%.6f").to_string());
+    } else if nested && field["type"] == "BYTES" {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
         let encoded = value
             .as_str()
             .ok_or_else(|| Error::Invalid("invalid bytes".into()))?;
@@ -214,49 +157,10 @@ pub(crate) fn normalize_nested_bytes(
             .decode(encoded)
             .map_err(|_| Error::Invalid("invalid bytes".into()))?;
         *value = Value::String(bytes.iter().map(|b| format!("\\x{b:02X}")).collect());
-    } else if let (Some(fields), Some(object)) = (field["fields"].as_array(), value.as_object_mut())
+    } else if let Some(fields) = field["fields"].as_array()
+        && value.is_object()
     {
-        for child in fields {
-            if let Some(value) = child["name"].as_str().and_then(|name| object.get_mut(name)) {
-                normalize_nested_bytes(value, child, repeated(child))?;
-            }
-        }
-    }
-    Ok(())
-}
-pub(crate) fn normalize_repeated(rows: &mut [Value], fields: &[Value]) -> Result<()> {
-    for row in rows {
-        normalize_record(row, fields)?;
-    }
-    Ok(())
-}
-
-fn normalize_record(row: &mut Value, fields: &[Value]) -> Result<()> {
-    let object = row
-        .as_object_mut()
-        .ok_or_else(|| Error::Invalid("row must be an object".into()))?;
-    for field in fields {
-        let Some(name) = field["name"].as_str() else {
-            continue;
-        };
-        if repeated(field) && object.get(name).is_none_or(Value::is_null) {
-            object.insert(name.to_owned(), Value::Array(Vec::new()));
-        }
-        if let Some(children) = field["fields"].as_array()
-            && let Some(value) = object.get_mut(name)
-        {
-            if repeated(field) {
-                if let Some(items) = value.as_array_mut() {
-                    for item in items {
-                        if !item.is_null() {
-                            normalize_record(item, children)?;
-                        }
-                    }
-                }
-            } else if !value.is_null() {
-                normalize_record(value, children)?;
-            }
-        }
+        normalize_fields(value, fields, true)?;
     }
     Ok(())
 }

@@ -179,8 +179,7 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     .min_by_key(|head| head.len())
     .unwrap_or(select);
     let columns = super::clause(first_select, "FROM").map_or(first_select, |(columns, _)| columns);
-    let column_chars: Vec<char> = format!("({columns})").chars().collect();
-    let (column_items, _) = super::function_args(&column_chars, 0)?;
+    let column_items = crate::lexer::split_list(columns)?;
     let Some(columns): Option<Vec<_>> = column_items.iter().map(|s| source_column(s)).collect()
     else {
         return Ok(Cow::Borrowed(sql));
@@ -191,8 +190,7 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     if identifier(pivot_field).is_none() {
         return Ok(Cow::Borrowed(sql));
     }
-    let aggregate_chars: Vec<char> = format!("({aggregates})").chars().collect();
-    let (aggregate_items, _) = super::function_args(&aggregate_chars, 0)?;
+    let aggregate_items = crate::lexer::split_list(aggregates)?;
     if aggregate_items.is_empty() || aggregate_items.len() > 16 {
         return Ok(Cow::Borrowed(sql));
     }

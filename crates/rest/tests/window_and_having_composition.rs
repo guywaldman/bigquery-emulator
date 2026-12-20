@@ -1,16 +1,9 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
-use serde_json::{Value, json};
-use tower::ServiceExt;
+use axum::http::StatusCode;
+use serde_json::json;
 #[tokio::test]
 async fn window_and_having_composition() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     for (sql, types, rows) in [
         (
             "SELECT x-ROW_NUMBER() OVER(ORDER BY x) v FROM UNNEST([2,3,4]) x ORDER BY x",
@@ -28,20 +21,7 @@ async fn window_and_having_composition() {
             json!([{"f":[{"v":"b"},{"v":"3"}]},{"f":[{"v":"c"},{"v":"5"}]},{"f":[{"v":"a"},{"v":"10"}]}]),
         ),
     ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post("/bigquery/v2/projects/p/queries")
-                    .header("content-type", "application/json")
-                    .body(Body::from(json!({"query":sql}).to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status();
-        let body: Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap())
-                .unwrap();
+        let (status, body) = super::common::query_json(app.clone(), json!({"query":sql})).await;
         assert_eq!(status, StatusCode::OK, "{sql}: {body}");
         assert_eq!(
             body["schema"]["fields"]

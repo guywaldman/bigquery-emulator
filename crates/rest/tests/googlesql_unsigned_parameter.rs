@@ -34,10 +34,7 @@ async fn unsigned_parameters_are_confined_to_the_googlesql_adapter() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
     assert_eq!(body["rows"][0]["f"][0]["v"], "18446744073709551615");
-    let rest = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let rest = super::common::router(root.path());
     let (status, _) = query(rest).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }

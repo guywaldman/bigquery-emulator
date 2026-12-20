@@ -92,9 +92,7 @@ pub(super) fn rewrite(
     let Some(((p, d, t), _)) = lex::table_reference(&original_tokens, 1, project, default) else {
         return Ok(None);
     };
-    let source_set = original_tokens
-        .iter()
-        .position(|t| !t.quoted && t.text.eq_ignore_ascii_case("SET"));
+    let source_set = original_tokens.iter().position(|t| t.keyword("SET"));
     let Some(source_set) = source_set else {
         return Ok(None);
     };
@@ -212,7 +210,7 @@ pub(super) fn rewrite(
                         return Ok(None);
                     }
                     path.push(Part::Field(value.text.clone()));
-                } else if !value.quoted && value.text.eq_ignore_ascii_case("NULL") {
+                } else if value.keyword("NULL") {
                     path.push(Part::Null);
                 } else if !value.quoted {
                     let Ok(index) = value.text.parse::<u64>() else {
@@ -277,7 +275,7 @@ pub(super) fn rewrite(
         .iter()
         .enumerate()
         .skip(next)
-        .find(|(_, t)| !t.quoted && t.text.eq_ignore_ascii_case("SET"))
+        .find(|(_, t)| t.keyword("SET"))
         .map(|(i, _)| i)
     else {
         return Ok(None);

@@ -23,13 +23,7 @@ fn replace_symbol_fields(
             i = end;
         } else if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
             let start = i;
-            i += 1;
-            while chars
-                .get(i)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-            {
-                i += 1;
-            }
+            i = crate::lexer::word_end(&chars, i);
             let word: String = chars[start..i].iter().collect();
             if chars.get(i) == Some(&'.')
                 && let Some(index) = symbols.iter().position(|s| s.eq_ignore_ascii_case(&word))
@@ -65,13 +59,7 @@ fn replace_match_functions(value: &str, symbols: &[&str]) -> Result<String, &'st
             i = end;
         } else if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
             let start = i;
-            i += 1;
-            while chars
-                .get(i)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-            {
-                i += 1;
-            }
+            i = crate::lexer::word_end(&chars, i);
             let name: String = chars[start..i].iter().collect();
             let mut open = i;
             while chars.get(open).is_some_and(|c| c.is_whitespace()) {
@@ -127,13 +115,7 @@ fn measure(expression: &str, symbols: &[&str]) -> Result<String, &'static str> {
             i = end;
         } else if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
             let start = i;
-            i += 1;
-            while chars
-                .get(i)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-            {
-                i += 1;
-            }
+            i = crate::lexer::word_end(&chars, i);
             let name: String = chars[start..i].iter().collect();
             let mut open = i;
             while chars.get(open).is_some_and(|c| c.is_whitespace()) {

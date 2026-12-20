@@ -1,33 +1,16 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
+use axum::{body::to_bytes, http::StatusCode};
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 #[tokio::test]
 async fn numeric_window_statistics_preserve_precision_and_schema() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     for typ in ["NUMERIC", "BIGNUMERIC"] {
         let q = format!(
             "SELECT i, VAR_POP(x) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS p, VAR_SAMP(x) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM UNNEST([STRUCT(1 AS i, {typ} '9007199254740992' AS x), (2, {typ} '9007199254740994'), (3, NULL)]) ORDER BY i"
         );
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post("/bigquery/v2/projects/p/queries")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({"query":q,"useLegacySql":false}).to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response =
+            super::common::query(app.clone(), json!({"query":q,"useLegacySql":false})).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap())
@@ -44,26 +27,13 @@ async fn numeric_window_statistics_preserve_precision_and_schema() {
 #[tokio::test]
 async fn numeric_window_covariance_preserves_precision_and_schema() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     for typ in ["NUMERIC", "BIGNUMERIC"] {
         let q = format!(
             "SELECT COVAR_POP(x,y) OVER () AS p, COVAR_SAMP(x,y) OVER () AS s, CORR(x,y) OVER () AS c FROM UNNEST([STRUCT({typ} '9007199254740992' AS x,1 AS y),({typ} '9007199254740994',3),(NULL,7)])"
         );
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post("/bigquery/v2/projects/p/queries")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({"query":q,"useLegacySql":false}).to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response =
+            super::common::query(app.clone(), json!({"query":q,"useLegacySql":false})).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap())

@@ -305,13 +305,7 @@ fn contains_window_expression(chars: &[char], depth: usize) -> Result<bool, &'st
         }
         if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
             let start = i;
-            i += 1;
-            while chars
-                .get(i)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-            {
-                i += 1;
-            }
+            i = crate::lexer::word_end(&chars, i);
             if chars[start..i]
                 .iter()
                 .copied()
@@ -489,8 +483,7 @@ fn rewrite_top(sql: &str, recursion_depth: usize) -> Result<Cow<'_, str>, &'stat
                 format!(" {stage}\n"),
             ));
         } else if kind.eq_ignore_ascii_case("ASSERT") {
-            let chars: Vec<char> = format!("({rest})").chars().collect();
-            let (items, _) = crate::lexer::function_args(&chars, 0)?;
+            let items = crate::lexer::split_list(rest)?;
             let (condition, payload) = items.split_first().ok_or("invalid pipe assertion")?;
             if condition.trim().is_empty() {
                 return Err("invalid pipe assertion");
@@ -574,8 +567,7 @@ fn rewrite_top(sql: &str, recursion_depth: usize) -> Result<Cow<'_, str>, &'stat
             let mut keys = Vec::new();
             let mut ordering = Vec::new();
             if !groups.is_empty() {
-                let chars: Vec<char> = format!("({groups})").chars().collect();
-                let (items, _) = crate::lexer::function_args(&chars, 0)?;
+                let items = crate::lexer::split_list(groups)?;
                 for (i, item) in items.iter().enumerate() {
                     let (key, suffix) = order_suffix(item);
                     if key.is_empty() {
@@ -589,8 +581,7 @@ fn rewrite_top(sql: &str, recursion_depth: usize) -> Result<Cow<'_, str>, &'stat
             }
             let mut projection = keys.join(", ");
             if !aggregates.is_empty() {
-                let chars: Vec<char> = format!("({aggregates})").chars().collect();
-                let (items, _) = crate::lexer::function_args(&chars, 0)?;
+                let items = crate::lexer::split_list(aggregates)?;
                 for (i, item) in items.iter().enumerate() {
                     let (aggregate, suffix) = order_suffix(item);
                     if aggregate.is_empty() {
@@ -619,8 +610,7 @@ fn rewrite_top(sql: &str, recursion_depth: usize) -> Result<Cow<'_, str>, &'stat
             }
             wrappers.push(wrapper(format!("SELECT {projection} FROM ("), suffix));
         } else if kind.eq_ignore_ascii_case("SET") {
-            let chars: Vec<char> = format!("({rest})").chars().collect();
-            let (assignments, _) = crate::lexer::function_args(&chars, 0)?;
+            let assignments = crate::lexer::split_list(rest)?;
             let mut replacements = Vec::new();
             for assignment in assignments {
                 let Some((name, expression)) = assignment.split_once('=') else {

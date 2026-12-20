@@ -1,17 +1,10 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
+use axum::{body::to_bytes, http::StatusCode};
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 #[tokio::test]
 async fn derived_array_probe_preserves_rows_and_columns() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     for (query, rows, columns, is_null) in [
         (
             "SELECT CAST(NULL AS ARRAY<INT64>) AS original",
@@ -37,22 +30,7 @@ async fn derived_array_probe_preserves_rows_and_columns() {
         let sql = format!(
             "SELECT __bq_null_array IS NULL AS __bq_is_null, __bq_null_probe.* FROM ({query}) AS __bq_null_probe(__bq_null_array)"
         );
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post("/bigquery/v2/projects/p/queries")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({"query":sql,"useLegacySql":false}).to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status();
-        let body: Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap())
-                .unwrap();
+        let (status, body) = super::common::query_sql(&app, &sql).await;
         assert_eq!(status, StatusCode::OK, "{query}: {body}");
         assert_eq!(
             body["schema"]["fields"].as_array().unwrap().len(),
@@ -70,22 +48,13 @@ async fn derived_array_probe_preserves_rows_and_columns() {
 #[tokio::test]
 async fn derived_array_probe_evaluates_volatile_value_once() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let query = "SELECT __bq_null_array IS NULL AS __bq_is_null, __bq_null_probe.* FROM (SELECT IF(RAND() < 0.5, CAST(NULL AS ARRAY<INT64>), [1]) FROM UNNEST(GENERATE_ARRAY(1, 100))) AS __bq_null_probe(__bq_null_array)";
-    let response = app
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({"query":query,"useLegacySql":false,"maxResults":100}).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = super::common::query(
+        app,
+        json!({"query":query,"useLegacySql":false,"maxResults":100}),
+    )
+    .await;
     let status = response.status();
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();

@@ -8,20 +8,7 @@ use tower::ServiceExt;
 
 async fn query(app: Router) -> Value {
     let sql = "SELECT CAST(NULL AS ARRAY<INT64>) AS a, ARRAY<INT64>[] AS b, STRUCT(CAST(NULL AS ARRAY<INT64>) AS c) AS s";
-    let response = app
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({"query":sql,"useLegacySql":false}).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let body: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    let (status, body) = super::common::query_sql(&app, &sql).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body
 }
@@ -37,10 +24,7 @@ async fn adapter_preserves_null_arrays_and_standard_rest_keeps_bigquery_encoding
     assert_eq!(body["rows"][0]["f"][0]["v"], Value::Null);
     assert_eq!(body["rows"][0]["f"][1]["v"], json!([]));
     assert_eq!(body["rows"][0]["f"][2]["v"]["f"][0]["v"], Value::Null);
-    let rest = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let rest = super::common::router(root.path());
     let body = query(rest).await;
     assert_eq!(body["rows"][0]["f"][0]["v"], json!([]));
     assert_eq!(body["rows"][0]["f"][1]["v"], json!([]));
@@ -55,18 +39,11 @@ async fn adapter_preserves_null_arrays_on_each_page() {
         bq_export::Destinations::new(root.path().to_owned(), None),
     );
     let sql = "SELECT IF(x=1, CAST(NULL AS ARRAY<INT64>), ARRAY<INT64>[]) AS a FROM UNNEST([1,2]) x ORDER BY x";
-    let response = app
-        .clone()
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({"query":sql,"useLegacySql":false,"maxResults":1}).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = super::common::query(
+        app.clone(),
+        json!({"query":sql,"useLegacySql":false,"maxResults":1}),
+    )
+    .await;
     let first: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
     assert_eq!(first["rows"][0]["f"][0]["v"], Value::Null);

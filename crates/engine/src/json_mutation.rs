@@ -1,3 +1,4 @@
+use arrow_array::cast::AsArray;
 use duckdb::{
     Connection,
     arrow::{
@@ -31,11 +32,7 @@ impl VArrowScalar for JsonLegacyPath {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
         let mut out = Vec::with_capacity(values.len());
         for row in 0..values.len() {
             if values.is_null(row) {
@@ -131,19 +128,9 @@ impl VArrowScalar for ContainsSubstr {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let column = |i| {
-            input
-                .column(i)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap()
-        };
+        let column = |i| input.column(i).as_string::<i32>();
         let (values, types, needles, scopes) = (column(0), column(1), column(2), column(3));
-        let nulls = input
-            .column(4)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
+        let nulls = input.column(4).as_boolean();
         let mut output = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             let needle: Option<String> = serde_json::from_str(needles.value(i))?;
@@ -241,13 +228,7 @@ impl VArrowScalar for JsonKeys {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let column = |i| {
-            input
-                .column(i)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap()
-        };
+        let column = |i| input.column(i).as_string::<i32>();
         let (roots, depths, modes) = (column(0), column(1), column(2));
         let mut output = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
@@ -335,16 +316,8 @@ impl VArrowScalar for JsonStringify {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let types = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
+        let types = input.column(1).as_string::<i32>();
         let mut output = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if values.is_null(i) || types.is_null(i) {
@@ -370,21 +343,9 @@ impl VArrowScalar for JsonFloat64 {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let modes = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let safe = input
-            .column(2)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
+        let modes = input.column(1).as_string::<i32>();
+        let safe = input.column(2).as_boolean();
         let mut output = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if values.is_null(i) || modes.is_null(i) || safe.is_null(i) {
@@ -437,11 +398,7 @@ impl VArrowScalar for JsonLaxNumber {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
         let mut output = Vec::with_capacity(values.len());
         for i in 0..values.len() {
             if values.is_null(i) {
@@ -474,11 +431,7 @@ impl VArrowScalar for JsonQuoteNonfinite {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
         Ok(Arc::new(StringArray::from(
             (0..values.len())
                 .map(|i| (!values.is_null(i)).then(|| quote_nonfinite(values.value(i))))
@@ -497,21 +450,9 @@ impl VArrowScalar for JsonValidateCast {
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
         use duckdb::arrow::array::builder::StringBuilder;
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let types = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let safe = input
-            .column(2)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
+        let types = input.column(1).as_string::<i32>();
+        let safe = input.column(2).as_boolean();
         let mut output = StringBuilder::new();
         for i in 0..values.len() {
             if values.is_null(i) || types.is_null(i) || safe.is_null(i) {
@@ -875,21 +816,9 @@ impl VArrowScalar for JsonParse {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let modes = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let safe = input
-            .column(2)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
+        let modes = input.column(1).as_string::<i32>();
+        let safe = input.column(2).as_boolean();
         let mut output = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if values.is_null(i) {
@@ -1020,16 +949,8 @@ impl VArrowScalar for JsonRemove {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let root = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let path = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let root = input.column(0).as_string::<i32>();
+        let path = input.column(1).as_string::<i32>();
         let mut output = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if root.is_null(i) {
@@ -1079,31 +1000,11 @@ impl VArrowScalar for JsonStrip {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let root = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let path = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let arrays = input
-            .column(2)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
-        let empty = input
-            .column(3)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
-        let skip = input
-            .column(4)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
+        let root = input.column(0).as_string::<i32>();
+        let path = input.column(1).as_string::<i32>();
+        let arrays = input.column(2).as_boolean();
+        let empty = input.column(3).as_boolean();
+        let skip = input.column(4).as_boolean();
         let mut output = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if root.is_null(i) {
@@ -1165,13 +1066,7 @@ impl VArrowScalar for JsonDmlSet {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let column = |i| {
-            input
-                .column(i)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap()
-        };
+        let column = |i| input.column(i).as_string::<i32>();
         let (roots, paths, values) = (column(0), column(1), column(2));
         let mut output = Vec::with_capacity(input.num_rows());
         let mut input_bytes = 0usize;
@@ -1310,31 +1205,11 @@ impl VArrowScalar for JsonSet {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let root = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let paths = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let values = input
-            .column(2)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let create = input
-            .column(3)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
-        let skip = input
-            .column(4)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
+        let root = input.column(0).as_string::<i32>();
+        let paths = input.column(1).as_string::<i32>();
+        let values = input.column(2).as_string::<i32>();
+        let create = input.column(3).as_boolean();
+        let skip = input.column(4).as_boolean();
         let mut output = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if root.is_null(i) {
@@ -1423,25 +1298,9 @@ impl VArrowScalar for JsonArrayMutation {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let strings: Vec<_> = (0..3)
-            .map(|i| {
-                input
-                    .column(i)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap()
-            })
-            .collect();
-        let each = input
-            .column(3)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
-        let insert = input
-            .column(4)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
+        let strings: Vec<_> = (0..3).map(|i| input.column(i).as_string::<i32>()).collect();
+        let each = input.column(3).as_boolean();
+        let insert = input.column(4).as_boolean();
         let mut output = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if strings[0].is_null(i) || strings[1].is_null(i) || each.is_null(i) {

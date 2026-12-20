@@ -5,13 +5,7 @@ use alloc::{
     vec::Vec,
 };
 
-fn identifier(value: &str) -> bool {
-    let mut chars = value.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
+use crate::lexer::identifier;
 
 fn split_alias(value: &str, default: &str) -> Result<(String, String), &'static str> {
     let (expr, alias) = super::clause(value, "AS").unwrap_or((value, default));
@@ -236,13 +230,7 @@ fn metric_expression(
         }
         if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
             let start = i;
-            i += 1;
-            while chars
-                .get(i)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-            {
-                i += 1;
-            }
+            i = crate::lexer::word_end(&chars, i);
             let name: String = chars[start..i].iter().collect();
             let mut open = i;
             while chars.get(open).is_some_and(|c| c.is_whitespace()) {
@@ -343,8 +331,7 @@ fn metric_expression(
 }
 
 fn metrics(value: &str) -> Result<(Vec<Metric>, Vec<Estimator>), &'static str> {
-    let wrapped: Vec<char> = format!("({value})").chars().collect();
-    let (items, _) = super::function_args(&wrapped, 0)?;
+    let items = crate::lexer::split_list(value)?;
     if items.is_empty() {
         return Err("empty ALIGN metrics");
     }
@@ -473,8 +460,7 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     };
     let mut parts = Vec::new();
     if !partition.trim().is_empty() {
-        let wrapped: Vec<char> = format!("({partition})").chars().collect();
-        let (values, _) = super::function_args(&wrapped, 0)?;
+        let values = crate::lexer::split_list(partition)?;
         for value in values {
             let default = value.trim();
             let (expr, alias) = split_alias(&value, default)?;

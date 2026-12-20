@@ -14,7 +14,12 @@ fn labeled_node_projection_and_filter() {
     )
     .unwrap();
     e.query("p", "CREATE PROPERTY GRAPH people NODE TABLES (person KEY(id) LABEL Human PROPERTIES(id + 10 AS code, name))", &config).unwrap();
-    let result = e.query("p", "SELECT g.* FROM GRAPH_TABLE(people MATCH (n:Human) WHERE n.code > 11 COLUMNS(n.code AS code, n.name AS name)) AS g", &config).unwrap();
+    let sql = "SELECT g.* FROM GRAPH_TABLE(people MATCH (n:Human) WHERE n.code > 11 COLUMNS(n.code AS code, n.name AS name)) AS g";
+    e.validate_query("p", sql, &config).unwrap();
+    let (schema, _) = e.describe_query("p", sql, &config).unwrap();
+    assert_eq!(schema["fields"][0]["name"], "code");
+    assert_eq!(schema["fields"][1]["name"], "name");
+    let result = e.query("p", sql, &config).unwrap();
     assert_eq!(result.rows, vec![json!({"code":12,"name":"Bob"})]);
     let result = e.query("p", "SELECT g.* FROM GRAPH_TABLE(`p.d.people` MATCH (n:Human) RETURN n.code AS code) g ORDER BY code", &config).unwrap();
     assert_eq!(result.rows, vec![json!({"code":11}), json!({"code":12})]);

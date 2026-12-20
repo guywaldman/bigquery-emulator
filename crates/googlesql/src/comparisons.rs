@@ -16,6 +16,16 @@ pub(crate) fn rewrite(sql: String) -> Result<String, &'static str> {
     )?)
 }
 
+fn qualified_operand_start(value: &str, mut start: usize) -> usize {
+    while start > 0 && value.as_bytes()[start - 1] == b'.' {
+        let Some(previous) = simple_operand_start(&value[..start - 1]) else {
+            break;
+        };
+        start = previous;
+    }
+    start
+}
+
 fn rewrite_like(sql: String) -> Result<String, &'static str> {
     if !sql
         .as_bytes()
@@ -67,12 +77,7 @@ fn rewrite_like(sql: String) -> Result<String, &'static str> {
                 before
             };
             if let Some(mut start) = simple_operand_start(before) {
-                while start > 0 && before.as_bytes()[start - 1] == b'.' {
-                    let Some(previous) = simple_operand_start(&before[..start - 1]) else {
-                        break;
-                    };
-                    start = previous;
-                }
+                start = qualified_operand_start(before, start);
                 if before[..start].trim_end().ends_with("BLOB") {
                     let blob = before[..start].trim_end();
                     start = blob.len() - 4;
@@ -203,13 +208,7 @@ fn rewrite_simple_cases(sql: String, depth: usize) -> Result<String, &'static st
         }
         if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
             let start = i;
-            i += 1;
-            while chars
-                .get(i)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-            {
-                i += 1;
-            }
+            i = crate::lexer::word_end(&chars, i);
             let word: String = chars[start..i].iter().collect();
             if word.eq_ignore_ascii_case("CASE")
                 && let Some(end) = case_end(&chars, start)
@@ -690,13 +689,7 @@ fn rewrite_inner(sql: String, depth: usize) -> Result<String, &'static str> {
         {
             start = case_start;
         }
-        while start > 0 && left.as_bytes()[start - 1] == b'.' {
-            let prefix = &left[..start - 1];
-            let Some(previous) = simple_operand_start(prefix) else {
-                break;
-            };
-            start = previous;
-        }
+        start = qualified_operand_start(left, start);
         if left[..start]
             .trim_end()
             .get(left[..start].trim_end().len().saturating_sub(4)..)
@@ -744,12 +737,7 @@ fn rewrite_inner(sql: String, depth: usize) -> Result<String, &'static str> {
         {
             let prefix = before[..before.len() - 1].trim_end();
             if let Some(mut begin) = simple_operand_start(prefix) {
-                while begin > 0 && prefix.as_bytes()[begin - 1] == b'.' {
-                    let Some(previous) = simple_operand_start(&prefix[..begin - 1]) else {
-                        break;
-                    };
-                    begin = previous;
-                }
+                begin = qualified_operand_start(prefix, begin);
                 let first = &prefix[begin..];
                 if first.contains("big_cast")
                     && !rhs_continues
@@ -1428,12 +1416,7 @@ fn rewrite_membership(sql: String) -> Result<String, &'static str> {
                         start -= 1;
                     }
                 }
-                while start > 0 && out.as_bytes()[start - 1] == b'.' {
-                    let Some(previous) = simple_operand_start(&out[..start - 1]) else {
-                        break;
-                    };
-                    start = previous;
-                }
+                start = qualified_operand_start(&out, start);
                 loop {
                     let prefix = before_operand[..start].trim_end();
                     let Some(operator) = prefix.chars().last() else {
@@ -1794,32 +1777,7 @@ fn window_aliases(sql: &str) -> Result<Option<(usize, Vec<String>)>, &'static st
     if end < select {
         return Ok(None);
     }
-    let wrapped = format!("({})", &sql[select..end]);
-    let chars: Vec<char> = wrapped.chars().collect();
-    let (items, _) = crate::function_args(&chars, 0)?;
-    let mut aliases = Vec::new();
-    for item in items {
-        let item = item.trim();
-        let Some(split) = item.rfind(char::is_whitespace) else {
-            continue;
-        };
-        let name = item[split..].trim();
-        let expr = item[..split].trim_end();
-        let expr = if expr
-            .get(expr.len().saturating_sub(3)..)
-            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(" AS"))
-        {
-            expr[..expr.len() - 3].trim_end()
-        } else {
-            expr
-        };
-        if !name.is_empty()
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            && expr.to_ascii_uppercase().contains("OVER")
-        {
-            aliases.push(name.to_string());
-        }
-    }
+    let aliases = projection_aliases(&sql[select..end], |expr| expr.contains("OVER"))?;
     Ok(Some((sql[..qualify].chars().count(), aliases)))
 }
 
@@ -1837,11 +1795,22 @@ fn aggregate_aliases(sql: &str) -> Result<Option<(usize, Vec<String>)>, &'static
     if from - 4 < select {
         return Ok(None);
     }
-    let wrapped = format!("({})", &sql[select..from - 4]);
-    let chars: Vec<char> = wrapped.chars().collect();
-    let (items, _) = crate::function_args(&chars, 0)?;
+    let aliases = projection_aliases(&sql[select..from - 4], |expr| {
+        [
+            "COUNT(", "SUM(", "AVG(", "MIN(", "MAX(", "BIG_SUM", "BIG_AVG", "BIG_MIN", "BIG_MAX",
+        ]
+        .iter()
+        .any(|function| expr.contains(function))
+    })?;
+    Ok(Some((sql[..having].chars().count(), aliases)))
+}
+
+fn projection_aliases(
+    projection: &str,
+    matches: impl Fn(&str) -> bool,
+) -> Result<Vec<String>, &'static str> {
     let mut aliases = Vec::new();
-    for item in items {
+    for item in crate::lexer::split_list(projection)? {
         let item = item.trim();
         let Some(split) = item.rfind(char::is_whitespace) else {
             continue;
@@ -1850,15 +1819,10 @@ fn aggregate_aliases(sql: &str) -> Result<Option<(usize, Vec<String>)>, &'static
         let expr = item[..split].trim_end();
         if !name.is_empty()
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            && [
-                "COUNT(", "SUM(", "AVG(", "MIN(", "MAX(", "BIG_SUM", "BIG_AVG", "BIG_MIN",
-                "BIG_MAX",
-            ]
-            .iter()
-            .any(|function| expr.to_ascii_uppercase().contains(function))
+            && matches(&expr.to_ascii_uppercase())
         {
             aliases.push(name.to_string());
         }
     }
-    Ok(Some((sql[..having].chars().count(), aliases)))
+    Ok(aliases)
 }

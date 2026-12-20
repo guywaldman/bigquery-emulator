@@ -1,7 +1,8 @@
+use arrow_array::cast::AsArray;
 use duckdb::{
     Connection,
     arrow::{
-        array::{Array, Int64Array, RecordBatch, StringArray},
+        array::{Array, Int64Array, RecordBatch},
         datatypes::DataType,
     },
     vscalar::arrow::{ArrowFunctionSignature, VArrowScalar},
@@ -18,11 +19,7 @@ impl VArrowScalar for CaptureCount {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let patterns = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let patterns = input.column(0).as_string::<i32>();
         let mut counts = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if patterns.is_null(i) {

@@ -5,6 +5,45 @@ pub(super) struct Token {
     pub(super) quoted: bool,
 }
 
+impl Token {
+    pub(super) fn keyword(&self, word: &str) -> bool {
+        !self.quoted && self.text.eq_ignore_ascii_case(word)
+    }
+}
+
+pub(super) fn depths(tokens: &[Token]) -> Vec<usize> {
+    let mut depths = Vec::with_capacity(tokens.len());
+    let mut depth = 0usize;
+    for token in tokens {
+        if !token.quoted && token.text == ")" {
+            depth = depth.saturating_sub(1);
+        }
+        depths.push(depth);
+        if !token.quoted && token.text == "(" {
+            depth += 1;
+        }
+    }
+    depths
+}
+
+pub(super) fn closing_parenthesis(tokens: &[Token], open: usize) -> Option<usize> {
+    if tokens.get(open)?.text != "(" {
+        return None;
+    }
+    let mut depth = 1usize;
+    for (index, token) in tokens.iter().enumerate().skip(open + 1) {
+        if token.keyword("(") {
+            depth += 1;
+        } else if token.keyword(")") {
+            depth -= 1;
+            if depth == 0 {
+                return Some(index);
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn retry_correlated_equality(sql: &str) -> Option<String> {
     let words = tokens(sql, false);
     if !words.first().is_some_and(|word| {
@@ -12,7 +51,7 @@ pub(super) fn retry_correlated_equality(sql: &str) -> Option<String> {
             && (word.text.eq_ignore_ascii_case("SELECT") || word.text.eq_ignore_ascii_case("WITH"))
     }) || words
         .iter()
-        .filter(|word| !word.quoted && word.text.eq_ignore_ascii_case("EXISTS"))
+        .filter(|word| word.keyword("EXISTS"))
         .take(2)
         .count()
         != 2
@@ -153,20 +192,7 @@ fn retry_correlated_generated_array_inner(sql: &str, depth_limit: usize) -> Opti
             index += 1;
             continue;
         }
-        let mut level = 1usize;
-        let mut close = index + 1;
-        while close < tokens.len() && level > 0 {
-            if !tokens[close].quoted && tokens[close].text == "(" {
-                level += 1;
-            }
-            if !tokens[close].quoted && tokens[close].text == ")" {
-                level -= 1;
-            }
-            close += 1;
-        }
-        if level != 0 {
-            return None;
-        }
+        let close = closing_parenthesis(&tokens, index)? + 1;
         let begin = token.end;
         let end = tokens[close - 1].start;
         if let Some(rewritten) =
@@ -206,10 +232,7 @@ fn retry_correlated_generated_array_inner(sql: &str, depth_limit: usize) -> Opti
         }
         if let Some(start) = from {
             if token.text.eq_ignore_ascii_case("JOIN") {
-                if tokens
-                    .get(i + 1)
-                    .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("UNNEST"))
-                {
+                if tokens.get(i + 1).is_some_and(|t| t.keyword("UNNEST")) {
                     let prefix = if i > start + 2
                         && tokens[i - 1].text.eq_ignore_ascii_case("OUTER")
                         && tokens[i - 2].text.eq_ignore_ascii_case("LEFT")
@@ -234,11 +257,7 @@ fn retry_correlated_generated_array_inner(sql: &str, depth_limit: usize) -> Opti
                 }
                 break;
             }
-            if token.text == ","
-                && tokens
-                    .get(i + 1)
-                    .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("UNNEST"))
-            {
+            if token.text == "," && tokens.get(i + 1).is_some_and(|t| t.keyword("UNNEST")) {
                 join = Some((i, i + 1));
                 break;
             }
@@ -277,24 +296,7 @@ fn retry_correlated_generated_array_inner(sql: &str, depth_limit: usize) -> Opti
     if join_start <= from + 1 || tokens.get(unnest + 1)?.text != "(" {
         return None;
     }
-    let mut nesting = 1usize;
-    let mut close = unnest + 2;
-    while close < tokens.len() && nesting != 0 {
-        if !tokens[close].quoted {
-            if tokens[close].text == "(" {
-                nesting += 1;
-            }
-            if tokens[close].text == ")" {
-                nesting -= 1;
-            }
-        }
-        if nesting != 0 {
-            close += 1;
-        }
-    }
-    if close >= tokens.len() {
-        return None;
-    }
+    let close = closing_parenthesis(&tokens, unnest + 1)?;
     let expression = sql[tokens[unnest + 1].end..tokens[close].start].trim();
     let upper = expression.to_ascii_uppercase();
     if !upper.contains("GENERATE_ARRAY")
@@ -513,11 +515,7 @@ pub(super) fn ddl_table_target<'a>(
     project: &'a str,
     default: Option<&'a str>,
 ) -> Option<DdlTableTarget<'a>> {
-    let is = |i: usize, word: &str| {
-        tokens
-            .get(i)
-            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
-    };
+    let is = |i: usize, word: &str| tokens.get(i).is_some_and(|t| t.keyword(word));
     let create = is(0, "CREATE");
     if !create && !is(0, "DROP") {
         return None;
@@ -788,10 +786,7 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
             index += 2;
         }
         sources.push(&sql[name.start..last.end]);
-        let name = if tokens
-            .get(index)
-            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("AS"))
-        {
+        let name = if tokens.get(index).is_some_and(|t| t.keyword("AS")) {
             index += 1;
             let alias = tokens.get(index)?;
             index += 1;
@@ -802,7 +797,7 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
         names.push(&name.text);
         match tokens.get(index)? {
             t if !t.quoted && t.text == "," => index += 1,
-            t if !t.quoted && t.text.eq_ignore_ascii_case("FROM") => break,
+            t if t.keyword("FROM") => break,
             _ => return None,
         }
     }
@@ -1040,6 +1035,15 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
 #[cfg(test)]
 mod correlation_tests {
     use super::*;
+
+    #[test]
+    fn token_scopes_ignore_quoted_delimiters_and_keywords() {
+        let tokens = tokens("SELECT (`)`, (x)), `SELECT` /* ) */", true);
+        assert!(tokens[0].keyword("select"));
+        assert!(!tokens.last().unwrap().keyword("SELECT"));
+        assert_eq!(closing_parenthesis(&tokens, 1), Some(7));
+        assert_eq!(depths(&tokens), vec![0, 0, 1, 1, 1, 2, 1, 0, 0, 0]);
+    }
 
     #[test]
     fn recognizes_platform_specific_correlated_binding_errors() {

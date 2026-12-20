@@ -5,16 +5,10 @@ use alloc::{
     vec::Vec,
 };
 
-fn identifier(s: &str) -> bool {
-    let mut c = s.chars();
-    c.next()
-        .is_some_and(|v| v.is_ascii_alphabetic() || v == '_')
-        && c.all(|v| v.is_ascii_alphanumeric() || v == '_')
-}
+use crate::lexer::identifier;
 
 pub(super) fn aliases(projection: &str) -> Result<Vec<(String, String, usize)>, &'static str> {
-    let chars: Vec<char> = format!("({projection})").chars().collect();
-    let (items, _) = super::function_args(&chars, 0)?;
+    let items = crate::lexer::split_list(projection)?;
     let mut aliases = Vec::new();
     for (index, item) in items.iter().enumerate() {
         let pair = super::clause(item, "AS").or_else(|| {
@@ -38,8 +32,7 @@ fn output_names(
     projection: &str,
     declared: &[(String, String, usize)],
 ) -> Result<Option<Vec<String>>, &'static str> {
-    let chars: Vec<char> = format!("({projection})").chars().collect();
-    let (items, _) = super::function_args(&chars, 0)?;
+    let items = crate::lexer::split_list(projection)?;
     let names: Option<Vec<String>> = items
         .iter()
         .enumerate()
@@ -86,8 +79,7 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     .unwrap_or(group.len());
     let (keys, suffix) = group.split_at(group_end);
     let aliases = aliases(projection)?;
-    let chars: Vec<char> = format!("({keys})").chars().collect();
-    let (keys, _) = super::function_args(&chars, 0)?;
+    let keys = crate::lexer::split_list(keys)?;
     let mut changed = false;
     let keys: Vec<String> = keys
         .into_iter()
@@ -200,13 +192,7 @@ pub(super) fn qualify(sql: &str) -> Result<Cow<'_, str>, &'static str> {
             i = end;
         } else if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
             let start = i;
-            i += 1;
-            while chars
-                .get(i)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-            {
-                i += 1;
-            }
+            i = crate::lexer::word_end(&chars, i);
             let word: String = chars[start..i].iter().collect();
             let qualified = chars[..start]
                 .iter()

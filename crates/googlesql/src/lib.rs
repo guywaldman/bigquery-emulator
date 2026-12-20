@@ -5502,8 +5502,7 @@ fn rewrite_function_dispatch(
                     return Err("unsupported ARRAY_AGG HAVING expression");
                 }
                 let ordering = if let Some((_, order)) = order {
-                    let wrapped: Vec<char> = format!("({order})").chars().collect();
-                    let (terms, _) = function_args(&wrapped, 0)?;
+                    let terms = crate::lexer::split_list(order)?;
                     if terms.iter().any(|term| {
                         let mut parts = term.split_ascii_whitespace();
                         !parts.next().is_some_and(simple_column)
@@ -5618,8 +5617,7 @@ fn rewrite_function_dispatch(
                 format!("bq_internal.`string_agg_native`({body})")
             } else {
                 let values = order.map_or(body, |(v, _)| v);
-                let columns: Vec<char> = format!("({values})").chars().collect();
-                let (items, _) = function_args(&columns, 0)?;
+                let items = crate::lexer::split_list(values)?;
                 let [value, rest @ ..] = items.as_slice() else {
                     return Err("aggregate requires a value");
                 };
@@ -7053,8 +7051,7 @@ fn map_cast_field(
     {
         let input = &target[7..target.len() - 1];
         let fields = struct_type_fields(input, depth + 1)?;
-        let chars: Vec<char> = format!("({input})").chars().collect();
-        let (parts, _) = function_args(&chars, 0)?;
+        let parts = crate::lexer::split_list(input)?;
         let binding = format!("__bq_map_cast_struct_{depth}");
         let mut output = Vec::new();
         for (index, (part, (name, _))) in parts.iter().zip(&fields).enumerate() {

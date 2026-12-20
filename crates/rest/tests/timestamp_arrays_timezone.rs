@@ -8,10 +8,7 @@ use tower::ServiceExt;
 #[tokio::test]
 async fn typed_timestamp_array_uses_request_timezone() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let body = json!({"query":"SELECT ARRAY<TIMESTAMP>['2013-02-01 12:34:56.789012', '2014-09-11 01:01:01.001001 UTC'] AS a", "connectionProperties":[{"key":"time_zone", "value":"America/Los_Angeles"}]});
     let response = app
         .oneshot(

@@ -4,13 +4,7 @@ use crate::{
 };
 use alloc::{borrow::Cow, format, string::String, vec::Vec};
 
-fn identifier(s: &str) -> bool {
-    let mut chars = s.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
+use crate::lexer::identifier;
 
 pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     rewrite_nested(sql, 0)

@@ -25,10 +25,7 @@ async fn query(app: &axum::Router, body: Value) -> (StatusCode, Value) {
 #[tokio::test]
 async fn query_timezone_is_scoped_and_validated() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let sql = "SELECT UNIX_MICROS(TIMESTAMP '1970-01-01 00:00:00') AS v";
     let (status,body)=query(&app,json!({"query":sql,"useLegacySql":false,"connectionProperties":[{"key":"time_zone","value":"Pacific/Chatham"}]})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -43,10 +40,7 @@ async fn query_timezone_is_scoped_and_validated() {
 #[tokio::test]
 async fn timezone_casts_work_in_error_handlers_and_distinct_aggregates() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let properties = json!([{"key":"time_zone","value":"America/Los_Angeles"}]);
     let sql = "SELECT IFERROR(CAST('a' AS DATE), NULL) AS a, ISERROR(CAST('a' AS DATE)) AS b, ISERROR(ISERROR(CAST('inner' AS DATE))) AS c, NULLIFERROR(NULLIFERROR(CAST('inner' AS DATE))) AS d, CAST(TIMESTAMP '2024-01-01 01:00:00+00' AS DATE) AS local_date";
     let (status, body) = query(&app, json!({"query":sql,"connectionProperties":properties})).await;
@@ -64,10 +58,7 @@ async fn timezone_casts_work_in_error_handlers_and_distinct_aggregates() {
 #[tokio::test]
 async fn system_timezone_persists_only_in_its_session() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, created) = query(
         &app,
         json!({"query":"SET @@time_zone = 'Asia/Kolkata'", "createSession":true}),
@@ -118,10 +109,7 @@ async fn system_timezone_persists_only_in_its_session() {
 #[tokio::test]
 async fn formatted_temporal_casts_return_typed_values() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let sql = "SELECT CAST('2134-05-06' AS TIMESTAMP FORMAT 'YYYY-MM-DD') AS a, CAST('2134-05-06' AS TIMESTAMP FORMAT 'YYYY-MM-DD' AT TIME ZONE '-08') AS b, CAST('2020-06-03 00:00:53.123456' AS DATETIME FORMAT 'YYYY-MM-DD HH24:MI:SS.FF6') AS c, CAST(TIMESTAMP '2020-01-01 00:00:00+00' AS STRING FORMAT 'YYYY-MM-DD HH24:MI:SS' AT TIME ZONE '-08') AS d, SAFE_CAST('bad' AS TIMESTAMP FORMAT 'YYYY-MM-DD') AS bad";
     let (status, body) = query(
         &app,

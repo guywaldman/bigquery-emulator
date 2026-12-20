@@ -5,8 +5,7 @@ use alloc::{
 };
 
 pub(super) fn rewrite(order: &str) -> Result<String, &'static str> {
-    let chars: Vec<char> = format!("({order})").chars().collect();
-    let (terms, _) = crate::lexer::function_args(&chars, 0)?;
+    let terms = crate::lexer::split_list(order)?;
     let mut result = Vec::with_capacity(terms.len());
     for term in terms {
         let mut expression = term.trim_end();

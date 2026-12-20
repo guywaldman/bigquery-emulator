@@ -106,13 +106,7 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
         }
         if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
             let start = i;
-            i += 1;
-            while chars
-                .get(i)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-            {
-                i += 1;
-            }
+            i = crate::lexer::word_end(&chars, i);
             let word: String = chars[start..i].iter().collect();
             let any = word.eq_ignore_ascii_case("ANY") || word.eq_ignore_ascii_case("SOME");
             if !any && !word.eq_ignore_ascii_case("ALL") {
@@ -496,8 +490,7 @@ pub(super) fn collated_like_source(
         if from.is_some_and(has_collate) {
             return Ok(None);
         }
-        let chars: Vec<char> = format!("({projection})").chars().collect();
-        let (items, _) = function_args(&chars, 0)?;
+        let items = crate::lexer::split_list(projection)?;
         if items.len() != 1 {
             return Ok(None);
         }
@@ -539,8 +532,7 @@ pub(super) fn collated_like_source(
     } else if crate::first_keyword(source).eq_ignore_ascii_case("SELECT") {
         query(source, &mut spec, 0)?
     } else {
-        let chars: Vec<char> = format!("({source})").chars().collect();
-        let (items, _) = function_args(&chars, 0)?;
+        let items = crate::lexer::split_list(source)?;
         let mut output = Vec::with_capacity(items.len());
         for item in items {
             let Some(item) = value(&item, &mut spec, 0)? else {

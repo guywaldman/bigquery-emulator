@@ -1,32 +1,12 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
+use axum::{body::to_bytes, http::StatusCode};
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 #[tokio::test]
 async fn filtered_array_agg_values_and_schema() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let query = "SELECT ARRAY_AGG(x WHERE x > 1 ORDER BY x DESC LIMIT 2) a, ARRAY_AGG(x WHERE FALSE) b FROM UNNEST([1,2,3,4]) x";
-    let response = app
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({"query":query,"useLegacySql":false}).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let body: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    let (status, body) = super::common::query_sql(&app, &query).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["rows"][0]["f"][0]["v"], json!([{"v":"4"},{"v":"3"}]));
     assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
@@ -37,20 +17,9 @@ async fn filtered_array_agg_values_and_schema() {
 #[tokio::test]
 async fn multi_level_array_agg_reports_unsupported() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let query = "SELECT ARRAY_AGG(x IGNORE NULLS GROUP BY y ORDER BY x LIMIT 2) a FROM UNNEST([STRUCT(200 x, 1 y)])";
-    let response = app
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(json!({"query":query}).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = super::common::query(app, json!({"query":query})).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
@@ -64,23 +33,9 @@ async fn multi_level_array_agg_reports_unsupported() {
 #[tokio::test]
 async fn multi_level_array_agg_groups_values() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let query = "SELECT ARRAY_AGG(DISTINCT x IGNORE NULLS GROUP BY x ORDER BY x LIMIT 2) a FROM UNNEST([200,200,2000]) x";
-    let response = app
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(json!({"query":query}).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let body: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    let (status, body) = super::common::query_json(app, json!({"query":query})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body["rows"][0]["f"][0]["v"],

@@ -20,13 +20,7 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
             i = end;
         } else if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
             let start = i;
-            i += 1;
-            while chars
-                .get(i)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-            {
-                i += 1;
-            }
+            i = crate::lexer::word_end(&chars, i);
             if !chars[start..i]
                 .iter()
                 .copied()

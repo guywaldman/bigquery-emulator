@@ -1,3 +1,4 @@
+use arrow_array::cast::AsArray;
 use duckdb::{
     Connection,
     arrow::{
@@ -37,25 +38,12 @@ impl VArrowScalar for Like {
             let (value, pattern) = if let Some(values) = text {
                 (
                     values.value(i).as_bytes(),
-                    patterns
-                        .as_any()
-                        .downcast_ref::<StringArray>()
-                        .unwrap()
-                        .value(i)
-                        .as_bytes(),
+                    patterns.as_string::<i32>().value(i).as_bytes(),
                 )
             } else {
                 (
-                    values
-                        .as_any()
-                        .downcast_ref::<BinaryArray>()
-                        .unwrap()
-                        .value(i),
-                    patterns
-                        .as_any()
-                        .downcast_ref::<BinaryArray>()
-                        .unwrap()
-                        .value(i),
+                    values.as_binary::<i32>().value(i),
+                    patterns.as_binary::<i32>().value(i),
                 )
             };
             if cache.as_ref().is_none_or(|(last, _)| last != pattern) {
@@ -115,16 +103,8 @@ impl VArrowScalar for SplitBytes {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let a = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .unwrap();
-        let b = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .unwrap();
+        let a = input.column(0).as_binary::<i32>();
+        let b = input.column(1).as_binary::<i32>();
         let mut result = ListBuilder::new(BinaryBuilder::new());
         for i in 0..input.num_rows() {
             if a.is_null(i) || b.is_null(i) {
@@ -296,11 +276,7 @@ impl VArrowScalar for AggregateStrings {
     }
 }
 fn code_points(input: RecordBatch, bytes: bool) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-    let lists = input
-        .column(0)
-        .as_any()
-        .downcast_ref::<ListArray>()
-        .unwrap();
+    let lists = input.column(0).as_list::<i32>();
     let mut result = Vec::with_capacity(lists.len());
     for i in 0..lists.len() {
         if lists.is_null(i) {
@@ -392,16 +368,8 @@ impl VArrowScalar for NormalizeCasefold {
     }
 }
 fn normalize(input: RecordBatch, fold: bool) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-    let values = input
-        .column(0)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    let modes = input
-        .column(1)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
+    let values = input.column(0).as_string::<i32>();
+    let modes = input.column(1).as_string::<i32>();
     let mut output = Vec::with_capacity(input.num_rows());
     for i in 0..input.num_rows() {
         if values.is_null(i) || modes.is_null(i) {
@@ -434,16 +402,8 @@ impl VArrowScalar for BytesAsciiCase {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .unwrap();
-        let upper = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
+        let values = input.column(0).as_binary::<i32>();
+        let upper = input.column(1).as_boolean();
         let mut result = BinaryBuilder::new();
         for i in 0..input.num_rows() {
             if values.is_null(i) || upper.is_null(i) {
@@ -477,11 +437,7 @@ impl VArrowScalar for SafeUtf8 {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .unwrap();
+        let values = input.column(0).as_binary::<i32>();
         Ok(Arc::new(StringArray::from(
             (0..values.len())
                 .map(|i| {
@@ -517,11 +473,7 @@ impl VArrowScalar for FormatText {
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
         let values = input.column(0);
-        let literal = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
+        let literal = input.column(1).as_boolean();
         let mut out = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if literal.is_null(i) {
@@ -567,12 +519,7 @@ fn format_text_value(values: &dyn Array, i: usize, quoted: bool) -> String {
         }
         s
     } else {
-        values
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap()
-            .value(i)
-            .to_string()
+        values.as_boolean().value(i).to_string()
     }
 }
 
@@ -649,26 +596,12 @@ impl VArrowScalar for FormatGrouped {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
         let widths = input
             .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        let aligns = input
-            .column(2)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let groups = input
-            .column(3)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
+        let aligns = input.column(2).as_string::<i32>();
+        let groups = input.column(3).as_string::<i32>();
         let mut out = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if values.is_null(i) || widths.is_null(i) || aligns.is_null(i) || groups.is_null(i) {
@@ -735,16 +668,8 @@ impl VArrowScalar for Replace {
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
         if let Some(a) = input.column(0).as_any().downcast_ref::<StringArray>() {
-            let b = input
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let c = input
-                .column(2)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
+            let b = input.column(1).as_string::<i32>();
+            let c = input.column(2).as_string::<i32>();
             let mut out = Vec::with_capacity(input.num_rows());
             for i in 0..input.num_rows() {
                 if a.is_null(i) || b.is_null(i) || c.is_null(i) {
@@ -759,21 +684,9 @@ impl VArrowScalar for Replace {
             }
             Ok(Arc::new(StringArray::from(out)))
         } else {
-            let a = input
-                .column(0)
-                .as_any()
-                .downcast_ref::<BinaryArray>()
-                .unwrap();
-            let b = input
-                .column(1)
-                .as_any()
-                .downcast_ref::<BinaryArray>()
-                .unwrap();
-            let c = input
-                .column(2)
-                .as_any()
-                .downcast_ref::<BinaryArray>()
-                .unwrap();
+            let a = input.column(0).as_binary::<i32>();
+            let b = input.column(1).as_binary::<i32>();
+            let c = input.column(2).as_binary::<i32>();
             let mut out = Vec::with_capacity(input.num_rows());
             for i in 0..input.num_rows() {
                 if a.is_null(i) || b.is_null(i) || c.is_null(i) {
@@ -817,13 +730,7 @@ fn trim_signatures() -> Vec<ArrowFunctionSignature> {
 }
 fn trim(input: RecordBatch, left: bool, right: bool) -> Result<Arc<dyn Array>, Box<dyn Error>> {
     if let Some(values) = input.column(0).as_any().downcast_ref::<StringArray>() {
-        let chars = (input.num_columns() == 2).then(|| {
-            input
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap()
-        });
+        let chars = (input.num_columns() == 2).then(|| input.column(1).as_string::<i32>());
         let mut out = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if values.is_null(i) || chars.is_some_and(|c| c.is_null(i)) {
@@ -849,16 +756,8 @@ fn trim(input: RecordBatch, left: bool, right: bool) -> Result<Arc<dyn Array>, B
         }
         Ok(Arc::new(StringArray::from(out)))
     } else {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .unwrap();
-        let chars = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .unwrap();
+        let values = input.column(0).as_binary::<i32>();
+        let chars = input.column(1).as_binary::<i32>();
         let mut out = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if values.is_null(i) || chars.is_null(i) {
@@ -917,31 +816,15 @@ impl VArrowScalar for CollatedInstr {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let value = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let pattern = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let value = input.column(0).as_string::<i32>();
+        let pattern = input.column(1).as_string::<i32>();
         let position = input
             .column(2)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
         let occurrence = input
             .column(3)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        let specs = input
-            .column(4)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
+        let specs = input.column(4).as_string::<i32>();
         let mut output = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if input.columns().iter().any(|c| c.is_null(i)) {
@@ -1016,21 +899,9 @@ impl VArrowScalar for CollatedSplit {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let patterns = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let specs = input
-            .column(2)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
+        let patterns = input.column(1).as_string::<i32>();
+        let specs = input.column(2).as_string::<i32>();
         let mut output = ListBuilder::new(StringBuilder::new());
         for i in 0..input.num_rows() {
             if values.is_null(i) || patterns.is_null(i) || specs.is_null(i) {
@@ -1085,21 +956,9 @@ impl VArrowScalar for CollatedLike {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let patterns = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let specs = input
-            .column(2)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
+        let patterns = input.column(1).as_string::<i32>();
+        let specs = input.column(2).as_string::<i32>();
         let mut result = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if values.is_null(i) || patterns.is_null(i) || specs.is_null(i) {
@@ -1125,16 +984,8 @@ impl VArrowScalar for CollationKey {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let specs = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
+        let specs = input.column(1).as_string::<i32>();
         let mut output = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if values.is_null(i) || specs.is_null(i) {
@@ -1154,21 +1005,9 @@ impl VArrowScalar for CollationKey {
     }
 }
 fn collated_affix(input: RecordBatch, prefix: bool) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-    let values = input
-        .column(0)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    let patterns = input
-        .column(1)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    let specs = input
-        .column(2)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
+    let values = input.column(0).as_string::<i32>();
+    let patterns = input.column(1).as_string::<i32>();
+    let specs = input.column(2).as_string::<i32>();
     let mut output = Vec::with_capacity(input.num_rows());
     for i in 0..input.num_rows() {
         if values.is_null(i) || patterns.is_null(i) || specs.is_null(i) {
@@ -1231,7 +1070,7 @@ impl VArrowScalar for CollatedStrpos {
         let columns: Vec<_> = input
             .columns()
             .iter()
-            .map(|column| column.as_any().downcast_ref::<StringArray>().unwrap())
+            .map(|column| column.as_string::<i32>())
             .collect();
         let mut output = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
@@ -1291,7 +1130,7 @@ impl VArrowScalar for CollatedReplace {
         let columns: Vec<_> = input
             .columns()
             .iter()
-            .map(|column| column.as_any().downcast_ref::<StringArray>().unwrap())
+            .map(|column| column.as_string::<i32>())
             .collect();
         let mut output = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
@@ -1410,7 +1249,7 @@ impl VArrowScalar for EditDistance {
         let limit = input
             .columns()
             .get(2)
-            .map(|column| column.as_any().downcast_ref::<Int64Array>().unwrap());
+            .map(|column| column.as_primitive::<arrow_array::types::Int64Type>());
         let mut out = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if a.is_null(i) || b.is_null(i) || limit.is_some_and(|limit| limit.is_null(i)) {
@@ -1425,11 +1264,11 @@ impl VArrowScalar for EditDistance {
                 None => usize::MAX,
             };
             let distance = if let Some(left) = a.as_any().downcast_ref::<StringArray>() {
-                let right = b.as_any().downcast_ref::<StringArray>().unwrap();
+                let right = b.as_string::<i32>();
                 edit_distance(left.value(i).chars(), right.value(i).chars(), bound)
             } else {
-                let left = a.as_any().downcast_ref::<BinaryArray>().unwrap();
-                let right = b.as_any().downcast_ref::<BinaryArray>().unwrap();
+                let left = a.as_binary::<i32>();
+                let right = b.as_binary::<i32>();
                 edit_distance(
                     left.value(i).iter().copied(),
                     right.value(i).iter().copied(),
@@ -1465,11 +1304,7 @@ impl VArrowScalar for Soundex {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
         let mut result = Vec::with_capacity(values.len());
         for i in 0..values.len() {
             if values.is_null(i) {
@@ -1529,16 +1364,8 @@ impl VArrowScalar for Initcap {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let delimiters = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
+        let delimiters = input.column(1).as_string::<i32>();
         let mut result = Vec::with_capacity(values.len());
         for i in 0..values.len() {
             if values.is_null(i) || delimiters.is_null(i) {
@@ -1585,14 +1412,10 @@ impl VArrowScalar for Instr {
         let needle = input.column(1);
         let positions = input
             .column(2)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
         let occurrences = input
             .column(3)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
         let strings = source.as_any().downcast_ref::<StringArray>();
         let string_needles = needle.as_any().downcast_ref::<StringArray>();
         let bytes = source.as_any().downcast_ref::<BinaryArray>();
@@ -1716,7 +1539,7 @@ fn regexp_test(input: RecordBatch, full: bool) -> Result<Arc<dyn Array>, Box<dyn
     let pattern = input.column(1);
     let mut out = Vec::with_capacity(input.num_rows());
     if let Some(values) = source.as_any().downcast_ref::<StringArray>() {
-        let patterns = pattern.as_any().downcast_ref::<StringArray>().unwrap();
+        let patterns = pattern.as_string::<i32>();
         let mut cache: Option<(String, regex::Regex)> = None;
         for i in 0..input.num_rows() {
             if source.is_null(i) || pattern.is_null(i) {
@@ -1738,8 +1561,8 @@ fn regexp_test(input: RecordBatch, full: bool) -> Result<Arc<dyn Array>, Box<dyn
             out.push(Some(cache.as_ref().unwrap().1.is_match(values.value(i))));
         }
     } else {
-        let values = source.as_any().downcast_ref::<BinaryArray>().unwrap();
-        let patterns = pattern.as_any().downcast_ref::<BinaryArray>().unwrap();
+        let values = source.as_binary::<i32>();
+        let patterns = pattern.as_binary::<i32>();
         let mut cache: Option<(String, regex::bytes::Regex)> = None;
         for i in 0..input.num_rows() {
             if source.is_null(i) || pattern.is_null(i) {
@@ -1860,37 +1683,15 @@ impl VArrowScalar for RegexpReplace {
             let (text, pat, replace, unicode) = if let Some(values) = strings {
                 (
                     values.value(i).as_bytes(),
-                    pattern
-                        .as_any()
-                        .downcast_ref::<StringArray>()
-                        .unwrap()
-                        .value(i)
-                        .as_bytes(),
-                    replacement
-                        .as_any()
-                        .downcast_ref::<StringArray>()
-                        .unwrap()
-                        .value(i)
-                        .as_bytes(),
+                    pattern.as_string::<i32>().value(i).as_bytes(),
+                    replacement.as_string::<i32>().value(i).as_bytes(),
                     true,
                 )
             } else {
                 (
-                    source
-                        .as_any()
-                        .downcast_ref::<BinaryArray>()
-                        .unwrap()
-                        .value(i),
-                    pattern
-                        .as_any()
-                        .downcast_ref::<BinaryArray>()
-                        .unwrap()
-                        .value(i),
-                    replacement
-                        .as_any()
-                        .downcast_ref::<BinaryArray>()
-                        .unwrap()
-                        .value(i),
+                    source.as_binary::<i32>().value(i),
+                    pattern.as_binary::<i32>().value(i),
+                    replacement.as_binary::<i32>().value(i),
                     false,
                 )
             };
@@ -1975,16 +1776,8 @@ impl VArrowScalar for RegexpExtractAllStrings {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let patterns = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
+        let patterns = input.column(1).as_string::<i32>();
         let mut output = duckdb::arrow::array::builder::ListBuilder::new(StringBuilder::new());
         let mut cache: Option<(String, regex::Regex)> = None;
         for row in 0..input.num_rows() {
@@ -2053,16 +1846,8 @@ impl VArrowScalar for RegexpExtractAllBytes {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .unwrap();
-        let patterns = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .unwrap();
+        let values = input.column(0).as_binary::<i32>();
+        let patterns = input.column(1).as_binary::<i32>();
         let mut output = duckdb::arrow::array::builder::ListBuilder::new(BinaryBuilder::new());
         let mut cache: Option<(String, regex::bytes::Regex)> = None;
         for row in 0..input.num_rows() {
@@ -2153,16 +1938,12 @@ impl VArrowScalar for RegexpExtract {
         let pattern = input.column(1);
         let positions = input
             .column(2)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
         let occurrences = input
             .column(3)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
         if let Some(values) = source.as_any().downcast_ref::<StringArray>() {
-            let patterns = pattern.as_any().downcast_ref::<StringArray>().unwrap();
+            let patterns = pattern.as_string::<i32>();
             let mut out = Vec::with_capacity(input.num_rows());
             let mut cache: Option<(String, regex::Regex)> = None;
             for i in 0..input.num_rows() {
@@ -2205,8 +1986,8 @@ impl VArrowScalar for RegexpExtract {
             }
             Ok(Arc::new(StringArray::from(out)))
         } else {
-            let values = source.as_any().downcast_ref::<BinaryArray>().unwrap();
-            let patterns = pattern.as_any().downcast_ref::<BinaryArray>().unwrap();
+            let values = source.as_binary::<i32>();
+            let patterns = pattern.as_binary::<i32>();
             let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(input.num_rows());
             let mut cache: Option<(String, regex::bytes::Regex)> = None;
             for i in 0..input.num_rows() {
@@ -2279,19 +2060,13 @@ impl VArrowScalar for RegexpInstr {
         let pattern = input.column(1);
         let positions = input
             .column(2)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
         let occurrences = input
             .column(3)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
         let ends = input
             .column(4)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
         let strings = source.as_any().downcast_ref::<StringArray>();
         let string_patterns = pattern.as_any().downcast_ref::<StringArray>();
         let bytes = source.as_any().downcast_ref::<BinaryArray>();
@@ -2390,14 +2165,10 @@ impl VArrowScalar for Substr {
         let values = input.column(0);
         let positions = input
             .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
         let lengths = input
             .column(2)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
         let bounds = |size: usize, pos: i64, len: i64| {
             let start = if pos > 0 {
                 (pos as u64).saturating_sub(1).min(size as u64) as usize
@@ -2434,7 +2205,7 @@ impl VArrowScalar for Substr {
             }
             Ok(Arc::new(StringArray::from(out)))
         } else {
-            let values = values.as_any().downcast_ref::<BinaryArray>().unwrap();
+            let values = values.as_binary::<i32>();
             let mut out = Vec::with_capacity(input.num_rows());
             for i in 0..input.num_rows() {
                 if values.is_null(i) || positions.is_null(i) || lengths.is_null(i) {
@@ -2463,16 +2234,8 @@ impl VArrowScalar for StringToBytes {
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
         use base64::Engine;
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let formats = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
+        let formats = input.column(1).as_string::<i32>();
         let mut output = Vec::with_capacity(values.len());
         for i in 0..values.len() {
             if values.is_null(i) || formats.is_null(i) {
@@ -2565,16 +2328,8 @@ impl VArrowScalar for BytesToString {
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
         use base64::Engine;
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .unwrap();
-        let formats = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_binary::<i32>();
+        let formats = input.column(1).as_string::<i32>();
         let mut output = Vec::with_capacity(values.len());
         for i in 0..values.len() {
             if values.is_null(i) || formats.is_null(i) {
@@ -2668,26 +2423,14 @@ impl VArrowScalar for SplitSubstr {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let text = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let delimiters = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let text = input.column(0).as_string::<i32>();
+        let delimiters = input.column(1).as_string::<i32>();
         let starts = input
             .column(2)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
         let counts = input
             .column(3)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
         let mut output = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if text.is_null(i) || delimiters.is_null(i) || starts.is_null(i) || counts.is_null(i) {
@@ -2748,11 +2491,7 @@ impl VArrowScalar for JsonPretty {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
         let mut output = Vec::with_capacity(values.len());
         for i in 0..values.len() {
             if values.is_null(i) {
@@ -2852,12 +2591,10 @@ fn pad(input: RecordBatch, left: bool) -> Result<Arc<dyn Array>, Box<dyn Error>>
     let values = input.column(0);
     let lengths = input
         .column(1)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap();
+        .as_primitive::<arrow_array::types::Int64Type>();
     let pattern = (input.num_columns() == 3).then(|| input.column(2));
     if let Some(values) = values.as_any().downcast_ref::<StringArray>() {
-        let patterns = pattern.map(|p| p.as_any().downcast_ref::<StringArray>().unwrap());
+        let patterns = pattern.map(|p| p.as_string::<i32>());
         let mut out = Vec::with_capacity(values.len());
         for i in 0..values.len() {
             if values.is_null(i) || lengths.is_null(i) || patterns.is_some_and(|p| p.is_null(i)) {
@@ -2888,8 +2625,8 @@ fn pad(input: RecordBatch, left: bool) -> Result<Arc<dyn Array>, Box<dyn Error>>
         }
         Ok(Arc::new(StringArray::from(out)))
     } else {
-        let values = values.as_any().downcast_ref::<BinaryArray>().unwrap();
-        let patterns = pattern.map(|p| p.as_any().downcast_ref::<BinaryArray>().unwrap());
+        let values = values.as_binary::<i32>();
+        let patterns = pattern.map(|p| p.as_binary::<i32>());
         let mut out = Vec::with_capacity(values.len());
         for i in 0..values.len() {
             if values.is_null(i) || lengths.is_null(i) || patterns.is_some_and(|p| p.is_null(i)) {
@@ -2946,11 +2683,7 @@ impl VArrowScalar for ScalarUnicode {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let a = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let a = input.column(0).as_string::<i32>();
         Ok(Arc::new(Int64Array::from(
             (0..a.len())
                 .map(|i| (!a.is_null(i)).then(|| a.value(i).chars().next().map_or(0, |c| c as i64)))
@@ -2987,7 +2720,7 @@ impl VArrowScalar for ScalarLength {
                 .map(|i| (!a.is_null(i)).then(|| a.value(i).chars().count() as i64))
                 .collect()
         } else {
-            let a = value.as_any().downcast_ref::<BinaryArray>().unwrap();
+            let a = value.as_binary::<i32>();
             (0..a.len())
                 .map(|i| (!a.is_null(i)).then(|| a.value(i).len() as i64))
                 .collect()
@@ -3011,11 +2744,7 @@ impl VArrowScalar for ScalarAscii {
             let bytes = if let Some(a) = value.as_any().downcast_ref::<StringArray>() {
                 a.value(i).as_bytes()
             } else {
-                value
-                    .as_any()
-                    .downcast_ref::<BinaryArray>()
-                    .unwrap()
-                    .value(i)
+                value.as_binary::<i32>().value(i)
             };
             let first = bytes.first().copied().unwrap_or(0);
             if value.data_type() == &DataType::Utf8 && first >= 128 {
@@ -3039,7 +2768,7 @@ impl VArrowScalar for ScalarReverse {
                 .collect();
             Ok(Arc::new(StringArray::from(out)))
         } else {
-            let a = value.as_any().downcast_ref::<BinaryArray>().unwrap();
+            let a = value.as_binary::<i32>();
             let out: Vec<Option<Vec<u8>>> = (0..a.len())
                 .map(|i| (!a.is_null(i)).then(|| a.value(i).iter().rev().copied().collect()))
                 .collect();
@@ -3087,9 +2816,9 @@ impl VArrowScalar for ScalarTranslate {
             Ok(Arc::new(StringArray::from(out)))
         } else {
             let (a, b, c) = (
-                a.as_any().downcast_ref::<BinaryArray>().unwrap(),
-                b.as_any().downcast_ref::<BinaryArray>().unwrap(),
-                c.as_any().downcast_ref::<BinaryArray>().unwrap(),
+                a.as_binary::<i32>(),
+                b.as_binary::<i32>(),
+                c.as_binary::<i32>(),
             );
             let mut out = Vec::with_capacity(a.len());
             for i in 0..a.len() {

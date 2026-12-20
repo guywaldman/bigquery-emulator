@@ -92,8 +92,7 @@ pub(super) fn rewrite(
         }
     }
     let text: String = chars[projection..i].iter().collect();
-    let wrapped: Vec<char> = format!("({text})").chars().collect();
-    let (items, _) = crate::function_args(&wrapped, 0)?;
+    let items = crate::lexer::split_list(&text)?;
     if items.is_empty() || (!is_struct && items.len() != 1) {
         return Err("invalid value table projection");
     }

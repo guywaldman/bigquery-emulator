@@ -1,32 +1,12 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
-use serde_json::{Value, json};
-use tower::ServiceExt;
+use axum::http::StatusCode;
+use serde_json::json;
 
 #[tokio::test]
 async fn extract_bigquery_golden_sketches() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let sql = "SELECT KLL_QUANTILES.EXTRACT_INT64(FROM_BASE64('CHEQCiAEigcYCBoQChoBASIBCioMEgoBAQEBAQEBAQEB'), 4) AS a, KLL_QUANTILES.EXTRACT_POINT_FLOAT64(FROM_BASE64('CHEQAiAKigcsCBoQChoIAAAAAADwWMAiCAAAAAAA0FjAKhIKEAAAAAAA8FjAAAAAAADQWMA='), 1.0) AS b";
-    let response = app
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({"query":sql,"useLegacySql":false}).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let body: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    let (status, body) = super::common::query_sql(&app, &sql).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body["rows"][0]["f"],
@@ -40,25 +20,9 @@ async fn extract_bigquery_golden_sketches() {
 #[tokio::test]
 async fn local_kll_roundtrip() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let sql = "SELECT KLL_QUANTILES.EXTRACT_INT64(KLL_QUANTILES.INIT_INT64(x, weight => 3), 2) AS q FROM UNNEST([1,2,3]) x";
-    let response = app
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({"query":sql,"useLegacySql":false}).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let body: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    let (status, body) = super::common::query_sql(&app, &sql).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body["rows"][0]["f"][0]["v"],
@@ -71,23 +35,9 @@ async fn local_kll_roundtrip() {
 #[tokio::test]
 async fn external_merge_and_relative_rank_results() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let sql = "WITH s AS (SELECT FROM_BASE64('CHEQCiAEigcYCBoQChoBASIBCioMEgoBAQEBAQEBAQEB') AS sketch UNION ALL SELECT KLL_QUANTILES.INIT_INT64(11)) SELECT KLL_QUANTILES.MERGE_INT64(sketch, 2) AS q, KLL_QUANTILES.MERGE_RELATIVE_RANK_INT64(sketch, value => 5, rank_type => 'MIDPOINT') AS r FROM s";
-    let response = app
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(json!({"query":sql}).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let body: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    let (status, body) = super::common::query_json(app, json!({"query":sql})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
     assert_eq!(body["schema"]["fields"][0]["mode"], "REPEATED");

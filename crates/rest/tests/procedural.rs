@@ -8,10 +8,7 @@ use tower::ServiceExt;
 #[tokio::test]
 async fn supplied_procedural_scripts_execute_through_rest() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let cases = [
         (r#"DECLARE x INT64 DEFAULT 42; SELECT x;"#, "42"),
         (r#"DECLARE x DEFAULT 42; SELECT TYPEOF(x);"#, "INT64"),
@@ -143,7 +140,7 @@ async fn persistent_script_statements_survive_later_failure() {
         engine.clone(),
         bq_export::Destinations::new(root.path().to_owned(), None),
     );
-    let response = app.oneshot(Request::post("/bigquery/v2/projects/p/queries").header("content-type", "application/json").body(Body::from(json!({"query":"CREATE TABLE `p.d.cycle` (id INT64); INSERT INTO `p.d.cycle` VALUES (42); SELECT * FROM missing"}).to_string())).unwrap()).await.unwrap();
+    let response = super::common::query(app, json!({"query":"CREATE TABLE `p.d.cycle` (id INT64); INSERT INTO `p.d.cycle` VALUES (42); SELECT * FROM missing"})).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let rows = engine
         .query("p", "SELECT id FROM `p.d.cycle`", &json!({}))
@@ -154,10 +151,7 @@ async fn persistent_script_statements_survive_later_failure() {
 #[tokio::test]
 async fn typed_and_templated_temp_functions_preserve_schema() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     for (sql, expected, kind) in [
         (
             "CREATE TEMP FUNCTION f(x ANY TYPE) AS (x.a); SELECT f(STRUCT(42 AS a)) AS v;",
@@ -170,16 +164,7 @@ async fn typed_and_templated_temp_functions_preserve_schema() {
             "NUMERIC",
         ),
     ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post("/bigquery/v2/projects/p/queries")
-                    .header("content-type", "application/json")
-                    .body(Body::from(json!({"query":sql}).to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = super::common::query(app.clone(), json!({"query":sql})).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap())
@@ -204,16 +189,7 @@ async fn transaction_script_reports_executed_child_jobs() {
         bq_export::Destinations::new(root.path().to_owned(), None),
     );
     let sql = "BEGIN TRANSACTION; INSERT INTO `p.d.t` VALUES (1); UPDATE `p.d.t` SET v = 2; COMMIT TRANSACTION;";
-    let response = app
-        .clone()
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(json!({"query":sql}).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = super::common::query(app.clone(), json!({"query":sql})).await;
     assert_eq!(response.status(), StatusCode::OK);
     let result: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();

@@ -1,3 +1,4 @@
+use arrow_array::cast::AsArray;
 use std::sync::Arc;
 
 use arrow_array::{
@@ -145,10 +146,8 @@ pub fn external_arrow_batch_with_precision(
 fn contains_conversion(data_type: &DataType) -> bool {
     match data_type {
         DataType::Struct(fields) => {
-            (fields.len() == 1 && fields[0].name() == "__bq_timestamp_picos")
-                || fields.len() == 1
-                    && fields[0].name() == "__bq_bignumeric"
-                    && fields[0].data_type() == &DataType::Utf8
+            crate::is_pico_timestamp_type(fields)
+                || crate::is_bignumeric_type(fields) && fields[0].data_type() == &DataType::Utf8
                 || (fields.len() == 2
                     && fields[0].name() == "__bq_range_start"
                     && fields[1].name() == "__bq_range_end")
@@ -166,10 +165,8 @@ fn convert(array: &ArrayRef, picoseconds: bool) -> Result<ArrayRef> {
         return Ok(array.clone());
     }
     match array.data_type() {
-        DataType::Struct(fields)
-            if fields.len() == 1 && fields[0].name() == "__bq_timestamp_picos" =>
-        {
-            let input = array.as_any().downcast_ref::<StructArray>().unwrap();
+        DataType::Struct(fields) if crate::is_pico_timestamp_type(fields) => {
+            let input = array.as_struct();
             let values = input
                 .column(0)
                 .as_any()
@@ -206,12 +203,10 @@ fn convert(array: &ArrayRef, picoseconds: bool) -> Result<ArrayRef> {
             }
         }
         DataType::Struct(fields)
-            if fields.len() == 1
-                && fields[0].name() == "__bq_bignumeric"
-                && fields[0].data_type() == &DataType::Utf8 =>
+            if crate::is_bignumeric_type(fields) && fields[0].data_type() == &DataType::Utf8 =>
         {
-            let s = array.as_any().downcast_ref::<StructArray>().unwrap();
-            let values = s.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+            let s = array.as_struct();
+            let values = s.column(0).as_string::<i32>();
             let mut result = Vec::with_capacity(s.len());
             for i in 0..s.len() {
                 if s.is_null(i) || values.is_null(i) {
@@ -237,7 +232,7 @@ fn convert(array: &ArrayRef, picoseconds: bool) -> Result<ArrayRef> {
             Ok(Arc::new(out))
         }
         DataType::Struct(fields) => {
-            let s = array.as_any().downcast_ref::<StructArray>().unwrap();
+            let s = array.as_struct();
             let cols = s
                 .columns()
                 .iter()
@@ -266,7 +261,7 @@ fn convert(array: &ArrayRef, picoseconds: bool) -> Result<ArrayRef> {
             )))
         }
         DataType::List(field) => {
-            let list = array.as_any().downcast_ref::<ListArray>().unwrap();
+            let list = array.as_list::<i32>();
             let values = convert(list.values(), picoseconds)?;
             let field = Arc::new(
                 field
@@ -282,7 +277,7 @@ fn convert(array: &ArrayRef, picoseconds: bool) -> Result<ArrayRef> {
             )))
         }
         DataType::LargeList(field) => {
-            let list = array.as_any().downcast_ref::<LargeListArray>().unwrap();
+            let list = array.as_list::<i64>();
             let values = convert(list.values(), picoseconds)?;
             let field = Arc::new(
                 field
@@ -322,7 +317,7 @@ pub(crate) fn anonymous_names_batch(batch: &RecordBatch) -> Result<RecordBatch> 
         }
         match array.data_type() {
             DataType::Struct(fields) => {
-                let s = array.as_any().downcast_ref::<StructArray>().unwrap();
+                let s = array.as_struct();
                 let cols = s.columns().iter().map(rename).collect::<Result<Vec<_>>>()?;
                 let is_range = fields.len() == 2
                     && fields[0].name() == "__bq_range_start"
@@ -349,7 +344,7 @@ pub(crate) fn anonymous_names_batch(batch: &RecordBatch) -> Result<RecordBatch> 
                 )))
             }
             DataType::List(field) => {
-                let a = array.as_any().downcast_ref::<ListArray>().unwrap();
+                let a = array.as_list::<i32>();
                 let values = rename(a.values())?;
                 let field = Arc::new(
                     field
@@ -365,7 +360,7 @@ pub(crate) fn anonymous_names_batch(batch: &RecordBatch) -> Result<RecordBatch> 
                 )))
             }
             DataType::LargeList(field) => {
-                let a = array.as_any().downcast_ref::<LargeListArray>().unwrap();
+                let a = array.as_list::<i64>();
                 let values = rename(a.values())?;
                 let field = Arc::new(
                     field

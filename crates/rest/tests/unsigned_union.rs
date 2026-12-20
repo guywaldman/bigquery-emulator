@@ -1,29 +1,12 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
+use axum::{body::to_bytes, http::StatusCode};
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 #[tokio::test]
 async fn unsigned_union_preserves_full_range() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let query = "SELECT x FROM (SELECT CAST(NULL AS UINT64) AS x UNION ALL SELECT 18446744073709551615) ORDER BY x";
-    let response = app
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({"query":query,"useLegacySql":false}).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = super::common::query(app, json!({"query":query,"useLegacySql":false})).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();

@@ -31,8 +31,7 @@ pub(crate) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     {
         return Ok(sql.into());
     }
-    let chars: Vec<char> = format!("({projection})").chars().collect();
-    let (items, _) = super::function_args(&chars, 0)?;
+    let items = crate::lexer::split_list(projection)?;
     if !items
         .iter()
         .any(|item| super::clause(item, "OVER").is_some())

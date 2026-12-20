@@ -223,9 +223,7 @@ fn rewrite_inner(
             _ if depth == 0
                 && token.text.eq_ignore_ascii_case("FROM")
                 && tokens.get(i + 1).is_some_and(|t| t.text == "(")
-                && tokens
-                    .get(i + 2)
-                    .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("SELECT")) =>
+                && tokens.get(i + 2).is_some_and(|t| t.keyword("SELECT")) =>
             {
                 let mut level = 0usize;
                 for end in tokens.iter().skip(i + 1) {

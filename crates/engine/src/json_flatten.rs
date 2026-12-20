@@ -1,8 +1,9 @@
+use arrow_array::cast::AsArray;
 use duckdb::{
     Connection,
     arrow::{
         array::{
-            Array, RecordBatch, StringArray,
+            Array, RecordBatch,
             builder::{ListBuilder, StringBuilder},
         },
         datatypes::{DataType, Field},
@@ -22,11 +23,7 @@ impl VArrowScalar for Flatten {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
         let mut result = ListBuilder::new(StringBuilder::new());
         let mut total = 0usize;
         let mut output_bytes = 0usize;

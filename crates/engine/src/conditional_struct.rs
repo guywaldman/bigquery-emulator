@@ -84,9 +84,7 @@ fn rewrite_inner(
     let prefix = &sql[..tokens[select].start];
     if let Some(from) = from
         && tokens.get(from + 1).is_some_and(|t| t.text == "(")
-        && tokens
-            .get(from + 2)
-            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("SELECT"))
+        && tokens.get(from + 2).is_some_and(|t| t.keyword("SELECT"))
     {
         let mut level = 0usize;
         for token in tokens.iter().skip(from + 1) {
@@ -446,12 +444,8 @@ fn branch_span(sql: &str, tokens: &[lex::Token], a: usize, b: usize) -> Option<(
         return Some(span);
     }
     let array = tokens.get(a).is_some_and(|t| !t.quoted && t.text == "[");
-    let cast_null = tokens
-        .get(a)
-        .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("CAST"))
-        && tokens
-            .get(a + 2)
-            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("NULL"));
+    let cast_null = tokens.get(a).is_some_and(|t| t.keyword("CAST"))
+        && tokens.get(a + 2).is_some_and(|t| t.keyword("NULL"));
     if b <= a + 2
         || tokens[a].quoted
         || if array {

@@ -1,12 +1,10 @@
+use arrow_array::cast::AsArray;
 use std::{error::Error, sync::Arc};
 
 use duckdb::{
     Connection,
     arrow::{
-        array::{
-            Array, BooleanArray, Float64Array, Int64Array, ListArray, RecordBatch, StringArray,
-            StructArray,
-        },
+        array::{Array, Float64Array, Int64Array, RecordBatch, StringArray, StructArray},
         datatypes::{DataType, Field, Fields},
     },
     vscalar::arrow::{ArrowFunctionSignature, VArrowScalar},
@@ -25,21 +23,9 @@ impl VArrowScalar for Angle {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let degrees = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
-        let numeric = input
-            .column(2)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
+        let degrees = input.column(1).as_boolean();
+        let numeric = input.column(2).as_boolean();
         // Keep guard digits before rounding to the output scale.
         let pi = BigInt::parse_bytes(b"3141592653589793238462643383279502884197169399375105820974944592307816406286208998628034825342117067982148086513282306647093844609550582231725359408128481117450284102701938521105559", 10).unwrap();
         let scale = BigInt::from(10u8).pow(180);
@@ -75,11 +61,7 @@ impl VArrowScalar for NumericSquare {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
         let mut output = Vec::with_capacity(values.len());
         for i in 0..values.len() {
             if values.is_null(i) {
@@ -102,16 +84,8 @@ impl VArrowScalar for NumericProduct {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let a = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let b = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let a = input.column(0).as_string::<i32>();
+        let b = input.column(1).as_string::<i32>();
         let mut output = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if a.is_null(i) || b.is_null(i) {
@@ -144,25 +118,11 @@ impl VArrowScalar for NumericBinaryStats {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values: Vec<_> = (0..5)
-            .map(|i| {
-                input
-                    .column(i)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap()
-            })
-            .collect();
+        let values: Vec<_> = (0..5).map(|i| input.column(i).as_string::<i32>()).collect();
         let counts = input
             .column(5)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        let modes = input
-            .column(6)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
+        let modes = input.column(6).as_string::<i32>();
         let mut output = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if counts.is_null(i) || modes.is_null(i) || values.iter().any(|v| v.is_null(i)) {
@@ -213,21 +173,11 @@ impl VArrowScalar for NumericVariance {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let sum = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let squares = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let sum = input.column(0).as_string::<i32>();
+        let squares = input.column(1).as_string::<i32>();
         let counts = input
             .column(2)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
         let mut output = Vec::with_capacity(sum.len());
         for i in 0..sum.len() {
             if sum.is_null(i) || squares.is_null(i) || counts.is_null(i) || counts.value(i) == 0 {
@@ -256,16 +206,10 @@ impl VArrowScalar for BigPercentileIndex {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let quantiles = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let quantiles = input.column(0).as_string::<i32>();
         let lengths = input
             .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
         let scale = BigInt::from(10u8).pow(38);
         let mut result = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
@@ -302,16 +246,8 @@ impl VArrowScalar for BigPercentile {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let lists = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<ListArray>()
-            .unwrap();
-        let quantiles = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let lists = input.column(0).as_list::<i32>();
+        let quantiles = input.column(1).as_string::<i32>();
         let scale = BigInt::from(10u8).pow(38);
         let max = (BigInt::from(1u8) << 255usize) - 1;
         let min = -(BigInt::from(1u8) << 255usize);
@@ -378,7 +314,7 @@ impl VArrowScalar for NumericInterpolate {
         let columns: Vec<_> = input
             .columns()
             .iter()
-            .map(|c| c.as_any().downcast_ref::<StringArray>().unwrap())
+            .map(|c| c.as_string::<i32>())
             .collect();
         let scale = BigInt::from(10u8).pow(9);
         let parse_scale = BigInt::from(10u8).pow(29);
@@ -421,21 +357,9 @@ impl VArrowScalar for NumericArithmetic {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let a = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let b = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let op = input
-            .column(2)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let a = input.column(0).as_string::<i32>();
+        let b = input.column(1).as_string::<i32>();
+        let op = input.column(2).as_string::<i32>();
         let scale = BigInt::from(10u8).pow(9);
         let parse_scale = BigInt::from(10u8).pow(29);
         let limit = BigInt::from(10u8).pow(38);
@@ -496,21 +420,9 @@ impl VArrowScalar for Arithmetic {
     }
 
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let a = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let b = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let op = input
-            .column(2)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let a = input.column(0).as_string::<i32>();
+        let b = input.column(1).as_string::<i32>();
+        let op = input.column(2).as_string::<i32>();
         let scale = BigInt::from(10u8).pow(38);
         let max = (BigInt::from(1u8) << 255usize) - 1;
         let min = -(BigInt::from(1u8) << 255usize);
@@ -594,27 +506,10 @@ impl VArrowScalar for Cast {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        use duckdb::arrow::array::BooleanArray;
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let safe = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
-        let parse = input
-            .column(2)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
-        let numeric = input
-            .column(3)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
+        let safe = input.column(1).as_boolean();
+        let parse = input.column(2).as_boolean();
+        let numeric = input.column(3).as_boolean();
         let mut out = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if values.is_null(i) || safe.is_null(i) {
@@ -738,11 +633,7 @@ impl VArrowScalar for Scaled {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
         let mut out = Vec::with_capacity(values.len());
         for value in values.iter() {
             out.push(match value {
@@ -821,11 +712,7 @@ impl VArrowScalar for Format {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
         let min = -(BigInt::from(1u8) << 255usize);
         let max = (BigInt::from(1u8) << 255usize) - 1;
         let out = values

@@ -1,3 +1,4 @@
+use arrow_array::cast::AsArray;
 use chrono::{
     DateTime, Datelike, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, Offset, TimeZone, Utc,
 };
@@ -253,11 +254,7 @@ impl VArrowScalar for Parse {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
         let mut result = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             result.push(if values.is_null(i) {
@@ -273,16 +270,8 @@ impl VArrowScalar for Parse {
 struct ParseZone;
 struct SafeParseZone;
 fn parse_zone_values(input: RecordBatch, safe: bool) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-    let values = input
-        .column(0)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    let zones = input
-        .column(1)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
+    let values = input.column(0).as_string::<i32>();
+    let zones = input.column(1).as_string::<i32>();
     let mut result = Vec::with_capacity(input.num_rows());
     for i in 0..input.num_rows() {
         let value = if values.is_null(i) || zones.is_null(i) {
@@ -332,14 +321,8 @@ impl VArrowScalar for FormatZone {
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
         let values = input
             .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        let zones = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
+        let zones = input.column(1).as_string::<i32>();
         let mut result = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if values.is_null(i) || zones.is_null(i) {
@@ -395,16 +378,8 @@ impl VArrowScalar for ParsePicos {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let safe = input
-            .column(1)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
+        let safe = input.column(1).as_boolean();
         let mut result = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if values.is_null(i) {
@@ -460,11 +435,7 @@ impl VArrowScalar for Format {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
         let result: Vec<Option<String>> = (0..input.num_rows())
             .map(|i| (!values.is_null(i)).then(|| format_directives(values.value(i), false)))
             .collect();
@@ -479,11 +450,7 @@ impl VArrowScalar for FormatOutput {
         Format::signatures()
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
         let result: Vec<Option<String>> = (0..input.num_rows())
             .map(|i| (!values.is_null(i)).then(|| format_directives(values.value(i), true)))
             .collect();
@@ -497,14 +464,8 @@ struct SafeAbsolute;
 fn convert(input: RecordBatch, local: bool, safe: bool) -> Result<Arc<dyn Array>, Box<dyn Error>> {
     let times = input
         .column(0)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap();
-    let zones = input
-        .column(1)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
+        .as_primitive::<arrow_array::types::Int64Type>();
+    let zones = input.column(1).as_string::<i32>();
     let mut result = Vec::with_capacity(input.num_rows());
     for i in 0..input.num_rows() {
         if times.is_null(i) || zones.is_null(i) {
@@ -560,7 +521,7 @@ impl VArrowScalar for CheckInterval {
         let values: Vec<_> = input
             .columns()
             .iter()
-            .map(|a| a.as_any().downcast_ref::<Int64Array>().unwrap())
+            .map(|a| a.as_primitive::<arrow_array::types::Int64Type>())
             .collect();
         let mut output = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
@@ -597,11 +558,7 @@ impl VArrowScalar for ParseInterval {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
         let mut output = Vec::with_capacity(values.len());
         for index in 0..values.len() {
             if values.is_null(index) {

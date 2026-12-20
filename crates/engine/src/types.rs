@@ -161,14 +161,12 @@ fn arrow_field_inner(field: &arrow_schema::Field, nested: bool) -> Value {
         other => (other, "NULLABLE"),
     };
     if let DataType::Struct(fields) = typ
-        && fields.len() == 1
-        && fields[0].name() == "__bq_timestamp_picos"
+        && crate::is_pico_timestamp_type(fields)
     {
         return serde_json::json!({"name":field.name(),"type":"TIMESTAMP","mode":mode,"timestampPrecision":"12"});
     }
     if let DataType::Struct(fields) = typ
-        && fields.len() == 1
-        && fields[0].name() == "__bq_bignumeric"
+        && crate::is_bignumeric_type(fields)
     {
         return serde_json::json!({"name":name_out,"type":"BIGNUMERIC","mode":mode});
     }

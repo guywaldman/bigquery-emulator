@@ -1,17 +1,10 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
-use serde_json::{Value, json};
-use tower::ServiceExt;
+use axum::http::StatusCode;
+use serde_json::json;
 
 #[tokio::test]
 async fn temporary_tables_preserve_array_values_and_nested_updates() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let cases = [
         (
             "CREATE TEMP TABLE t (a ARRAY<INT64>, n ARRAY<STRUCT<v NUMERIC>>); INSERT INTO t SELECT [1,2],[STRUCT(NUMERIC '2.5' AS v)]; UPDATE t SET a=ARRAY_CONCAT(a,[4]) WHERE TRUE; SELECT a,n FROM t;",
@@ -27,22 +20,7 @@ async fn temporary_tables_preserve_array_values_and_nested_updates() {
         ),
     ];
     for (sql, expected) in cases {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post("/bigquery/v2/projects/p/queries")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({"query":sql,"useLegacySql":false}).to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status();
-        let body: Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap())
-                .unwrap();
+        let (status, body) = super::common::query_sql(&app, &sql).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["rows"], expected, "{body}");
         if sql.contains("ARRAY<INT64>") {

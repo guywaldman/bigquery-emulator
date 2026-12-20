@@ -1,17 +1,10 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
+use axum::{body::to_bytes, http::StatusCode};
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 #[tokio::test]
 async fn strict_float64_from_json_reports_values_and_errors() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     for (query, ok) in [
         (
             "SELECT FLOAT64(JSON '9.8') AS a, SAFE.FLOAT64(JSON '\"x\"') AS b, FLOAT64(JSON '9007199254740992', wide_number_mode => 'exact') AS c",
@@ -22,22 +15,7 @@ async fn strict_float64_from_json_reports_values_and_errors() {
             false,
         ),
     ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post("/bigquery/v2/projects/p/queries")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({"query":query,"useLegacySql":false}).to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status();
-        let body: Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap())
-                .unwrap();
+        let (status, body) = super::common::query_sql(&app, &query).await;
         if ok {
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(
@@ -60,20 +38,9 @@ async fn strict_float64_from_json_reports_values_and_errors() {
 #[tokio::test]
 async fn double_json_alias_preserves_schema_and_safe_null() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let query = "SELECT DOUBLE(JSON '1.1') AS a, SAFE.DOUBLE(JSON '18446744073709551615',wide_number_mode=>'exact') AS b";
-    let response = app
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(json!({"query":query}).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = super::common::query(app, json!({"query":query})).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();

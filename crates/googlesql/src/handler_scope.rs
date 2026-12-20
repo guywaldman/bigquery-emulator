@@ -61,13 +61,7 @@ pub(super) fn inline_scalar(value: &str) -> Option<String> {
             i = end;
         } else if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
             let start = i;
-            i += 1;
-            while chars
-                .get(i)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-            {
-                i += 1;
-            }
+            i = crate::lexer::word_end(&chars, i);
             let mut next = i;
             while chars.get(next).is_some_and(|c| c.is_whitespace()) {
                 next += 1;

@@ -5,13 +5,7 @@ use alloc::{
     vec::Vec,
 };
 
-fn identifier(value: &str) -> bool {
-    let mut chars = value.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
+use crate::lexer::identifier;
 
 fn keys(
     value: &str,
@@ -102,8 +96,7 @@ fn projections(
     binding: &str,
     ordering: bool,
 ) -> Result<Option<String>, &'static str> {
-    let chars: Vec<char> = format!("({value})").chars().collect();
-    let (items, _) = super::function_args(&chars, 0)?;
+    let items = crate::lexer::split_list(value)?;
     let mut result = Vec::with_capacity(items.len());
     let mut changed = false;
     for item in items {
@@ -196,8 +189,7 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     if grouped.is_empty() || ordinal {
         return Ok(Cow::Borrowed(sql));
     }
-    let chars: Vec<char> = format!("({projection})").chars().collect();
-    let (items, _) = super::function_args(&chars, 0)?;
+    let items = crate::lexer::split_list(projection)?;
     for item in items {
         if let Some((expr, alias)) = super::clause(&item, "AS")
             && identifier(alias)

@@ -13,13 +13,7 @@ fn args(s: &str) -> Result<Vec<String>, &'static str> {
     Ok(function_args(&chars, 0)?.0)
 }
 
-fn identifier(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
+use crate::lexer::identifier;
 
 fn pattern_clause(input: &str) -> Option<(&str, &str)> {
     let chars: Vec<char> = input.chars().collect();

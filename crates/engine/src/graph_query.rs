@@ -4,10 +4,6 @@ fn invalid() -> Error {
     Error::InvalidQuery("unsupported graph query pattern".into())
 }
 
-fn word(token: &lex::Token, expected: &str) -> bool {
-    !token.quoted && token.text.eq_ignore_ascii_case(expected)
-}
-
 fn has_element_value(expression: &str, variables: &[&str]) -> bool {
     let tokens = lex::tokens(expression, true);
     tokens.iter().enumerate().any(|(i, token)| {
@@ -15,7 +11,7 @@ fn has_element_value(expression: &str, variables: &[&str]) -> bool {
             && variables.iter().any(|v| token.text.eq_ignore_ascii_case(v))
             && !tokens
                 .get(i.wrapping_sub(1))
-                .is_some_and(|t| t.text == "." || word(t, "AS"))
+                .is_some_and(|t| t.text == "." || t.keyword("AS"))
             && !tokens.get(i + 1).is_some_and(|t| t.text == ".")
     })
 }
@@ -26,7 +22,7 @@ fn selection<'a>(
     pos: usize,
     close: usize,
 ) -> Result<(&'a str, &'a str)> {
-    if tokens.get(pos).is_some_and(|t| word(t, "COLUMNS")) {
+    if tokens.get(pos).is_some_and(|t| t.keyword("COLUMNS")) {
         if !tokens
             .get(pos + 1)
             .is_some_and(|t| !t.quoted && t.text == "(")
@@ -38,14 +34,17 @@ fn selection<'a>(
         }
         return Ok((&sql[tokens[pos + 1].end..tokens[close - 1].start], ""));
     }
-    if !tokens.get(pos).is_some_and(|t| word(t, "RETURN")) {
+    if !tokens.get(pos).is_some_and(|t| t.keyword("RETURN")) {
         return Err(invalid());
     }
     let mut nesting = 0usize;
     let mut suffix = close;
     for (i, t) in tokens.iter().enumerate().take(close).skip(pos + 1) {
         if nesting == 0
-            && (word(t, "GROUP") || word(t, "HAVING") || word(t, "ORDER") || word(t, "LIMIT"))
+            && (t.keyword("GROUP")
+                || t.keyword("HAVING")
+                || t.keyword("ORDER")
+                || t.keyword("LIMIT"))
         {
             suffix = i;
             break;
@@ -73,7 +72,11 @@ struct PatternReader<'a> {
 }
 impl<'a> PatternReader<'a> {
     fn eat(&mut self, expected: &str) -> bool {
-        if self.tokens.get(self.pos).is_some_and(|t| word(t, expected)) {
+        if self
+            .tokens
+            .get(self.pos)
+            .is_some_and(|t| t.keyword(expected))
+        {
             self.pos += 1;
             true
         } else {
@@ -118,13 +121,13 @@ pub(super) fn rewrite(
 ) -> Result<Option<String>> {
     let tokens = lex::tokens(sql, true);
     let Some(start) = tokens.iter().enumerate().find_map(|(i, t)| {
-        (word(t, "GRAPH_TABLE")
+        (t.keyword("GRAPH_TABLE")
             && tokens
                 .get(i + 1)
                 .is_some_and(|n| !n.quoted && n.text == "(")
             && i > 0
-            && (word(&tokens[i - 1], "FROM")
-                || word(&tokens[i - 1], "JOIN")
+            && (tokens[i - 1].keyword("FROM")
+                || tokens[i - 1].keyword("JOIN")
                 || tokens[i - 1].text == ","))
             .then_some(i)
     }) else {
@@ -133,29 +136,14 @@ pub(super) fn rewrite(
     if !tokens.get(start + 1).is_some_and(|t| t.text == "(") {
         return Err(invalid());
     }
-    let mut depth = 1usize;
-    let mut end = start + 2;
-    while end < tokens.len() && depth > 0 {
-        if !tokens[end].quoted {
-            match tokens[end].text.as_str() {
-                "(" => depth += 1,
-                ")" => depth -= 1,
-                _ => {}
-            }
-        }
-        end += 1;
-    }
-    if depth != 0 {
-        return Err(invalid());
-    }
-    let close = end - 1;
+    let close = lex::closing_parenthesis(&tokens, start + 1).ok_or_else(invalid)?;
     let match_i = (start + 2..close)
-        .find(|&i| word(&tokens[i], "MATCH"))
+        .find(|&i| tokens[i].keyword("MATCH"))
         .ok_or_else(invalid)?;
     if match_i <= start + 2 {
         return Err(invalid());
     }
-    let optional = match_i > start + 2 && word(&tokens[match_i - 1], "OPTIONAL");
+    let optional = match_i > start + 2 && tokens[match_i - 1].keyword("OPTIONAL");
     let name_end = if optional { match_i - 1 } else { match_i };
     if name_end <= start + 2 {
         return Err(invalid());
@@ -190,7 +178,7 @@ pub(super) fn rewrite(
     let variable = &tokens.get(i + 1).ok_or_else(invalid)?.text;
     let has_label = tokens
         .get(i + 2)
-        .is_some_and(|t| (!t.quoted && t.text == ":") || word(t, "IS"));
+        .is_some_and(|t| (!t.quoted && t.text == ":") || t.keyword("IS"));
     let candidates: Vec<_> = graph
         .nodes
         .iter()
@@ -216,7 +204,7 @@ pub(super) fn rewrite(
     let (node, label) = candidates[0];
     let mut node_end = i + if has_label { 4 } else { 2 };
     let mut conditions = Vec::new();
-    if tokens.get(node_end).is_some_and(|t| word(t, "WHERE")) {
+    if tokens.get(node_end).is_some_and(|t| t.keyword("WHERE")) {
         let begin = node_end + 1;
         let mut nesting = 0usize;
         node_end = begin;
@@ -245,7 +233,7 @@ pub(super) fn rewrite(
     }
     if tokens
         .get(node_end + 1)
-        .is_some_and(|t| word(t, "OPTIONAL"))
+        .is_some_and(|t| t.keyword("OPTIONAL"))
     {
         let mut parser = PatternReader {
             tokens: &tokens,
@@ -309,13 +297,13 @@ pub(super) fn rewrite(
         return Err(invalid());
     }
     let mut columns = node_end + 1;
-    if tokens.get(columns).is_some_and(|t| word(t, "WHERE")) {
+    if tokens.get(columns).is_some_and(|t| t.keyword("WHERE")) {
         let begin = columns + 1;
         let mut nesting = 0usize;
         columns = begin;
         while columns < close {
             let t = &tokens[columns];
-            if nesting == 0 && (word(t, "COLUMNS") || word(t, "RETURN")) {
+            if nesting == 0 && (t.keyword("COLUMNS") || t.keyword("RETURN")) {
                 break;
             }
             if !t.quoted {
@@ -611,13 +599,13 @@ fn rewrite_edge(
     }
     let mut columns = parser.pos;
     let mut filter = "";
-    if tokens.get(columns).is_some_and(|t| word(t, "WHERE")) {
+    if tokens.get(columns).is_some_and(|t| t.keyword("WHERE")) {
         let begin = columns;
         let mut nesting = 0usize;
         columns += 1;
         while columns < close {
             let t = &tokens[columns];
-            if nesting == 0 && (word(t, "COLUMNS") || word(t, "RETURN")) {
+            if nesting == 0 && (t.keyword("COLUMNS") || t.keyword("RETURN")) {
                 break;
             }
             if !t.quoted && t.text == "(" {
@@ -939,7 +927,7 @@ fn rewrite_standalone_edge(
     }
     let variable = &tokens.get(i + 2).ok_or_else(invalid)?.text;
     let mut pos = i + 3;
-    let label = if is(pos, ":") || tokens.get(pos).is_some_and(|t| word(t, "IS")) {
+    let label = if is(pos, ":") || tokens.get(pos).is_some_and(|t| t.keyword("IS")) {
         let v = tokens.get(pos + 1).ok_or_else(invalid)?.text.as_str();
         pos += 2;
         Some(v)
@@ -947,7 +935,7 @@ fn rewrite_standalone_edge(
         None
     };
     let mut condition = None;
-    if tokens.get(pos).is_some_and(|t| word(t, "WHERE")) {
+    if tokens.get(pos).is_some_and(|t| t.keyword("WHERE")) {
         let begin = pos + 1;
         pos = begin;
         let mut depth = 0usize;

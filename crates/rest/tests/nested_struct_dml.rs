@@ -1,21 +1,8 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
+use axum::{body::to_bytes, http::StatusCode};
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 async fn query(app: &axum::Router, sql: &str) -> Value {
-    let response = app
-        .clone()
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(json!({"query":sql}).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = super::common::query(app.clone(), json!({"query":sql})).await;
     let status = response.status();
     let result =
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
@@ -66,16 +53,7 @@ async fn failed_nested_row_count_assertion_preserves_all_rows() {
         bq_export::Destinations::new(root.path().to_owned(), None),
     );
     let sql = "UPDATE d.t SET (DELETE a WHERE a=2 ASSERT_ROWS_MODIFIED 1) WHERE TRUE";
-    let response = app
-        .clone()
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(json!({"query":sql}).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = super::common::query(app.clone(), json!({"query":sql})).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let rows = query(&app, "SELECT id,a FROM d.t ORDER BY id").await;
     assert_eq!(

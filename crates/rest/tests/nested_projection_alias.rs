@@ -1,17 +1,10 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
-use serde_json::{Value, json};
-use tower::ServiceExt;
+use axum::http::StatusCode;
+use serde_json::json;
 
 #[tokio::test]
 async fn nested_query_blocks_keep_values_and_schema() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     for (query, expected, typ) in [
         (
             "SELECT SUM(s.a) FROM (\n SELECT STRUCT(20 AS a) s\n UNION ALL SELECT STRUCT(22 AS b)\n)",
@@ -104,21 +97,9 @@ async fn nested_query_blocks_keep_values_and_schema() {
             "INTEGER",
         ),
     ] {
-        let r = app
-            .clone()
-            .oneshot(
-                Request::post("/bigquery/v2/projects/p/queries")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({"query":query,"useLegacySql":false}).to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = r.status();
-        let body: Value =
-            serde_json::from_slice(&to_bytes(r.into_body(), 1_000_000).await.unwrap()).unwrap();
+        let (status, body) =
+            super::common::query_json(app.clone(), json!({"query":query,"useLegacySql":false}))
+                .await;
         assert_eq!(status, StatusCode::OK, "{query}: {body}");
         assert_eq!(body["rows"][0]["f"][0]["v"], expected, "{query}: {body}");
         assert_eq!(body["schema"]["fields"][0]["type"], typ, "{query}: {body}");

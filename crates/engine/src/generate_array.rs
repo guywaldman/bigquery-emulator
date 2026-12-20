@@ -1,8 +1,9 @@
+use arrow_array::cast::AsArray;
 use duckdb::{
     Connection,
     arrow::{
         array::{
-            Array, Float64Array, Int64Array, ListArray, RecordBatch, StringArray,
+            Array, Int64Array, ListArray, RecordBatch,
             builder::{Float64Builder, ListBuilder, StringBuilder},
         },
         buffer::{NullBuffer, OffsetBuffer},
@@ -32,7 +33,7 @@ impl VArrowScalar for IntegerArray {
         let arrays: Vec<_> = input
             .columns()
             .iter()
-            .map(|a| a.as_any().downcast_ref::<Int64Array>().unwrap())
+            .map(|a| a.as_primitive::<arrow_array::types::Int64Type>())
             .collect();
         let mut total = 0usize;
         let mut ranges = Vec::with_capacity(input.num_rows());
@@ -101,7 +102,7 @@ impl VArrowScalar for FloatArray {
         let arrays: Vec<_> = input
             .columns()
             .iter()
-            .map(|a| a.as_any().downcast_ref::<Float64Array>().unwrap())
+            .map(|a| a.as_primitive::<arrow_array::types::Float64Type>())
             .collect();
         let mut out = ListBuilder::new(Float64Builder::new());
         let mut total = 0usize;
@@ -177,7 +178,7 @@ impl VArrowScalar for DecimalArray {
         let arrays: Vec<_> = input
             .columns()
             .iter()
-            .map(|a| a.as_any().downcast_ref::<StringArray>().unwrap())
+            .map(|a| a.as_string::<i32>())
             .collect();
         let mut out = ListBuilder::new(StringBuilder::new());
         let mut total = 0usize;

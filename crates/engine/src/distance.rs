@@ -1,9 +1,8 @@
+use arrow_array::cast::AsArray;
 use duckdb::{
     Connection,
     arrow::{
-        array::{
-            Array, Float64Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
-        },
+        array::{Array, Float64Array, Int64Array, RecordBatch, StringArray, StructArray},
         datatypes::{DataType, Field, Fields},
     },
     vscalar::arrow::{ArrowFunctionSignature, VArrowScalar},
@@ -141,16 +140,8 @@ fn distance(
     operation: Operation,
     safe: bool,
 ) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-    let a = input
-        .column(0)
-        .as_any()
-        .downcast_ref::<ListArray>()
-        .unwrap();
-    let b = input
-        .column(1)
-        .as_any()
-        .downcast_ref::<ListArray>()
-        .unwrap();
+    let a = input.column(0).as_list::<i32>();
+    let b = input.column(1).as_list::<i32>();
     let mut output = Vec::with_capacity(input.num_rows());
     for row in 0..input.num_rows() {
         if a.is_null(row) || b.is_null(row) {

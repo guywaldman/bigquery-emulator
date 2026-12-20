@@ -1,17 +1,10 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
+use axum::{body::to_bytes, http::StatusCode};
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 #[tokio::test]
 async fn null_concat_and_numeric_window_keep_types() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     for (sql, typ, expected) in [
         ("SELECT CONCAT('aaa', NULL) AS v", "STRING", Value::Null),
         (
@@ -25,16 +18,7 @@ async fn null_concat_and_numeric_window_keep_types() {
             json!("-1.230000001"),
         ),
     ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post("/bigquery/v2/projects/p/queries")
-                    .header("content-type", "application/json")
-                    .body(Body::from(json!({"query":sql}).to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = super::common::query(app.clone(), json!({"query":sql})).await;
         assert_eq!(response.status(), StatusCode::OK, "{sql}");
         let body: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap())

@@ -8,10 +8,7 @@ use tower::ServiceExt;
 #[tokio::test]
 async fn standalone_temporary_function_is_scoped_to_session() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let base = "/bigquery/v2/projects/p";
     let (status, response) = call(
         &app,
@@ -42,10 +39,7 @@ async fn standalone_temporary_function_is_scoped_to_session() {
 #[tokio::test]
 async fn query_jobs_reject_final_null_array_elements() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     for sql in [
         "SELECT [1,NULL]",
         "DECLARE x ARRAY<INT64> DEFAULT [1,NULL]; SELECT x",
@@ -88,10 +82,7 @@ async fn call(app: &axum::Router, method: &str, path: &str, body: Value) -> (Sta
 #[tokio::test]
 async fn query_job_priority_defaults_to_interactive() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let (_, response) = call(
         &app,
         "POST",
@@ -121,10 +112,7 @@ async fn query_job_priority_defaults_to_interactive() {
 #[tokio::test]
 async fn rejected_requests_have_api_error_envelopes() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     for (method, path, code, reason) in [
         (
             "GET",
@@ -164,10 +152,7 @@ async fn rejected_requests_have_api_error_envelopes() {
 #[tokio::test]
 async fn query_errors_have_consistent_reason_in_jobs_and_query_requests() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let (status, response) = call(
         &app,
         "POST",
@@ -191,10 +176,7 @@ async fn query_errors_have_consistent_reason_in_jobs_and_query_requests() {
 #[tokio::test]
 async fn large_query_results_are_paged() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let (status, first) = call(
         &app,
         "POST",
@@ -244,10 +226,7 @@ async fn large_query_results_are_paged() {
 #[tokio::test]
 async fn anonymous_destination_tracks_job_lifetime() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let (_, job) = call(
         &app,
         "POST",
@@ -293,10 +272,7 @@ async fn anonymous_destination_tracks_job_lifetime() {
 #[tokio::test]
 async fn dry_run_and_failed_load_preserve_table() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let base = "/bigquery/v2/projects/p";
     assert_eq!(
         call(
@@ -386,10 +362,7 @@ async fn dry_run_and_failed_load_preserve_table() {
 #[tokio::test]
 async fn copy_rejects_different_field_order() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let base = "/bigquery/v2/projects/p";
     call(
         &app,
@@ -443,10 +416,7 @@ async fn copy_rejects_different_field_order() {
 #[tokio::test]
 async fn dml_reports_affected_rows() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let base = "/bigquery/v2/projects/p";
     call(
         &app,
@@ -470,10 +440,7 @@ async fn dml_reports_affected_rows() {
 #[tokio::test]
 async fn rejects_malformed_and_nonquery_dry_run() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let path = "/bigquery/v2/projects/p/jobs";
     assert_eq!(
         call(
@@ -502,10 +469,7 @@ async fn rejects_malformed_and_nonquery_dry_run() {
 #[tokio::test]
 async fn dataset_table_insert_and_query() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let base = "/bigquery/v2/projects/p/datasets";
     assert_eq!(
         call(
@@ -591,10 +555,7 @@ async fn dataset_table_insert_and_query() {
 #[tokio::test]
 async fn query_job_metadata_and_cte_dry_run() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let base = "/bigquery/v2/projects/p";
     let (_, query) = call(
         &app,
@@ -631,10 +592,7 @@ async fn query_job_metadata_and_cte_dry_run() {
 #[tokio::test]
 async fn job_references_preserve_location_and_reject_invalid_ids_before_execution() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let base = "/bigquery/v2/projects/p";
     for reference in [
         json!({"jobId":""}),
@@ -710,10 +668,7 @@ async fn job_references_preserve_location_and_reject_invalid_ids_before_executio
 #[tokio::test]
 async fn sessions_are_isolated_and_internal_configuration_cannot_be_injected() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let base = "/bigquery/v2/projects/p";
     let mut sessions = Vec::new();
     for n in [1, 2] {
@@ -760,10 +715,7 @@ async fn sessions_are_isolated_and_internal_configuration_cannot_be_injected() {
 #[tokio::test]
 async fn failed_session_creation_does_not_consume_session_capacity() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let path = "/bigquery/v2/projects/p/queries";
     for _ in 0..129 {
         let (status, _) = call(&app, "POST", path, json!({"query":"CREATE TEMPORARY TABLE x(n INT64) AS SELECT 'bad'", "createSession":true})).await;
@@ -831,10 +783,7 @@ async fn jobs_infer_and_enforce_dataset_locations() {
 #[tokio::test]
 async fn dry_run_binds_queries_without_execution_or_cached_jobs() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let base = "/bigquery/v2/projects/p";
     for sql in ["SELECT 1 / 0, ';' AS s; /* ; */", "SELECT missing_column;"] {
         let valid = !sql.contains("missing_column");
@@ -874,10 +823,7 @@ async fn dry_run_binds_queries_without_execution_or_cached_jobs() {
 #[tokio::test]
 async fn multiple_source_copy_is_atomic() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let base = "/bigquery/v2/projects/p";
     call(
         &app,
@@ -924,10 +870,7 @@ async fn multiple_source_copy_is_atomic() {
 #[tokio::test]
 async fn query_results_support_int64_timestamp_option() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let base = "/bigquery/v2/projects/p";
     let (_,job)=call(&app,"POST",&format!("{base}/jobs"),json!({"configuration":{"query":{"query":"SELECT TIMESTAMPTZ '2024-02-29 12:34:56+00' AS ts"}}})).await;
     let id = job["jobReference"]["jobId"].as_str().unwrap();
@@ -955,10 +898,7 @@ async fn query_results_support_int64_timestamp_option() {
 #[tokio::test]
 async fn null_repeated_field_is_returned_as_empty_array() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let base = "/bigquery/v2/projects/p";
     call(
         &app,
@@ -988,10 +928,7 @@ async fn null_repeated_field_is_returned_as_empty_array() {
 #[tokio::test]
 async fn nested_timestamp_encoding_preserves_microseconds() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let base = "/bigquery/v2/projects/p";
     call(
         &app,
@@ -1034,10 +971,7 @@ async fn nested_timestamp_encoding_preserves_microseconds() {
 #[tokio::test]
 async fn resumable_location_uses_request_authority() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let job =
         json!({"configuration":{"load":{"destinationTable":{"datasetId":"d","tableId":"t"}}}});
     let response = app
@@ -1072,10 +1006,7 @@ async fn csv_quote_and_irregular_rows_follow_load_options() {
         "'left|middle'|42\nshort\n'long'|7|ignored\n",
     )
     .unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let base = "/bigquery/v2/projects/p";
     call(
         &app,
@@ -1124,10 +1055,7 @@ async fn csv_quote_and_irregular_rows_follow_load_options() {
 #[tokio::test]
 async fn table_patch_preserves_rows_and_metadata() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let base = "/bigquery/v2/projects/p/datasets";
     call(
         &app,
@@ -1159,10 +1087,7 @@ async fn table_patch_preserves_rows_and_metadata() {
 #[tokio::test]
 async fn completed_resumable_upload_can_be_retried_without_duplicate_rows() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let base = "/bigquery/v2/projects/p";
     call(
         &app,
@@ -1436,10 +1361,7 @@ async fn invalid_job_configurations_report_errors() {
 #[tokio::test]
 async fn insert_all_reports_stopped_rows_and_nested_errors() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let base = "/bigquery/v2/projects/p/datasets";
     call(
         &app,
@@ -1612,10 +1534,7 @@ async fn row_access_policy_metadata_lifecycle() {
 #[tokio::test]
 async fn lists_jobs_with_filters_and_pagination() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     for id in ["z", "a"] {
         let (status, _) = call(
             &app,
@@ -1678,10 +1597,7 @@ async fn lists_jobs_with_filters_and_pagination() {
 #[tokio::test]
 async fn range_tabledata_preserves_bounds() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let base = "/bigquery/v2/projects/p";
     call(
         &app,
@@ -1712,10 +1628,7 @@ async fn range_tabledata_preserves_bounds() {
 #[tokio::test]
 async fn picosecond_timestamps_preserve_values_and_wire_precision() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let base = "/bigquery/v2/projects/p";
     call(
         &app,
@@ -1765,10 +1678,7 @@ async fn picosecond_timestamps_preserve_values_and_wire_precision() {
 #[tokio::test]
 async fn table_free_query_cache_reuses_snapshots_and_renders_requested_format() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let base = "/bigquery/v2/projects/p";
     let sql = "SELECT TIMESTAMP '2025-01-01 00:00:00 UTC' AS ts";
     let (_, first) = call(
@@ -1814,10 +1724,7 @@ async fn table_free_query_cache_reuses_snapshots_and_renders_requested_format() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn query_deadlines_and_cancellation_leave_other_jobs_responsive() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let expensive = "SELECT SUM(a.i + b.i) FROM range(1000000) a(i) CROSS JOIN range(1000000) b(i)";
     let (status, pending) = call(
         &app,

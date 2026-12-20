@@ -1,8 +1,9 @@
+use arrow_array::cast::AsArray;
 use duckdb::{
     Connection,
     arrow::{
         array::{
-            Array, BinaryArray, Float64Array, Int64Array, RecordBatch, StringArray, UInt64Array,
+            Array, Float64Array, Int64Array, RecordBatch, UInt64Array,
             builder::{Float64Builder, Int64Builder, ListBuilder, UInt64Builder},
         },
         datatypes::{DataType, Field},
@@ -257,17 +258,9 @@ macro_rules! relative_rank {
                 )]
             }
             fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-                let sketches = input
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<BinaryArray>()
-                    .unwrap();
+                let sketches = input.column(0).as_binary::<i32>();
                 let values = input.column(1).as_any().downcast_ref::<$array>().unwrap();
-                let kinds = input
-                    .column(2)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
+                let kinds = input.column(2).as_string::<i32>();
                 let mut out = Vec::with_capacity(input.num_rows());
                 let mut bytes = 0_usize;
                 for i in 0..input.num_rows() {
@@ -326,16 +319,10 @@ macro_rules! point {
                 )]
             }
             fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-                let sketches = input
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<BinaryArray>()
-                    .unwrap();
+                let sketches = input.column(0).as_binary::<i32>();
                 let phis = input
                     .column(1)
-                    .as_any()
-                    .downcast_ref::<Float64Array>()
-                    .unwrap();
+                    .as_primitive::<arrow_array::types::Float64Type>();
                 let mut values = Vec::with_capacity(input.num_rows());
                 let mut bytes = 0usize;
                 for i in 0..input.num_rows() {
@@ -374,16 +361,10 @@ macro_rules! quantiles {
                 )]
             }
             fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-                let sketches = input
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<BinaryArray>()
-                    .unwrap();
+                let sketches = input.column(0).as_binary::<i32>();
                 let numbers = input
                     .column(1)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap();
+                    .as_primitive::<arrow_array::types::Int64Type>();
                 let mut output = ListBuilder::new(<$builder>::new());
                 let mut total = 0usize;
                 let mut work = 0usize;
@@ -452,16 +433,10 @@ impl VArrowScalar for QuantilesUInt {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let sketches = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .unwrap();
+        let sketches = input.column(0).as_binary::<i32>();
         let counts = input
             .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
         let mut out = ListBuilder::new(UInt64Builder::new());
         let mut total = 0usize;
         let mut work = 0usize;
@@ -498,16 +473,10 @@ impl VArrowScalar for PointUInt {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let sketches = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .unwrap();
+        let sketches = input.column(0).as_binary::<i32>();
         let ranks = input
             .column(1)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Float64Type>();
         let mut out = Vec::with_capacity(input.num_rows());
         let mut work = 0usize;
         for i in 0..input.num_rows() {
@@ -540,21 +509,11 @@ impl VArrowScalar for RankUInt {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let sketches = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .unwrap();
+        let sketches = input.column(0).as_binary::<i32>();
         let values = input
             .column(1)
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .unwrap();
-        let kinds = input
-            .column(2)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::UInt64Type>();
+        let kinds = input.column(2).as_string::<i32>();
         let mut out = Vec::with_capacity(input.num_rows());
         let mut work = 0usize;
         for i in 0..input.num_rows() {

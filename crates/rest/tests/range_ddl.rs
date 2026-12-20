@@ -1,9 +1,4 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::Request,
-};
-use serde_json::{Value, json};
-use tower::ServiceExt;
+use serde_json::json;
 
 #[tokio::test]
 async fn declared_range_ctas_preserves_schema_and_value() {
@@ -20,22 +15,7 @@ async fn declared_range_ctas_preserves_schema_and_value() {
         "CREATE TABLE d.t (id INT64, r RANGE<DATE>) AS SELECT 1, RANGE<DATE> '[2024-01-01, UNBOUNDED)'",
         "SELECT id, r FROM d.t",
     ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post("/bigquery/v2/projects/p/queries")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({"query":query,"useLegacySql":false}).to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status();
-        let body: Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap())
-                .unwrap();
+        let (status, body) = super::common::query_sql(&app, &query).await;
         assert!(status.is_success(), "{body}");
         if query.starts_with("SELECT") {
             assert_eq!(body["schema"]["fields"][1]["type"], "RANGE");

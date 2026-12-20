@@ -12,10 +12,7 @@ fn statement(sql: &str) -> Option<String> {
         return None;
     }
     let tokens = lex::tokens(sql, true);
-    if !tokens
-        .first()
-        .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("GRAPH"))
-    {
+    if !tokens.first().is_some_and(|t| t.keyword("GRAPH")) {
         return None;
     }
     let mut depth = 0usize;
@@ -35,9 +32,7 @@ fn statement(sql: &str) -> Option<String> {
                 && (token.text.eq_ignore_ascii_case("LIMIT")
                     || token.text.eq_ignore_ascii_case("OFFSET")
                     || token.text.eq_ignore_ascii_case("ORDER")
-                        && tokens.get(index + 1).is_some_and(|next| {
-                            !next.quoted && next.text.eq_ignore_ascii_case("BY")
-                        })) =>
+                        && tokens.get(index + 1).is_some_and(|next| next.keyword("BY"))) =>
             {
                 end = token.start;
                 break;
@@ -120,11 +115,7 @@ fn with_projection(sql: &str) -> Option<String> {
                         .any(|v| w[0].text.eq_ignore_ascii_case(v))
                         && w[1].text == "("
                 });
-                if aggregate
-                    && tokens[with + 1..index]
-                        .iter()
-                        .any(|t| !t.quoted && t.text.eq_ignore_ascii_case("OVER"))
-                {
+                if aggregate && tokens[with + 1..index].iter().any(|t| t.keyword("OVER")) {
                     return None;
                 }
                 let has_group = tokens[with + 1..index].windows(2).any(|w| {

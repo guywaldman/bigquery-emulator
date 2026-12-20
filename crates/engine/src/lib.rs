@@ -1,3 +1,4 @@
+use arrow_array::cast::AsArray;
 mod aggregate;
 mod array_path;
 mod bignumeric;
@@ -577,13 +578,9 @@ impl Engine {
         rows: impl IntoIterator<Item = &'a Value>,
     ) -> Result<()> {
         let names: Vec<&str> = fields.iter().map(|f| f["name"].as_str().unwrap()).collect();
-        let repeated = fields.iter().any(rows::has_repeated);
-        let nested_bytes = fields.iter().any(rows::has_nested_bytes);
-        let pico_timestamps = fields.iter().any(rows::has_pico_timestamp);
-        let nested_timestamps: Vec<_> = fields
+        let normalize = fields
             .iter()
-            .filter(|field| rows::has_nested_timestamp(field))
-            .collect();
+            .any(|field| rows::needs_normalization(field, false));
         let bignumeric_fields: Vec<bool> = fields.iter().map(rows::has_bignumeric).collect();
         #[cfg(feature = "geo")]
         let geography = fields.iter().any(geo::contains_geography);
@@ -596,62 +593,11 @@ impl Engine {
             if batch.is_empty() {
                 break;
             }
-            let normalized = if repeated
-                || geography
-                || nested_bytes
-                || pico_timestamps
-                || !nested_timestamps.is_empty()
-            {
+            let normalized = if normalize || geography {
                 let mut normalized: Vec<Value> = batch.iter().map(|row| (*row).clone()).collect();
-                if repeated {
-                    rows::normalize_repeated(&mut normalized, fields)?;
-                }
-                if nested_bytes {
+                if normalize {
                     for row in &mut normalized {
-                        for field in fields.iter().filter(|field| rows::has_nested_bytes(field)) {
-                            if let Some(value) =
-                                field["name"].as_str().and_then(|name| row.get_mut(name))
-                            {
-                                rows::normalize_nested_bytes(
-                                    value,
-                                    field,
-                                    field["mode"] == "REPEATED",
-                                )?;
-                            }
-                        }
-                    }
-                }
-                if pico_timestamps {
-                    for row in &mut normalized {
-                        for field in fields
-                            .iter()
-                            .filter(|field| rows::has_pico_timestamp(field))
-                        {
-                            if let Some(value) =
-                                field["name"].as_str().and_then(|name| row.get_mut(name))
-                            {
-                                rows::normalize_pico_timestamp(
-                                    value,
-                                    field,
-                                    field["mode"] == "REPEATED",
-                                )?;
-                            }
-                        }
-                    }
-                }
-                if !nested_timestamps.is_empty() {
-                    for row in &mut normalized {
-                        for field in &nested_timestamps {
-                            if let Some(value) =
-                                field["name"].as_str().and_then(|name| row.get_mut(name))
-                            {
-                                rows::normalize_nested_timestamp(
-                                    value,
-                                    field,
-                                    field["mode"] == "REPEATED",
-                                )?;
-                            }
-                        }
+                        rows::normalize_record(row, fields)?;
                     }
                 }
                 #[cfg(feature = "geo")]
@@ -878,13 +824,20 @@ impl Engine {
     ) -> Result<(Value, Value, u64)> {
         let default = config["defaultDataset"]["datasetId"].as_str();
         let project = config["defaultDataset"]["projectId"].as_str().unwrap_or(p);
-        let (sql, values) = bind_sql(project, default, sql, config)?;
+        let graph_sql = self.rewrite_graph(project, default, sql)?;
+        let (sql, values) = bind_sql(
+            project,
+            default,
+            graph_sql.as_deref().unwrap_or(sql),
+            config,
+        )?;
         let db = self.lock()?.try_clone()?;
         #[cfg(feature = "geo")]
         geo::configure(&db)?;
         #[cfg(not(feature = "geo"))]
         db.execute_batch("SET search_path='bq_internal,main'")?;
         let sql = wildcard::expand(&db, sql)?;
+        let sql = self.prepare_query_sql(&db, sql, &values, false)?;
         let sql = sql.trim().trim_end_matches(';');
         let mut stmt = db.prepare(&format!("DESCRIBE {sql}"))?;
         let columns = stmt
@@ -1184,6 +1137,83 @@ impl Engine {
         }))
     }
 
+    fn rewrite_graph(
+        &self,
+        project: &str,
+        default: Option<&str>,
+        sql: &str,
+    ) -> Result<Option<String>> {
+        let has_graph = sql.as_bytes().windows(5).enumerate().any(|(i, w)| {
+            let bytes = sql.as_bytes();
+            let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+            w.eq_ignore_ascii_case(b"GRAPH")
+                && (i == 0 || !ident(bytes[i - 1]))
+                && (bytes.get(i + 5).is_none_or(|b| !ident(*b))
+                    || bytes[i..]
+                        .get(..11)
+                        .is_some_and(|v| v.eq_ignore_ascii_case(b"GRAPH_TABLE")))
+        });
+        if !has_graph {
+            return Ok(None);
+        }
+        let pipeline = graph_pipeline::rewrite(sql);
+        let graph =
+            graph_query::rewrite(self, project, default, pipeline.as_deref().unwrap_or(sql))?;
+        Ok(graph.or(pipeline))
+    }
+
+    fn prepare_query_sql(
+        &self,
+        db: &duckdb::Connection,
+        mut prepared_sql: String,
+        values: &[duckdb::types::Value],
+        session: bool,
+    ) -> Result<String> {
+        if lex::has_lateral_array_subquery(&prepared_sql)
+            && let Some(rewritten) = lex::retry_scalar_projection(&prepared_sql)
+        {
+            prepared_sql = rewritten;
+        }
+        if !session
+            && let Some(rewritten) =
+                nested_order::rewrite(db, &prepared_sql, self.cancellation.as_deref())?
+        {
+            prepared_sql = rewritten;
+        }
+        if let Some(rewritten) =
+            union_struct::rewrite(db, &prepared_sql, values, self.cancellation.as_deref())?
+        {
+            prepared_sql = rewritten;
+        }
+        if let Some(rewritten) =
+            conditional_struct::rewrite(db, &prepared_sql, values, self.cancellation.as_deref())?
+        {
+            prepared_sql = rewritten;
+        }
+        if let Some(rewritten) =
+            array_path::rewrite(db, &prepared_sql, self.cancellation.as_deref())?
+        {
+            prepared_sql = rewritten;
+        }
+        if !values.is_empty()
+            && let Some(rewritten) = lex::retry_correlated_generated_array(&prepared_sql)
+        {
+            let preflight = db
+                .prepare(&format!("EXPLAIN {prepared_sql}"))
+                .and_then(|mut stmt| {
+                    stmt.query(duckdb::params_from_iter(values.iter()))
+                        .map(|_| ())
+                });
+            if preflight
+                .as_ref()
+                .is_err_and(|e| lex::correlated_binding_error(&e.to_string()))
+            {
+                prepared_sql = rewritten;
+            }
+        }
+        Ok(prepared_sql)
+    }
+
     fn stream_mode(
         &self,
         p: &str,
@@ -1215,25 +1245,8 @@ impl Engine {
             .pointer("/defaultDataset/projectId")
             .and_then(Value::as_str)
             .unwrap_or(p);
-        let has_graph = mode == QueryMode::GoogleSql
-            && sql.as_bytes().windows(5).enumerate().any(|(i, w)| {
-                let bytes = sql.as_bytes();
-                let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-                w.eq_ignore_ascii_case(b"GRAPH")
-                    && (i == 0 || !ident(bytes[i - 1]))
-                    && (bytes.get(i + 5).is_none_or(|b| !ident(*b))
-                        || bytes[i..]
-                            .get(..11)
-                            .is_some_and(|v| v.eq_ignore_ascii_case(b"GRAPH_TABLE")))
-            });
-        let pipeline_sql = if has_graph {
-            graph_pipeline::rewrite(sql)
-        } else {
-            None
-        };
-        let sql = pipeline_sql.as_deref().unwrap_or(sql);
-        let graph_sql = if has_graph {
-            graph_query::rewrite(self, default_project, default, sql)?
+        let graph_sql = if mode != QueryMode::Native {
+            self.rewrite_graph(default_project, default, sql)?
         } else {
             None
         };
@@ -1304,11 +1317,7 @@ impl Engine {
                     "CREATE" | "DROP" | "ALTER" | "TRUNCATE" | "CHECKPOINT" | "VACUUM"
                 )) {
             let tokens = lex::tokens(sql, true);
-            let is = |index: usize, word: &str| {
-                tokens
-                    .get(index)
-                    .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
-            };
+            let is = |index: usize, word: &str| tokens.get(index).is_some_and(|t| t.keyword(word));
             let mut index = match keyword.as_str() {
                 "UPDATE" => Some(1),
                 "INSERT" | "MERGE" if is(1, "INTO") => Some(2),
@@ -1440,31 +1449,15 @@ impl Engine {
         let session_id = config["__sessionId"].as_str();
         let temp_ctas = if session_id.is_some() {
             let tokens = lex::tokens(sql, true);
-            let is = |i: usize, word: &str| {
-                tokens
-                    .get(i)
-                    .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
-            };
+            let is = |i: usize, word: &str| tokens.get(i).is_some_and(|t| t.keyword(word));
             if is(0, "CREATE")
                 && (is(1, "TEMP") || is(1, "TEMPORARY"))
                 && is(2, "TABLE")
                 && tokens.get(4).is_some_and(|t| t.text == "(")
             {
-                let mut depth = 0usize;
-                let mut close = None;
-                for (i, token) in tokens.iter().enumerate().skip(4) {
-                    if !token.quoted && token.text == "(" {
-                        depth += 1;
-                    }
-                    if !token.quoted && token.text == ")" {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            close = Some(i);
-                            break;
-                        }
-                    }
-                }
-                if let Some(close) = close.filter(|i| is(i + 1, "AS")) {
+                if let Some(close) =
+                    lex::closing_parenthesis(&tokens, 4).filter(|i| is(i + 1, "AS"))
+                {
                     if tokens
                         .iter()
                         .enumerate()
@@ -1627,188 +1620,21 @@ impl Engine {
             }
             let mut prepared_sql = wildcard::expand(db, sql)?;
             if let Some(target) = big_target {
-                let tokens = lex::tokens(&prepared_sql, true);
-                let insert = tokens
-                    .iter()
-                    .position(|t| !t.quoted && t.text.eq_ignore_ascii_case("INSERT"))
-                    .ok_or_else(|| {
-                        Error::Invalid("Unsupported parameterized BIGNUMERIC INSERT".into())
-                    })?;
-                let target_index = insert
-                    + if tokens
-                        .get(insert + 1)
-                        .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("INTO"))
-                    {
-                        2
-                    } else {
-                        1
-                    };
-                let start = tokens
-                    .get(target_index)
-                    .ok_or_else(|| {
-                        Error::Invalid("Unsupported parameterized BIGNUMERIC INSERT target".into())
-                    })?
-                    .start;
-                if !prepared_sql[start..].starts_with(&target.target) {
-                    return Err(Error::Invalid(
-                        "Unsupported parameterized BIGNUMERIC INSERT target".into(),
-                    ));
-                }
-                let end_of_target = start + target.target.len();
-                let mut next = tokens
-                    .iter()
-                    .position(|token| token.start >= end_of_target)
-                    .ok_or_else(|| Error::Invalid("Missing INSERT source".into()))?;
-                let mut fields = Vec::new();
-                if tokens.get(next).is_some_and(|token| token.text == "(") {
-                    next += 1;
-                    loop {
-                        let token = tokens
-                            .get(next)
-                            .ok_or_else(|| Error::Invalid("Invalid INSERT columns".into()))?;
-                        let field = target
-                            .fields
-                            .iter()
-                            .find(|field| {
-                                field["name"]
-                                    .as_str()
-                                    .is_some_and(|name| name.eq_ignore_ascii_case(&token.text))
-                            })
-                            .ok_or_else(|| Error::Invalid("Unknown INSERT column".into()))?;
-                        if fields
-                            .iter()
-                            .any(|existing: &&Value| existing["name"] == field["name"])
-                        {
-                            return Err(Error::Invalid("Duplicate INSERT column".into()));
-                        }
-                        fields.push(field);
-                        next += 1;
-                        if tokens.get(next).is_some_and(|token| token.text == ")") {
-                            next += 1;
-                            break;
-                        }
-                        if !tokens.get(next).is_some_and(|token| token.text == ",") {
-                            return Err(Error::Invalid("Invalid INSERT columns".into()));
-                        }
-                        next += 1;
-                    }
-                } else {
-                    fields.extend(target.fields.iter());
-                }
-                let source_start = tokens
-                    .get(next)
-                    .ok_or_else(|| Error::Invalid("Missing INSERT source".into()))?
-                    .start;
-                let source_end = tokens
-                    .last()
-                    .filter(|token| !token.quoted && token.text == ";")
-                    .map_or(prepared_sql.len(), |token| token.start);
-                let source = prepared_sql[source_start..source_end].trim();
-                let source = if tokens[next].text.eq_ignore_ascii_case("VALUES") {
-                    format!("SELECT * FROM ({source}\n)")
-                } else {
-                    source.to_owned()
-                };
-                let source_types = {
-                    let mut describe = db.prepare(&format!("DESCRIBE {source}"))?;
-                    let mut rows = describe.query(duckdb::params_from_iter(values.iter()))?;
-                    let mut types = Vec::new();
-                    while let Some(row) = rows.next()? {
-                        types.push(row.get::<_, String>(1)?);
-                    }
-                    types
-                };
-                if source_types.len() != fields.len() {
-                    return Err(Error::Invalid(
-                        "INSERT column count does not match source".into(),
-                    ));
-                }
-                let source_columns = (0..fields.len())
-                    .map(|i| format!("c{i}"))
-                    .collect::<Vec<_>>();
-                let columns = fields
-                    .iter()
-                    .map(|field| {
-                        field["name"]
-                            .as_str()
-                            .map(googlesql::ident)
-                            .ok_or_else(|| Error::Invalid("missing field name".into()))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let projections = fields
-                    .iter()
-                    .zip(&source_columns)
-                    .zip(&source_types)
-                    .map(|((field, name), source_type)| {
-                        insert_projection(
-                            field,
-                            &format!("__bq_input.{name}"),
-                            field["mode"] == "REPEATED",
-                            0,
-                            Some(source_type),
-                        )
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                prepared_sql = format!(
-                    "INSERT INTO {} ({}) WITH __bq_insert_source AS MATERIALIZED ({source}\n) SELECT {} FROM __bq_insert_source AS __bq_input({})",
-                    target.target,
-                    columns.join(", "),
-                    projections.join(", "),
-                    source_columns.join(", ")
-                );
+                prepared_sql = prepare_big_insert(db, prepared_sql, &values, target)?;
             }
-            if !internal
-                && lex::has_lateral_array_subquery(&prepared_sql)
-                && let Some(rewritten) = lex::retry_scalar_projection(&prepared_sql)
-            {
-                prepared_sql = rewritten;
+            if !internal {
+                prepared_sql =
+                    self.prepare_query_sql(db, prepared_sql, &values, session.is_some())?;
             }
-            if !internal
-                && session.is_none()
-                && let Some(rewritten) =
-                    nested_order::rewrite(db, &prepared_sql, self.cancellation.as_deref())?
-            {
-                prepared_sql = rewritten;
-            }
-            if !internal
-                && let Some(rewritten) =
-                    union_struct::rewrite(db, &prepared_sql, &values, self.cancellation.as_deref())?
-            {
-                prepared_sql = rewritten;
-            }
-            if !internal
-                && let Some(rewritten) = conditional_struct::rewrite(
-                    db,
-                    &prepared_sql,
-                    &values,
-                    self.cancellation.as_deref(),
-                )?
-            {
-                prepared_sql = rewritten;
-            }
-            if !internal
-                && let Some(rewritten) =
-                    array_path::rewrite(db, &prepared_sql, self.cancellation.as_deref())?
-            {
-                prepared_sql = rewritten;
-            }
-            if !internal
-                && !values.is_empty()
-                && let Some(rewritten) = lex::retry_correlated_generated_array(&prepared_sql)
-            {
-                let preflight =
-                    db.prepare(&format!("EXPLAIN {prepared_sql}"))
-                        .and_then(|mut stmt| {
-                            stmt.query(duckdb::params_from_iter(values.iter()))
-                                .map(|_| ())
-                        });
-                if preflight
-                    .as_ref()
-                    .is_err_and(|e| lex::correlated_binding_error(&e.to_string()))
-                {
-                    prepared_sql = rewritten;
-                }
-            }
+            let query_error = |error| {
+                diagnostics::query(
+                    error,
+                    Some(&original_sql),
+                    default_project,
+                    default,
+                    &location,
+                )
+            };
             let candidate_stmt = if !internal
                 && prepared_sql.contains("STRUCT(")
                 && let Some(candidate) = lex::retry_unnest_struct_fields(&prepared_sql)
@@ -1826,13 +1652,7 @@ impl Engine {
                         None
                     }
                     Err(error) => {
-                        return Err(diagnostics::query(
-                            error,
-                            Some(&original_sql),
-                            default_project,
-                            default,
-                            &location,
-                        ));
+                        return Err(query_error(error));
                     }
                 }
             } else {
@@ -1874,27 +1694,15 @@ impl Engine {
                                     stmt
                                 }
                                 Err(retry_error) => {
-                                    return Err(diagnostics::query(
-                                        if referenced_column {
-                                            retry_error
-                                        } else {
-                                            error
-                                        },
-                                        Some(&original_sql),
-                                        default_project,
-                                        default,
-                                        &location,
-                                    ));
+                                    return Err(query_error(if referenced_column {
+                                        retry_error
+                                    } else {
+                                        error
+                                    }));
                                 }
                             }
                         } else {
-                            return Err(diagnostics::query(
-                                error,
-                                Some(&original_sql),
-                                default_project,
-                                default,
-                                &location,
-                            ));
+                            return Err(query_error(error));
                         }
                     }
                     Err(error)
@@ -1904,15 +1712,7 @@ impl Engine {
                             .or_else(|| lex::retry_correlated_equality(&prepared_sql))
                             .or_else(|| lex::retry_scalar_projection(&prepared_sql))
                             .ok_or(error)?;
-                        db.prepare(&prepared_sql).map_err(|e| {
-                            diagnostics::query(
-                                e,
-                                Some(&original_sql),
-                                default_project,
-                                default,
-                                &location,
-                            )
-                        })?
+                        db.prepare(&prepared_sql).map_err(&query_error)?
                     }
                     Err(error)
                         if !internal
@@ -1920,25 +1720,9 @@ impl Engine {
                             && !error.to_string().contains("__bq_map") =>
                     {
                         prepared_sql = lex::struct_subscripts(db, &prepared_sql).ok_or(error)?;
-                        db.prepare(&prepared_sql).map_err(|e| {
-                            diagnostics::query(
-                                e,
-                                Some(&original_sql),
-                                default_project,
-                                default,
-                                &location,
-                            )
-                        })?
+                        db.prepare(&prepared_sql).map_err(&query_error)?
                     }
-                    result => result.map_err(|e| {
-                        diagnostics::query(
-                            e,
-                            Some(&original_sql),
-                            default_project,
-                            default,
-                            &location,
-                        )
-                    })?,
+                    result => result.map_err(&query_error)?,
                 }
             };
             if !internal
@@ -1946,9 +1730,7 @@ impl Engine {
                     .or_else(|| lex::bignumeric_order(&prepared_sql, &stmt))
             {
                 drop(stmt);
-                stmt = db.prepare(&ordered).map_err(|e| {
-                    diagnostics::query(e, Some(&original_sql), default_project, default, &location)
-                })?;
+                stmt = db.prepare(&ordered).map_err(&query_error)?;
             }
             if mode == QueryMode::DryRun {
                 return Ok(());
@@ -1958,15 +1740,7 @@ impl Engine {
                     .query_row(&query, duckdb::params_from_iter(params.iter()), |row| {
                         row.get(0)
                     })
-                    .map_err(|e| {
-                        diagnostics::query(
-                            e,
-                            Some(&original_sql),
-                            default_project,
-                            default,
-                            &location,
-                        )
-                    })?;
+                    .map_err(&query_error)?;
                 Some(count.ok_or_else(|| {
                     Error::InvalidQuery("ASSERT_ROWS_MODIFIED must have a non-NULL argument".into())
                 })?)
@@ -1985,15 +1759,8 @@ impl Engine {
             let batches = stmt
                 .stream_arrow(duckdb::params_from_iter(values.iter()))
                 .map_err(|e| {
-                    window_diagnostic::error(&e, &original_sql, config).unwrap_or_else(|| {
-                        diagnostics::query(
-                            e,
-                            Some(&original_sql),
-                            default_project,
-                            default,
-                            &location,
-                        )
-                    })
+                    window_diagnostic::error(&e, &original_sql, config)
+                        .unwrap_or_else(|| query_error(e))
                 })?;
             let original_schema = batches.get_schema();
             let schema = if (!internal || json_types.iter().any(json_schema::contains))
@@ -2042,15 +1809,8 @@ impl Engine {
             for batch in batches {
                 any = true;
                 let batch = batch.map_err(|e| {
-                    window_diagnostic::error(&e, &original_sql, config).unwrap_or_else(|| {
-                        diagnostics::query(
-                            e,
-                            Some(&original_sql),
-                            default_project,
-                            default,
-                            &location,
-                        )
-                    })
+                    window_diagnostic::error(&e, &original_sql, config)
+                        .unwrap_or_else(|| query_error(e))
                 })?;
                 let batch = if batch.schema() != schema {
                     let columns = batch
@@ -2315,6 +2075,140 @@ impl Engine {
     }
 }
 
+fn prepare_big_insert(
+    db: &duckdb::Connection,
+    mut prepared_sql: String,
+    values: &[duckdb::types::Value],
+    target: ParameterizedBigInsert,
+) -> Result<String> {
+    let tokens = lex::tokens(&prepared_sql, true);
+    let insert = tokens
+        .iter()
+        .position(|t| !t.quoted && t.text.eq_ignore_ascii_case("INSERT"))
+        .ok_or_else(|| Error::Invalid("Unsupported parameterized BIGNUMERIC INSERT".into()))?;
+    let target_index = insert
+        + if tokens
+            .get(insert + 1)
+            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("INTO"))
+        {
+            2
+        } else {
+            1
+        };
+    let start = tokens
+        .get(target_index)
+        .ok_or_else(|| Error::Invalid("Unsupported parameterized BIGNUMERIC INSERT target".into()))?
+        .start;
+    if !prepared_sql[start..].starts_with(&target.target) {
+        return Err(Error::Invalid(
+            "Unsupported parameterized BIGNUMERIC INSERT target".into(),
+        ));
+    }
+    let end_of_target = start + target.target.len();
+    let mut next = tokens
+        .iter()
+        .position(|token| token.start >= end_of_target)
+        .ok_or_else(|| Error::Invalid("Missing INSERT source".into()))?;
+    let mut fields = Vec::new();
+    if tokens.get(next).is_some_and(|token| token.text == "(") {
+        next += 1;
+        loop {
+            let token = tokens
+                .get(next)
+                .ok_or_else(|| Error::Invalid("Invalid INSERT columns".into()))?;
+            let field = target
+                .fields
+                .iter()
+                .find(|field| {
+                    field["name"]
+                        .as_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&token.text))
+                })
+                .ok_or_else(|| Error::Invalid("Unknown INSERT column".into()))?;
+            if fields
+                .iter()
+                .any(|existing: &&Value| existing["name"] == field["name"])
+            {
+                return Err(Error::Invalid("Duplicate INSERT column".into()));
+            }
+            fields.push(field);
+            next += 1;
+            if tokens.get(next).is_some_and(|token| token.text == ")") {
+                next += 1;
+                break;
+            }
+            if !tokens.get(next).is_some_and(|token| token.text == ",") {
+                return Err(Error::Invalid("Invalid INSERT columns".into()));
+            }
+            next += 1;
+        }
+    } else {
+        fields.extend(target.fields.iter());
+    }
+    let source_start = tokens
+        .get(next)
+        .ok_or_else(|| Error::Invalid("Missing INSERT source".into()))?
+        .start;
+    let source_end = tokens
+        .last()
+        .filter(|token| !token.quoted && token.text == ";")
+        .map_or(prepared_sql.len(), |token| token.start);
+    let source = prepared_sql[source_start..source_end].trim();
+    let source = if tokens[next].text.eq_ignore_ascii_case("VALUES") {
+        format!("SELECT * FROM ({source}\n)")
+    } else {
+        source.to_owned()
+    };
+    let source_types = {
+        let mut describe = db.prepare(&format!("DESCRIBE {source}"))?;
+        let mut rows = describe.query(duckdb::params_from_iter(values.iter()))?;
+        let mut types = Vec::new();
+        while let Some(row) = rows.next()? {
+            types.push(row.get::<_, String>(1)?);
+        }
+        types
+    };
+    if source_types.len() != fields.len() {
+        return Err(Error::Invalid(
+            "INSERT column count does not match source".into(),
+        ));
+    }
+    let source_columns = (0..fields.len())
+        .map(|i| format!("c{i}"))
+        .collect::<Vec<_>>();
+    let columns = fields
+        .iter()
+        .map(|field| {
+            field["name"]
+                .as_str()
+                .map(googlesql::ident)
+                .ok_or_else(|| Error::Invalid("missing field name".into()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let projections = fields
+        .iter()
+        .zip(&source_columns)
+        .zip(&source_types)
+        .map(|((field, name), source_type)| {
+            insert_projection(
+                field,
+                &format!("__bq_input.{name}"),
+                field["mode"] == "REPEATED",
+                0,
+                Some(source_type),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    prepared_sql = format!(
+        "INSERT INTO {} ({}) WITH __bq_insert_source AS MATERIALIZED ({source}\n) SELECT {} FROM __bq_insert_source AS __bq_input({})",
+        target.target,
+        columns.join(", "),
+        projections.join(", "),
+        source_columns.join(", ")
+    );
+    Ok(prepared_sql)
+}
+
 fn bind_sql(
     project: &str,
     default: Option<&str>,
@@ -2415,6 +2309,12 @@ pub fn write_json_export_batch<W: std::io::Write>(
         .write(batch)
         .and_then(|_| writer.finish())
         .map_err(|e| Error::Internal(e.to_string()))
+}
+
+fn is_pico_timestamp_type(fields: &arrow_schema::Fields) -> bool {
+    fields.len() == 1
+        && fields[0].name() == "__bq_timestamp_picos"
+        && fields[0].data_type() == &arrow_schema::DataType::Decimal128(38, 0)
 }
 
 pub fn is_bignumeric_type(fields: &arrow_schema::Fields) -> bool {
@@ -2574,8 +2474,8 @@ pub fn encode_json_rows(batch: &arrow_array::RecordBatch) -> Result<Vec<u8>> {
 
 pub fn json_batch(batch: &arrow_array::RecordBatch) -> Result<arrow_array::RecordBatch> {
     use arrow_array::{
-        BinaryArray, IntervalMonthDayNanoArray, LargeBinaryArray, TimestampMicrosecondArray,
-        TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray,
     };
     use arrow_schema::{DataType, IntervalUnit, TimeUnit};
     fn seconds(value: i64, divisor: i64) -> String {
@@ -2592,10 +2492,7 @@ pub fn json_batch(batch: &arrow_array::RecordBatch) -> Result<arrow_array::Recor
     for (field, array) in batch.schema().fields().iter().zip(batch.columns()) {
         let values: Option<Vec<Option<String>>> = match field.data_type() {
             DataType::Interval(IntervalUnit::MonthDayNano) => {
-                let a = array
-                    .as_any()
-                    .downcast_ref::<IntervalMonthDayNanoArray>()
-                    .unwrap();
+                let a = array.as_primitive::<arrow_array::types::IntervalMonthDayNanoType>();
                 Some(
                     (0..a.len())
                         .map(|i| {
@@ -2608,7 +2505,7 @@ pub fn json_batch(batch: &arrow_array::RecordBatch) -> Result<arrow_array::Recor
                 )
             }
             DataType::Binary => {
-                let a = array.as_any().downcast_ref::<BinaryArray>().unwrap();
+                let a = array.as_binary::<i32>();
                 Some(
                     (0..a.len())
                         .map(|i| (!a.is_null(i)).then(|| STANDARD.encode(a.value(i))))
@@ -2616,7 +2513,7 @@ pub fn json_batch(batch: &arrow_array::RecordBatch) -> Result<arrow_array::Recor
                 )
             }
             DataType::LargeBinary => {
-                let a = array.as_any().downcast_ref::<LargeBinaryArray>().unwrap();
+                let a = array.as_binary::<i64>();
                 Some(
                     (0..a.len())
                         .map(|i| (!a.is_null(i)).then(|| STANDARD.encode(a.value(i))))

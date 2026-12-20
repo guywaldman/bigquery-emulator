@@ -181,3 +181,25 @@ fn ddl_timestamp_precision_preserves_values() {
     })
     .unwrap();
 }
+
+#[test]
+fn wrong_typed_storage_marker_fields_remain_structs() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT STRUCT(42 AS __bq_bignumeric) AS n, STRUCT(42 AS __bq_timestamp_picos) AS t";
+    let result = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(result.schema["fields"][0]["type"], "RECORD");
+    assert_eq!(result.schema["fields"][1]["type"], "RECORD");
+    e.stream("p", sql, &json!({}), |batch| {
+        let converted = external_arrow_batch(&batch)?;
+        assert!(matches!(
+            converted.column(0).data_type(),
+            arrow_schema::DataType::Struct(_)
+        ));
+        assert!(matches!(
+            converted.column(1).data_type(),
+            arrow_schema::DataType::Struct(_)
+        ));
+        Ok(())
+    })
+    .unwrap();
+}

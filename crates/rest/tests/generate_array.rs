@@ -1,28 +1,11 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
+use axum::{body::to_bytes, http::StatusCode};
 use serde_json::{Value, json};
-use tower::ServiceExt;
 #[tokio::test]
 async fn generate_array_numeric_schema() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let query = "SELECT GENERATE_ARRAY(BIGNUMERIC '0.1', BIGNUMERIC '0.3', BIGNUMERIC '0.1') AS b";
-    let r = app
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({"query":query,"useLegacySql":false}).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r = super::common::query(app, json!({"query":query,"useLegacySql":false})).await;
     let status = r.status();
     let body: Value =
         serde_json::from_slice(&to_bytes(r.into_body(), 1000000).await.unwrap()).unwrap();

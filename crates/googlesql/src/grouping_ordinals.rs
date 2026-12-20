@@ -194,8 +194,7 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     if !rest.starts_with('(') {
         return Ok(Cow::Borrowed(sql));
     }
-    let chars: Vec<char> = format!("({projection_text})").chars().collect();
-    let (items, _) = super::function_args(&chars, 0)?;
+    let items = crate::lexer::split_list(projection_text)?;
     let projections: Vec<_> = items.iter().map(|item| projection(item)).collect();
     let aliases: Vec<_> = items
         .iter()

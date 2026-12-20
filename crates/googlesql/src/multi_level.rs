@@ -177,8 +177,7 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     let (source, outer_group) =
         crate::clause(from, "GROUP BY").map_or((from, None), |(f, g)| (f, Some(g)));
     let source = source.trim().trim_end_matches(';').trim_end();
-    let chars: Vec<char> = format!("({projection})").chars().collect();
-    let (items, _) = crate::function_args(&chars, 0)?;
+    let items = crate::lexer::split_list(projection)?;
     if items.is_empty() || items.len() > 64 {
         return Ok(Cow::Borrowed(sql));
     }
@@ -231,8 +230,7 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
             }
             let mut ordering = Vec::new();
             if let Some(order) = order {
-                let chars: Vec<char> = format!("({order})").chars().collect();
-                let (terms, _) = crate::function_args(&chars, 0)?;
+                let terms = crate::lexer::split_list(order)?;
                 for term in terms {
                     let trimmed = term.trim();
                     let (expr, direction) = if trimmed.len() > 5
@@ -282,8 +280,7 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
             {
                 return Ok(Cow::Borrowed(sql));
             }
-            let chars: Vec<char> = format!("({keys})").chars().collect();
-            let (keys, _) = crate::function_args(&chars, 0)?;
+            let keys = crate::lexer::split_list(keys)?;
             if keys.is_empty() || keys.iter().any(|k| !field(k)) {
                 return Ok(Cow::Borrowed(sql));
             }
@@ -319,8 +316,7 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
         grouped.iter().flatten().cloned().collect()
     } else if let Some(group) = outer_group {
         let group = group.trim().trim_end_matches(';').trim();
-        let chars: Vec<char> = format!("({group})").chars().collect();
-        let (keys, _) = crate::function_args(&chars, 0)?;
+        let keys = crate::lexer::split_list(group)?;
         let mut out = Vec::new();
         for key in keys {
             let key = key.trim();

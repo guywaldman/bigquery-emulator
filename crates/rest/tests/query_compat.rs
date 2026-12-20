@@ -8,10 +8,7 @@ use tower::ServiceExt;
 #[tokio::test]
 async fn grouping_with_trailing_line_comment() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(&app, "SELECT a, CASE WHEN a IS NULL THEN r'missing--x' ELSE r'ok' END AS label FROM (SELECT 1 AS a) t GROUP BY ROLLUP(a) ORDER BY a -- trailing comment").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
@@ -23,10 +20,7 @@ async fn grouping_with_trailing_line_comment() {
 #[tokio::test]
 async fn timestamp_array_zero_step_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(&app, "SELECT GENERATE_TIMESTAMP_ARRAY(TIMESTAMP '2024-01-01 00:00:00+00', TIMESTAMP '2024-01-01 02:00:00+00', INTERVAL 0 HOUR)").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"]["message"], "Sequence step cannot be 0");
@@ -42,10 +36,7 @@ async fn timestamp_array_zero_step_is_an_error() {
 #[tokio::test]
 async fn approximate_top_count_validates_result_count() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     for sql in [
         "SELECT APPROX_TOP_COUNT(x, 0) FROM UNNEST([1]) x",
         "SELECT APPROX_TOP_COUNT(x, CAST(NULL AS INT64)) FROM UNNEST([1]) x",
@@ -68,10 +59,7 @@ async fn approximate_top_count_validates_result_count() {
 #[tokio::test]
 async fn invalid_window_function_arguments_return_errors() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     for sql in [
         "SELECT LAG(x, -1) OVER (ORDER BY x) FROM UNNEST([1,2]) x",
         "SELECT LEAD(x, CAST(NULL AS INT64)) OVER (ORDER BY x) FROM UNNEST([1,2]) x",
@@ -94,10 +82,7 @@ async fn invalid_window_function_arguments_return_errors() {
 #[tokio::test]
 async fn date_array_zero_step_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(
         &app,
         "SELECT GENERATE_DATE_ARRAY('2016-01-01', '2017-01-01', INTERVAL 0 DAY)",
@@ -120,10 +105,7 @@ async fn date_array_zero_step_is_an_error() {
 #[tokio::test]
 async fn untyped_null_result_has_integer_schema() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(
         &app,
         "SELECT NULL AS a FULL UNION DISTINCT CORRESPONDING SELECT NULL AS b",
@@ -135,32 +117,12 @@ async fn untyped_null_result_has_integer_schema() {
     assert_eq!(body["rows"][0]["f"], json!([{"v":null},{"v":null}]));
 }
 
-async fn query(app: &axum::Router, sql: &str) -> (StatusCode, Value) {
-    let response = app
-        .clone()
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({"query":sql,"useLegacySql":false}).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let body =
-        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
-    (status, body)
-}
+use super::common::query_sql as query;
 
 #[tokio::test]
 async fn struct_grouping_union_star_and_window_regressions() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let cases = [
         (
             "SELECT CAST(STRUCT(42 AS a) AS STRUCT<b FLOAT64>) AS v",
@@ -216,10 +178,7 @@ async fn struct_grouping_union_star_and_window_regressions() {
 #[tokio::test]
 async fn positional_struct_array_values_and_schema() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(
         &app,
         "SELECT [STRUCT(11 AS a,111 AS b),STRUCT(22,222)] AS v",
@@ -251,10 +210,7 @@ async fn positional_struct_array_values_and_schema() {
 #[tokio::test]
 async fn value_table_and_correlated_struct_parameter() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(
         &app,
         "SELECT ARRAY(SELECT AS STRUCT x AS a FROM UNNEST([1,2]) x ORDER BY x) AS v",
@@ -289,10 +245,7 @@ async fn value_table_and_correlated_struct_parameter() {
 #[tokio::test]
 async fn query_function_results_are_serialized_as_bigquery_json() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let cases = [
         ("SELECT SUM(x)+1 FROM UNNEST([1,2]) x", json!("4")),
         ("SELECT SUM(x)+1e0 FROM UNNEST([1.0,2.0]) x", json!("4.0")),
@@ -385,10 +338,7 @@ async fn query_function_results_are_serialized_as_bigquery_json() {
 #[tokio::test]
 async fn synchronous_query_missing_resources_return_not_found() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(&app, "CREATE SCHEMA present").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     for sql in [
@@ -406,10 +356,7 @@ async fn synchronous_query_missing_resources_return_not_found() {
 #[tokio::test]
 async fn persisted_global_sort_weights_each_occurrence_by_its_one_based_rank() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (_, schema) = query(&app, "CREATE SCHEMA IF NOT EXISTS bench").await;
     assert_eq!(schema["statementType"], "CREATE_SCHEMA");
     let (status, table) = query(&app, "CREATE TABLE bench.events AS SELECT x AS id, MOD(x,1000) AS amount FROM UNNEST(GENERATE_ARRAY(1,100000)) x").await;
@@ -422,10 +369,7 @@ async fn persisted_global_sort_weights_each_occurrence_by_its_one_based_rank() {
 #[tokio::test]
 async fn error_function_preserves_user_message_and_short_circuits() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     for (sql, expected) in [
         ("SELECT ERROR('Oops')", "Oops"),
         ("SELECT ERROR(CONCAT('bad', CHR(10), 'value'))", "bad value"),
@@ -446,10 +390,7 @@ async fn error_function_preserves_user_message_and_short_circuits() {
 #[tokio::test]
 async fn local_limits_apply_after_null_filtering_distinctness_and_ordering() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     for (sql, expected) in [
         (
             "SELECT STRING_AGG(x,',' ORDER BY x LIMIT 2) FROM UNNEST(['c','a','b']) x",
@@ -485,10 +426,7 @@ async fn local_limits_apply_after_null_filtering_distinctness_and_ordering() {
 #[tokio::test]
 async fn string_agg_preserves_binary_values() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(&app, "SELECT STRING_AGG(DISTINCT x, b'\\x00' ORDER BY x DESC LIMIT 2) AS v FROM UNNEST([b'a', NULL, b'\\xff', b'a', b'b']) x").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["schema"]["fields"][0]["type"], "BYTES");
@@ -511,10 +449,7 @@ async fn string_agg_preserves_binary_values() {
 #[tokio::test]
 async fn json_integer_errors_distinguish_type_and_fraction() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     for (sql, expected) in [
         ("SELECT INT64(JSON '\"4\"')", "JSON input is not an integer"),
         (
@@ -534,10 +469,7 @@ async fn json_integer_errors_distinguish_type_and_fraction() {
 #[tokio::test]
 async fn final_arrays_reject_null_elements() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(
         &app,
         "SELECT ARRAY_AGG(x RESPECT NULLS) FROM UNNEST([1,NULL]) x",
@@ -573,10 +505,7 @@ async fn final_arrays_reject_null_elements() {
 #[tokio::test]
 async fn aggregate_result_types() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     for (sql, typ, value) in [
         ("SELECT SUM(x) FROM UNNEST([1,2]) x", "INTEGER", "3"),
         (
@@ -611,10 +540,7 @@ async fn aggregate_result_types() {
 #[tokio::test]
 async fn trailing_null_predicates_remain_usable() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     for sql in [
         "CREATE SCHEMA d",
         "CREATE TABLE d.probe (id INT64, score FLOAT64, active BOOL)",
@@ -646,10 +572,7 @@ async fn trailing_null_predicates_remain_usable() {
 #[tokio::test]
 async fn json_set_and_percentile_respect_nulls_return_expected_values() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, result) = query(&app, "SELECT JSON_SET(JSON '{}', '$.x', JSON '[]', '$.x[2].y', 42) AS v, TYPEOF(JSON_SET(JSON '[1]', '$[3]', 42)) AS t").await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(result["schema"]["fields"][0]["type"], "JSON");
@@ -671,10 +594,7 @@ async fn json_set_and_percentile_respect_nulls_return_expected_values() {
 #[tokio::test]
 async fn json_conversion_and_mutation_preserve_values_and_nulls() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let sql = "SELECT TO_JSON_STRING(STRUCT(9007199254740993 AS n, b'hello' AS b)) AS encoded, JSON_TYPE(TO_JSON(CAST(NULL AS INT64))) AS kind, TO_JSON(CAST(NULL AS INT64)) IS NULL AS is_null, LAX_FLOAT64(JSON 'true') AS boolean_value, JSON_REMOVE(JSON '[1,2,3,4]', '$[1]', '$[1]') AS removed, JSON_STRIP_NULLS(JSON '{\"a\":null,\"b\":[1,null]}') AS stripped";
     let (status, result) = query(&app, sql).await;
     assert_eq!(status, StatusCode::OK, "{result}");
@@ -701,10 +621,7 @@ async fn json_conversion_and_mutation_preserve_values_and_nulls() {
 #[tokio::test]
 async fn json_keys_reports_paths_and_type() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, result) = query(
         &app,
         "SELECT JSON_KEYS(JSON '{\"a\":[[{\"b\":1}]]}', mode => 'lax recursive') AS keys",
@@ -724,10 +641,7 @@ async fn json_keys_reports_paths_and_type() {
 #[tokio::test]
 async fn contains_substr_handles_nested_nulls_and_json_scope() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, result) = query(&app, "SELECT CONTAINS_SUBSTR(('Ⅸ', NULL), 'ix') AS found, CONTAINS_SUBSTR(('x', NULL), 'ix') AS unknown, CONTAINS_SUBSTR(JSON '{\"a\":\"b\"}', 'a', json_scope => 'JSON_KEYS') AS key").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -750,10 +664,7 @@ async fn contains_substr_handles_nested_nulls_and_json_scope() {
 #[tokio::test]
 async fn base32_chr_and_edit_distance_options() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, result) = query(&app, "SELECT TO_BASE32(b'foo') AS enc, FROM_BASE32('MZXW6===') AS dec, CHR(0) AS c, EDIT_DISTANCE('kitten', 'sitting', max_distance => 2) AS d").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -824,10 +735,7 @@ async fn parameterized_numeric_rounds_and_rejects_overflow() {
 #[tokio::test]
 async fn binary_split_and_regex_preserve_bytes() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let sql = r"SELECT SPLIT(b'\xff\x00a', b'\x00') AS parts, REGEXP_EXTRACT(b'\xff\x00a', br'(\x00.)') AS match, b'a_b' LIKE br'a\_b' AS matches, 'a%b' LIKE r'a\%b' AS escaped, NULL LIKE 'x' AS null_value";
     let (status, result) = query(&app, sql).await;
     assert_eq!(status, StatusCode::OK);
@@ -941,10 +849,7 @@ async fn update_json_object_fields_preserves_atomicity() {
 #[tokio::test]
 async fn union_struct_fields_are_matched_by_position() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(
         &app,
         "SELECT STRUCT(11 AS x, 22 AS y) AS s UNION ALL SELECT STRUCT(33 AS y, 44 AS x) AS s",
@@ -1003,10 +908,7 @@ async fn dml_returning_exposes_rows_and_affected_count() {
 #[tokio::test]
 async fn decimal_cast_literals_preserve_exact_input() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(&app, "SELECT CAST(-123456789.123456789 AS NUMERIC) AS n, CAST(999.9999999999999999999 AS BIGNUMERIC) AS b, 0.1 + 0.2 = 0.3 AS same").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -1050,10 +952,7 @@ async fn bignumeric_order_works_for_computed_and_array_subqueries() {
 #[tokio::test]
 async fn array_reduce_index_and_ignore_nulls_use_original_offsets() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(
         &app,
         "SELECT ARRAY_REDUCE([10,NULL,30], 0, (a,x,i)->a+x*(i+1), ignore_nulls => true) AS v",
@@ -1067,10 +966,7 @@ async fn array_reduce_index_and_ignore_nulls_use_original_offsets() {
 #[tokio::test]
 async fn bytes_bit_aggregates_return_bytes_and_validate_lengths() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(&app, "SELECT BIT_AND(x) AS a, BIT_OR(x) AS o, BIT_XOR(DISTINCT x) AS d FROM UNNEST([b'aa', b'ab', b'aa']) x").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -1136,10 +1032,7 @@ async fn large_unsigned_ctas_window_range_uses_unscaled_offsets() {
 #[tokio::test]
 async fn cot_zero_uses_error_or_safe_null() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     assert_eq!(
         query(&app, "SELECT COT(0)").await.0,
         StatusCode::BAD_REQUEST
@@ -1160,10 +1053,7 @@ async fn cot_zero_uses_error_or_safe_null() {
 #[tokio::test]
 async fn numeric_round_returns_numeric_schema() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(
         &app,
         "SELECT ROUND(NUMERIC '2.45', 1) AS p, ROUND(NUMERIC '-2.45', 1) AS n",
@@ -1193,10 +1083,7 @@ async fn numeric_round_returns_numeric_schema() {
 #[tokio::test]
 async fn window_correlation_same_values_is_one() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(
         &app,
         "SELECT CORR(x,y) OVER () AS c FROM (SELECT 1 AS x,1 AS y UNION ALL SELECT 2,2)",
@@ -1213,10 +1100,7 @@ async fn window_correlation_same_values_is_one() {
 #[tokio::test]
 async fn any_value_having_uses_extremal_keys_before_null_filtering() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(&app, "SELECT ANY_VALUE(v HAVING MAX k) AS hi, ANY_VALUE(v HAVING MIN k) AS lo FROM UNNEST([STRUCT(1 AS k, 'low' AS v), STRUCT(2 AS k, CAST(NULL AS STRING) AS v)])").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["rows"], json!([{"f":[{"v":null},{"v":"low"}]}]));
@@ -1226,10 +1110,7 @@ async fn any_value_having_uses_extremal_keys_before_null_filtering() {
 #[tokio::test]
 async fn grouping_sets_evaluate_expressions_from_grouped_columns() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(&app, "SELECT a, a+1 AS next, COUNT(*) AS n FROM (SELECT 10 AS a UNION ALL SELECT 10) t GROUP BY GROUPING SETS(a,a+1) ORDER BY a, next").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -1241,10 +1122,7 @@ async fn grouping_sets_evaluate_expressions_from_grouped_columns() {
 #[tokio::test]
 async fn numeric_variance_preserves_high_precision_and_nonfinite_semantics() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(&app, "SELECT VAR_SAMP(x) AS v, STDDEV_POP(x) AS s FROM UNNEST([NUMERIC '100000000000000000.1', NUMERIC '100000000000000000.2']) x").await;
     assert_eq!(status, StatusCode::OK);
     let row = body["rows"][0]["f"].as_array().unwrap();
@@ -1263,10 +1141,7 @@ async fn numeric_variance_preserves_high_precision_and_nonfinite_semantics() {
 #[tokio::test]
 async fn numeric_window_over_union_with_boolean_columns_is_exact() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(&app, "SELECT MIN(v) OVER () AS lo FROM (SELECT TRUE AS flag, CAST(NULL AS NUMERIC) AS v UNION ALL SELECT FALSE, 3.5 UNION ALL SELECT TRUE, NUMERIC '-99999999999999999999999999999.999999999') LIMIT 1").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["schema"]["fields"][0]["type"], "NUMERIC");
@@ -1279,10 +1154,7 @@ async fn numeric_window_over_union_with_boolean_columns_is_exact() {
 #[tokio::test]
 async fn elementwise_decimal_averages_preserve_type_and_precision() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(&app, "WITH t AS (SELECT [BIGNUMERIC '1.00000000000000000000000000000000000001'] a UNION ALL SELECT [BIGNUMERIC '2']) SELECT ELEMENTWISE_AVG(a) AS v FROM t").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["schema"]["fields"][0]["type"], "BIGNUMERIC");
@@ -1296,10 +1168,7 @@ async fn elementwise_decimal_averages_preserve_type_and_precision() {
 #[tokio::test]
 async fn temporary_sql_aggregate_function_executes_in_script() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status,body)=query(&app,"CREATE TEMP AGGREGATE FUNCTION squares(x INT64) AS (SUM(x*x)); SELECT squares(x) AS n FROM UNNEST([1,2,3]) x").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");

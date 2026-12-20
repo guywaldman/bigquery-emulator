@@ -140,10 +140,7 @@ pub(super) fn execute(
     config: &Value,
     tokens: &[crate::lex::Token],
 ) -> Result<bool> {
-    if tokens
-        .iter()
-        .take(4)
-        .any(|t| !t.quoted && t.text.eq_ignore_ascii_case("PROPERTY"))
+    if tokens.iter().take(4).any(|t| t.keyword("PROPERTY"))
         && graph::execute(engine, project, default, sql)?
     {
         return Ok(true);
@@ -154,11 +151,7 @@ pub(super) fn execute(
     if !is_create && !is_drop {
         return Ok(false);
     }
-    let keyword = |i: usize, word: &str| {
-        tokens
-            .get(i)
-            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
-    };
+    let keyword = |i: usize, word: &str| tokens.get(i).is_some_and(|t| t.keyword(word));
     if let Some(target) = crate::lex::ddl_table_target(tokens, project, default) {
         let (p, d, t) = target.table;
         let end = target.end;
@@ -326,17 +319,13 @@ pub(super) fn execute(
             words.push((sql.len(), sql.len(), "END"));
             words.len() - 1
         }
-        None if tokens
-            .iter()
-            .any(|token| !token.quoted && token.text.eq_ignore_ascii_case("GEOGRAPHY"))
+        None if tokens.iter().any(|token| token.keyword("GEOGRAPHY"))
             && !words.iter().any(|(_, _, kind)| *kind == "AS") =>
         {
             words.push((sql.len(), sql.len(), "END"));
             words.len() - 1
         }
-        None if tokens
-            .iter()
-            .any(|token| !token.quoted && token.text.eq_ignore_ascii_case("VECTOR"))
+        None if tokens.iter().any(|token| token.keyword("VECTOR"))
             && !words.iter().any(|(_, _, kind)| *kind == "AS") =>
         {
             words.push((sql.len(), sql.len(), "END"));
@@ -514,8 +503,7 @@ pub(super) fn execute(
             }
         }
         if depth == 1
-            && !token.quoted
-            && token.text.eq_ignore_ascii_case("VECTOR")
+            && token.keyword("VECTOR")
             && index >= 2
             && matches!(tokens[index - 2].text.as_str(), "(" | ",")
         {
@@ -580,8 +568,7 @@ pub(super) fn execute(
             return Err(invalid("parameterized BIGNUMERIC is unsupported"));
         }
         if depth == 1
-            && !token.quoted
-            && token.text.eq_ignore_ascii_case("RANGE")
+            && token.keyword("RANGE")
             && index >= 2
             && matches!(tokens[index - 2].text.as_str(), "(" | ",")
             && tokens.get(index + 1).is_some_and(|t| t.text == "<")
@@ -606,8 +593,7 @@ pub(super) fn execute(
             replacements.push((token.start, tokens[index + 3].end, marker));
         }
         if depth == 1
-            && !token.quoted
-            && token.text.eq_ignore_ascii_case("GEOGRAPHY")
+            && token.keyword("GEOGRAPHY")
             && index >= 2
             && matches!(tokens[index - 2].text.as_str(), "(" | ",")
         {
@@ -626,8 +612,7 @@ pub(super) fn execute(
             ));
         }
         if depth == 1
-            && !token.quoted
-            && token.text.eq_ignore_ascii_case("BYTES")
+            && token.keyword("BYTES")
             && index >= 2
             && matches!(tokens[index - 2].text.as_str(), "(" | ",")
             && !tokens.get(index + 1).is_some_and(|t| t.text == "(")

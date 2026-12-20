@@ -2,11 +2,7 @@ use crate::lex;
 
 pub(super) fn rewrite(sql: &str) -> crate::Result<Option<String>> {
     let tokens = lex::tokens(sql, false);
-    let is = |i: usize, word: &str| {
-        tokens
-            .get(i)
-            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
-    };
+    let is = |i: usize, word: &str| tokens.get(i).is_some_and(|t| t.keyword(word));
     if !is(0, "UPDATE") {
         return Ok(None);
     }
@@ -42,11 +38,7 @@ pub(super) fn rewrite(sql: &str) -> crate::Result<Option<String>> {
 }
 
 fn rewrite_inner(sql: &str, tokens: &[lex::Token], set: usize, from: usize) -> Option<String> {
-    let is = |i: usize, word: &str| {
-        tokens
-            .get(i)
-            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
-    };
+    let is = |i: usize, word: &str| tokens.get(i).is_some_and(|t| t.keyword(word));
     let mut depth = 0usize;
     let mut where_index = None;
     for (i, token) in tokens.iter().enumerate().skip(from + 1) {

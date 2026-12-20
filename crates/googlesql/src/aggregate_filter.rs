@@ -38,13 +38,7 @@ fn rewrite_inner(sql: &str, depth: usize) -> Result<Cow<'_, str>, &'static str> 
             i = end;
         } else if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
             let start = i;
-            i += 1;
-            while chars
-                .get(i)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-            {
-                i += 1;
-            }
+            i = crate::lexer::word_end(&chars, i);
             let name: String = chars[start..i].iter().collect();
             let mut open = i;
             while chars.get(open).is_some_and(|c| c.is_whitespace()) {
@@ -122,8 +116,7 @@ fn array_agg(value: &str, predicate: &str, depth: usize) -> Result<String, &'sta
         return Err("ARRAY_AGG LIMIT must be a non-negative integer");
     }
     let order = if let Some(order) = order {
-        let wrapped: Vec<char> = format!("({order})").chars().collect();
-        let (terms, _) = super::function_args(&wrapped, 0)?;
+        let terms = crate::lexer::split_list(order)?;
         for term in terms {
             let mut words = term.split_ascii_whitespace();
             let column = words.next().ok_or("invalid ARRAY_AGG ordering")?;

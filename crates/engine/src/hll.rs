@@ -1,7 +1,8 @@
+use arrow_array::cast::AsArray;
 use duckdb::{
     Connection,
     arrow::{
-        array::{Array, BinaryArray, Int64Array, RecordBatch},
+        array::{Array, Int64Array, RecordBatch},
         datatypes::DataType,
     },
     vscalar::arrow::{ArrowFunctionSignature, VArrowScalar},
@@ -22,11 +23,7 @@ impl<const SAFE: bool> VArrowScalar for Extract<SAFE> {
     }
 
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let sketches = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .unwrap();
+        let sketches = input.column(0).as_binary::<i32>();
         let mut counts = Vec::with_capacity(sketches.len());
         let mut input_bytes = 0usize;
         for i in 0..sketches.len() {

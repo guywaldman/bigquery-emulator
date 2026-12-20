@@ -1,26 +1,8 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
+use axum::http::StatusCode;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 async fn query(app: &axum::Router, sql: &str) -> Value {
-    let response = app
-        .clone()
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({"query":sql,"useLegacySql":false}).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let body: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    let (status, body) = super::common::query_sql(&app, &sql).await;
     assert_eq!(status, StatusCode::OK, "{sql}: {body}");
     body
 }
@@ -28,10 +10,7 @@ async fn query(app: &axum::Router, sql: &str) -> Value {
 #[tokio::test]
 async fn numeric_and_nan_values_and_schema() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let body = query(&app, "SELECT NUMERIC '1'/NUMERIC '3' AS a, NUMERIC '9007199254740993'/NUMERIC '3' AS b, NUMERIC '0.000000001'*NUMERIC '0.5' AS c, NUMERIC '-0.000000001'*NUMERIC '0.5' AS d, SAFE_MULTIPLY(NUMERIC '99999999999999999999999999999.999999999',NUMERIC '2') AS e, TYPEOF(NUMERIC '1'/NUMERIC '3') AS t").await;
     assert_eq!(
         body["rows"][0]["f"],
@@ -58,10 +37,7 @@ async fn numeric_and_nan_values_and_schema() {
 #[cfg(feature = "collation")]
 async fn unicode_collation_values_and_schema() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let body = query(&app, "SELECT COLLATE('ABC','und:ci')='abc' AS a, COLLATE('É','und:ci')='é' AS b, COLLATE('ABC','und:ci') IN ('abc','d') AS c, COUNT(DISTINCT COLLATE(x,'und:ci')) AS n FROM UNNEST(['A','a']) x").await;
     assert_eq!(
         body["rows"][0]["f"],
@@ -84,10 +60,7 @@ async fn unicode_collation_values_and_schema() {
 #[cfg(feature = "collation")]
 async fn collated_distinct_aggregates_return_values_and_schema() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let body = query(&app, "SELECT ARRAY_LENGTH(ARRAY_AGG(DISTINCT COLLATE(x,'und:ci'))) AS n, STRING_AGG(DISTINCT COLLATE(x,'und:ci')) AS s FROM UNNEST(['a','a']) x").await;
     assert_eq!(body["rows"][0]["f"], json!([{"v":"1"},{"v":"a"}]));
     assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
@@ -98,10 +71,7 @@ async fn collated_distinct_aggregates_return_values_and_schema() {
 #[cfg(feature = "collation")]
 async fn collated_window_partition_and_aggregate_values() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let body = query(&app, "SELECT x, COUNT(*) OVER (PARTITION BY COLLATE(x,'und:ci')) AS n, MIN(COLLATE(x,'binary')) OVER () AS m FROM UNNEST(['a','A','b']) x ORDER BY x").await;
     assert_eq!(
         body["rows"],
@@ -118,10 +88,7 @@ async fn collated_window_partition_and_aggregate_values() {
 #[tokio::test]
 async fn embedded_nul_string_literal_returns_value_and_schema() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let body = query(&app, r"SELECT 'é\x00z' AS value, LENGTH('\x00') AS n").await;
     assert_eq!(body["rows"][0]["f"], json!([{"v":"é\u{0}z"},{"v":"1"}]));
     assert_eq!(body["schema"]["fields"][0]["type"], "STRING");
@@ -131,10 +98,7 @@ async fn embedded_nul_string_literal_returns_value_and_schema() {
 #[tokio::test]
 async fn temporal_cast_named_format_returns_string() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let body = query(
         &app,
         "SELECT CAST(DATE '2026-04-28' AS STRING FORMAT 'DAY|Month') AS value",
@@ -147,10 +111,7 @@ async fn temporal_cast_named_format_returns_string() {
 #[tokio::test]
 async fn array_float_order_returns_expected_values_and_schema() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let body = query(
         &app,
         "SELECT a FROM UNNEST([[4.0],[CAST('NaN' AS FLOAT64)],[2.0]]) a ORDER BY a;",
@@ -172,10 +133,7 @@ async fn array_float_order_returns_expected_values_and_schema() {
 #[cfg(feature = "collation")]
 async fn collated_like_returns_boolean_values() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let body = query(&app, "SELECT COLLATE('aB','und:ci') LIKE 'A%' AS a, COLLATE('aB','binary') LIKE 'A%' AS b, COLLATE(NULL,'und:ci') LIKE 'a%' AS c").await;
     assert_eq!(
         body["rows"][0]["f"],
@@ -194,10 +152,7 @@ async fn collated_like_returns_boolean_values() {
 #[cfg(feature = "collation")]
 async fn collated_in_subquery_returns_boolean_and_null() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let body = query(&app, "SELECT 'A' IN (SELECT COLLATE('a','und:ci')) AS a, COLLATE('x','und:ci') IN (SELECT CAST(NULL AS STRING)) AS n").await;
     assert_eq!(body["rows"][0]["f"], json!([{"v":"true"},{"v":null}]));
     assert!(

@@ -1,17 +1,10 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
+use axum::{body::to_bytes, http::StatusCode};
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 #[tokio::test]
 async fn vector_distance_values_and_types() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     for (sql, expected) in [
         ("SELECT EUCLIDEAN_DISTANCE([0.0,0.0],[3.0,4.0]) AS d", "5.0"),
         ("SELECT COSINE_DISTANCE([1.0,0.0],[0.0,1.0]) AS d", "1.0"),
@@ -20,18 +13,8 @@ async fn vector_distance_values_and_types() {
             "5.0",
         ),
     ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post("/bigquery/v2/projects/p/queries")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({"query":sql,"useLegacySql":false}).to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response =
+            super::common::query(app.clone(), json!({"query":sql,"useLegacySql":false})).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap())
@@ -44,10 +27,7 @@ async fn vector_distance_values_and_types() {
 #[tokio::test]
 async fn extreme_vector_distances_and_safe_overflow() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     for (sql, status) in [
         (
             "SELECT COSINE_DISTANCE([1.79e308,1.79e308],[1.79e308,1.79e308]) AS d",
@@ -62,18 +42,8 @@ async fn extreme_vector_distances_and_safe_overflow() {
             StatusCode::BAD_REQUEST,
         ),
     ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post("/bigquery/v2/projects/p/queries")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({"query":sql,"useLegacySql":false}).to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response =
+            super::common::query(app.clone(), json!({"query":sql,"useLegacySql":false})).await;
         assert_eq!(response.status(), status);
         let body: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap())

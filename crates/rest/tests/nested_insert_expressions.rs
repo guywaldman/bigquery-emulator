@@ -1,27 +1,6 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
-use serde_json::{Value, json};
-use tower::ServiceExt;
-async fn query(app: &axum::Router, sql: &str) -> (StatusCode, Value) {
-    let r = app
-        .clone()
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({"query":sql,"useLegacySql":false}).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    (
-        r.status(),
-        serde_json::from_slice(&to_bytes(r.into_body(), 1_000_000).await.unwrap()).unwrap(),
-    )
-}
+use super::common::query_sql as query;
+use axum::http::StatusCode;
+use serde_json::json;
 #[tokio::test]
 async fn nested_insert_select_and_rollback() {
     let engine = bq_engine::Engine::open(None).unwrap();

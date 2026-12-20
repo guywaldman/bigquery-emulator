@@ -50,9 +50,7 @@ impl<'a> Parser<'a> {
         }
     }
     fn is(&self, word: &str) -> bool {
-        self.tokens
-            .get(self.pos)
-            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
+        self.tokens.get(self.pos).is_some_and(|t| t.keyword(word))
     }
     fn eat(&mut self, word: &str) -> bool {
         if self.is(word) {

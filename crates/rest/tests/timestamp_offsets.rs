@@ -22,7 +22,7 @@ async fn insert_all_normalizes_timestamp_offsets() {
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
     assert!(body.get("insertErrors").is_none(), "{body}");
-    let response = app.oneshot(Request::post("/bigquery/v2/projects/p/queries").header("content-type", "application/json").body(Body::from(json!({"query":"SELECT UNIX_MICROS(ts), CAST(dt AS STRING), UNIX_MICROS(items[SAFE_OFFSET(0)]), UNIX_MICROS(record.ts) FROM p.d.t ORDER BY ts", "useLegacySql":false}).to_string())).unwrap()).await.unwrap();
+    let response = super::common::query(app, json!({"query":"SELECT UNIX_MICROS(ts), CAST(dt AS STRING), UNIX_MICROS(items[SAFE_OFFSET(0)]), UNIX_MICROS(record.ts) FROM p.d.t ORDER BY ts", "useLegacySql":false})).await;
     assert!(response.status().is_success());
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();

@@ -52,9 +52,7 @@ impl<'a> Parser<'a> {
         }
     }
     fn is(&self, word: &str) -> bool {
-        self.tokens
-            .get(self.pos)
-            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
+        self.tokens.get(self.pos).is_some_and(|t| t.keyword(word))
     }
     fn eat(&mut self, word: &str) -> Result<()> {
         if self.is(word) {
@@ -440,9 +438,7 @@ fn cte_scopes(tokens: &[lex::Token], depths: &[usize]) -> Vec<(String, usize, us
             })
             .unwrap_or(tokens.len());
         let mut cursor = start + 1;
-        let recursive = tokens
-            .get(cursor)
-            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("RECURSIVE"));
+        let recursive = tokens.get(cursor).is_some_and(|t| t.keyword("RECURSIVE"));
         if recursive {
             cursor += 1;
         }
@@ -533,10 +529,7 @@ fn relation_has_alias(
                 }
             }
         }
-        if tokens
-            .get(j)
-            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("AS"))
-        {
+        if tokens.get(j).is_some_and(|t| t.keyword("AS")) {
             j += 1;
         }
         let alias = tokens
@@ -564,10 +557,7 @@ fn temp_struct_update(db: &duckdb::Connection, sql: &str) -> Result<Option<Strin
     if tokens.len() < 7 || !tokens[0].text.eq_ignore_ascii_case("UPDATE") {
         return Ok(None);
     }
-    let Some(set) = tokens
-        .iter()
-        .position(|t| !t.quoted && t.text.eq_ignore_ascii_case("SET"))
-    else {
+    let Some(set) = tokens.iter().position(|t| t.keyword("SET")) else {
         return Ok(None);
     };
     if tokens
@@ -763,17 +753,7 @@ impl Runner<'_> {
             return Ok((sql.to_owned(), Vec::new()));
         }
         let tokens = lex::tokens(sql, true);
-        let mut depths = Vec::with_capacity(tokens.len());
-        let mut depth = 0usize;
-        for token in &tokens {
-            if !token.quoted && token.text == ")" {
-                depth = depth.saturating_sub(1);
-            }
-            depths.push(depth);
-            if !token.quoted && token.text == "(" {
-                depth += 1;
-            }
-        }
+        let depths = lex::depths(&tokens);
         let relation = |i: usize| {
             !tokens[i].text.eq_ignore_ascii_case("FROM")
                 || (0..i)
@@ -813,18 +793,14 @@ impl Runner<'_> {
             tables.insert(row.get::<_, String>(0)?.to_ascii_lowercase());
         }
         let ctes = cte_scopes(&tokens, &depths);
-        let is_create = tokens
-            .first()
-            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("CREATE"))
+        let is_create = tokens.first().is_some_and(|t| t.keyword("CREATE"))
             && tokens.get(1).is_some_and(|t| {
                 !t.quoted
                     && ["TEMP", "TEMPORARY"]
                         .iter()
                         .any(|w| t.text.eq_ignore_ascii_case(w))
             })
-            && tokens
-                .get(2)
-                .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("TABLE"));
+            && tokens.get(2).is_some_and(|t| t.keyword("TABLE"));
         let mut replacements = Vec::new();
         let mut mapping = Vec::new();
         for (i, keyword) in tokens.iter().enumerate() {
@@ -839,28 +815,18 @@ impl Runner<'_> {
             let mut index = i + 1;
             if is_create
                 && i == 2
-                && tokens
-                    .get(index)
-                    .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("IF"))
-                && tokens
-                    .get(index + 1)
-                    .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("NOT"))
-                && tokens
-                    .get(index + 2)
-                    .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("EXISTS"))
+                && tokens.get(index).is_some_and(|t| t.keyword("IF"))
+                && tokens.get(index + 1).is_some_and(|t| t.keyword("NOT"))
+                && tokens.get(index + 2).is_some_and(|t| t.keyword("EXISTS"))
             {
                 index += 3;
             }
             if keyword.text.eq_ignore_ascii_case("MERGE")
-                && tokens
-                    .get(index)
-                    .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("INTO"))
+                && tokens.get(index).is_some_and(|t| t.keyword("INTO"))
             {
                 continue;
             }
-            let session = tokens
-                .get(index)
-                .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("_SESSION"))
+            let session = tokens.get(index).is_some_and(|t| t.keyword("_SESSION"))
                 && tokens
                     .get(index + 1)
                     .is_some_and(|t| !t.quoted && t.text == ".");
@@ -955,29 +921,15 @@ impl Runner<'_> {
     }
     fn rewrite_inner(&self, sql: &str, inspect_columns: bool) -> Result<String> {
         let tokens = lex::tokens(sql, true);
-        let mut depths = Vec::with_capacity(tokens.len());
-        let mut depth = 0usize;
-        for token in &tokens {
-            if !token.quoted && token.text == ")" {
-                depth = depth.saturating_sub(1);
-            }
-            depths.push(depth);
-            if !token.quoted && token.text == "(" {
-                depth += 1;
-            }
-        }
-        let declaration = if tokens
-            .first()
-            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("CREATE"))
+        let depths = lex::depths(&tokens);
+        let declaration = if tokens.first().is_some_and(|t| t.keyword("CREATE"))
             && tokens.get(1).is_some_and(|t| {
                 !t.quoted
                     && ["TEMP", "TEMPORARY"]
                         .iter()
                         .any(|w| t.text.eq_ignore_ascii_case(w))
             })
-            && tokens
-                .get(2)
-                .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("TABLE"))
+            && tokens.get(2).is_some_and(|t| t.keyword("TABLE"))
             && tokens.get(4).is_some_and(|t| !t.quoted && t.text == "(")
         {
             (5..tokens.len())
@@ -986,12 +938,8 @@ impl Runner<'_> {
         } else {
             None
         };
-        let insert_columns = if tokens
-            .first()
-            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("INSERT"))
-            && tokens
-                .get(1)
-                .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("INTO"))
+        let insert_columns = if tokens.first().is_some_and(|t| t.keyword("INSERT"))
+            && tokens.get(1).is_some_and(|t| t.keyword("INTO"))
             && tokens.get(3).is_some_and(|t| !t.quoted && t.text == "(")
         {
             (4..tokens.len())
@@ -1002,12 +950,8 @@ impl Runner<'_> {
         };
         let mut scopes = Vec::new();
         if inspect_columns && !self.variables.is_empty() {
-            if tokens
-                .first()
-                .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("UPDATE"))
-                && let Some(set) = tokens
-                    .iter()
-                    .position(|t| !t.quoted && t.text.eq_ignore_ascii_case("SET"))
+            if tokens.first().is_some_and(|t| t.keyword("UPDATE"))
+                && let Some(set) = tokens.iter().position(|t| t.keyword("SET"))
                 && tokens[set + 1..]
                     .iter()
                     .any(|t| !t.quoted && self.variables.contains_key(&t.text.to_ascii_lowercase()))
@@ -1015,15 +959,9 @@ impl Runner<'_> {
                 let source = &sql[tokens[0].end..tokens[set].start];
                 scopes.push((0, tokens.len(), 0, self.source_columns("", source)?));
             }
-            if tokens
-                .first()
-                .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("DELETE"))
-                && tokens
-                    .get(1)
-                    .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("FROM"))
-                && let Some(where_index) = tokens
-                    .iter()
-                    .position(|t| !t.quoted && t.text.eq_ignore_ascii_case("WHERE"))
+            if tokens.first().is_some_and(|t| t.keyword("DELETE"))
+                && tokens.get(1).is_some_and(|t| t.keyword("FROM"))
+                && let Some(where_index) = tokens.iter().position(|t| t.keyword("WHERE"))
                 && tokens[where_index + 1..]
                     .iter()
                     .any(|t| !t.quoted && self.variables.contains_key(&t.text.to_ascii_lowercase()))
@@ -1115,10 +1053,7 @@ impl Runner<'_> {
                     depth = depth.saturating_sub(1);
                     if depth == 0 {
                         let mut alias = end + 1;
-                        if tokens
-                            .get(alias)
-                            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("AS"))
-                        {
+                        if tokens.get(alias).is_some_and(|t| t.keyword("AS")) {
                             alias += 1;
                         }
                         if let Some(alias) = tokens.get(alias).filter(|t| {
@@ -1148,10 +1083,7 @@ impl Runner<'_> {
         let mut output = sql.to_owned();
         let mut replacements = Vec::new();
         for (i, token) in tokens.iter().enumerate() {
-            if !token.quoted
-                && token.text.eq_ignore_ascii_case("_SESSION")
-                && tokens.get(i + 1).is_some_and(|t| t.text == ".")
-            {
+            if token.keyword("_SESSION") && tokens.get(i + 1).is_some_and(|t| t.text == ".") {
                 replacements.push((token.start, tokens[i + 1].end, String::new()));
                 continue;
             }
@@ -1184,8 +1116,7 @@ impl Runner<'_> {
                         .iter()
                         .any(|w| n.text.eq_ignore_ascii_case(w))
             });
-            let relation_from = previous
-                .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("FROM"))
+            let relation_from = previous.is_some_and(|t| t.keyword("FROM"))
                 && (i >= 2 && tokens[i - 2].text.eq_ignore_ascii_case("DELETE")
                     || (0..i.saturating_sub(1))
                         .rev()
@@ -1560,11 +1491,7 @@ impl Runner<'_> {
         tokens: &[lex::Token],
         aggregate: bool,
     ) -> Result<()> {
-        let is = |i: usize, word: &str| {
-            tokens
-                .get(i)
-                .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
-        };
+        let is = |i: usize, word: &str| tokens.get(i).is_some_and(|t| t.keyword(word));
         let offset = usize::from(aggregate);
         let name = tokens
             .get(3 + offset)
@@ -1771,9 +1698,7 @@ impl Runner<'_> {
         }
         let mut body = sql[tokens[index + 1].end..tokens.last().unwrap().start].to_owned();
         let body_tokens = lex::tokens(&body, true);
-        let has_subquery = body_tokens
-            .iter()
-            .any(|t| !t.quoted && t.text.eq_ignore_ascii_case("SELECT"));
+        let has_subquery = body_tokens.iter().any(|t| t.keyword("SELECT"));
         let mut ranges = Vec::new();
         let mut stack = Vec::new();
         let mut scopes = Vec::new();
@@ -1810,7 +1735,7 @@ impl Runner<'_> {
                         && depths[i] == depths[start] + 1
                         && body_tokens
                             .get(start + 1)
-                            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("SELECT"))
+                            .is_some_and(|t| t.keyword("SELECT"))
                         && body_tokens[start + 1..i]
                             .iter()
                             .enumerate()
@@ -2140,11 +2065,7 @@ impl Runner<'_> {
                 Statement::Sql(sql) => {
                     let job_start = chrono::Utc::now().timestamp_millis();
                     let tokens = lex::tokens(sql, true);
-                    let is = |i: usize, word: &str| {
-                        tokens
-                            .get(i)
-                            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
-                    };
+                    let is = |i: usize, word: &str| tokens.get(i).is_some_and(|t| t.keyword(word));
                     if is(0, "CREATE")
                         && (is(1, "TEMP") || is(1, "TEMPORARY"))
                         && (is(2, "FUNCTION") || (is(2, "AGGREGATE") && is(3, "FUNCTION")))
@@ -2319,11 +2240,7 @@ pub(super) fn statement_type(sql: &str) -> Option<&'static str> {
         .enumerate()
         .any(|(i, t)| !t.quoted && t.text == ";" && i + 1 < tokens.len());
     if first.eq_ignore_ascii_case("CREATE") {
-        let is = |i: usize, word: &str| {
-            tokens
-                .get(i)
-                .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
-        };
+        let is = |i: usize, word: &str| tokens.get(i).is_some_and(|t| t.keyword(word));
         let temporary_function = (is(1, "TEMP") || is(1, "TEMPORARY"))
             && (is(2, "FUNCTION") || (is(2, "AGGREGATE") && is(3, "FUNCTION")));
         if temporary_function && !multiple {

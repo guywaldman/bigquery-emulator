@@ -66,8 +66,7 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     let (projection, semicolon) = projection
         .strip_suffix(';')
         .map_or((projection, ""), |p| (p.trim_end(), ";"));
-    let chars: Vec<char> = format!("({projection})").chars().collect();
-    let (items, _) = crate::function_args(&chars, 0)?;
+    let items = crate::lexer::split_list(projection)?;
     let single = items.len() == 1;
     let mut changed = false;
     let mut output = Vec::with_capacity(items.len());

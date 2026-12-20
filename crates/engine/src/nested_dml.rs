@@ -10,11 +10,7 @@ pub(super) fn rewrite(
         return Ok(None);
     }
     let tokens = lex::tokens(sql, true);
-    let is = |i: usize, word: &str| {
-        tokens
-            .get(i)
-            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(word))
-    };
+    let is = |i: usize, word: &str| tokens.get(i).is_some_and(|t| t.keyword(word));
     if !is(0, "UPDATE") {
         return Ok(None);
     }

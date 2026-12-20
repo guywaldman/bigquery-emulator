@@ -1,26 +1,8 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
+use axum::http::StatusCode;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 async fn query(app: &axum::Router, sql: &str) -> Value {
-    let response = app
-        .clone()
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({"query":sql,"useLegacySql":false}).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let body: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    let (status, body) = super::common::query_sql(&app, &sql).await;
     assert_eq!(status, StatusCode::OK, "{sql}: {body}");
     body
 }
@@ -28,10 +10,7 @@ async fn query(app: &axum::Router, sql: &str) -> Value {
 #[tokio::test]
 async fn temporal_text_and_statistics_values_and_types() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let body = query(&app, "SELECT CAST('29/02/2024' AS DATE FORMAT 'DD/MM/YYYY') AS d, CAST(DATE '2024-02-29' AS STRING FORMAT 'YYYYMMDD') AS s, SAFE_CAST('31/02/2024' AS DATE FORMAT 'DD/MM/YYYY') AS bad, NORMALIZE_AND_CASEFOLD('Straße') AS folded, CODE_POINTS_TO_BYTES([0,255]) AS b, UNIX_MILLIS(TIMESTAMP '1969-12-31 23:59:59.999999+00') AS ms, IS_NAN(SIGN(IEEE_DIVIDE(0,0))) AS nan").await;
     assert_eq!(
         body["rows"][0]["f"],

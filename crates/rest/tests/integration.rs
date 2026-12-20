@@ -1,3 +1,5 @@
+mod common;
+
 mod aggregate_composition_reported;
 mod aggregate_filter;
 mod aggregate_having;

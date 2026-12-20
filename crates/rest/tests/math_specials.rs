@@ -1,17 +1,10 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
+use axum::{body::to_bytes, http::StatusCode};
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 #[tokio::test]
 async fn infinity_math_results_and_domain_errors() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     for (sql, status) in [
         (
             "SELECT TAN(IEEE_DIVIDE(1,0)) AS a, LOG(IEEE_DIVIDE(-1,0),1) AS b, LOG10(IEEE_DIVIDE(-1,0)) AS c",
@@ -19,18 +12,8 @@ async fn infinity_math_results_and_domain_errors() {
         ),
         ("SELECT LOG(-1,2)", StatusCode::BAD_REQUEST),
     ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post("/bigquery/v2/projects/p/queries")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({"query":sql,"useLegacySql":false}).to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response =
+            super::common::query(app.clone(), json!({"query":sql,"useLegacySql":false})).await;
         assert_eq!(response.status(), status);
         if status == StatusCode::OK {
             let body: Value =
@@ -50,22 +33,9 @@ async fn infinity_math_results_and_domain_errors() {
 #[tokio::test]
 async fn angle_conversion_decimal_values_and_schema() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     let sql = "SELECT RADIANS(NUMERIC '360') AS a, DEGREES(NUMERIC '360') AS b, RADIANS(BIGNUMERIC '360') AS c, DEGREES(BIGNUMERIC '360') AS d";
-    let response = app
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({"query":sql,"useLegacySql":false}).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = super::common::query(app, json!({"query":sql,"useLegacySql":false})).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();

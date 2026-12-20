@@ -1,16 +1,9 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
+use axum::{body::to_bytes, http::StatusCode};
 use serde_json::{Value, json};
-use tower::ServiceExt;
 #[tokio::test]
 async fn assertions_run_before_later_filters() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     for (q, status) in [
         (
             "SELECT x FROM UNNEST([1,2,3]) x |> ASSERT x>0 |> WHERE x>1 |> ORDER BY x",
@@ -21,16 +14,7 @@ async fn assertions_run_before_later_filters() {
             StatusCode::BAD_REQUEST,
         ),
     ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post("/bigquery/v2/projects/p/queries")
-                    .header("content-type", "application/json")
-                    .body(Body::from(json!({"query":q}).to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = super::common::query(app.clone(), json!({"query":q})).await;
         assert_eq!(response.status(), status);
         if status == StatusCode::OK {
             let body: Value =

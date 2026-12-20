@@ -701,10 +701,7 @@ pub(super) fn rewrite_implicit(
         if typ.id() != LogicalTypeId::List {
             continue;
         }
-        let alias_pos = if tokens
-            .get(end)
-            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("AS"))
-        {
+        let alias_pos = if tokens.get(end).is_some_and(|t| t.keyword("AS")) {
             end + 1
         } else {
             end
@@ -726,7 +723,7 @@ pub(super) fn rewrite_implicit(
         };
         if tokens
             .get(alias.map_or(end, |_| alias_pos + 1))
-            .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("WITH"))
+            .is_some_and(|t| t.keyword("WITH"))
         {
             continue;
         }

@@ -1,3 +1,4 @@
+use arrow_array::cast::AsArray;
 use duckdb::{
     Connection,
     arrow::{
@@ -140,11 +141,7 @@ impl VArrowScalar for TypeName {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let a = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let a = input.column(0).as_string::<i32>();
         Ok(Arc::new(StringArray::from_iter(
             (0..a.len()).map(|i| (!a.is_null(i)).then(|| name(a.value(i)))),
         )))

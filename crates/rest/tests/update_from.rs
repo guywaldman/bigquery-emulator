@@ -1,29 +1,6 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::Request,
-};
-use serde_json::{Value, json};
-use tower::ServiceExt;
+use serde_json::json;
 
-async fn query(app: &axum::Router, sql: &str) -> (axum::http::StatusCode, Value) {
-    let response = app
-        .clone()
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({"query":sql,"useLegacySql":false}).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    (
-        status,
-        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap(),
-    )
-}
+use super::common::query_sql as query;
 #[tokio::test]
 async fn duplicate_update_from_fails_without_partial_writes() {
     let engine = bq_engine::Engine::open(None).unwrap();

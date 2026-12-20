@@ -173,3 +173,50 @@ pub(super) fn parenthesis_end_with(
     }
     Err("unclosed parenthesis")
 }
+
+pub(super) fn word_end(chars: &[char], start: usize) -> usize {
+    let mut end = start + 1;
+    while chars
+        .get(end)
+        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+    {
+        end += 1;
+    }
+    end
+}
+
+pub(super) fn identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+pub(super) fn split_list(value: &str) -> Result<Vec<String>, &'static str> {
+    let mut chars = Vec::with_capacity(value.len() + 2);
+    chars.push('(');
+    chars.extend(value.chars());
+    chars.push(')');
+    function_args(&chars, 0).map(|(items, _)| items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn list_splitting_preserves_nested_types_quotes_and_comments() {
+        assert_eq!(
+            split_list("STRUCT<a INT64, b ARRAY<STRING>>(1, ['x,y']), /* , */ `a,b`, f(1, 2)")
+                .unwrap(),
+            vec![
+                "STRUCT<a INT64, b ARRAY<STRING>>(1, ['x,y'])",
+                " /* , */ `a,b`",
+                " f(1, 2)"
+            ]
+        );
+        assert!(split_list("1, /* unterminated").is_err());
+    }
+}

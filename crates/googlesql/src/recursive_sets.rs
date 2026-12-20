@@ -43,13 +43,7 @@ pub(super) fn tokens(chars: &[char]) -> Result<Vec<Token>, &'static str> {
             i = end;
         } else if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
             let start = i;
-            i += 1;
-            while chars
-                .get(i)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-            {
-                i += 1;
-            }
+            i = crate::lexer::word_end(&chars, i);
             out.push(Token {
                 start,
                 end: i,
@@ -157,8 +151,7 @@ fn columns(sql: &str) -> Result<Option<Vec<String>>, &'static str> {
         })
         .map_or(chars.len(), |w| w.start);
     let projection: String = chars[start..end].iter().collect();
-    let wrapper: Vec<char> = format!("({projection})").chars().collect();
-    let (fields, _) = function_args(&wrapper, 0)?;
+    let fields = crate::lexer::split_list(&projection)?;
     if fields.is_empty() {
         return Ok(None);
     }

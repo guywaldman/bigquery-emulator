@@ -1,17 +1,10 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
+use axum::http::StatusCode;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 #[tokio::test]
 async fn dynamic_json_and_nonfinite_analytic_pipelines() {
     let root = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(root.path().to_owned(), None),
-    );
+    let app = super::common::router(root.path());
     for (sql, types, rows) in [
         (
             "WITH source AS (SELECT n, TO_JSON_STRING([STRUCT(n AS k, n*10 AS v), STRUCT(n+1 AS k, n*100 AS v)]) AS payload FROM UNNEST([1,2]) n), docs AS (SELECT n, PARSE_JSON(payload) AS doc FROM source) SELECT n, SUM(CAST(JSON_VALUE(item, '$.v') AS INT64)) AS total FROM docs CROSS JOIN UNNEST(JSON_QUERY_ARRAY(doc)) AS item GROUP BY n ORDER BY n",
@@ -28,20 +21,7 @@ async fn dynamic_json_and_nonfinite_analytic_pipelines() {
             ]),
         ),
     ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post("/bigquery/v2/projects/p/queries")
-                    .header("content-type", "application/json")
-                    .body(Body::from(json!({"query":sql}).to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status();
-        let body: Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap())
-                .unwrap();
+        let (status, body) = super::common::query_json(app.clone(), json!({"query":sql})).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             body["schema"]["fields"]

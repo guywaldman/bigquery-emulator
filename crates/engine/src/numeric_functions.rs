@@ -1,7 +1,8 @@
+use arrow_array::cast::AsArray;
 use duckdb::{
     Connection,
     arrow::{
-        array::{Array, Float64Array, Int64Array, RecordBatch, StringArray},
+        array::{Array, Float64Array, RecordBatch, StringArray},
         datatypes::DataType,
     },
     vscalar::arrow::{ArrowFunctionSignature, VArrowScalar},
@@ -19,11 +20,7 @@ impl VArrowScalar for ArithmeticError {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let message = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let message = input.column(0).as_string::<i32>();
         if message.is_empty() {
             return Ok(Arc::new(Float64Array::from(Vec::<f64>::new())));
         }
@@ -41,21 +38,11 @@ impl VArrowScalar for Round {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let values = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let values = input.column(0).as_string::<i32>();
         let places = input
             .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        let modes = input
-            .column(2)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
+        let modes = input.column(2).as_string::<i32>();
         let mut result = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if values.is_null(i) || places.is_null(i) || modes.is_null(i) {
@@ -118,14 +105,10 @@ impl VArrowScalar for RoundFloat {
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
         let values = input
             .column(0)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Float64Type>();
         let places = input
             .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
         let mut output = Vec::with_capacity(values.len());
         for i in 0..values.len() {
             if values.is_null(i) || places.is_null(i) {
@@ -196,9 +179,7 @@ fn reciprocal_trig(
 ) -> Result<Arc<dyn Array>, Box<dyn Error>> {
     let values = input
         .column(0)
-        .as_any()
-        .downcast_ref::<Float64Array>()
-        .unwrap();
+        .as_primitive::<arrow_array::types::Float64Type>();
     let mut out = Vec::with_capacity(values.len());
     for i in 0..values.len() {
         if values.is_null(i) {
@@ -260,16 +241,10 @@ impl VArrowScalar for Average {
         )]
     }
     fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
-        let sums = input
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let sums = input.column(0).as_string::<i32>();
         let counts = input
             .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+            .as_primitive::<arrow_array::types::Int64Type>();
         let mut result = Vec::with_capacity(input.num_rows());
         for i in 0..input.num_rows() {
             if sums.is_null(i) || counts.is_null(i) || counts.value(i) == 0 {

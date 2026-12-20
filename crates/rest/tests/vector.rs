@@ -6,30 +6,13 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 async fn query(app: &axum::Router, sql: &str) -> (StatusCode, Value) {
-    let response = app
-        .clone()
-        .oneshot(
-            Request::post("/bigquery/v2/projects/p/queries")
-                .header("content-type", "application/json")
-                .body(Body::from(json!({"query":sql}).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    (
-        status,
-        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap(),
-    )
+    super::common::query_json(app.clone(), json!({"query":sql})).await
 }
 
 #[tokio::test]
 async fn vector_values_and_safe_errors() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(&app, "SELECT TYPEOF(ENCODE_VECTOR(ARRAY<FLOAT>[1,2])) AS t, DECODE_VECTOR(ENCODE_VECTOR(ARRAY<FLOAT>[1,2])) AS v, SAFE.COSINE_DISTANCE(ENCODE_VECTOR(ARRAY<FLOAT>[1,2]), ENCODE_VECTOR(ARRAY<FLOAT>[0,0])) AS d").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["schema"]["fields"][1]["type"], "FLOAT");
@@ -49,10 +32,7 @@ async fn vector_values_and_safe_errors() {
 #[tokio::test]
 async fn typed_vector_array_preserves_elements() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(&app, "SELECT VECTOR_DIMENSION_COUNT((ARRAY<VECTOR>[ENCODE_VECTOR(ARRAY<FLOAT>[1,2])])[OFFSET(0)]) AS n").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
@@ -62,10 +42,7 @@ async fn typed_vector_array_preserves_elements() {
 #[tokio::test]
 async fn persistent_vector_column_rejects_wrong_dimensions() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(&app, "CREATE SCHEMA d").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, body) = query(&app, "CREATE TABLE d.t (id INT64, v VECTOR(2)) AS SELECT 1 AS id, ENCODE_VECTOR(ARRAY<FLOAT>[1.0,2.0]) AS v").await;
@@ -138,10 +115,7 @@ async fn float32_array_parameter_is_adapter_only() {
 #[tokio::test]
 async fn safe_cast_nested_vectors_and_implicit_field_name() {
     let dir = tempfile::tempdir().unwrap();
-    let app = bq_rest::router(
-        bq_engine::Engine::open(None).unwrap(),
-        bq_export::Destinations::new(dir.path().to_owned(), None),
-    );
+    let app = super::common::router(dir.path());
     let (status, body) = query(&app, "SELECT STRUCT(CAST(NULL AS VECTOR) AS v).v").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["schema"]["fields"][0]["name"], "v");
