@@ -131,7 +131,7 @@ jobs:
 
   publish:
     needs: [release-please, verify]
-    if: needs.release-please.outputs.created == 'true'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.release-please.outputs.created == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write

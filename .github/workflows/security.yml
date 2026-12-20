@@ -1,0 +1,55 @@
+name: Security
+
+on:
+  push:
+    branches: [bootstrap, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  sast:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: semgrep/semgrep-rules
+          ref: bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3
+          path: .security-rules
+          sparse-checkout: |
+            rust/lang/security
+            python/lang/security
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Scan Rust source
+        run: >-
+          uvx --from semgrep==1.190.0 semgrep scan --metrics=off --strict --error
+          --severity WARNING --severity ERROR --config .security-rules/rust/lang/security
+          src crates/*/src crates/*/build.rs
+      - name: Scan maintenance scripts
+        shell: bash
+        run: |
+          configs=()
+          for rule in .security-rules/python/lang/security/*.yaml; do
+            configs+=(--config "$rule")
+          done
+          uvx --from semgrep==1.190.0 semgrep scan --metrics=off --strict --error \
+            --severity WARNING --severity ERROR "${configs[@]}" scripts
+
+  workflows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: zizmorcore/zizmor-action@53290badfa369cb0bf7ad16342cb62c2fa47ac7b # v0.8.0
+        with:
+          version: v1.33.1
+          advanced-security: false
+          online-audits: false
