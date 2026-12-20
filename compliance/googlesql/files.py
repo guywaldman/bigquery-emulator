@@ -21,7 +21,9 @@ from expected_values import (
     dml_state_projection,
     dml_affected_rows_match,
     parse_expected,
+    parse_type,
     parameter_from_field,
+    string_array_literal_parameter,
     select_array_projection,
     null_array_probe_is_stable,
     explicit_names,
@@ -29,6 +31,11 @@ from expected_values import (
     type_mapped,
     map_type_mapped,
     logical_type_mapped,
+    uuid_string_mapping,
+    probed_type_matches,
+    nested_array_type,
+    compare_nested_response,
+    visible_null_arrays,
     verified_error,
 )
 
@@ -280,6 +287,8 @@ try:
     else:
         raise RuntimeError("startup timeout")
     url = m[1] + "/bigquery/v2/projects/p/queries"
+    null_arrays_visible = "GOOGLESQL_NULL_ARRAYS=1" in (base / "final-server.log").read_text()
+    unsigned_parameters_supported = "GOOGLESQL_UINT64_PARAMETERS=1" in (base / "final-server.log").read_text()
     counts = collections.Counter()
     verification_flags = collections.Counter()
     per = {}
@@ -410,16 +419,24 @@ try:
                         or len(rr) != 1
                         or len(fs) != len(rr[0].get("f", []))
                     ):
-                        record("skip_parameter_setup", str((pstatus, pj))[:250])
-                        continue
-                    try:
-                        params = [
-                            parameter_from_field(field, value, pd)
-                            for field, value in zip(fs, rr[0]["f"])
-                        ]
-                    except Unsupported as exc:
-                        record("skip_parameter_setup", str(exc))
-                        continue
+                        if pstatus == 400 and pj.get("error", {}).get("message") == "Array cannot have a null element":
+                            try:
+                                params = [string_array_literal_parameter(pd)]
+                            except Unsupported:
+                                record("skip_parameter_setup", str((pstatus, pj))[:250])
+                                continue
+                        else:
+                            record("skip_parameter_setup", str((pstatus, pj))[:250])
+                            continue
+                    else:
+                        try:
+                            params = [
+                                parameter_from_field(field, value, pd, unsigned_parameters_supported)
+                                for field, value in zip(fs, rr[0]["f"])
+                            ]
+                        except Unsupported as exc:
+                            record("skip_parameter_setup", str(exc))
+                            continue
                 elif re.search(r"@\w+", sql):
                     record("skip_parameter_dependency", str(dirs)[:250])
                     continue
@@ -450,7 +467,7 @@ try:
                     record("unverified_failed_fixture", str((status, j))[:300])
                     continue
                 if negative:
-                    if error and verified_error(ex, status, j):
+                    if error and verified_error(ex, status, j, sql):
                         flags["verified_error_reason"] = True
                         record("pass", "matching verified error reason")
                         continue
@@ -474,7 +491,13 @@ try:
                         )
                         if not target:
                             raise Unsupported("DML target unavailable")
-                        checks, parsed = dml_state_projection(parsed)
+                        if null_arrays_visible:
+                            parsed = parsed[0], visible_null_arrays(parsed[1])
+                            if returning is not None:
+                                returning = returning[0], visible_null_arrays(returning[1])
+                            checks = []
+                        else:
+                            checks, parsed = dml_state_projection(parsed)
                         projection = "*" + (", " + ", ".join(checks) if checks else "")
                         state_status, state = req(
                             url,
@@ -499,7 +522,9 @@ try:
                     else:
                         aliases = explicit_aliases(sql)
                         try:
-                            parsed = parse_expected(ex)
+                            parsed = parse_expected(ex, allow_null_arrays=null_arrays_visible or bool(re.search(r"ARRAY\s*<\s*ARRAY\s*<", ex, re.I)))
+                            if null_arrays_visible:
+                                parsed = parsed[0], visible_null_arrays(parsed[1])
                         except Unsupported:
                             if "(NULL)" not in ex or not re.match(r"\s*(?:SELECT|WITH)\b", sql, re.I):
                                 raise
@@ -543,7 +568,58 @@ try:
                             matches = compare_response(fetch_pages(url, probe_response), projected)
                             j = probe_response
                         else:
-                            matches = compare_response(fetch_pages(url, j), parsed, aliases)
+                            has_uuid = logical_type_mapped(*parsed, "UUID")
+                            nested_indices = {
+                                i for i, field in enumerate(parsed[0].children)
+                                if nested_array_type(field, tuple(row[i] for row in parsed[1].values))
+                            }
+                            checked = parsed
+                            types = {}
+                            if has_uuid or nested_indices:
+                                if not re.match(r"\s*(?:SELECT|WITH)\b", sql, re.I) or not null_array_probe_is_stable(sql, ex):
+                                    raise Unsupported("logical type probe requires a stable query")
+                                columns = [f"__bq_uuid_{i}" for i in range(len(parsed[0].children))]
+                                statement = sql.strip().rstrip(";").strip()
+                                probes = [
+                                    f"TYPEOF((SELECT {name} FROM ({statement}) AS __bq_uuid_source({', '.join(columns)}) LIMIT 1)) AS __bq_type_{i}"
+                                    for i, name in enumerate(columns)
+                                    if i in nested_indices or logical_type_mapped(parsed[0].children[i], Sequence(tuple(row[i] for row in parsed[1].values)), "UUID")
+                                ]
+                                probe_status, probe = req(url, {
+                                    "query": "SELECT " + ", ".join(probes),
+                                    "useLegacySql": False,
+                                    "defaultDataset": {"projectId": "p", "datasetId": ds},
+                                    "timeoutMs": 2000,
+                                    "maxResults": 1,
+                                    "parameterMode": "NAMED",
+                                    "queryParameters": params,
+                                })
+                                probe_fields = probe.get("schema", {}).get("fields", [])
+                                probe_rows = probe.get("rows", [])
+                                if (probe_status != 200 or not probe.get("jobComplete", True)
+                                    or int(probe.get("totalRows", 0)) != 1 or len(probe_rows) != 1
+                                    or len(probe_fields) != len(probes)
+                                    or any(field.get("type") != "STRING" for field in probe_fields)
+                                    or len(probe_rows[0].get("f", [])) != len(probes)):
+                                    raise Unsupported("logical type probe failed")
+                                cells = iter(probe_rows[0]["f"])
+                                for i, field in enumerate(parsed[0].children):
+                                    values = tuple(row[i] for row in parsed[1].values)
+                                    if i in nested_indices or logical_type_mapped(field, Sequence(values), "UUID"):
+                                        cell = next(cells, {}).get("v")
+                                        actual_type = parse_type(cell) if cell is not None else None
+                                        if actual_type is None or not probed_type_matches(Type(field.kind, field.children), values, actual_type):
+                                            record("failure_result", "logical type mismatch")
+                                            break
+                                        types[i] = actual_type
+                                else:
+                                    checked = uuid_string_mapping(*parsed)
+                                    flags["mapped_uuid_type"] = has_uuid
+                                    flags["mapped_nested_array"] = bool(nested_indices)
+                                if checked is parsed:
+                                    continue
+                            matches = (compare_nested_response(fetch_pages(url, j), parsed, types, aliases, null_arrays_visible)
+                                       if nested_indices else compare_response(fetch_pages(url, j), checked, aliases))
                     flags["mapped_numeric_type"] = flags.get("mapped_numeric_type", False) or type_mapped(*parsed)
                     flags["mapped_map_type"] = flags.get("mapped_map_type", False) or map_type_mapped(*parsed)
                     flags["mapped_vector_type"] = flags.get("mapped_vector_type", False) or logical_type_mapped(*parsed, "VECTOR")
@@ -566,6 +642,8 @@ try:
         json.dumps(
             {
                 "files": len(files),
+                "null_arrays_visible": null_arrays_visible,
+                "unsigned_parameters_supported": unsigned_parameters_supported,
                 "counts": counts,
                 "verification_flags": verification_flags,
                 "per_file": per,

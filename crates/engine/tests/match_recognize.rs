@@ -237,3 +237,22 @@ fn greedy_two_disjoint_runs() {
     let sql = "WITH t AS (SELECT 1 AS x) SELECT * FROM t MATCH_RECOGNIZE(ORDER BY x MEASURES COUNT(*) AS n PATTERN (a+ b+) DEFINE a AS TRUE, b AS TRUE)";
     assert!(engine.query("p", sql, &json!({})).is_err());
 }
+
+#[test]
+fn explicit_measure_order_and_scalar_constants() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let spec = "ORDER BY x MEASURES 1 AS one, ARRAY_AGG(v IGNORE NULLS ORDER BY v DESC LIMIT 1) AS values PATTERN (a b) DEFINE a AS TRUE, b AS TRUE";
+    let source = "SELECT 1 AS x, CAST(NULL AS INT64) AS v UNION ALL SELECT 2, 3 UNION ALL SELECT 3, 5 UNION ALL SELECT 4, 4";
+    for sql in [
+        format!("WITH t AS ({source}) SELECT * FROM t MATCH_RECOGNIZE({spec}) ORDER BY values"),
+        format!("FROM ({source}) |> MATCH_RECOGNIZE({spec}) |> ORDER BY values"),
+    ] {
+        assert_eq!(
+            engine
+                .query("p", &sql, &json!({}))
+                .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
+                .rows,
+            vec![json!({"one":1,"values":[3]}), json!({"one":1,"values":[5]})]
+        );
+    }
+}

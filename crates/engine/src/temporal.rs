@@ -11,6 +11,7 @@ use duckdb::{
 };
 use std::{error::Error, sync::Arc};
 mod cast;
+mod civil;
 
 enum Zone {
     Fixed(FixedOffset),
@@ -24,6 +25,18 @@ impl Zone {
         if value.eq_ignore_ascii_case("z") {
             return Ok(Self::Fixed(FixedOffset::east_opt(0).unwrap()));
         }
+        let value = if value
+            .get(..3)
+            .is_some_and(|v| v.eq_ignore_ascii_case("UTC"))
+            && value
+                .as_bytes()
+                .get(3)
+                .is_some_and(|c| matches!(c, b'+' | b'-'))
+        {
+            &value[3..]
+        } else {
+            value
+        };
         if let Some(sign) = value.chars().next().filter(|c| *c == '+' || *c == '-') {
             let offset = &value[1..];
             let parts: Vec<_> = if offset.len() == 4 && offset.is_ascii() && !offset.contains(':') {
@@ -409,6 +422,33 @@ impl VArrowScalar for ParsePicos {
     }
 }
 
+fn format_directives(value: &str, output: bool) -> String {
+    let mut out = String::new();
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            if output && c == '\u{1}' {
+                out.push('M');
+            }
+            continue;
+        }
+        match chars.next() {
+            Some('F') => out.push_str("%Y-%m-%d"),
+            Some('T') => out.push_str("%H:%M:%S"),
+            Some('D') => out.push_str("%m/%d/%y"),
+            Some('R') => out.push_str("%H:%M"),
+            Some('g') if output => out.push_str("\u{1}Y"),
+            Some(c) => {
+                out.push('%');
+                out.push(c);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
 struct Format;
 impl VArrowScalar for Format {
     type State = ();
@@ -425,29 +465,26 @@ impl VArrowScalar for Format {
             .downcast_ref::<StringArray>()
             .unwrap();
         let result: Vec<Option<String>> = (0..input.num_rows())
-            .map(|i| {
-                if values.is_null(i) {
-                    return None;
-                }
-                let mut out = String::new();
-                let mut chars = values.value(i).chars();
-                while let Some(c) = chars.next() {
-                    if c != '%' {
-                        out.push(c);
-                        continue;
-                    }
-                    match chars.next() {
-                        Some('F') => out.push_str("%Y-%m-%d"),
-                        Some('T') => out.push_str("%H:%M:%S"),
-                        Some(c) => {
-                            out.push('%');
-                            out.push(c);
-                        }
-                        None => out.push('%'),
-                    }
-                }
-                Some(out)
-            })
+            .map(|i| (!values.is_null(i)).then(|| format_directives(values.value(i), false)))
+            .collect();
+        Ok(Arc::new(StringArray::from(result)))
+    }
+}
+
+struct FormatOutput;
+impl VArrowScalar for FormatOutput {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        Format::signatures()
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let result: Vec<Option<String>> = (0..input.num_rows())
+            .map(|i| (!values.is_null(i)).then(|| format_directives(values.value(i), true)))
             .collect();
         Ok(Arc::new(StringArray::from(result)))
     }
@@ -639,6 +676,7 @@ justify_scalar!(JustifyInterval, true, true);
 
 pub fn install(db: &Connection) -> duckdb::Result<()> {
     cast::install(db)?;
+    civil::install(db)?;
     db.register_scalar_function::<ParseInterval>("bq_parse_interval")?;
     db.register_scalar_function::<JustifyHours>("bq_justify_hours")?;
     db.register_scalar_function::<JustifyDays>("bq_justify_days")?;
@@ -649,6 +687,7 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<FormatZone>("bq_format_timestamp_zone")?;
     db.register_scalar_function::<ParsePicos>("bq_parse_pico_timestamp")?;
     db.register_scalar_function::<Format>("bq_temporal_format")?;
+    db.register_scalar_function::<FormatOutput>("bq_temporal_output_format")?;
     db.register_scalar_function::<Local>("bq_timezone_local")?;
     db.register_scalar_function::<Absolute>("bq_timezone_utc")?;
     db.register_scalar_function::<SafeAbsolute>("bq_timezone_utc_safe")

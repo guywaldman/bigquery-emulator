@@ -311,6 +311,13 @@ pub(super) fn execute(
     {
         Some(index) => index,
         None if typed_ctas.is_some() => typed_ctas.unwrap(),
+        None if tokens.windows(2).any(|pair| {
+            !pair[0].quoted && pair[0].text.eq_ignore_ascii_case("RANGE") && pair[1].text == "<"
+        }) && !words.iter().any(|(_, _, kind)| *kind == "AS") =>
+        {
+            words.push((sql.len(), sql.len(), "END"));
+            words.len() - 1
+        }
         None if tokens
             .iter()
             .any(|token| !token.quoted && token.text.eq_ignore_ascii_case("GEOGRAPHY"))
@@ -430,6 +437,7 @@ pub(super) fn execute(
     let mut ddl_sql = sql[..words[first].0].to_owned();
     let mut geo_fields = Vec::new();
     let mut replacements = Vec::new();
+    let mut range_types = Vec::new();
     let mut constraints = Vec::new();
     let mut depth = 0usize;
     for (index, token) in tokens
@@ -487,6 +495,32 @@ pub(super) fn execute(
                     .is_some_and(|t| t.text == "<"))
         {
             return Err(invalid("parameterized BIGNUMERIC is unsupported"));
+        }
+        if depth == 1
+            && !token.quoted
+            && token.text.eq_ignore_ascii_case("RANGE")
+            && index >= 2
+            && matches!(tokens[index - 2].text.as_str(), "(" | ",")
+            && tokens.get(index + 1).is_some_and(|t| t.text == "<")
+        {
+            let element = tokens
+                .get(index + 2)
+                .filter(|t| !t.quoted)
+                .ok_or_else(|| invalid("invalid range element type"))?
+                .text
+                .to_ascii_uppercase();
+            if !["DATE", "DATETIME", "TIMESTAMP"].contains(&element.as_str())
+                || !tokens.get(index + 3).is_some_and(|t| t.text == ">")
+            {
+                return Err(invalid("invalid range element type"));
+            }
+            let field = json!({"name": tokens[index - 1].text, "type": "RANGE", "rangeElementType": {"type": element}});
+            let mut marker = format!("__bq_declared_range_{}", range_types.len());
+            while sql.to_ascii_lowercase().contains(&marker) {
+                marker.push('_');
+            }
+            range_types.push((marker.clone(), crate::types::sql_type(&field)?));
+            replacements.push((token.start, tokens[index + 3].end, marker));
         }
         if depth == 1
             && !token.quoted
@@ -609,6 +643,9 @@ pub(super) fn execute(
         resource["schema"]["fields"] = json!(geo_fields);
     }
     let (mut native, mut values) = bind_sql(project, default, &ddl_sql, config)?;
+    for (marker, typ) in range_types {
+        native = native.replace(&marker, &typ);
+    }
     if !constraints.is_empty() {
         let close = native
             .rfind(')')

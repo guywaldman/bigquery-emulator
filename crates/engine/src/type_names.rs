@@ -111,7 +111,9 @@ pub(crate) fn name(value: &str) -> String {
     }
     match value {
         "TINYINT" | "SMALLINT" | "INTEGER" | "BIGINT" | "HUGEINT" | "UTINYINT" | "USMALLINT"
-        | "UINTEGER" | "UBIGINT" | "\"NULL\"" | "NULL" => "INT64",
+        | "\"NULL\"" | "NULL" => "INT64",
+        "UINTEGER" => "UINT32",
+        "UBIGINT" => "UINT64",
         "DOUBLE" | "FLOAT" => "FLOAT64",
         "VARCHAR" => "STRING",
         "GEOMETRY" => "GEOGRAPHY",

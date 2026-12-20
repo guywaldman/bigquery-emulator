@@ -47,7 +47,23 @@ fn projection(value: &str) -> Option<String> {
     {
         return projection(expr);
     }
-    if ident(value) {
+    if ident(value) || value.parse::<i64>().is_ok() {
+        return Some(value.to_string());
+    }
+    if let Some(rest) = value.get(4..).filter(|_| {
+        value
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("CAST"))
+    }) && rest.starts_with('(')
+        && rest.ends_with(')')
+        && let Some((literal, typ)) = super::clause(&rest[1..rest.len() - 1], "AS")
+        && ["TRUE", "FALSE"]
+            .iter()
+            .any(|v| literal.trim().eq_ignore_ascii_case(v))
+        && ["INT64", "FLOAT64", "NUMERIC", "BIGNUMERIC"]
+            .iter()
+            .any(|v| typ.trim().eq_ignore_ascii_case(v))
+    {
         return Some(value.to_string());
     }
     if arithmetic_projection(value) {
@@ -73,6 +89,7 @@ fn list(
     projections: &[Option<String>],
     aliases: &[(String, String)],
     unresolved: &mut bool,
+    resolve_ordinals: bool,
     depth: usize,
 ) -> Result<Option<String>, &'static str> {
     if depth > 32 {
@@ -84,7 +101,8 @@ fn list(
     let mut changed = false;
     for item in items {
         let trimmed = item.trim();
-        let replacement = if let Ok(index) = trimmed.parse::<usize>() {
+        let replacement = if resolve_ordinals && trimmed.parse::<usize>().is_ok() {
+            let index = trimmed.parse::<usize>().unwrap();
             let resolved = index
                 .checked_sub(1)
                 .and_then(|i| projections.get(i))
@@ -111,8 +129,15 @@ fn list(
                 let chars: Vec<char> = rest.chars().collect();
                 super::lexer::parenthesis_end(&chars, 0).ok() == Some(chars.len())
             } {
-                list(rest, projections, aliases, unresolved, depth + 1)?
-                    .map(|s| format!("{prefix}{s}"))
+                list(
+                    rest,
+                    projections,
+                    aliases,
+                    unresolved,
+                    resolve_ordinals,
+                    depth + 1,
+                )?
+                .map(|s| format!("{prefix}{s}"))
             } else {
                 None
             }
@@ -192,9 +217,8 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
         return Ok(Cow::Borrowed(sql));
     }
     let mut unresolved = false;
-    let Some(rewritten) = list(rest, &projections, &[], &mut unresolved, 0)? else {
-        return Ok(Cow::Borrowed(sql));
-    };
+    let ordinal_rewrite = list(rest, &projections, &[], &mut unresolved, true, 0)?;
+    let rewritten = ordinal_rewrite.as_deref().unwrap_or(rest);
     if unresolved {
         return Ok(Cow::Borrowed(sql));
     }
@@ -205,8 +229,11 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     }) {
         return Ok(Cow::Borrowed(sql));
     }
-    let rewritten =
-        list(&rewritten, &projections, &aliases, &mut unresolved, 0)?.unwrap_or(rewritten);
+    let alias_rewrite = list(rewritten, &projections, &aliases, &mut unresolved, false, 0)?;
+    if ordinal_rewrite.is_none() && alias_rewrite.is_none() {
+        return Ok(Cow::Borrowed(sql));
+    }
+    let rewritten = alias_rewrite.as_deref().unwrap_or(rewritten);
     Ok(Cow::Owned(format!(
         "{prefix} SELECT {projection_text} FROM {source} GROUP BY {word}{rewritten}"
     )))

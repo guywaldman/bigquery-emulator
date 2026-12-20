@@ -141,15 +141,27 @@ pub(super) fn wrap(spec: &str) -> Result<(String, String), &'static str> {
         }
         if upper.starts_with("ARRAY_AGG(") && upper.ends_with(')') {
             let value = &expression.trim()[10..expression.trim().len() - 1];
-            if super::clause(value, "ORDER BY").is_some()
-                || super::clause(value, "LIMIT").is_some()
-                || value.trim().to_ascii_uppercase().starts_with("DISTINCT ")
-            {
+            if value.trim().to_ascii_uppercase().starts_with("DISTINCT ") {
                 return Err("unsupported MATCH_RECOGNIZE array measure");
             }
-            projected.push(format!(
-                "ARRAY_AGG({value} ORDER BY r.__bq_mr_i) AS {alias}"
-            ));
+            let (body, limit) = super::clause(value, "LIMIT").unwrap_or((value, ""));
+            let limit = if limit.is_empty() {
+                String::new()
+            } else {
+                format!(" LIMIT {limit}")
+            };
+            let ordering = if super::clause(body, "ORDER BY").is_some() {
+                String::new()
+            } else {
+                " ORDER BY r.__bq_mr_i".to_string()
+            };
+            projected.push(format!("ARRAY_AGG({body}{ordering}{limit}) AS {alias}"));
+            continue;
+        }
+        if expression.trim().parse::<i64>().is_ok()
+            || ["NULL", "TRUE", "FALSE"].iter().any(|word| upper == *word)
+        {
+            projected.push(m.clone());
             continue;
         }
         if !["MIN(", "MAX(", "SUM(", "AVG(", "COUNT("]

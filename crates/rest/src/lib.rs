@@ -617,22 +617,25 @@ async fn insert(
     }
     Ok(Json(response))
 }
-fn cell(v: &Value, field: &Value, picoseconds: bool) -> Value {
+fn cell(v: &Value, field: &Value, picoseconds: bool, googlesql_results: bool) -> Value {
     if field["mode"] == "REPEATED" {
+        if googlesql_results && v.is_null() {
+            return Value::Null;
+        }
         return Value::Array(
             v.as_array()
                 .into_iter()
                 .flatten()
-                .map(|x| json!({"v":cell_scalar(x,field,picoseconds)}))
+                .map(|x| json!({"v":cell_scalar(x,field,picoseconds,googlesql_results)}))
                 .collect(),
         );
     }
     if v.is_null() {
         return Value::Null;
     }
-    cell_scalar(v, field, picoseconds)
+    cell_scalar(v, field, picoseconds, googlesql_results)
 }
-fn cell_scalar(v: &Value, field: &Value, picoseconds: bool) -> Value {
+fn cell_scalar(v: &Value, field: &Value, picoseconds: bool, googlesql_results: bool) -> Value {
     if v.is_null() {
         return Value::Null;
     }
@@ -667,6 +670,7 @@ fn cell_scalar(v: &Value, field: &Value, picoseconds: bool) -> Value {
                     .unwrap_or(&Value::Null),
                 &field["rangeElementType"],
                 picoseconds,
+                googlesql_results,
             );
             value.as_str().unwrap_or("UNBOUNDED").to_owned()
         };
@@ -677,7 +681,7 @@ fn cell_scalar(v: &Value, field: &Value, picoseconds: bool) -> Value {
         ));
     }
     if let Some(fields) = field["fields"].as_array() {
-        return json!({"f": fields.iter().map(|f| json!({"v":cell(&v[f["name"].as_str().unwrap_or("")],f,picoseconds)})).collect::<Vec<_>>()});
+        return json!({"f": fields.iter().map(|f| json!({"v":cell(&v[f["name"].as_str().unwrap_or("")],f,picoseconds,googlesql_results)})).collect::<Vec<_>>()});
     }
     if field["type"] == "TIMESTAMP"
         && let Some(value) = v.as_str()
@@ -698,20 +702,25 @@ fn cell_scalar(v: &Value, field: &Value, picoseconds: bool) -> Value {
         _ => v.clone(),
     }
 }
-fn result_json(r: bq_engine::QueryResult, picoseconds: bool) -> Value {
-    let rows = encode_rows(&r.rows, &r.schema, picoseconds);
+fn result_json(r: bq_engine::QueryResult, picoseconds: bool, googlesql_results: bool) -> Value {
+    let rows = encode_rows(&r.rows, &r.schema, picoseconds, googlesql_results);
     let mut value = json!({"schema":r.schema,"rows":rows,"totalRows":r.total_rows.to_string(),"jobComplete":true});
     if let Some(count) = r.dml_affected_rows {
         value["numDmlAffectedRows"] = json!(count.to_string());
     }
     value
 }
-fn encode_rows(rows: &[Value], schema: &Value, picoseconds: bool) -> Vec<Value> {
+fn encode_rows(
+    rows: &[Value],
+    schema: &Value,
+    picoseconds: bool,
+    googlesql_results: bool,
+) -> Vec<Value> {
     let fields = schema["fields"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    rows.iter().map(|row| json!({"f":fields.iter().map(|f|json!({"v":cell(&row[f["name"].as_str().unwrap_or("")],f,picoseconds)})).collect::<Vec<_>>()})).collect()
+    rows.iter().map(|row| json!({"f":fields.iter().map(|f|json!({"v":cell(&row[f["name"].as_str().unwrap_or("")],f,picoseconds,googlesql_results)})).collect::<Vec<_>>()})).collect()
 }
 fn timestamp_micros(value: &str) -> Option<String> {
     if value.contains('T') {
@@ -791,7 +800,7 @@ async fn table_data(
     Query(q): Query<Params>,
 ) -> Result<Json<Value>, ApiError> {
     if let Some(snapshot) = a.engine.anonymous(&p, &d, &t)? {
-        let mut result = jobs::snapshot_page(&snapshot, &q, 1000)?;
+        let mut result = jobs::snapshot_page(&snapshot, &q, 1000, a.googlesql_results)?;
         if q.use_int64_timestamp {
             use_int64_timestamps(&mut result);
         }
@@ -805,6 +814,7 @@ async fn table_data(
         .or(q.start_index)
         .unwrap_or(0);
     let limit = q.max_results.unwrap_or(1000).min(10000);
+    let googlesql_results = a.googlesql_results;
     let mut r = run(move || a.engine.read_table(&p, &d, &t, offset, limit)).await?;
     if let Some(selected) = &q.selected_fields {
         let names = selected.split(',').map(str::trim).collect::<Vec<_>>();
@@ -832,6 +842,7 @@ async fn table_data(
     let mut v = result_json(
         r,
         q.timestamp_output_format.as_deref() == Some("ISO8601_STRING"),
+        googlesql_results,
     );
     if q.use_int64_timestamp {
         use_int64_timestamps(&mut v);

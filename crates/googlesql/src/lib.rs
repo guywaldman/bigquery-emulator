@@ -10,6 +10,8 @@ mod array_struct;
 mod array_zip;
 mod bitwise;
 mod cancellation;
+#[cfg(feature = "collation")]
+mod collated_order;
 mod collated_unnest;
 mod hop_tumble;
 mod time_zone;
@@ -25,6 +27,7 @@ mod group_all;
 mod group_rows;
 mod grouping_ordinals;
 mod grouping_projection;
+mod implicit_correlated_unnest;
 mod lexer;
 mod literals;
 mod match_recognize;
@@ -36,9 +39,12 @@ mod quantified;
 mod query_blocks;
 mod range_sessionize;
 mod recursive_sets;
+mod sample_weight;
 mod stat_aggregation;
 mod struct_star;
+mod unnest_join;
 mod unpivot;
+mod unsigned_params;
 mod value_table;
 mod window_range;
 use alloc::{
@@ -141,23 +147,29 @@ pub fn translate_typed(
     let sql = group_rows::rewrite(&sql)?;
     let sql = query_blocks::rewrite(&sql, rewrite_aliases)?;
     let sql = grouping_ordinals::rewrite(&sql)?;
-    let sql = grouping_projection::rewrite(&sql)?;
+    let sql = query_blocks::rewrite(&sql, grouping_projection::rewrite)?;
     let sql = group_all::rewrite(&sql)?;
     let sql = gap_fill::rewrite(&sql)?;
     let sql = range_sessionize::rewrite(&sql)?;
     let sql = hop_tumble::rewrite(&sql)?;
     let sql = match_recognize::rewrite(&sql)?;
     let sql = pipe::rewrite(&sql)?;
+    let sql = sample_weight::rewrite(&sql)?;
+    let sql = implicit_correlated_unnest::rewrite(&sql)?;
+    let sql = query_blocks::rewrite(&sql, unnest_join::rewrite)?;
     let sql = offset_ident::rewrite(&sql)?;
     let sql = pivot_names::rewrite(&sql)?;
     let sql = unpivot::rewrite(&sql)?;
     cancellation::check()?;
     let sql = window_range::rewrite(&sql)?;
+    #[cfg(feature = "collation")]
+    let sql = collated_order::rewrite(&sql)?;
     let sql = query_blocks::rewrite(&sql, collated_unnest::rewrite)?;
     let sql = quantified::rewrite(&sql)?;
     cancellation::check()?;
     let sql = recursive_sets::rewrite(&sql)?;
     cancellation::check()?;
+    let sql = unsigned_params::rewrite(&sql, parameter_type)?;
     let sql = coercion::rewrite(&sql)?;
     cancellation::check()?;
     let (sql, numbered_parameters) = literals::type_numbers(&sql)?;
@@ -1391,6 +1403,18 @@ fn rewrite_functions_mode(
             while chars.get(open).is_some_and(|c| c.is_whitespace()) {
                 open += 1;
             }
+            if matches!(upper.as_str(), "TIME" | "DATETIME")
+                && matches!(chars.get(open), Some('\'' | '"'))
+            {
+                let end = skip_quoted(&chars, open).ok_or("unterminated temporal literal")?;
+                let literal: String = chars[open..end].iter().collect();
+                if literal.contains(":60") || (upper == "DATETIME" && literal.contains('t')) {
+                    let function = if upper == "TIME" { "time" } else { "datetime" };
+                    out.push_str(&civil_parse(&literal, function, false));
+                    i = end;
+                    continue;
+                }
+            }
             if upper == "RANGE" && chars.get(open) == Some(&'<') {
                 let mut type_end = open + 1;
                 while chars.get(type_end).is_some_and(|c| c.is_ascii_alphabetic()) {
@@ -1421,6 +1445,12 @@ fn rewrite_functions_mode(
                             if v.eq_ignore_ascii_case("UNBOUNDED") || v.eq_ignore_ascii_case("NULL")
                             {
                                 format!("CAST(NULL AS {typ})")
+                            } else if typ.eq_ignore_ascii_case("TIMESTAMP") {
+                                let zone = time_zone::sql().unwrap_or_else(|| "'UTC'".into());
+                                timestamp_from_micros(&format!(
+                                    "bq_parse_timestamp_zone('{}', {zone})",
+                                    v.replace('\'', "''")
+                                ))
                             } else {
                                 format!("CAST('{}' AS {typ})", v.replace('\'', "''"))
                             }
@@ -1919,7 +1949,34 @@ fn rewrite_functions_mode(
                     .iter()
                     .any(|word| name.eq_ignore_ascii_case(word))
                 });
-                let arg = if (args.len() == 1 || typed_struct) && unaliased {
+                let struct_literal = raw_arg.trim_start().strip_prefix('[').is_some_and(|items| {
+                    let items = items.trim_start();
+                    items
+                        .get(..6)
+                        .is_some_and(|word| word.eq_ignore_ascii_case("STRUCT"))
+                        && items[6..].trim_start().starts_with('(')
+                });
+                let expand_aliased = if !unaliased && (typed_struct || struct_literal) {
+                    let raw_chars: Vec<char> = raw_arg.trim().chars().collect();
+                    let open = if typed_struct {
+                        raw_chars.iter().position(|c| *c == '[')
+                    } else {
+                        Some(0)
+                    };
+                    let direct = open
+                        .and_then(|open| subscript_content(&raw_chars, open))
+                        .is_some_and(|(_, end)| end == raw_chars.len());
+                    let columns = first.as_ref().is_some_and(|(_, end)| {
+                        recursive_sets::skip_trivia(&chars, *end)
+                            .ok()
+                            .and_then(|next| chars.get(next))
+                            .is_some_and(|c| *c == '(')
+                    });
+                    direct && !columns
+                } else {
+                    false
+                };
+                let arg = if (args.len() == 1 || typed_struct) && (unaliased || expand_aliased) {
                     Some(rewrite_functions_nested(&raw_arg, depth + 1, names)?)
                 } else {
                     None
@@ -1946,8 +2003,8 @@ fn rewrite_functions_mode(
                         let (name, close) = match offset_word(&chars, after_offset, true) {
                             Some((name, _))
                                 if [
-                                    "WHERE", "GROUP", "ORDER", "LIMIT", "JOIN", "LEFT", "CROSS",
-                                    "ON", "QUALIFY", "UNION",
+                                    "WHERE", "GROUP", "ORDER", "LIMIT", "JOIN", "INNER", "LEFT",
+                                    "RIGHT", "FULL", "CROSS", "ON", "USING", "QUALIFY", "UNION",
                                 ]
                                 .iter()
                                 .any(|word| name.eq_ignore_ascii_case(word)) =>
@@ -1971,6 +2028,7 @@ fn rewrite_functions_mode(
                     continue;
                 }
                 let struct_array = table_unnest
+                    && (unaliased || expand_aliased)
                     && (typed_struct
                         || arg.as_ref().is_some_and(|arg| {
                             let arg = arg.trim_start();
@@ -1993,8 +2051,8 @@ fn rewrite_functions_mode(
                     let (offset, end) = match offset_word(&chars, next, true) {
                         Some((name, _))
                             if [
-                                "WHERE", "GROUP", "ORDER", "LIMIT", "JOIN", "LEFT", "CROSS", "ON",
-                                "QUALIFY", "UNION",
+                                "WHERE", "GROUP", "ORDER", "LIMIT", "JOIN", "INNER", "LEFT",
+                                "RIGHT", "FULL", "CROSS", "ON", "USING", "QUALIFY", "UNION",
                             ]
                             .iter()
                             .any(|word| name.eq_ignore_ascii_case(word)) =>
@@ -2023,7 +2081,7 @@ fn rewrite_functions_mode(
                     i = end;
                     continue;
                 }
-                if unaliased && struct_array {
+                if struct_array {
                     let arg = arg.unwrap();
                     out.push_str(&format!(
                         "(SELECT unnest(_bq_item) FROM UNNEST({arg}) AS _bq_struct_items(_bq_item))"
@@ -2095,6 +2153,7 @@ fn rewrite_functions_mode(
                         | "NORMALIZE_AND_CASEFOLD"
                         | "CORR"
                         | "COVAR_POP"
+                        | "COVAR_SAMP"
                         | "VAR_POP"
                         | "VAR_SAMP"
                         | "VARIANCE"
@@ -3211,17 +3270,22 @@ fn rewrite_function_dispatch(
             )
         }
         ("FORMAT_TIMESTAMP", [fmt, value]) => {
-            if let Some(zone) = time_zone::sql() {
-                format!(
-                    "strftime(make_timestamp(bq_timezone_local(epoch_us({value}), {zone})), bq_temporal_format({fmt}))"
-                )
+            let local = if let Some(zone) = time_zone::sql() {
+                format!("make_timestamp(bq_timezone_local(epoch_us({value}), {zone}))")
             } else {
-                format!("strftime(make_timestamp(epoch_us({value})), bq_temporal_format({fmt}))")
-            }
+                format!("make_timestamp(epoch_us({value}))")
+            };
+            let binding = names.get(false)?;
+            format!(
+                "list_extract(list_transform([({local})], lambda {binding}: {}), 1)",
+                civil_format(&binding, fmt)
+            )
         }
         ("FORMAT_TIMESTAMP", [fmt, value, zone]) => {
+            let binding = names.get(false)?;
             format!(
-                "strftime(make_timestamp(bq_timezone_local(epoch_us({value}), {zone})), bq_temporal_format({fmt}))"
+                "list_extract(list_transform([make_timestamp(bq_timezone_local(epoch_us({value}), {zone}))], lambda {binding}: {}), 1)",
+                civil_format(&binding, fmt)
             )
         }
         ("TO_JSON_STRING", [value]) | ("TO_JSON_STRING", [value, _]) => {
@@ -3364,7 +3428,7 @@ fn rewrite_function_dispatch(
         ("NORMALIZE_AND_CASEFOLD", [value]) => {
             format!("bq_normalize_casefold({value}, 'NFC')")
         }
-        ("COVAR_POP", [a, b])
+        ("COVAR_POP" | "COVAR_SAMP", [a, b])
             if !window
                 && [a, b].iter().all(|v| stat_aggregation::safe_operand(v))
                 && !sql.to_ascii_uppercase().contains("PIVOT")
@@ -3372,10 +3436,11 @@ fn rewrite_function_dispatch(
                     .is_some_and(|(word, _)| word.eq_ignore_ascii_case("FILTER")) =>
         {
             format!(
-                "(CASE WHEN COUNT(CASE WHEN {a} IS NOT NULL AND {b} IS NOT NULL AND (NOT isfinite(TRY_CAST({a} AS DOUBLE)) OR NOT isfinite(TRY_CAST({b} AS DOUBLE))) THEN 1 END) > 0 THEN CAST('NaN' AS DOUBLE) ELSE covar_pop({a}, {b}) END)"
+                "CAST(bq_internal.`{}_checked`({a}, {b}) AS DOUBLE)",
+                upper.to_ascii_lowercase()
             )
         }
-        ("COVAR_POP", [a, b]) => format!("covar_pop({a}, {b})"),
+        ("COVAR_POP" | "COVAR_SAMP", [a, b]) => format!("{}({a}, {b})", upper.to_ascii_lowercase()),
         ("CORR", [a, b])
             if window
                 && [a, b].iter().all(|v| {
@@ -3434,9 +3499,7 @@ fn rewrite_function_dispatch(
                 && !offset_word(chars, end, false)
                     .is_some_and(|(word, _)| word.eq_ignore_ascii_case("OVER")) =>
         {
-            format!(
-                "(CASE WHEN main.`<`(COUNT(CASE WHEN {a} IS NOT NULL AND {b} IS NOT NULL THEN 1 END), CAST(2 AS BIGINT)) THEN NULL ELSE corr({a}, {b}) END)"
-            )
+            format!("CAST(bq_internal.`corr_checked`({a}, {b}) AS DOUBLE)")
         }
         ("CORR", [a, b]) => format!("corr({a}, {b})"),
         (
@@ -4177,7 +4240,19 @@ fn rewrite_function_dispatch(
             value
         }
         ("FORMAT_DATE" | "FORMAT_DATETIME", [fmt, value]) => {
-            format!("strftime({value}, bq_temporal_format({fmt}))")
+            let zone = time_zone::sql().unwrap_or_else(|| "'UTC'".into());
+            let value = format!("bq_internal.`local_civil`({value}, {zone})");
+            let binding = names.get(false)?;
+            let formatted = civil_format(&binding, fmt);
+            format!("list_extract(list_transform([({value})], lambda {binding}: {formatted}), 1)")
+        }
+        ("FORMAT_DATETIME", [fmt, value, zone]) => {
+            let binding = names.get(false)?;
+            let local = names.get(true)?;
+            let formatted = civil_format(&local, fmt);
+            format!(
+                "list_extract(list_transform([({value})], lambda {binding}: CASE WHEN {binding} IS NULL THEN NULL WHEN typeof({binding}) = 'TIMESTAMP WITH TIME ZONE' THEN list_extract(list_transform([make_timestamp(bq_timezone_local(epoch_us(TRY_CAST({binding} AS TIMESTAMPTZ)), {zone}))], lambda {local}: {formatted}), 1) ELSE error('FORMAT_DATETIME requires TIMESTAMP') END), 1)"
+            )
         }
         ("FORMAT_TIME", [fmt, value]) => format!(
             "strftime(DATE '1970-01-01' + CAST({value} AS TIME), bq_temporal_format({fmt}))"
@@ -4189,7 +4264,25 @@ fn rewrite_function_dispatch(
                 format!("(date_diff('day', {start}, {end}) // 7)")
             } else {
                 let part = date_part(part)?;
-                format!("date_diff('{part}', {start}, {end})")
+                let divisor = match part.to_ascii_uppercase().as_str() {
+                    "MICROSECOND" => 1_i64,
+                    "MILLISECOND" => 1_000,
+                    "SECOND" => 1_000_000,
+                    "MINUTE" => 60_000_000,
+                    "HOUR" => 3_600_000_000,
+                    "DAY" => 86_400_000_000,
+                    _ => 0,
+                };
+                let timestamp_diff = if divisor == 0 {
+                    "error('unsupported TIMESTAMP_DIFF part')".into()
+                } else {
+                    format!(
+                        "((epoch_us(TRY_CAST(v.e AS TIMESTAMPTZ)) - epoch_us(TRY_CAST(v.s AS TIMESTAMPTZ))) // {divisor})"
+                    )
+                };
+                format!(
+                    "list_extract(list_transform([struct_pack(e := {end}, s := {start})], lambda v: CASE WHEN typeof(v.e) = 'TIMESTAMP WITH TIME ZONE' AND typeof(v.s) = 'TIMESTAMP WITH TIME ZONE' THEN {timestamp_diff} ELSE date_diff('{part}', bq_internal.`utc_civil`(v.s), bq_internal.`utc_civil`(v.e)) END), 1)"
+                )
             }
         }
         ("TIME_DIFF", [end, start, part]) => {
@@ -4215,15 +4308,36 @@ fn rewrite_function_dispatch(
             };
             format!("((epoch_us({end}) - epoch_us({start})) // {divisor})")
         }
-        ("DATE_ADD", [date, interval]) => {
-            format!("CAST(({date} + {interval}) AS DATE)")
+        (function @ ("DATE_ADD" | "DATE_SUB"), [date, interval]) => {
+            let date = if date.trim().eq_ignore_ascii_case("NULL") {
+                "CAST(NULL AS DATE)"
+            } else {
+                date.as_str()
+            };
+            let operation = if function.ends_with("_ADD") {
+                "add"
+            } else {
+                "sub"
+            };
+            format!("bq_internal.`temporal_{operation}`({date}, {interval})")
         }
-        ("DATE_SUB", [date, interval]) => {
-            format!("CAST(({date} - {interval}) AS DATE)")
+        (function @ ("DATETIME_ADD" | "DATETIME_SUB"), [value, interval]) => {
+            let value = if value.trim().eq_ignore_ascii_case("NULL") {
+                "CAST(NULL AS DATETIME)"
+            } else {
+                value.as_str()
+            };
+            let operation = if function.ends_with("_ADD") {
+                "add"
+            } else {
+                "sub"
+            };
+            format!(
+                "bq_internal.`temporal_{operation}`(bq_internal.`datetime_input`({value}), {interval})"
+            )
         }
         (
-            function @ ("DATETIME_ADD" | "DATETIME_SUB" | "TIME_ADD" | "TIME_SUB" | "TIMESTAMP_ADD"
-            | "TIMESTAMP_SUB"),
+            function @ ("TIME_ADD" | "TIME_SUB" | "TIMESTAMP_ADD" | "TIMESTAMP_SUB"),
             [value, interval],
         ) => {
             let op = if function.ends_with("_ADD") { "+" } else { "-" };
@@ -4262,11 +4376,13 @@ fn rewrite_function_dispatch(
                 format!(
                     "CAST(date_trunc('{part}', DATE '1970-01-01' + CAST({value} AS TIME)) AS TIME)"
                 )
-            } else if let Some(offset) = week_offset(part) {
-                format!("CAST({} AS DATETIME)", week_start(value, offset))
             } else {
-                let part = date_part(part)?;
-                format!("CAST(date_trunc('{part}', {value}) AS DATETIME)")
+                let value = if value.trim().eq_ignore_ascii_case("NULL") {
+                    "CAST(NULL AS DATETIME)"
+                } else {
+                    value.as_str()
+                };
+                temporal_trunc(&format!("bq_internal.`datetime_input`({value})"), part)?
             }
         }
         ("TIMESTAMP_TRUNC", [value, part]) => {
@@ -4274,12 +4390,14 @@ fn rewrite_function_dispatch(
         }
         ("TIMESTAMP_TRUNC", [value, part, zone]) => timestamp_trunc(value, part, zone)?,
         ("DATE_TRUNC", [date, part]) => {
-            if let Some(offset) = week_offset(part) {
-                week_start(date, offset)
+            let value = if date.trim().eq_ignore_ascii_case("NULL") {
+                "CAST(NULL AS DATE)".into()
+            } else if date.trim().starts_with('\'') {
+                format!("CAST({date} AS DATE)")
             } else {
-                let part = date_part(part)?;
-                format!("CAST(date_trunc('{part}', {date}) AS DATE)")
-            }
+                date.clone()
+            };
+            temporal_trunc(&value, part)?
         }
         ("UNIX_SECONDS", [value]) => {
             let micros = names.get(true)?;
@@ -4344,7 +4462,7 @@ fn rewrite_function_dispatch(
             }
         }
         ("APPROX_TOP_COUNT", [value, n]) => format!(
-            "list_transform(list_slice(list_reverse_sort(list_transform(map_entries(histogram(struct_pack(v := {value}))), lambda e: struct_pack(n := e.value, v := e.key.v))), 1, {n}), lambda e: struct_pack(value := e.v, count := e.n))"
+            "list_transform(list_slice(list_reverse_sort(list_transform(map_entries(histogram(struct_pack(v := {value}))), lambda e: struct_pack(n := e.value, v := e.key.v))), 1, {n}), lambda e: struct_pack(value := e.v, count := CAST(e.n AS BIGINT)))"
         ),
         ("JSON_VALUE" | "JSON_EXTRACT_SCALAR", [value]) => {
             format!("bq_internal.`json_value`({value}, '$')")
@@ -4619,7 +4737,17 @@ fn rewrite_function_dispatch(
             } else {
                 value
             };
-            format!("bq_internal.`string_function`({value}, {safe})")
+            let binding = names.get(false)?;
+            let zone = time_zone::sql().unwrap_or_else(|| "'UTC'".into());
+            format!(
+                "list_extract(list_transform([({value})], lambda {binding}: CASE WHEN typeof({binding}) = 'TIMESTAMP WITH TIME ZONE' THEN bq_format_timestamp_zone(epoch_us(TRY_CAST({binding} AS TIMESTAMPTZ)), {zone}) ELSE bq_internal.`string_function`({binding}, {safe}) END), 1)"
+            )
+        }
+        ("STRING", [value, zone]) if !safe => {
+            let binding = names.get(false)?;
+            format!(
+                "list_extract(list_transform([({value})], lambda {binding}: CASE WHEN {binding} IS NULL THEN NULL WHEN typeof({binding}) = 'TIMESTAMP WITH TIME ZONE' THEN bq_format_timestamp_zone(epoch_us(TRY_CAST({binding} AS TIMESTAMPTZ)), {zone}) ELSE error('STRING requires TIMESTAMP') END), 1)"
+            )
         }
         ("INT64" | "BOOL", [value]) => {
             let value = if value.trim().eq_ignore_ascii_case("NULL") {
@@ -4674,8 +4802,10 @@ fn rewrite_function_dispatch(
             let (part, source) = clause(arg, "FROM").ok_or("EXTRACT requires FROM")?;
             let value = if let Some((ts, zone)) = clause(source, "AT TIME ZONE") {
                 format!("make_timestamp(bq_timezone_local(epoch_us({ts}), {zone}))")
+            } else if let Some(zone) = time_zone::sql() {
+                format!("bq_internal.`local_civil`({source}, {zone})")
             } else {
-                source.to_string()
+                format!("bq_internal.`utc_civil`({source})")
             };
             match part.trim().to_ascii_uppercase().as_str() {
                 "ISOWEEK" => format!("week({value})"),
@@ -4825,6 +4955,85 @@ fn rewrite_function_dispatch(
             }
         }
         ("ARRAY_AGG", [arg]) => {
+            if let Some((value, having)) = clause(arg, "HAVING") {
+                if window || starts_distinct(value) {
+                    return Err("unsupported ARRAY_AGG HAVING modifier");
+                }
+                let limit = clause(having, "LIMIT");
+                let having = limit.map_or(having, |(expr, _)| expr);
+                let order = clause(having, "ORDER BY");
+                let having = order.map_or(having, |(expr, _)| expr).trim();
+                let (kind, key) = having
+                    .split_once(char::is_whitespace)
+                    .ok_or("invalid aggregate HAVING")?;
+                let extreme = if kind.eq_ignore_ascii_case("MAX") {
+                    "big_max"
+                } else if kind.eq_ignore_ascii_case("MIN") {
+                    "big_min"
+                } else {
+                    return Err("invalid aggregate HAVING");
+                };
+                let (value, ignore_nulls) = if let Some((v, _)) = clause(value, "IGNORE NULLS") {
+                    (v.trim(), true)
+                } else if let Some((v, _)) = clause(value, "RESPECT NULLS") {
+                    (v.trim(), false)
+                } else {
+                    (value.trim(), false)
+                };
+                let simple_column = |name: &str| {
+                    name.trim().split('.').all(|part| {
+                        let mut chars = part.chars();
+                        chars
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    })
+                };
+                if !simple_column(value) || !simple_column(key) {
+                    return Err("unsupported ARRAY_AGG HAVING expression");
+                }
+                let ordering = if let Some((_, order)) = order {
+                    let wrapped: Vec<char> = format!("({order})").chars().collect();
+                    let (terms, _) = function_args(&wrapped, 0)?;
+                    if terms.iter().any(|term| {
+                        let mut parts = term.split_ascii_whitespace();
+                        !parts.next().is_some_and(simple_column)
+                            || parts.any(|part| {
+                                !["ASC", "DESC", "NULLS", "FIRST", "LAST"]
+                                    .iter()
+                                    .any(|word| part.eq_ignore_ascii_case(word))
+                            })
+                    }) {
+                        return Err("unsupported ARRAY_AGG HAVING ordering");
+                    }
+                    format!(" ORDER BY {order}")
+                } else {
+                    String::new()
+                };
+                let rows = format!("list(struct_pack(value := {value}, key := {key}){ordering})");
+                let filter = if ignore_nulls {
+                    " AND item.value IS NOT NULL"
+                } else {
+                    ""
+                };
+                let values = format!(
+                    "list_transform(list_filter(grouped.rows, lambda item: bq_internal.`eq`(item.key, grouped.extreme){filter}), lambda item: item.value)"
+                );
+                let values = if let Some((_, n)) = limit {
+                    if n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit()) {
+                        return Err("ARRAY_AGG LIMIT must be a non-negative integer");
+                    }
+                    format!("list_slice({values}, 1, {n})")
+                } else {
+                    values
+                };
+                return Ok((
+                    format!(
+                        "list_extract(list_transform([struct_pack(rows := {rows}, extreme := bq_internal.`{extreme}`({key}))], lambda grouped: list_extract(list_transform([{values}], lambda items: CASE WHEN len(items) = 0 THEN NULL ELSE items END), 1)), 1)"
+                    ),
+                    safe,
+                ));
+            }
             let limit = clause(arg, "LIMIT");
             let arg = limit.map_or(arg.as_str(), |(expr, _)| expr);
             let ignore = clause(arg, "IGNORE NULLS");
@@ -4857,7 +5066,7 @@ fn rewrite_function_dispatch(
                 if n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit()) {
                     return Err("ARRAY_AGG LIMIT must be a non-negative integer");
                 }
-                format!("list_slice({list}, 1, {n})")
+                format!("CASE WHEN {n} = 0 THEN NULL ELSE list_slice({list}, 1, {n}) END")
             } else {
                 list
             }
@@ -4941,7 +5150,11 @@ fn rewrite_function_dispatch(
                     list
                 };
                 if upper == "ARRAY_CONCAT_AGG" {
-                    format!("flatten({list})")
+                    if limit.is_some() {
+                        format!("CASE WHEN {n} = 0 THEN NULL ELSE flatten({list}) END")
+                    } else {
+                        format!("flatten({list})")
+                    }
                 } else {
                     let delimiter = rest.first().map_or(String::new(), |v| {
                         format!(", COALESCE({v}, error('Illegal NULL separator in STRING_AGG'))")
@@ -5160,7 +5373,10 @@ fn rewrite_cast(
             && ["DATE", "TIME", "DATETIME"]
                 .iter()
                 .any(|t| typ.eq_ignore_ascii_case(t))
-            && (time_zone::sql().is_some() || typ.eq_ignore_ascii_case("DATE"))
+            && (time_zone::sql().is_some()
+                || typ.eq_ignore_ascii_case("DATE")
+                || typ.eq_ignore_ascii_case("DATETIME")
+                || typ.eq_ignore_ascii_case("TIME"))
             && let Some((value, keyword)) = before_type.trim_end().rsplit_once(char::is_whitespace)
             && keyword.eq_ignore_ascii_case("AS")
         {
@@ -5175,7 +5391,26 @@ fn rewrite_cast(
             let local = time_zone::sql().map_or(epoch.clone(), |zone| {
                 format!("bq_timezone_local({epoch}, {zone})")
             });
-            out.push_str(&format!("list_extract(list_transform([({value})], lambda {binding}: CASE WHEN main.`=`(typeof({binding}), 'TIMESTAMP WITH TIME ZONE') THEN {cast}(make_timestamp({local}) AS {typ}) ELSE {cast}({binding} AS {typ}) END), 1)"));
+            let ordinary = if typ.eq_ignore_ascii_case("DATETIME")
+                || typ.eq_ignore_ascii_case("TIME")
+            {
+                let function = if typ.eq_ignore_ascii_case("TIME") {
+                    "time"
+                } else {
+                    "datetime"
+                };
+                let parsed = civil_parse(
+                    &format!("CAST({binding} AS VARCHAR)"),
+                    function,
+                    upper == "SAFE_CAST",
+                );
+                format!(
+                    "CASE WHEN main.`=`(typeof({binding}), 'VARCHAR') THEN {parsed} ELSE {cast}({binding} AS {typ}) END"
+                )
+            } else {
+                format!("{cast}({binding} AS {typ})")
+            };
+            out.push_str(&format!("list_extract(list_transform([({value})], lambda {binding}: CASE WHEN main.`=`(typeof({binding}), 'TIMESTAMP WITH TIME ZONE') THEN {cast}(make_timestamp({local}) AS {typ}) ELSE {ordinary} END), 1)"));
             return Ok(Some(end));
         }
         if matches!(upper, "CAST" | "SAFE_CAST")
@@ -5535,6 +5770,31 @@ fn week_offset(part: &str) -> Option<u8> {
 fn week_start(value: &str, offset: u8) -> String {
     format!(
         "CAST(date_trunc('week', CAST({value} AS DATE) - INTERVAL '{offset} days') + INTERVAL '{offset} days' AS DATE)"
+    )
+}
+fn temporal_trunc(value: &str, part: &str) -> Result<String, &'static str> {
+    let (part, offset) = if let Some(offset) = week_offset(part) {
+        ("week", i32::from(offset))
+    } else {
+        (date_part(part)?, -1)
+    };
+    let zone = time_zone::sql().unwrap_or_else(|| "'UTC'".into());
+    Ok(format!(
+        "bq_internal.`temporal_trunc`({value}, '{part}', {offset}, {zone})"
+    ))
+}
+fn civil_parse(value: &str, typ: &str, safe: bool) -> String {
+    let suffix = if safe { "_safe" } else { "" };
+    let micros = format!("bq_parse_civil_{typ}{suffix}({value})");
+    if typ == "time" {
+        format!("(TIME '00:00:00' + to_microseconds({micros}))")
+    } else {
+        format!("make_timestamp({micros})")
+    }
+}
+fn civil_format(value: &str, fmt: &str) -> String {
+    format!(
+        "replace(replace(strftime({value}, bq_temporal_output_format({fmt})), chr(1) || 'Y', right(strftime({value}, '%G'), 2)), chr(1) || 'M', chr(1))"
     )
 }
 fn timestamp_trunc(value: &str, part: &str, zone: &str) -> Result<String, &'static str> {
@@ -6209,6 +6469,7 @@ fn struct_scalar_type(ty: &str) -> Option<&'static str> {
         "BOOL" | "BOOLEAN" => Some("BOOLEAN"),
         "BYTES" | "BLOB" => Some("BLOB"),
         "JSON" => Some("JSON"),
+        "UUID" => Some("UUID"),
         "NUMERIC" => Some("DECIMAL(38,9)"),
         "BIGNUMERIC" => Some("STRUCT(__bq_bignumeric VARCHAR)"),
         "VECTOR" => Some("STRUCT(__bq_vector FLOAT[])"),

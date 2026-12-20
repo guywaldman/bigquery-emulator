@@ -35,3 +35,38 @@ fn arrays_of_ranges_preserve_type_and_null() {
         .unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(result.rows[0], json!({"n":null,"z":0,"one":1}));
 }
+
+#[test]
+fn declared_range_columns_and_ctas_preserve_element_type() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    for (table, typ, value) in [
+        ("dates", "DATE", "2024-01-01"),
+        ("datetimes", "DATETIME", "2024-01-01 12:00:00"),
+        ("timestamps", "TIMESTAMP", "2024-01-01 12:00:00+00"),
+    ] {
+        let sql = format!(
+            "CREATE TABLE d.{table} (id INT64, r RANGE<{typ}>) AS SELECT 1, RANGE<{typ}> '[{value}, UNBOUNDED)'"
+        );
+        e.query("p", &sql, &json!({}))
+            .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+        let result = e
+            .query(
+                "p",
+                &format!("SELECT id, RANGE_START(r) AS s, RANGE_END(r) AS e, r FROM d.{table}"),
+                &json!({}),
+            )
+            .unwrap();
+        assert_eq!(result.schema["fields"][3]["rangeElementType"]["type"], typ);
+        assert_eq!(result.rows[0]["id"], 1);
+        assert!(!result.rows[0]["s"].is_null());
+        assert!(result.rows[0]["e"].is_null());
+    }
+    e.query("p", "CREATE TABLE d.empty (r RANGE<DATE>)", &json!({}))
+        .unwrap();
+    assert_eq!(
+        e.get_table("p", "d", "empty").unwrap()["schema"]["fields"][0]["rangeElementType"]["type"],
+        "DATE"
+    );
+}

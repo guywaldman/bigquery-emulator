@@ -315,6 +315,7 @@ fn parameter_inner(typ: &Value, value: &Value, depth: usize) -> Result<duckdb::t
     let value = raw.as_str().ok_or_else(invalid)?;
     match name.as_str() {
         "INT64" | "INTEGER" => value.parse::<i64>().map(Into::into).map_err(|_| invalid()),
+        "UINT64" => value.parse::<u64>().map(Into::into).map_err(|_| invalid()),
         "FLOAT64" | "FLOAT" => value.parse::<f64>().map(Into::into).map_err(|_| invalid()),
         "BOOL" | "BOOLEAN" => {
             if value.eq_ignore_ascii_case("true") {
@@ -654,6 +655,7 @@ fn scalar_sql_type(name: &str) -> Option<&'static str> {
         "GEOGRAPHY" => "GEOMETRY",
         "BYTES" => "BLOB",
         "INTEGER" | "INT64" => "BIGINT",
+        "UINT64" => "UBIGINT",
         "FLOAT" | "FLOAT64" => "DOUBLE",
         "BOOLEAN" | "BOOL" => "BOOLEAN",
         "DATE" => "DATE",

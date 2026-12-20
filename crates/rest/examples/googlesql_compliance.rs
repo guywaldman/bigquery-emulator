@@ -20,6 +20,8 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
         .await
         .unwrap();
+    eprintln!("GOOGLESQL_NULL_ARRAYS=1");
+    eprintln!("GOOGLESQL_UINT64_PARAMETERS=1");
     eprintln!("REST http://{}", listener.local_addr().unwrap());
     axum::serve(listener, app).await.unwrap();
 }

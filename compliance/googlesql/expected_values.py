@@ -7,6 +7,7 @@ import json
 import math
 import re
 import struct
+import uuid
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
@@ -32,6 +33,11 @@ class NullArray:
 
 @dataclass(frozen=True)
 class VerifiedNullArray(NullArray):
+    pass
+
+
+@dataclass(frozen=True)
+class VisibleNullArray(NullArray):
     pass
 
 
@@ -78,7 +84,7 @@ class Unsupported(ValueError):
     pass
 
 
-def verified_error(expected, status, response):
+def verified_error(expected, status, response, sql=""):
     error = response.get("error", {})
     if (
         status != 400
@@ -88,12 +94,37 @@ def verified_error(expected, status, response):
     ):
         return False
     message = error.get("message", "")
+    user_error = re.fullmatch(r"ERROR:\s*generic::out_of_range:\s*(.*?)\s*", expected)
+    if user_error and message == user_error[1] and re.fullmatch(r"[A-Za-z0-9_ ]+", message):
+        tokens = re.findall(
+            r'''(?:--|#)[^\n]*|/\*.*?\*/|'(?:\\.|''|[^'])*'|"(?:\\.|""|[^"])*"|`(?:\\.|``|[^`])*`|[A-Za-z_][A-Za-z_0-9]*|[^\s]''',
+            sql,
+            re.S,
+        )
+        tokens = [t for t in tokens if not t.startswith(("--", "#", "/*"))]
+        for i in range(len(tokens) - 3):
+            if (tokens[i].upper() == "ERROR" and (i == 0 or tokens[i - 1] != ".")
+                and tokens[i + 1] == "(" and tokens[i + 3] == ")"
+                and tokens[i + 2] in (f"'{message}'", f'"{message}"')):
+                return True
     assertion = re.fullmatch(
         r"ERROR:\s*generic::out_of_range:\s*(ASSERT_ROWS_MODIFIED (?:expected -?\d+ rows modified, but found \d+|must have a non-NULL argument))\s*",
         expected,
     )
     if assertion:
-        return message == assertion[1]
+        return message == assertion[1] or (
+            assertion[1] == "ASSERT_ROWS_MODIFIED must have a non-NULL argument"
+            and message == "ASSERT_ROWS_MODIFIED must be non-NULL"
+        )
+    nested_assertion = re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*(ASSERT_ROWS_MODIFIED expected -?\d+ array elements modified, but found \d+)\s*",
+        expected,
+    )
+    if nested_assertion:
+        return message == nested_assertion[1]
+    assertion_payload = re.fullmatch(r"ERROR:\s*generic::out_of_range:\s*Assert failed: (.+)", expected)
+    if assertion_payload:
+        return message == "Assertion failed: " + assertion_payload[1]
     frame = re.fullmatch(
         r"ERROR:\s*generic::out_of_range:\s*Window frame offset for PRECEDING or FOLLOWING must be non-negative, but was (-[0-9]+(?:\.[0-9]+)?)\s*",
         expected,
@@ -156,6 +187,9 @@ def verified_error(expected, status, response):
         if match:
             value = int(match[1])
             return value > (1 << 64) - 1
+        match = re.fullmatch(r"UINT64 cast out of range: ([+-]?\d+)", message)
+        if match:
+            return int(match[1]) >= (1 << 64)
         return False
     empty_array = re.fullmatch(
         r"ERROR:\s*generic::out_of_range:\s*(ARRAY_FIRST cannot get the first element of an empty array|ARRAY_LAST cannot get the last element of an empty array)\s*",
@@ -237,6 +271,25 @@ def verified_error(expected, status, response):
             return abs(number) > Decimal("3.4028234663852886e38") and message == "JSON number is out of FLOAT range"
         except (InvalidOperation, OverflowError, ValueError):
             return False
+    json_double_error = re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*JSON number:\s*([^\s]+)\s+cannot be converted to DOUBLE without loss of precision\s*",
+        expected,
+        re.I,
+    )
+    if json_double_error and message == "JSON number cannot be converted to FLOAT64":
+        literal = re.fullmatch(
+            r"\s*SELECT\s+(?:DOUBLE|FLOAT64|DOUBLE_ARRAY)\s*\(\s*JSON\s*(['\"])(\[?)([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(\]?)\1\s*,\s*wide_number_mode\s*=>\s*(['\"])exact\5\s*\)\s*;?\s*",
+            sql,
+            re.I,
+        )
+        if not literal or bool(literal[2]) != bool(literal[4]):
+            return False
+        try:
+            number = Decimal(json_double_error[1])
+            rounded = float(number)
+            return number == Decimal(literal[3]) and math.isfinite(rounded) and Decimal.from_float(rounded) != number
+        except (InvalidOperation, OverflowError, ValueError):
+            return False
     if re.fullmatch(r"ERROR:\s*generic::out_of_range:\s*(?:Invalid cast of bytes to UTF8 string|A string is not valid UTF-8\.)\s*", expected):
         return message == "Invalid UTF-8 bytes"
     if re.fullmatch(r"ERROR:\s*generic::out_of_range:\s*Failed to decode invalid ASCII string\s*", expected):
@@ -287,7 +340,7 @@ def verified_error(expected, status, response):
     return bool(match and message == f"Array index {int(match[1])} is out of bounds")
 
 
-def parameter_from_field(field, cell, directive):
+def parameter_from_field(field, cell, directive, unsigned_literals=False):
     aliases = {"INTEGER": "INT64", "FLOAT": "FLOAT64", "BOOLEAN": "BOOL", "RECORD": "STRUCT"}
     scalars = {
         "INT64", "FLOAT64", "BOOL", "STRING", "BYTES", "NUMERIC", "BIGNUMERIC",
@@ -321,6 +374,8 @@ def parameter_from_field(field, cell, directive):
             raise Unsupported("parameter value")
         value = cell["v"]
         if field.get("mode") == "REPEATED":
+            if value is None:
+                return {"value": None}
             if not isinstance(value, list):
                 raise Unsupported("array parameter value")
             if not value:
@@ -364,11 +419,43 @@ def parameter_from_field(field, cell, directive):
             value = instant.isoformat(timespec="microseconds")
         return {"value": value}
 
+    if unsigned_literals and field.get("type") in {"BIGNUMERIC", "INTEGER"} and field.get("mode") != "REPEATED" and isinstance(cell, dict) and isinstance(field.get("name"), str) and field["name"]:
+        name = re.escape(field.get("name", ""))
+        parts = split_items(directive)
+        literal = [re.fullmatch(r"\s*\+?(\d+)\s+(?:AS\s+)?`?" + name + r"`?\s*", part, re.I) for part in parts]
+        literal = [match for match in literal if match]
+        explicit = [part for part in parts if re.fullmatch(r"\s*CAST\s*\(.*\s+AS\s+UINT64\s*\)\s+(?:AS\s+)?`?" + name + r"`?\s*", part, re.I | re.S)]
+        value = cell.get("v")
+        try:
+            integer = int(value) if value is not None and re.fullmatch(r"\d+", str(value)) else None
+        except (ValueError, TypeError):
+            integer = None
+        if ((field.get("type") == "BIGNUMERIC" and len(literal) == 1 and integer is not None
+             and (1 << 63) <= integer < (1 << 64) and integer == int(literal[0][1]))
+            or (field.get("type") == "INTEGER" and len(explicit) == 1
+                and (value is None or integer is not None and 0 <= integer < (1 << 64)))):
+            return {"name": field["name"], "parameterType": {"type": "UINT64"}, "parameterValue": {"value": None if value is None else str(integer)}}
     return {
         "name": field["name"],
         "parameterType": parameter_type(field),
         "parameterValue": parameter_value(field, cell),
     }
+
+
+def string_array_literal_parameter(directive):
+    match = re.fullmatch(r"\s*ARRAY\s*<\s*STRING\s*>\s*\[(.*)\]\s+(?:AS\s+)?([A-Za-z_][A-Za-z_0-9]*)\s*", directive, re.I | re.S)
+    if not match:
+        raise Unsupported("unsupported literal parameter")
+    values = []
+    for item in split_items(match[1]):
+        item = item.strip()
+        if item.upper() == "NULL":
+            values.append({"value": None})
+        elif len(item) >= 2 and item[0] in "'\"" and item[-1] == item[0] and item[0] not in item[1:-1] and "\\" not in item and "\n" not in item and "\r" not in item:
+            values.append({"value": item[1:-1]})
+        else:
+            raise Unsupported("unsupported string array literal")
+    return {"name": match[2], "parameterType": {"type": "ARRAY", "arrayType": {"type": "STRING"}}, "parameterValue": {"arrayValues": values}}
 
 
 def parse_json(text):
@@ -486,6 +573,7 @@ def parse_type(text):
     if not m:
         raise Unsupported("type syntax")
     kind, inner = m[1].upper(), m[2]
+    kind = {"FLOAT64": "DOUBLE", "BOOLEAN": "BOOL", "INTEGER": "INT64"}.get(kind, kind)
     if kind == "STRUCT" and inner is not None:
         return Type(kind, tuple(parse_type(x) for x in split_items(inner)), name)
     if kind == "ARRAY" and inner is not None:
@@ -521,6 +609,7 @@ def parse_type(text):
         "JSON",
         "INTERVAL",
         "VECTOR",
+        "UUID",
     }:
         raise Unsupported("unsupported scalar type")
     return Type(kind, name=name)
@@ -536,6 +625,11 @@ def parse_scalar(text, typ):
             raise Unsupported("JSON value") from e
     if typ.kind == "INTERVAL":
         return parse_interval(text.strip("\"'"))
+    if typ.kind == "UUID":
+        try:
+            return str(uuid.UUID(text.strip("\"'")))
+        except ValueError as e:
+            raise Unsupported("UUID value") from e
     if typ.kind == "BOOL":
         if text.lower() not in ("true", "false"):
             raise Unsupported("boolean")
@@ -886,6 +980,8 @@ def value_matches(actual, expected, typ, field):
         return False
     if isinstance(expected, VerifiedNullArray):
         return actual is None or actual == []
+    if isinstance(expected, VisibleNullArray):
+        return actual is None and schema_matches(Type("ARRAY", (expected.element_type,), typ.name), field)
     if isinstance(expected, NullArray):
         raise Unsupported("null array requires a null marker")
     if expected is None:
@@ -1111,6 +1207,8 @@ def type_mapped(typ, values):
         return True
     if any(type_mapped(child, ()) for child in typ.children):
         return True
+    if isinstance(values, NullArray):
+        return type_mapped(values.element_type, ())
     if isinstance(values, Sequence):
         return (
             values.element_type is not None and type_mapped(values.element_type, ())
@@ -1125,6 +1223,8 @@ def type_mapped(typ, values):
 def logical_type_mapped(typ, values, kind):
     if typ.kind == kind or any(logical_type_mapped(child, (), kind) for child in typ.children):
         return True
+    if isinstance(values, NullArray):
+        return logical_type_mapped(values.element_type, (), kind)
     if isinstance(values, Sequence):
         return (values.element_type is not None and logical_type_mapped(values.element_type, (), kind)) or any(
             logical_type_mapped(typ, value, kind) for value in values.values
@@ -1136,6 +1236,142 @@ def logical_type_mapped(typ, values, kind):
 
 def map_type_mapped(typ, values):
     return logical_type_mapped(typ, values, "MAP")
+
+
+def uuid_string_mapping(typ, value):
+    mapped_type = Type(
+        "STRING" if typ.kind == "UUID" else typ.kind,
+        tuple(uuid_string_mapping(child, None)[0] for child in typ.children),
+        typ.name,
+    )
+    if isinstance(value, NullArray):
+        return mapped_type, type(value)(uuid_string_mapping(value.element_type, None)[0])
+    if isinstance(value, Sequence):
+        element = value.element_type
+        mapped_element = uuid_string_mapping(element, None)[0] if element else None
+        child = (typ.children[0] if typ.children else element) if typ.kind == "ARRAY" else typ
+        if child:
+            return mapped_type, Sequence(tuple(uuid_string_mapping(child, v)[1] for v in value.values), value.unordered, mapped_element)
+    if isinstance(value, tuple) and typ.kind == "STRUCT":
+        return mapped_type, tuple(uuid_string_mapping(t, v)[1] for t, v in zip(typ.children, value))
+    return mapped_type, value
+
+
+def visible_null_arrays(value):
+    if isinstance(value, NullArray):
+        return VisibleNullArray(value.element_type)
+    if isinstance(value, Sequence):
+        return Sequence(tuple(visible_null_arrays(v) for v in value.values), value.unordered, value.element_type)
+    if isinstance(value, tuple):
+        return tuple(visible_null_arrays(v) for v in value)
+    return value
+
+
+def probed_type_matches(expected, values, actual):
+    if expected.kind != actual.kind:
+        return False
+    if expected.name and expected.name.casefold() != (actual.name or "").casefold():
+        return False
+    if expected.kind == "ARRAY":
+        if len(actual.children) != 1:
+            return False
+        candidates = list(expected.children)
+        candidates.extend(v.element_type for v in values if isinstance(v, (Sequence, NullArray)) and v.element_type)
+        elements = tuple(item for v in values if isinstance(v, Sequence) for item in v.values)
+        return all(probed_type_matches(child, elements, actual.children[0]) for child in candidates)
+    if len(expected.children) != len(actual.children):
+        return False
+    return all(probed_type_matches(child, tuple(v[i] for v in values if isinstance(v, tuple) and len(v) > i), actual.children[i]) for i, child in enumerate(expected.children))
+
+
+def nested_array_value_matches(actual, expected, typ, rest_array=False):
+    if isinstance(expected, NullArray):
+        return actual is None
+    if expected is None:
+        return actual is None
+    if typ.kind == "ARRAY":
+        if not isinstance(actual, list) or not isinstance(expected, Sequence) or len(typ.children) != 1:
+            return False
+        if rest_array:
+            if not all(isinstance(item, dict) and set(item) == {"v"} for item in actual):
+                return False
+            actual = [item["v"] for item in actual]
+        return sequence_matches(actual, expected, lambda a, e: nested_array_value_matches(a, e, typ.children[0]))
+    if typ.kind == "STRUCT":
+        if not isinstance(actual, dict) or not isinstance(expected, tuple) or len(expected) != len(typ.children):
+            return False
+        names = [child.name for child in typ.children]
+        if any(not name for name in names) or len(set(names)) != len(names) or set(actual) != set(names):
+            raise Unsupported("nested array struct names")
+        return all(nested_array_value_matches(actual[name], value, child) for name, value, child in zip(names, expected, typ.children))
+    if typ.kind == "INT64":
+        return isinstance(actual, int) and not isinstance(actual, bool) and Decimal(actual) == expected
+    if typ.kind == "STRING":
+        return isinstance(actual, str) and actual == expected
+    if typ.kind == "BOOL":
+        return isinstance(actual, bool) and actual is expected
+    if typ.kind in {"DOUBLE", "FLOAT"}:
+        if isinstance(actual, bool) or not isinstance(actual, (int, float, str)):
+            return False
+        return value_matches(actual, expected, typ, {"type": "FLOAT", "mode": "NULLABLE"})
+    if typ.kind == "UUID":
+        try:
+            return isinstance(actual, str) and str(uuid.UUID(actual)) == expected
+        except ValueError:
+            return False
+    if typ.kind == "BIGNUMERIC" and isinstance(actual, dict) and set(actual) == {"__bq_bignumeric"}:
+        actual = actual["__bq_bignumeric"]
+    if typ.kind in {"NUMERIC", "BIGNUMERIC", "BYTES", "DATE", "TIME", "DATETIME"}:
+        return isinstance(actual, str) and value_matches(actual, expected, typ, {"type": typ.kind, "mode": "NULLABLE"})
+    raise Unsupported("nested array element type")
+
+
+def nested_array_type(typ, values):
+    if typ.kind != "ARRAY":
+        return False
+    return any(child.kind == "ARRAY" for child in typ.children) or any(
+        isinstance(v, (Sequence, NullArray)) and v.element_type and v.element_type.kind == "ARRAY" for v in values
+    )
+
+
+def compare_nested_response(response, parsed, types, aliases, null_arrays_visible=False):
+    row_type, expected = parsed
+    row_type = explicit_names(row_type, {name.casefold() for name in aliases})
+    fields = response.get("schema", {}).get("fields", [])
+    rows = response.get("rows", [])
+    if not response.get("jobComplete", True) or int(response.get("totalRows", len(rows))) != len(rows):
+        raise Unsupported("incomplete response")
+    if len(fields) != len(row_type.children):
+        return False
+    nested = set()
+    for i, (typ, field) in enumerate(zip(row_type.children, fields)):
+        values = tuple(row[i] for row in expected.values)
+        if nested_array_type(typ, values):
+            if not null_arrays_visible and any(isinstance(v, NullArray) for v in values):
+                raise Unsupported("top-level null array requires a null marker")
+            if (typ.name and typ.name.casefold() != field.get("name", "").casefold()) or field.get("mode") != "REPEATED" or field.get("type") != "STRING" or i not in types:
+                return False
+            nested.add(i)
+        else:
+            mapped, _ = uuid_string_mapping(typ, None)
+            if not schema_matches(mapped, field):
+                return False
+
+    def row_matches(row, values):
+        cells = row.get("f", [])
+        if len(cells) != len(values):
+            return False
+        for i, (cell, value, typ, field) in enumerate(zip(cells, values, row_type.children, fields)):
+            if i in nested:
+                if not nested_array_value_matches(cell.get("v"), value, types[i], True):
+                    return False
+            else:
+                mapped_type, mapped_value = uuid_string_mapping(typ, value)
+                if not value_matches(cell.get("v"), mapped_value, mapped_type, field):
+                    return False
+        return True
+
+    return sequence_matches(rows, expected, row_matches)
 
 
 def explicit_aliases(sql):

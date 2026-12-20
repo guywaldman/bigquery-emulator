@@ -130,3 +130,35 @@ async fn greedy_pair_results() {
         json!([{"f":[{"v":"1"},{"v":"10"}]},{"f":[{"v":"2"},{"v":"11"}]}])
     );
 }
+
+#[tokio::test]
+async fn scalar_and_explicitly_ordered_measures() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let query = "WITH t AS (SELECT 1 AS x, CAST(NULL AS INT64) AS v UNION ALL SELECT 2, 3 UNION ALL SELECT 3, 5 UNION ALL SELECT 4, 4) SELECT * FROM t MATCH_RECOGNIZE(ORDER BY x MEASURES 1 AS one, ARRAY_AGG(v IGNORE NULLS ORDER BY v DESC LIMIT 1) AS vals PATTERN (a b) DEFINE a AS TRUE, b AS TRUE) ORDER BY vals";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":query,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert!(status.is_success(), "{body}");
+    assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
+    assert_eq!(body["schema"]["fields"][1]["type"], "INTEGER");
+    assert_eq!(body["schema"]["fields"][1]["mode"], "REPEATED");
+    assert_eq!(
+        body["rows"],
+        json!([{"f":[{"v":"1"},{"v":[{"v":"3"}]}]},{"f":[{"v":"1"},{"v":[{"v":"5"}]}]}])
+    );
+}

@@ -238,7 +238,28 @@ fn rewrite_simple_cases(sql: String, depth: usize) -> Result<String, &'static st
                 if parts.first().is_some_and(|part| part.0 == "WHEN") {
                     let operand: String = chars[i..parts[0].1].iter().collect();
                     if !operand.trim().is_empty() {
-                        let operand = rewrite_simple_cases(operand, depth + 1)?;
+                        let collated_operand = crate::functions::unwrap_collation(&operand);
+                        let mut collation = collated_operand.as_ref().map(|v| v.1.clone());
+                        for pair in parts.windows(2) {
+                            if pair[0].0 != "WHEN" || pair[1].0 != "THEN" {
+                                continue;
+                            }
+                            let condition: String = chars[pair[0].2..pair[1].1].iter().collect();
+                            if let Some((_, spec)) = crate::functions::unwrap_collation(&condition)
+                            {
+                                if collation
+                                    .as_ref()
+                                    .is_some_and(|s| !s.trim().eq_ignore_ascii_case(spec.trim()))
+                                {
+                                    return Err("Conflicting collations");
+                                }
+                                collation = Some(spec);
+                            }
+                        }
+                        let operand = collated_operand
+                            .as_ref()
+                            .map_or(operand.as_str(), |v| v.0.as_str());
+                        let operand = rewrite_simple_cases(operand.to_string(), depth + 1)?;
                         let mut result = format!(
                             "list_extract(list_transform([{operand}], lambda __bq_case_value: CASE"
                         );
@@ -251,9 +272,31 @@ fn rewrite_simple_cases(sql: String, depth: usize) -> Result<String, &'static st
                                 chars[parts[p].2..parts[p + 1].1].iter().collect();
                             let branch_end = parts.get(p + 2).map_or(end - 3, |part| part.1);
                             let branch: String = chars[parts[p + 1].2..branch_end].iter().collect();
-                            let condition = rewrite_simple_cases(condition, depth + 1)?;
+                            let condition = if let Some(spec) = &collation {
+                                let condition_collation =
+                                    crate::functions::unwrap_collation(&condition);
+                                if let Some((_, other)) = &condition_collation
+                                    && !other.trim().eq_ignore_ascii_case(spec.trim())
+                                {
+                                    return Err("Conflicting collations");
+                                }
+                                let condition = condition_collation
+                                    .as_ref()
+                                    .map_or(condition.as_str(), |v| v.0.as_str());
+                                let condition =
+                                    rewrite_simple_cases(condition.to_string(), depth + 1)?;
+                                format!("bq_collation_key(({condition}), {spec})")
+                            } else {
+                                rewrite_simple_cases(condition, depth + 1)?
+                            };
                             let branch = rewrite_simple_cases(branch, depth + 1)?;
-                            result.push_str(&format!(" WHEN bq_internal.`eq`(__bq_case_value, ({condition})) THEN {branch}"));
+                            let case_value = collation.as_ref().map_or_else(
+                                || "__bq_case_value".to_string(),
+                                |spec| format!("bq_collation_key(__bq_case_value, {spec})"),
+                            );
+                            result.push_str(&format!(
+                                " WHEN bq_internal.`eq`({case_value}, ({condition})) THEN {branch}"
+                            ));
                             p += 2;
                         }
                         if parts.get(p).is_some_and(|part| part.0 == "ELSE") {
@@ -722,6 +765,7 @@ fn rewrite_inner(sql: String, depth: usize) -> Result<String, &'static str> {
             let upper = value.to_ascii_uppercase();
             let floating_stat = upper.contains("COVAR_POP(")
                 || upper.contains("COVAR_SAMP(")
+                || crate::stat_aggregation::has_checked_binary(&upper)
                 || upper.contains("CORR(")
                 || (upper.contains("BIG_SUM")
                     && upper.contains("LAMBDA BQ_VALUES")

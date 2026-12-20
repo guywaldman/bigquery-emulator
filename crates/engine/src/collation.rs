@@ -107,7 +107,7 @@ mod icu {
     use super::Direction;
     use libloading::Library;
     use std::{
-        ffi::{CString, c_char, c_void},
+        ffi::{CStr, CString, c_char, c_void},
         sync::OnceLock,
     };
 
@@ -143,6 +143,7 @@ mod icu {
         length: SearchLength,
         search_collator: SearchCollator,
         sort_key: SortKey,
+        locales: Vec<String>,
     }
 
     fn api() -> Result<&'static Icu, &'static str> {
@@ -205,6 +206,19 @@ mod icu {
                 // Each symbol uses ICU's stable C ABI and the same detected major-version suffix.
                 let loaded = unsafe {
                     (|| {
+                        let count: unsafe extern "C" fn() -> i32 =
+                            symbol(&library, "uloc_countAvailable", &suffix)?;
+                        let get: unsafe extern "C" fn(i32) -> *const c_char =
+                            symbol(&library, "uloc_getAvailable", &suffix)?;
+                        let mut locales: Vec<String> = (0..count())
+                            .filter_map(|i| {
+                                let ptr = get(i);
+                                (!ptr.is_null()).then(|| {
+                                    CStr::from_ptr(ptr).to_string_lossy().to_ascii_lowercase()
+                                })
+                            })
+                            .collect();
+                        locales.sort_unstable();
                         Some(Icu {
                             open: symbol(&library, "ucol_open", &suffix)?,
                             close: symbol(&library, "ucol_close", &suffix)?,
@@ -219,6 +233,7 @@ mod icu {
                             length: symbol(&library, "usearch_getMatchedLength", &suffix)?,
                             search_collator: symbol(&library, "usearch_getCollator", &suffix)?,
                             sort_key: symbol(&library, "ucol_getSortKey", &suffix)?,
+                            locales,
                             _library: library,
                         })
                     })()
@@ -250,12 +265,28 @@ mod icu {
         {
             return Err("Unsupported collation");
         }
+        let api = api()?;
+        let canonical: String = locale
+            .chars()
+            .map(|c| {
+                if c == '-' {
+                    '_'
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
+            .collect();
+        if canonical != "und"
+            && canonical != "root"
+            && api.locales.binary_search(&canonical).is_err()
+        {
+            return Err("Unsupported collation");
+        }
         let locale = CString::new(locale).map_err(|_| "Unsupported collation")?;
         let text: Vec<u16> = text.encode_utf16().collect();
         let pattern: Vec<u16> = pattern.encode_utf16().collect();
         let text_len = i32::try_from(text.len()).map_err(|_| "Collation input too large")?;
         let pattern_len = i32::try_from(pattern.len()).map_err(|_| "Collation input too large")?;
-        let api = api()?;
         let mut status = 0;
         // ICU borrows the UTF-16 buffers until both search and collator are closed.
         unsafe {
@@ -265,10 +296,6 @@ mod icu {
                     (api.close)(collator);
                 }
                 return Err("Unable to initialize ICU collation");
-            }
-            if status == -127 && locale.as_bytes() != b"und" {
-                (api.close)(collator);
-                return Err("Unsupported collation");
             }
             if insensitive {
                 (api.strength)(collator, 1);

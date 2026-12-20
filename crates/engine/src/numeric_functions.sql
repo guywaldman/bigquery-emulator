@@ -40,6 +40,47 @@ CREATE OR REPLACE MACRO bq_internal.variance_pop
     (n DECIMAL(38,9)) AS bq_numeric_variance(CAST(SUM(CAST(bq_big_scaled(CAST(n AS VARCHAR)) AS BIGNUM)) AS VARCHAR), CAST(SUM(CAST(bq_numeric_square(CAST(n AS VARCHAR)) AS BIGNUM)) AS VARCHAR), COUNT(n)),
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_numeric_variance(CAST(SUM(CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM)) AS VARCHAR), CAST(SUM(CAST(bq_numeric_square(n.__bq_bignumeric) AS BIGNUM)) AS VARCHAR), COUNT(n)),
     (n) AS main.var_pop(n);
+CREATE OR REPLACE MACRO bq_internal.numeric_binary_stats(a, b, mode) AS
+    bq_numeric_binary_stats(
+        CAST(sum(CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN bq_internal.big_scaled(a) END) AS VARCHAR),
+        CAST(sum(CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN bq_internal.big_scaled(b) END) AS VARCHAR),
+        CAST(sum(CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN CAST(bq_numeric_product(CAST(bq_internal.big_scaled(a) AS VARCHAR), CAST(bq_internal.big_scaled(a) AS VARCHAR)) AS BIGNUM) END) AS VARCHAR),
+        CAST(sum(CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN CAST(bq_numeric_product(CAST(bq_internal.big_scaled(b) AS VARCHAR), CAST(bq_internal.big_scaled(b) AS VARCHAR)) AS BIGNUM) END) AS VARCHAR),
+        CAST(sum(CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN CAST(bq_numeric_product(CAST(bq_internal.big_scaled(a) AS VARCHAR), CAST(bq_internal.big_scaled(b) AS VARCHAR)) AS BIGNUM) END) AS VARCHAR),
+        count(CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN 1 END), mode);
+CREATE OR REPLACE MACRO bq_internal.covar_pop_checked
+    (a STRUCT(__bq_bignumeric VARCHAR), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.numeric_binary_stats(a, b, 'pop'),
+    (a STRUCT(__bq_bignumeric VARCHAR), b DECIMAL(38,9)) AS bq_internal.numeric_binary_stats(a, b, 'pop'),
+    (a STRUCT(__bq_bignumeric VARCHAR), b BIGINT) AS bq_internal.numeric_binary_stats(a, b, 'pop'),
+    (a DECIMAL(38,9), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.numeric_binary_stats(a, b, 'pop'),
+    (a DECIMAL(38,9), b DECIMAL(38,9)) AS bq_internal.numeric_binary_stats(a, b, 'pop'),
+    (a DECIMAL(38,9), b BIGINT) AS bq_internal.numeric_binary_stats(a, b, 'pop'),
+    (a BIGINT, b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.numeric_binary_stats(a, b, 'pop'),
+    (a BIGINT, b DECIMAL(38,9)) AS bq_internal.numeric_binary_stats(a, b, 'pop'),
+    (a BIGINT, b BIGINT) AS CASE WHEN count(CASE WHEN a IS NOT NULL AND b IS NOT NULL AND (NOT isfinite(TRY_CAST(a AS DOUBLE)) OR NOT isfinite(TRY_CAST(b AS DOUBLE))) THEN 1 END) > 0 THEN CAST('NaN' AS DOUBLE) ELSE main.covar_pop(a, b) END,
+    (a, b) AS CASE WHEN count(CASE WHEN a IS NOT NULL AND b IS NOT NULL AND (NOT isfinite(TRY_CAST(a AS DOUBLE)) OR NOT isfinite(TRY_CAST(b AS DOUBLE))) THEN 1 END) > 0 THEN CAST('NaN' AS DOUBLE) ELSE main.covar_pop(a, b) END;
+CREATE OR REPLACE MACRO bq_internal.covar_samp_checked
+    (a STRUCT(__bq_bignumeric VARCHAR), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.numeric_binary_stats(a, b, 'samp'),
+    (a STRUCT(__bq_bignumeric VARCHAR), b DECIMAL(38,9)) AS bq_internal.numeric_binary_stats(a, b, 'samp'),
+    (a STRUCT(__bq_bignumeric VARCHAR), b BIGINT) AS bq_internal.numeric_binary_stats(a, b, 'samp'),
+    (a DECIMAL(38,9), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.numeric_binary_stats(a, b, 'samp'),
+    (a DECIMAL(38,9), b DECIMAL(38,9)) AS bq_internal.numeric_binary_stats(a, b, 'samp'),
+    (a DECIMAL(38,9), b BIGINT) AS bq_internal.numeric_binary_stats(a, b, 'samp'),
+    (a BIGINT, b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.numeric_binary_stats(a, b, 'samp'),
+    (a BIGINT, b DECIMAL(38,9)) AS bq_internal.numeric_binary_stats(a, b, 'samp'),
+    (a BIGINT, b BIGINT) AS main.covar_samp(a, b),
+    (a, b) AS main.covar_samp(a, b);
+CREATE OR REPLACE MACRO bq_internal.corr_checked
+    (a STRUCT(__bq_bignumeric VARCHAR), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.numeric_binary_stats(a, b, 'corr'),
+    (a STRUCT(__bq_bignumeric VARCHAR), b DECIMAL(38,9)) AS bq_internal.numeric_binary_stats(a, b, 'corr'),
+    (a STRUCT(__bq_bignumeric VARCHAR), b BIGINT) AS bq_internal.numeric_binary_stats(a, b, 'corr'),
+    (a DECIMAL(38,9), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.numeric_binary_stats(a, b, 'corr'),
+    (a DECIMAL(38,9), b DECIMAL(38,9)) AS bq_internal.numeric_binary_stats(a, b, 'corr'),
+    (a DECIMAL(38,9), b BIGINT) AS bq_internal.numeric_binary_stats(a, b, 'corr'),
+    (a BIGINT, b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.numeric_binary_stats(a, b, 'corr'),
+    (a BIGINT, b DECIMAL(38,9)) AS bq_internal.numeric_binary_stats(a, b, 'corr'),
+    (a BIGINT, b BIGINT) AS CASE WHEN count(CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN 1 END) < 2 THEN NULL ELSE main.corr(a, b) END,
+    (a, b) AS CASE WHEN count(CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN 1 END) < 2 THEN NULL ELSE main.corr(a, b) END;
 CREATE OR REPLACE MACRO bq_internal.round_big(n STRUCT(__bq_bignumeric VARCHAR), places, mode) AS
     bq_internal.big_result(bq_big_round(bq_big_scaled(n.__bq_bignumeric), CAST(places AS BIGINT), mode));
 CREATE OR REPLACE MACRO bq_internal.big_round
@@ -68,6 +109,8 @@ CREATE OR REPLACE MACRO bq_internal.big_ceiling
     (n) AS main.ceiling(n);
 CREATE OR REPLACE MACRO bq_internal.big_sum
     (n BIGINT) AS CAST(main.sum(n) AS BIGINT),
+    (n INTEGER) AS CAST(main.sum(n) AS BIGINT),
+    (n UINTEGER) AS CAST(main.sum(n) AS UBIGINT),
     (n UBIGINT) AS CAST(main.sum(n) AS UBIGINT),
     (n DECIMAL(38,9)) AS CAST(main.sum(n) AS DECIMAL(38,9)),
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(main.sum(CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM))),
@@ -98,6 +141,8 @@ CREATE OR REPLACE MACRO bq_internal.big_avg
     (n) AS main.avg(n);
 CREATE OR REPLACE MACRO bq_internal.big_sum_distinct
     (n BIGINT) AS CAST(main.sum(DISTINCT n) AS BIGINT),
+    (n INTEGER) AS CAST(main.sum(DISTINCT n) AS BIGINT),
+    (n UINTEGER) AS CAST(main.sum(DISTINCT n) AS UBIGINT),
     (n UBIGINT) AS CAST(main.sum(DISTINCT n) AS UBIGINT),
     (n DECIMAL(38,9)) AS CAST(main.sum(DISTINCT n) AS DECIMAL(38,9)),
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_result(main.sum(DISTINCT CAST(bq_big_scaled(n.__bq_bignumeric) AS BIGNUM))),
@@ -129,6 +174,11 @@ CREATE OR REPLACE MACRO bq_internal.is_inf(x) AS isinf(x);
 CREATE OR REPLACE MACRO bq_internal.string_cast(x) AS
     CASE WHEN typeof(x) = 'INTERVAL' THEN bq_format_interval(TRY_CAST(CAST(x AS VARCHAR) AS INTERVAL))
         WHEN typeof(x) = 'BLOB' THEN bq_bytes_to_string(TRY_CAST(x AS BLOB), 'utf8')
+        WHEN typeof(x) IN ('TIME', 'TIMESTAMP') THEN
+          list_extract(list_transform([CAST(x AS VARCHAR)], lambda s:
+            CASE WHEN contains(s, '.') THEN rpad(s, CAST(length(s) +
+              CASE WHEN length(split_part(s, '.', 2)) <= 3 THEN 3 ELSE 6 END - length(split_part(s, '.', 2)) AS INTEGER), '0')
+            ELSE s END), 1)
         WHEN typeof(x) = 'STRUCT(__bq_bignumeric VARCHAR)' THEN json_extract_string(to_json(x), '$.__bq_bignumeric')
         WHEN starts_with(typeof(x), 'DECIMAL') AND contains(CAST(x AS VARCHAR), '.')
         THEN rtrim(rtrim(CAST(x AS VARCHAR), '0'), '.')
@@ -161,6 +211,9 @@ CREATE OR REPLACE MACRO bq_internal.window_avg_input
     (n) AS n;
 CREATE OR REPLACE MACRO bq_internal.window_numeric_sum
     (n BIGINT, value) AS CAST(value AS BIGINT),
+    (n INTEGER, value) AS CAST(value AS BIGINT),
+    (n UINTEGER, value) AS CAST(value AS UBIGINT),
+    (n UBIGINT, value) AS CAST(value AS UBIGINT),
     (n DECIMAL(38,9), value) AS CAST(value AS DECIMAL(38,9)),
     (n STRUCT(__bq_bignumeric VARCHAR), value) AS bq_internal.big_result(value),
     (n, value) AS value;

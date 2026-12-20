@@ -185,3 +185,14 @@ fn correlated_array_subquery_in_unnest() {
         ]
     );
 }
+
+#[test]
+fn correlated_array_subqueries_in_comma_joins() {
+    let e = Engine::open(None).unwrap();
+    let result = e.query("p", "SELECT a,b FROM UNNEST([1,2,3]) a, UNNEST(ARRAY(SELECT a+1 FROM UNNEST(['a','b','c']))) b ORDER BY a,b", &json!({})).unwrap();
+    assert_eq!(result.rows.len(), 9);
+    for row in &result.rows {
+        let a = row["a"].as_i64().unwrap();
+        assert_eq!(row["b"], a + 1);
+    }
+}

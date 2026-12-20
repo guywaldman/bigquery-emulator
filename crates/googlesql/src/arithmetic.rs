@@ -195,6 +195,7 @@ fn has_aggregate(value: &str) -> bool {
     ]
     .iter()
     .any(|name| upper.contains(name))
+        || crate::stat_aggregation::has_checked_binary(&upper)
         || (upper.contains("LIST") && contains_list_aggregate(value))
 }
 
@@ -420,6 +421,7 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
             || v.starts_with("CORR(")
             || v.contains("COVAR_POP(")
             || v.contains("COVAR_SAMP(")
+            || crate::stat_aggregation::has_checked_binary(&v)
             || v.ends_with(" AS DOUBLE)")
     }) || (approximate && operators.contains(&'/'));
     let integer_grouping = grouping

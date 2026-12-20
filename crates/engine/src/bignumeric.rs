@@ -38,6 +38,117 @@ impl VArrowScalar for NumericSquare {
         Ok(Arc::new(StringArray::from(output)))
     }
 }
+struct NumericProduct;
+impl VArrowScalar for NumericProduct {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8; 2],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let a = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let b = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let mut output = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if a.is_null(i) || b.is_null(i) {
+                output.push(None);
+            } else {
+                let a: BigInt = a.value(i).parse()?;
+                let b: BigInt = b.value(i).parse()?;
+                output.push(Some((a * b).to_string()));
+            }
+        }
+        Ok(Arc::new(StringArray::from(output)))
+    }
+}
+
+struct NumericBinaryStats;
+impl VArrowScalar for NumericBinaryStats {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![
+                DataType::Utf8,
+                DataType::Utf8,
+                DataType::Utf8,
+                DataType::Utf8,
+                DataType::Utf8,
+                DataType::Int64,
+                DataType::Utf8,
+            ],
+            DataType::Float64,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values: Vec<_> = (0..5)
+            .map(|i| {
+                input
+                    .column(i)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+            })
+            .collect();
+        let counts = input
+            .column(5)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let modes = input
+            .column(6)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let mut output = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if counts.is_null(i) || modes.is_null(i) || values.iter().any(|v| v.is_null(i)) {
+                output.push(None);
+                continue;
+            }
+            let count = counts.value(i);
+            let mode = modes.value(i);
+            if count == 0 || (count < 2 && mode != "pop") {
+                output.push(None);
+                continue;
+            }
+            let parsed: Vec<BigInt> = values
+                .iter()
+                .map(|v| v.value(i).parse())
+                .collect::<Result<_, _>>()?;
+            let [sx, sy, sxx, syy, sxy] = &parsed[..] else {
+                unreachable!()
+            };
+            let n = BigInt::from(count);
+            let cross = &n * sxy - sx * sy;
+            let cross = cross.to_string().parse::<f64>()?;
+            let result = if mode == "corr" {
+                let dx = (&n * sxx - sx * sx).to_string().parse::<f64>()?;
+                let dy = (&n * syy - sy * sy).to_string().parse::<f64>()?;
+                if dx == 0.0 || dy == 0.0 {
+                    f64::NAN
+                } else {
+                    cross / dx.sqrt() / dy.sqrt()
+                }
+            } else {
+                let denominator = if mode == "samp" { count - 1 } else { count };
+                cross / count as f64 / denominator as f64 / 1e76
+            };
+            output.push(Some(result));
+        }
+        Ok(Arc::new(Float64Array::from(output)))
+    }
+}
+
 struct NumericVariance;
 impl VArrowScalar for NumericVariance {
     type State = ();
@@ -282,6 +393,8 @@ fn rounded(n: BigInt, d: &BigInt) -> BigInt {
 
 pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<NumericSquare>("bq_numeric_square")?;
+    db.register_scalar_function::<NumericProduct>("bq_numeric_product")?;
+    db.register_scalar_function::<NumericBinaryStats>("bq_numeric_binary_stats")?;
     db.register_scalar_function::<NumericVariance>("bq_numeric_variance")?;
     db.register_scalar_function::<NumericArithmetic>("bq_numeric_arithmetic")?;
     db.register_scalar_function::<NumericInterpolate>("bq_numeric_interpolate")?;

@@ -220,6 +220,7 @@ async fn query_complete(
     let use_int64 = v["formatOptions"]["useInt64Timestamp"]
         .as_bool()
         .unwrap_or(false);
+    let googlesql_results = a.googlesql_results;
     let jobs = a.jobs.clone();
     let engine = a.engine.clone();
     let dry_run = v["dryRun"].as_bool().unwrap_or(false);
@@ -335,7 +336,7 @@ async fn query_complete(
         }
     } else {
         None
-    }.map_or_else(|| paged_result(&job, &Params { max_results: limit, timestamp_output_format: job.resource["configuration"]["query"]["formatOptions"]["timestampOutputFormat"].as_str().map(str::to_owned), ..Default::default() }), Ok)?;
+    }.map_or_else(|| paged_result(&job, &Params { max_results: limit, timestamp_output_format: job.resource["configuration"]["query"]["formatOptions"]["timestampOutputFormat"].as_str().map(str::to_owned), ..Default::default() }, googlesql_results), Ok)?;
     if use_int64 && !arrow {
         use_int64_timestamps(&mut out);
     }
@@ -430,9 +431,13 @@ pub(super) async fn get_job(
     let jobs = a.jobs.lock().unwrap();
     Ok(Json(find_job(&jobs, &p, &id, &q)?.resource.clone()))
 }
-pub(super) fn paged_result(job: &Job, q: &Params) -> Result<Value, ApiError> {
+pub(super) fn paged_result(
+    job: &Job,
+    q: &Params,
+    googlesql_results: bool,
+) -> Result<Value, ApiError> {
     if let Some(snapshot) = &job.anonymous {
-        return snapshot_page(snapshot, q, 100);
+        return snapshot_page(snapshot, q, 100, googlesql_results);
     }
     if q.page_token
         .as_ref()
@@ -467,6 +472,7 @@ pub(super) fn snapshot_page(
     snapshot: &bq_engine::AnonymousResult,
     q: &Params,
     default_limit: usize,
+    googlesql_results: bool,
 ) -> Result<Value, ApiError> {
     let token = q
         .page_token
@@ -545,6 +551,7 @@ pub(super) fn snapshot_page(
                 &batch_rows,
                 &schema,
                 q.timestamp_output_format.as_deref() == Some("ISO8601_STRING"),
+                googlesql_results,
             ));
         }
         offset = batch_end;
@@ -572,7 +579,7 @@ pub(super) async fn query_results(
         }
         return Ok(Json(result));
     }
-    let mut result = paged_result(&v, &q)?;
+    let mut result = paged_result(&v, &q, a.googlesql_results)?;
     if q.use_int64_timestamp {
         use_int64_timestamps(&mut result);
     }
@@ -728,6 +735,33 @@ fn execute_query(
     write_destination: bool,
     googlesql_results: bool,
 ) -> bq_engine::Result<(Value, Value, Vec<arrow_array::RecordBatch>)> {
+    fn unsigned_parameter(typ: &Value, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        typ["type"]
+            .as_str()
+            .is_some_and(|t| t.eq_ignore_ascii_case("UINT64"))
+            || typ
+                .get("arrayType")
+                .is_some_and(|child| unsigned_parameter(child, depth + 1))
+            || typ["structTypes"].as_array().is_some_and(|fields| {
+                fields
+                    .iter()
+                    .any(|field| unsigned_parameter(&field["type"], depth + 1))
+            })
+    }
+    if !googlesql_results
+        && q["queryParameters"].as_array().is_some_and(|params| {
+            params
+                .iter()
+                .any(|param| unsigned_parameter(&param["parameterType"], 0))
+        })
+    {
+        return Err(bq_engine::Error::InvalidQuery(
+            "unsupported parameter type".into(),
+        ));
+    }
     let sql = q["query"]
         .as_str()
         .ok_or_else(|| bq_engine::Error::Invalid("query required".into()))?;
@@ -827,7 +861,7 @@ fn execute_query(
             });
         }
     }
-    Ok((result_json(result, false), stats, vec![]))
+    Ok((result_json(result, false, googlesql_results), stats, vec![]))
 }
 
 pub(super) async fn execute_job(

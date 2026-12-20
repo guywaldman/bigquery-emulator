@@ -17,6 +17,12 @@ from expected_values import (
     null_array_probe_is_stable,
     map_type_mapped,
     verified_error,
+    parse_type,
+    uuid_string_mapping,
+    probed_type_matches,
+    compare_nested_response,
+    visible_null_arrays,
+    string_array_literal_parameter,
 )
 
 
@@ -30,6 +36,52 @@ def response(fields, rows):
 
 
 class ExpectedValuesTest(unittest.TestCase):
+    def test_uuid_mapping_requires_matching_logical_type(self):
+        parsed = parse_expected('ARRAY<STRUCT<ARRAY<>>>[{ARRAY<UUID>[00000000-0000-0000-0000-000000000001]}]')
+        typ = parsed[0].children[0]
+        values = tuple(row[0] for row in parsed[1].values)
+        self.assertTrue(probed_type_matches(typ, values, parse_type('ARRAY<UUID>')))
+        self.assertFalse(probed_type_matches(typ, values, parse_type('ARRAY<STRING>')))
+        self.assertFalse(probed_type_matches(parse_type('STRUCT<a UUID>'), (), parse_type('STRUCT<b UUID>')))
+        actual = response([{'name':'f0_', 'type':'STRING', 'mode':'REPEATED'}], [{'f':[{'v':[{'v':'00000000-0000-0000-0000-000000000001'}]}]}])
+        self.assertTrue(compare_response(actual, uuid_string_mapping(*parsed)))
+        actual['rows'][0]['f'][0]['v'][0]['v'] = '00000000-0000-0000-0000-000000000002'
+        self.assertFalse(compare_response(actual, uuid_string_mapping(*parsed)))
+
+    def test_nested_array_values_and_nulls_are_checked(self):
+        parsed = parse_expected('ARRAY<STRUCT<ARRAY<>>>[{ARRAY<ARRAY<>>[ARRAY<INT64>[1,2],ARRAY<INT64>(NULL),ARRAY<INT64>[]]}]', allow_null_arrays=True)
+        actual_type = parse_type('ARRAY<ARRAY<INT64>>')
+        self.assertTrue(probed_type_matches(parsed[0].children[0], (parsed[1].values[0][0],), actual_type))
+        self.assertFalse(probed_type_matches(parsed[0].children[0], (parsed[1].values[0][0],), parse_type('ARRAY<ARRAY<STRING>>')))
+        actual = response([{'name':'f0_', 'type':'STRING', 'mode':'REPEATED'}], [{'f':[{'v':[{'v':[1,2]}, {'v':None}, {'v':[]}]}]}])
+        self.assertTrue(compare_nested_response(actual, parsed, {0:actual_type}, []))
+        actual['rows'][0]['f'][0]['v'][1]['v'] = []
+        self.assertFalse(compare_nested_response(actual, parsed, {0:actual_type}, []))
+
+        floats = parse_expected('ARRAY<STRUCT<ARRAY<>>>[{ARRAY<ARRAY<>>[ARRAY<DOUBLE>[1.5, NaN]]}]')
+        float_type = parse_type('ARRAY<ARRAY<FLOAT64>>')
+        values = (floats[1].values[0][0],)
+        self.assertTrue(probed_type_matches(floats[0].children[0], values, float_type))
+        actual['rows'][0]['f'][0]['v'] = [{'v': [1.5, 'NaN']}]
+        self.assertTrue(compare_nested_response(actual, floats, {0:float_type}, []))
+        actual['rows'][0]['f'][0]['v'][0]['v'][1] = 'Infinity'
+        self.assertFalse(compare_nested_response(actual, floats, {0:float_type}, []))
+
+    def test_visible_null_array_requires_null_and_element_type(self):
+        typ, rows = parse_expected('ARRAY<STRUCT<ARRAY<>>>[{ARRAY<INT64>(NULL)}]', allow_null_arrays=True)
+        actual = response([{'name':'f0_', 'type':'INTEGER', 'mode':'REPEATED'}], [{'f':[{'v':None}]}])
+        self.assertTrue(compare_response(actual, (typ, visible_null_arrays(rows))))
+        actual['rows'][0]['f'][0]['v'] = []
+        self.assertFalse(compare_response(actual, (typ, visible_null_arrays(rows))))
+        actual['rows'][0]['f'][0]['v'] = None
+        actual['schema']['fields'][0]['type'] = 'STRING'
+        self.assertFalse(compare_response(actual, (typ, visible_null_arrays(rows))))
+        typ, rows = parse_expected('ARRAY<STRUCT<STRUCT<a ARRAY<INT64>>>>[{{ARRAY<INT64>(NULL)}}]', allow_null_arrays=True)
+        actual = response([{'name':'f0_', 'type':'RECORD', 'fields':[{'name':'a','type':'INTEGER','mode':'REPEATED'}]}], [{'f':[{'v':{'f':[{'v':None}]}}]}])
+        self.assertTrue(compare_response(actual, (typ, visible_null_arrays(rows))))
+        actual['rows'][0]['f'][0]['v']['f'][0]['v'] = []
+        self.assertFalse(compare_response(actual, (typ, visible_null_arrays(rows))))
+
     def test_tagged_vector_checks_float_elements_and_type(self):
         parsed = parse_expected("ARRAY<STRUCT<VECTOR>>[{VECTOR([1, 2])}]")
         field = {"name":"v", "type":"RECORD", "fields":[{"name":"__bq_vector", "type":"FLOAT", "mode":"REPEATED"}]}
@@ -177,6 +229,44 @@ class ExpectedValuesTest(unittest.TestCase):
                 "ERROR: generic::out_of_range: division by zero", 400, response
             )
         )
+
+    def test_explicit_user_error_requires_matching_call_and_message(self):
+        response = {"error": {"message": "custom error", "errors": [{"reason": "invalidQuery"}]}}
+        expected = "ERROR: generic::out_of_range: custom error"
+        self.assertTrue(verified_error(expected, 400, response, 'SELECT ERROR("custom error")'))
+        for sql in ('SELECT ERROR("other")', 'SELECT SAFE.ERROR("custom error")',
+                    'SELECT "ERROR(\'custom error\')"', 'SELECT `ERROR("custom error")`',
+                    '-- ERROR("custom error")\nSELECT 1', '# ERROR("custom error")\nSELECT 1'):
+            self.assertFalse(verified_error(expected, 400, response, sql))
+        self.assertFalse(verified_error(expected, 500, response, 'SELECT ERROR("custom error")'))
+        response["error"]["message"] = "Invalid query"
+        self.assertFalse(verified_error(expected, 400, response, 'SELECT ERROR("custom error")'))
+
+    def test_nested_assertion_and_payload_require_exact_values(self):
+        response = {"error": {"message": "ASSERT_ROWS_MODIFIED expected 0 array elements modified, but found 3", "errors": [{"reason": "invalidQuery"}]}}
+        expected = "ERROR: generic::out_of_range: ASSERT_ROWS_MODIFIED expected 0 array elements modified, but found 3"
+        self.assertTrue(verified_error(expected, 400, response))
+        self.assertFalse(verified_error(expected.replace("found 3", "found 4"), 400, response))
+        response["error"]["message"] = "ASSERT_ROWS_MODIFIED must be non-NULL"
+        self.assertTrue(verified_error("ERROR: generic::out_of_range: ASSERT_ROWS_MODIFIED must have a non-NULL argument", 400, response))
+        response["error"]["message"] = "Assertion failed: value"
+        self.assertTrue(verified_error("ERROR: generic::out_of_range: Assert failed: value", 400, response))
+        self.assertFalse(verified_error("ERROR: generic::out_of_range: Assert failed: other", 400, response))
+
+    def test_uint64_overflow_requires_out_of_range_value(self):
+        response = {"error":{"message":"UINT64 cast out of range: 18446744073709551616", "errors":[{"reason":"invalidQuery"}]}}
+        self.assertTrue(verified_error("ERROR: generic::out_of_range: uint64 overflow", 400, response))
+        response["error"]["message"] = "UINT64 cast out of range: 18446744073709551615"
+        self.assertFalse(verified_error("ERROR: generic::out_of_range: uint64 overflow", 400, response))
+
+    def test_json_double_error_requires_matching_inexact_input(self):
+        response = {"error": {"message": "JSON number cannot be converted to FLOAT64", "errors": [{"reason": "invalidQuery"}]}}
+        expected = "ERROR: generic::out_of_range: JSON number: 18446744073709551615 cannot be converted to DOUBLE without loss of precision"
+        sql = "SELECT FLOAT64(JSON '18446744073709551615', wide_number_mode=>'exact')"
+        self.assertTrue(verified_error(expected, 400, response, sql))
+        self.assertFalse(verified_error(expected, 400, response, sql.replace("exact", "round")))
+        self.assertFalse(verified_error(expected, 400, response, sql.replace("51615", "51614")))
+        self.assertFalse(verified_error(expected.replace("18446744073709551615", "1"), 400, response, sql.replace("18446744073709551615", "1")))
 
     def test_array_errors_require_exact_cause_and_index(self):
         actual = {"error": {"message": "ARRAY_ZIP arrays must have equal lengths in STRICT mode", "errors": [{"reason": "invalidQuery"}]}}
@@ -467,6 +557,23 @@ class ExpectedValuesTest(unittest.TestCase):
         with self.assertRaises(Unsupported):
             parameter_from_field(field, {"v": "0.000000001"}, "unused")
 
+    def test_adapter_unsigned_literal_parameter_requires_exact_source_and_value(self):
+        field = {"name": "p", "type": "BIGNUMERIC", "mode": "NULLABLE"}
+        cell = {"v": "18446744073709551615"}
+        directive = "18446744073709551615 AS p"
+        result = parameter_from_field(field, cell, directive, True)
+        self.assertEqual(result["parameterType"], {"type":"UINT64"})
+        self.assertEqual(result["parameterValue"], {"value":"18446744073709551615"})
+        self.assertEqual(parameter_from_field(field, cell, directive)["parameterType"], {"type":"BIGNUMERIC"})
+        self.assertEqual(parameter_from_field(field, cell, "CAST(18446744073709551615 AS BIGNUMERIC) AS p", True)["parameterType"], {"type":"BIGNUMERIC"})
+        self.assertEqual(parameter_from_field(field, cell, "18446744073709551614 AS p", True)["parameterType"], {"type":"BIGNUMERIC"})
+        field = {"name": "p", "type": "INTEGER", "mode": "NULLABLE"}
+        result = parameter_from_field(field, {"v": None}, "CAST(NULL AS UINT64) p", True)
+        self.assertEqual(result["parameterType"], {"type": "UINT64"})
+        self.assertEqual(result["parameterValue"], {"value": None})
+        result = parameter_from_field(field, {"v": "2"}, "CAST(2 AS UINT64) p", True)
+        self.assertEqual(result["parameterType"], {"type": "UINT64"})
+
     def test_timestamp_comparison_keeps_microseconds_at_datetime_limits(self):
         field = [{"type": "TIMESTAMP"}]
         expected = parse_expected("ARRAY<STRUCT<TIMESTAMP>>[{9999-12-31 23:59:59.999999+00}]")
@@ -734,6 +841,7 @@ class ExpectedValuesTest(unittest.TestCase):
         field = {"name": "arr", "type": "INTEGER", "mode": "REPEATED"}
         expected_type = {"type": "ARRAY", "arrayType": {"type": "INT64"}}
         result = parameter_from_field(field, {"v": [{"v": "1"}, {"v": None}]}, "[1,NULL] AS arr")
+        self.assertEqual(parameter_from_field(field, {"v": None}, "CAST(NULL AS ARRAY<INT64>) AS arr")["parameterValue"], {"value": None})
         self.assertEqual(result["parameterType"], expected_type)
         self.assertEqual(result["parameterValue"], {"arrayValues": [{"value": "1"}, {"value": None}]})
         self.assertEqual(parameter_from_field(field, {"v": []}, "CAST(NULL AS ARRAY<INT64>) AS arr")["parameterValue"], {"value": None})
@@ -742,6 +850,13 @@ class ExpectedValuesTest(unittest.TestCase):
             parameter_from_field(field, {"v": []}, "some_function() AS arr")
         with self.assertRaises(Unsupported):
             parameter_from_field({**field, "type": "RECORD"}, {"v": []}, "[] AS arr")
+
+    def test_string_array_literal_parameter_is_exact_and_conservative(self):
+        result = string_array_literal_parameter("ARRAY<STRING>['σ','π',NULL] AS a")
+        self.assertEqual(result, {"name":"a", "parameterType":{"type":"ARRAY","arrayType":{"type":"STRING"}}, "parameterValue":{"arrayValues":[{"value":"σ"},{"value":"π"},{"value":None}]}})
+        for directive in (r"ARRAY<STRING>['\n',NULL] a", "ARRAY<STRING>['a''b',NULL] a", "ARRAY<INT64>[1,NULL] a", "ARRAY<STRING>['x',NULL] a, 1 b"):
+            with self.assertRaises(Unsupported):
+                string_array_literal_parameter(directive)
 
     def test_incomplete_and_ambiguous(self):
         parsed = parse_expected("ARRAY<STRUCT<INT64>>[{1}]")

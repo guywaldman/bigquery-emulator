@@ -22,6 +22,7 @@ mod generate_array;
 mod geo;
 #[cfg(feature = "geo")]
 mod geo_info;
+mod grouping_order;
 mod hashes;
 mod history;
 mod hll;
@@ -1910,7 +1911,10 @@ impl Engine {
                     })?,
                 }
             };
-            if !internal && let Some(ordered) = lex::bignumeric_order(&prepared_sql, &stmt) {
+            if !internal
+                && let Some(ordered) = grouping_order::rewrite(&prepared_sql, &stmt)
+                    .or_else(|| lex::bignumeric_order(&prepared_sql, &stmt))
+            {
                 drop(stmt);
                 stmt = db.prepare(&ordered).map_err(|e| {
                     diagnostics::query(e, Some(&original_sql), default_project, default, &location)

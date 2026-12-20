@@ -37,3 +37,16 @@ pub(super) fn safe_operand(value: &str) -> bool {
     matches!(literal.first(), Some('\'' | '"'))
         && super::skip_quoted(&literal, 0) == Some(literal.len())
 }
+
+pub(super) fn has_checked_binary(upper: &str) -> bool {
+    [
+        "BQ_INTERNAL.`COVAR_POP_CHECKED`(",
+        "BQ_INTERNAL.`COVAR_SAMP_CHECKED`(",
+        "BQ_INTERNAL.`CORR_CHECKED`(",
+        "BQ_INTERNAL.\"COVAR_POP_CHECKED\"(",
+        "BQ_INTERNAL.\"COVAR_SAMP_CHECKED\"(",
+        "BQ_INTERNAL.\"CORR_CHECKED\"(",
+    ]
+    .iter()
+    .any(|name| upper.contains(name))
+}

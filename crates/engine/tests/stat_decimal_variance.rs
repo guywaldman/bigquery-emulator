@@ -41,3 +41,48 @@ fn analytic_statistics_compose_in_named_window() {
         assert_eq!(row["ds"], json!(1.0));
     }
 }
+
+#[test]
+fn decimal_covariance_and_correlation_use_exact_complete_pairs() {
+    let e = Engine::open(None).unwrap();
+    for ty in ["NUMERIC", "BIGNUMERIC"] {
+        let sql = format!(
+            "SELECT COVAR_POP(x,y) p, COVAR_SAMP(x,y) s, CORR(x,y) c FROM UNNEST([STRUCT({ty} '9007199254740992' AS x, {ty} '2' AS y), STRUCT({ty} '9007199254740994' AS x, {ty} '4' AS y), STRUCT(CAST(NULL AS {ty}) AS x, {ty} '100' AS y)])"
+        );
+        let result = e.query("p", &sql, &json!({})).unwrap();
+        let row = &result.rows[0];
+        assert_eq!(row["p"], json!(1.0), "{ty}");
+        assert_eq!(row["s"], json!(2.0), "{ty}");
+        assert!(
+            (row["c"].as_f64().unwrap() - 1.0).abs() < 1e-15,
+            "{ty}: {row}"
+        );
+        let sql = format!(
+            "SELECT COVAR_POP(x,x)+1 AS p, 1<COVAR_SAMP(x,x) AS s, CORR(x,x)*2 AS c FROM UNNEST([{ty} '9007199254740992',{ty} '9007199254740994']) x"
+        );
+        let result = e.query("p", &sql, &json!({})).unwrap();
+        assert_eq!(result.rows[0], json!({"p":2.0,"s":true,"c":2.0}), "{ty}");
+        let sql = format!(
+            "SELECT COVAR_POP(x,x) p, COVAR_SAMP(x,x) s, CORR(x,x) c FROM UNNEST([{ty} '1']) x"
+        );
+        let result = e.query("p", &sql, &json!({})).unwrap();
+        assert_eq!(result.rows[0], json!({"p":0.0,"s":null,"c":null}), "{ty}");
+    }
+}
+
+#[test]
+fn binary_statistics_keep_integer_and_float_inputs() {
+    let e = Engine::open(None).unwrap();
+    for query in [
+        "SELECT COVAR_POP(x,y) p, COVAR_SAMP(x,y) s, CORR(x,y) c FROM UNNEST([STRUCT(1 AS x,2.0 AS y),STRUCT(3 AS x,4.0 AS y)])",
+        "SELECT COVAR_POP(y,x) p, COVAR_SAMP(y,x) s, CORR(y,x) c FROM UNNEST([STRUCT(1 AS x,2.0 AS y),STRUCT(3 AS x,4.0 AS y)])",
+        "SELECT COVAR_POP(x,y) p, COVAR_SAMP(x,y) s, CORR(x,y) c FROM UNNEST([STRUCT(1 AS x,2 AS y),STRUCT(3 AS x,4 AS y)])",
+        "SELECT COVAR_POP(x,y) p, COVAR_SAMP(x,y) s, CORR(x,y) c FROM UNNEST([STRUCT(1 AS x,CAST(2 AS FLOAT64) AS y),STRUCT(3 AS x,CAST(4 AS FLOAT64) AS y)])",
+        "SELECT COVAR_POP(y,x) p, COVAR_SAMP(y,x) s, CORR(y,x) c FROM UNNEST([STRUCT(1 AS x,CAST(2 AS FLOAT64) AS y),STRUCT(3 AS x,CAST(4 AS FLOAT64) AS y)])",
+    ] {
+        let result = e
+            .query("p", query, &json!({}))
+            .unwrap_or_else(|err| panic!("{query}: {err:?}"));
+        assert_eq!(result.rows[0], json!({"p":1.0,"s":2.0,"c":1.0}), "{query}");
+    }
+}

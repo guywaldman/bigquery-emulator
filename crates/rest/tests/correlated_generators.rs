@@ -14,6 +14,20 @@ async fn correlated_arrays_preserve_rows_and_types() {
     );
     for (sql, expected) in [
         (
+            "SELECT a,b FROM UNNEST([1,2,3]) a, UNNEST(ARRAY(SELECT a+1 FROM UNNEST(['a','b','c']))) b ORDER BY a,b",
+            json!([
+                ["1", "2"],
+                ["1", "2"],
+                ["1", "2"],
+                ["2", "3"],
+                ["2", "3"],
+                ["2", "3"],
+                ["3", "4"],
+                ["3", "4"],
+                ["3", "4"]
+            ]),
+        ),
+        (
             "SELECT n,x FROM UNNEST([2,3]) n CROSS JOIN UNNEST(ARRAY(SELECT n+x FROM UNNEST([1,2]) x)) x ORDER BY n,x",
             json!([["2", "3"], ["2", "4"], ["3", "4"], ["3", "5"]]),
         ),

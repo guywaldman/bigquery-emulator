@@ -85,7 +85,7 @@ HLL initialization supports INT64, STRING, and BYTES; NUMERIC and BIGNUMERIC are
 
 KLL sketches created by the emulator use a tagged local DataSketches format and cannot be consumed by BigQuery. BigQuery INT64 and FLOAT64 sketches can be extracted or merged with local sketches. Merged output uses the local format. Local initialization accepts precision 1–100,000 and weighted inputs, but caps sketch size above precision 20,993. Its precision mapping uses a 99% rank-error estimate, versus BigQuery’s 99.999% guarantee. Merge accuracy and binary interoperability have not been validated against BigQuery. Serialized inputs are limited to 2 MiB.
 
-`GENERATE_ARRAY` limits each result to 1,048,576 elements and generated values in one execution batch to 2,097,152 elements. Exact numeric generation also limits each batch to 128 MiB.
+`GENERATE_ARRAY` limits each result to 1,048,576 elements and generated values in one execution batch to 2,097,152 elements. Exact numeric generation also limits each batch to 128 MiB. `ARRAY_AGG` with `HAVING MIN` or `HAVING MAX` supports column references and buffers each group's input rows before filtering.
 
 Nonbinary collation requires the `collation` feature and an ICU library at runtime. The loader searches standard system library paths on Linux and Homebrew or system paths on macOS. Other platforms and installations without ICU report collation as unavailable.
 

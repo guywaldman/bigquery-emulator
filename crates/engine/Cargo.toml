@@ -6,7 +6,7 @@ edition = "2024"
 [features]
 js = ["dep:rquickjs"]
 geo = ["googlesql/geo"]
-collation = ["dep:libloading"]
+collation = ["dep:libloading", "googlesql/collation"]
 bundled = ["duckdb/bundled", "duckdb/json"]
 
 [dependencies]

@@ -23,4 +23,12 @@ fn array_agg_null_clauses() {
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
         assert_eq!(result.rows[0]["n"], expected, "{sql}");
     }
+    let result = engine
+        .query(
+            "p",
+            "SELECT ARRAY_AGG(x LIMIT 0) IS NULL AS empty FROM UNNEST([1,2]) x",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(result.rows[0]["empty"], true);
 }

@@ -235,6 +235,14 @@ fn retry_correlated_generated_array_inner(sql: &str, depth_limit: usize) -> Opti
                 break;
             }
             if token.text == ","
+                && tokens
+                    .get(i + 1)
+                    .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("UNNEST"))
+            {
+                join = Some((i, i + 1));
+                break;
+            }
+            if token.text == ","
                 || ["WHERE", "GROUP", "ORDER", "QUALIFY", "LIMIT", "UNION"]
                     .iter()
                     .any(|word| token.text.eq_ignore_ascii_case(word))
@@ -338,12 +346,20 @@ fn retry_correlated_generated_array_inner(sql: &str, depth_limit: usize) -> Opti
     while lowercase.contains(&generated) {
         generated.push('_');
     }
+    let join_sql = if tokens[join_start].text == "," {
+        format!(
+            "CROSS JOIN {}",
+            &sql[tokens[unnest].start..tokens[unnest + 1].end]
+        )
+    } else {
+        sql[tokens[join_start].start..tokens[unnest + 1].end].to_owned()
+    };
     Some(format!(
         "{}(SELECT *, {expression} AS {} FROM {source}) AS {} {}{}{}",
         &sql[..tokens[from + 1].start],
         googlesql::ident(&generated),
         googlesql::ident(alias),
-        &sql[tokens[join_start].start..tokens[unnest + 1].end],
+        join_sql,
         googlesql::ident(&generated),
         &sql[tokens[close].start..]
     ))
@@ -949,6 +965,8 @@ mod correlation_tests {
     fn generated_array_retry_rejects_exposed_source_structs_and_mutations() {
         for sql in [
             "SELECT * FROM t CROSS JOIN UNNEST(bq_internal.generate_array(1,t.n)) x(x)",
+            "SELECT * FROM t, UNNEST(bq_internal.generate_array(1,t.n)) x(x)",
+            "SELECT to_json(t) FROM t, UNNEST(bq_internal.generate_array(1,t.n)) x(x)",
             "SELECT to_json(t) FROM t CROSS JOIN UNNEST(bq_internal.generate_array(1,t.n)) x(x)",
             "SELECT count(struct_pack(*)) FROM t CROSS JOIN UNNEST(bq_internal.generate_array(1,t.n)) x(x)",
             "SELECT x FROM t CROSS JOIN UNNEST(bq_internal.generate_array(1,t.n)) x(x) WHERE to_json(t) IS NOT NULL",

@@ -219,6 +219,40 @@ CREATE OR REPLACE MACRO bq_internal.quantified_order(a, b, op) AS
 CREATE OR REPLACE MACRO bq_internal.json_subscript(a JSON, i BIGINT) AS
     CASE WHEN i < 0 OR json_type(a) <> 'ARRAY' THEN NULL ELSE main.json_extract(a, i) END,
     (a JSON, i VARCHAR) AS CASE WHEN json_type(a) = 'OBJECT' THEN main.json_extract(a, '/' || replace(replace(i, '~', '~0'), '/', '~1')) END;
+CREATE OR REPLACE MACRO bq_internal.utc_civil(v TIMESTAMPTZ) AS make_timestamp(epoch_us(v)),
+    (v DATE) AS v, (v TIMESTAMP) AS v, (v TIME) AS v, (v INTERVAL) AS v, (v) AS v;
+CREATE OR REPLACE MACRO bq_internal.local_civil(v TIMESTAMPTZ, zone VARCHAR) AS make_timestamp(bq_timezone_local(epoch_us(v), zone)),
+    (v DATE, zone VARCHAR) AS v, (v TIMESTAMP, zone VARCHAR) AS v, (v TIME, zone VARCHAR) AS v,
+    (v INTERVAL, zone VARCHAR) AS v, (v, zone) AS v;
+CREATE OR REPLACE MACRO bq_internal.datetime_input(v TIMESTAMPTZ) AS v,
+    (v TIMESTAMP) AS v, (v DATE) AS CAST(v AS TIMESTAMP), (v) AS CAST(v AS TIMESTAMP);
+CREATE OR REPLACE MACRO bq_internal.checked_temporal(v) AS
+    list_extract(list_transform([v], lambda t:
+        CASE WHEN t < TIMESTAMP '0001-01-01' OR t > TIMESTAMP '9999-12-31 23:59:59.999999'
+             THEN error('temporal overflow') ELSE t END), 1);
+CREATE OR REPLACE MACRO bq_internal.trunc_civil(v, part, off) AS
+    CASE WHEN off >= 0 THEN CAST(main."+"(date_trunc('week', main."-"(CAST(v AS DATE), to_days(off))), to_days(off)) AS TIMESTAMP)
+         ELSE CAST(date_trunc(part, v) AS TIMESTAMP) END;
+CREATE OR REPLACE MACRO bq_internal.temporal_trunc(v DATE, part VARCHAR, off INTEGER, zone VARCHAR) AS
+    CAST(bq_internal.trunc_civil(CAST(v AS TIMESTAMP), part, off) AS DATE),
+    (v TIMESTAMP, part VARCHAR, off INTEGER, zone VARCHAR) AS bq_internal.trunc_civil(v, part, off),
+    (v TIMESTAMPTZ, part VARCHAR, off INTEGER, zone VARCHAR) AS
+    list_extract(list_transform([struct_pack(us := epoch_us(v), zone := zone)], lambda q:
+        list_extract(list_transform([bq_timezone_local(q.us, q.zone)], lambda local_us:
+            list_extract(list_transform([epoch_us(bq_internal.trunc_civil(make_timestamp(local_us), part, off))], lambda trunc_us:
+                CAST(CAST(make_timestamp(CASE WHEN lower(part) IN ('hour', 'minute')
+                    THEN main."-"(q.us, main."-"(local_us, trunc_us))
+                    ELSE bq_timezone_utc(trunc_us, q.zone) END) AS VARCHAR) || '+00' AS TIMESTAMPTZ)), 1)), 1)), 1);
+CREATE OR REPLACE MACRO bq_internal.temporal_add(v TIMESTAMPTZ, i INTERVAL) AS
+    CAST(CAST(bq_internal.checked_temporal(main."+"(make_timestamp(epoch_us(v)), i)) AS VARCHAR) || '+00' AS TIMESTAMPTZ),
+    (v TIMESTAMP, i INTERVAL) AS bq_internal.checked_temporal(main."+"(v, i)),
+    (v DATE, i INTERVAL) AS CAST(bq_internal.checked_temporal(main."+"(v, i)) AS DATE),
+    (v VARCHAR, i INTERVAL) AS CAST(bq_internal.checked_temporal(main."+"(CAST(v AS DATE), i)) AS DATE);
+CREATE OR REPLACE MACRO bq_internal.temporal_sub(v TIMESTAMPTZ, i INTERVAL) AS
+    CAST(CAST(bq_internal.checked_temporal(main."-"(make_timestamp(epoch_us(v)), i)) AS VARCHAR) || '+00' AS TIMESTAMPTZ),
+    (v TIMESTAMP, i INTERVAL) AS bq_internal.checked_temporal(main."-"(v, i)),
+    (v DATE, i INTERVAL) AS CAST(bq_internal.checked_temporal(main."-"(v, i)) AS DATE),
+    (v VARCHAR, i INTERVAL) AS CAST(bq_internal.checked_temporal(main."-"(CAST(v AS DATE), i)) AS DATE);
 CREATE OR REPLACE MACRO bq_internal."+"(a STRUCT(__bq_bignumeric VARCHAR), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(a.__bq_bignumeric,b.__bq_bignumeric,'add'),
     (a STRUCT(__bq_bignumeric VARCHAR), b BIGINT) AS bq_big_arithmetic(a.__bq_bignumeric,CAST(b AS VARCHAR),'add'),
     (a BIGINT, b STRUCT(__bq_bignumeric VARCHAR)) AS bq_big_arithmetic(CAST(a AS VARCHAR),b.__bq_bignumeric,'add'),
@@ -230,6 +264,10 @@ CREATE OR REPLACE MACRO bq_internal."+"(a STRUCT(__bq_bignumeric VARCHAR), b STR
     (a BIGINT, b BIGINT) AS main."+"(a, b),
     (a TIMESTAMPTZ, b INTERVAL) AS
     CAST(CAST(main."+"(make_timestamp(epoch_us(a)), b) AS VARCHAR) || '+00' AS TIMESTAMPTZ),
+    (a INTERVAL, b TIMESTAMPTZ) AS
+    CAST(CAST(main."+"(make_timestamp(epoch_us(b)), a) AS VARCHAR) || '+00' AS TIMESTAMPTZ),
+    (a INTERVAL, b DATE) AS main."+"(b, a),
+    (a INTERVAL, b TIMESTAMP) AS main."+"(b, a),
     (a DATE, b INTERVAL) AS main."+"(a, b),
     (a TIMESTAMP, b INTERVAL) AS main."+"(a, b),
     (a STRUCT(__bq_bignumeric VARCHAR), b DOUBLE) AS CASE WHEN NOT isfinite(main."+"(CAST(a.__bq_bignumeric AS DOUBLE), b)) AND isfinite(CAST(a.__bq_bignumeric AS DOUBLE)) AND isfinite(b) THEN error('floating point overflow') ELSE main."+"(CAST(a.__bq_bignumeric AS DOUBLE), b) END,
