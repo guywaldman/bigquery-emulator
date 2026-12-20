@@ -19,7 +19,7 @@ struct Args {
     #[cfg(feature = "grpc")]
     #[arg(long, default_value_t = 9060)]
     grpc_port: u16,
-    /// Persist tables and datasets in this DuckDB file.
+    /// Persist tables and datasets in this file.
     #[arg(long)]
     database: Option<PathBuf>,
     /// Map gs://bucket/object to this directory under bucket/object.

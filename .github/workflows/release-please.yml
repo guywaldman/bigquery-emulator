@@ -118,13 +118,16 @@ jobs:
           merge-multiple: true
       - name: Verify assets and image manifests
         run: |
-          version=$(python3 scripts/release.py --verify dist)
-          (cd dist && sha256sum *.zip *.tar.gz > SHA256SUMS && sha256sum --check SHA256SUMS)
+          version=$(python3 scripts/release-assets.py dist)
+          (cd dist && sha256sum --check SHA256SUMS)
           scripts/publish-images.sh assemble "$version" dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-checksums
-          path: dist/SHA256SUMS
+          name: release-generated
+          path: |
+            dist/SHA256SUMS
+            dist/install.sh
+            dist/bigquery-emulator.rb
           if-no-files-found: error
           overwrite: true
           retention-days: 7
@@ -148,7 +151,7 @@ jobs:
           merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: release-checksums
+          name: release-generated
           path: dist
       - name: Attach release assets
         env:
@@ -157,7 +160,7 @@ jobs:
           RELEASE_TAG: ${{ needs.release-please.outputs.tag }}
         run: |
           (cd dist && sha256sum --check SHA256SUMS)
-          gh release upload "$RELEASE_TAG" dist/*.tar.gz dist/*.zip dist/SHA256SUMS --clobber
+          gh release upload "$RELEASE_TAG" dist/*.tar.gz dist/*.zip dist/install.sh dist/SHA256SUMS --clobber
       - name: Assemble and publish images
         env:
           GH_TOKEN: ${{ github.token }}
@@ -187,3 +190,36 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.release-please.outputs.tag }}
         run: gh release edit "$RELEASE_TAG" --draft=false
+
+  update-homebrew:
+    needs: [release-please, publish]
+    if: >-
+      github.event_name == 'push' && github.repository == 'guywaldman/bigquery-emulator' &&
+      github.event.repository.visibility == 'public' &&
+      needs.publish.result == 'success' && !contains(needs.release-please.outputs.tag, '-')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-generated
+          path: generated
+      - name: Update formula
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ needs.release-please.outputs.tag }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo '::notice::Homebrew tap update skipped because HOMEBREW_TAP_TOKEN is not configured'
+            exit 0
+          fi
+          repo=repos/guywaldman/homebrew-tap
+          file=generated/bigquery-emulator.rb
+          sha=$(gh api "$repo/contents/Formula" --jq '.[] | select(.name == "bigquery-emulator.rb" and .type == "file") | .sha')
+          if [ -n "$sha" ] && [ "$sha" = "$(git hash-object "$file")" ]; then
+            echo 'Homebrew formula is already up to date'
+            exit 0
+          fi
+          content=$(base64 -w 0 "$file")
+          jq -n --arg message "Update bigquery-emulator to $RELEASE_TAG" --arg content "$content" --arg sha "$sha" \
+            '{message: $message, content: $content} + (if $sha == "" then {} else {sha: $sha} end)' |
+            gh api --method PUT "$repo/contents/Formula/bigquery-emulator.rb" --input - > /dev/null
