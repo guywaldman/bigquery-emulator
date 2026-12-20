@@ -19,3 +19,25 @@ fn quantified_three_valued_comparisons() {
     let result = engine.query("p", "SELECT [NULL] > ANY ([1],[2],[3]) AS a, [1] > ANY ([1],[NULL],[1]) AS b, [1] > ANY ([0],[NULL],[2]) AS c", &json!({})).unwrap();
     assert_eq!(result.rows, vec![json!({"a":null,"b":null,"c":true})]);
 }
+
+#[test]
+fn quantified_struct_subqueries_compare_by_position() {
+    let e = Engine::open(None).unwrap();
+    let q = "SELECT STRUCT(1, 'a') = ALL (SELECT AS STRUCT 1 AS a, 'a' AS b UNION ALL SELECT AS STRUCT 2, 'b') AS a, STRUCT(NULL) = ANY (SELECT AS STRUCT 1 UNION ALL SELECT AS STRUCT 2) AS b, STRUCT(1) != ALL (SELECT AS STRUCT 2 UNION ALL SELECT AS STRUCT NULL) AS c";
+    assert_eq!(
+        e.query("p", q, &json!({})).unwrap().rows,
+        vec![json!({"a":false,"b":null,"c":null})]
+    );
+    let empty = "SELECT STRUCT(1) = ALL (SELECT AS STRUCT 1 WHERE FALSE) AS v";
+    assert_eq!(
+        e.query("p", empty, &json!({})).unwrap().rows,
+        vec![json!({"v":true})]
+    );
+    let function = "SELECT STRUCT(1) = ANY (SELECT AS STRUCT ABS(-1)) AS v";
+    assert_eq!(
+        e.query("p", function, &json!({})).unwrap().rows,
+        vec![json!({"v":true})]
+    );
+    let invalid = "SELECT STRUCT(1) = ALL (SELECT AS STRUCT 1 UNION ALL SELECT AS STRUCT 'x')";
+    assert!(e.query("p", invalid, &json!({})).is_err());
+}

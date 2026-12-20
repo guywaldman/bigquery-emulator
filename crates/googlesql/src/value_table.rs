@@ -168,10 +168,13 @@ fn field(item: &str, index: usize) -> (&str, String) {
         }
     }
     let name = item.rsplit('.').next().unwrap_or(item);
-    if name
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    if !["NULL", "TRUE", "FALSE"]
+        .iter()
+        .any(|word| name.eq_ignore_ascii_case(word))
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
         (item, name.to_string())

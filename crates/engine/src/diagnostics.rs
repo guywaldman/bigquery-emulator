@@ -36,6 +36,30 @@ pub(crate) fn query(
         return Error::InvalidQuery(message.split_whitespace().collect::<Vec<_>>().join(" "));
     }
 
+    if let Some(line) = text
+        .strip_prefix("Invalid Input Error: ")
+        .and_then(|text| text.lines().next())
+    {
+        for (field, limit) in [
+            ("months", 120_000_i64),
+            ("days", 3_660_000_i64),
+            ("microseconds", 316_224_000_000_000_000_i64),
+        ] {
+            let prefix = format!("Interval field {field} '");
+            let suffix = format!("' is out of range -{limit} to {limit}");
+            if let Some(value) = line
+                .strip_prefix(&prefix)
+                .and_then(|value| value.strip_suffix(&suffix))
+                .and_then(|value| value.parse::<i64>().ok())
+                && !(-limit..=limit).contains(&value)
+            {
+                return Error::InvalidQuery(format!(
+                    "Interval field {field} '{value}' is out of range -{limit} to {limit}"
+                ));
+            }
+        }
+    }
+
     let name = |prefix: &str, suffix: &str| {
         let value = text.strip_prefix(prefix)?.split_once(suffix)?.0;
         if value.is_empty() || !value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {

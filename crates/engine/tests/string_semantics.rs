@@ -283,3 +283,19 @@ fn like_handles_escaped_wildcards_and_binary() {
         json!({"a":true,"b":true,"unicode":true,"bytes":true,"escaped":true,"negated":true,"quantified":true})
     );
 }
+
+#[test]
+fn string_literals_preserve_embedded_nul() {
+    let engine = Engine::open(None).unwrap();
+    let result = engine
+        .query(
+            "p",
+            r"SELECT 'é\x00z' AS value, LENGTH('\x00') AS n, CONCAT('a\u0000','b') AS joined",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        vec![json!({"value":"é\u{0}z", "n":1, "joined":"a\u{0}b"})]
+    );
+}

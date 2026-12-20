@@ -164,3 +164,62 @@ async fn pivot_literal_source_exposes_multiple_aggregate_aliases() {
         }
     }
 }
+
+#[tokio::test]
+async fn pivot_null_value_keeps_name_and_integer_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine.query("p", "CREATE TABLE tp AS SELECT 1 AS x, CAST(NULL AS INT64) AS y, 4 AS z UNION ALL SELECT 2,100,8", &json!({})).unwrap();
+    let app = bq_rest::router(
+        engine,
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let sql = "SELECT * FROM (SELECT x,y,z FROM tp) PIVOT(SUM(z) FOR y IN (100,NULL)) ORDER BY x";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(
+        body["rows"],
+        json!([{"f":[{"v":"1"},{"v":null},{"v":"4"}]},{"f":[{"v":"2"},{"v":"8"},{"v":null}]}])
+    );
+    assert_eq!(body["schema"]["fields"][2]["name"], "NULL");
+    assert_eq!(body["schema"]["fields"][2]["type"], "INTEGER");
+}
+
+#[tokio::test]
+async fn pivot_single_unaliased_null_counts_matching_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let sql = "SELECT * FROM (SELECT x,y FROM UNNEST([STRUCT(1 AS x, CAST(NULL AS INT64) AS y),STRUCT(2,NULL),STRUCT(3,1)])) PIVOT(COUNT(x) FOR y IN (NULL))";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(body["rows"][0]["f"][0]["v"], "2");
+    assert_eq!(body["schema"]["fields"][0]["name"], "NULL");
+    assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
+}

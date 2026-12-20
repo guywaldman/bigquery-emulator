@@ -12,6 +12,7 @@ use duckdb::{
 use std::{error::Error, sync::Arc};
 mod cast;
 mod civil;
+mod interval_literal;
 
 enum Zone {
     Fixed(FixedOffset),
@@ -546,6 +547,46 @@ macro_rules! scalar {
 scalar!(Local, true, false);
 scalar!(Absolute, false, false);
 scalar!(SafeAbsolute, false, true);
+struct CheckInterval;
+impl VArrowScalar for CheckInterval {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Int64; 3],
+            DataType::Boolean,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values: Vec<_> = input
+            .columns()
+            .iter()
+            .map(|a| a.as_any().downcast_ref::<Int64Array>().unwrap())
+            .collect();
+        let mut output = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if values.iter().any(|v| v.is_null(i)) {
+                output.push(None);
+                continue;
+            }
+            for (column, field, limit) in [
+                (0, "months", 120_000_i64),
+                (1, "days", 3_660_000_i64),
+                (2, "microseconds", 316_224_000_000_000_000_i64),
+            ] {
+                let value = values[column].value(i);
+                if !(-limit..=limit).contains(&value) {
+                    return Err(format!(
+                        "Interval field {field} '{value}' is out of range -{limit} to {limit}"
+                    )
+                    .into());
+                }
+            }
+            output.push(Some(true));
+        }
+        Ok(Arc::new(BooleanArray::from(output)))
+    }
+}
+
 struct ParseInterval;
 impl VArrowScalar for ParseInterval {
     type State = ();
@@ -574,7 +615,9 @@ impl VArrowScalar for ParseInterval {
                     days,
                     nanos,
                 } => format!("{months} months {days} days {} microseconds", nanos / 1000),
-                duckdb::types::Value::Text(text) => text,
+                duckdb::types::Value::Text(_) => {
+                    return Err("interval exceeds supported precision".into());
+                }
                 _ => return Err("invalid interval".into()),
             };
             output.push(Some(text));
@@ -678,6 +721,8 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     cast::install(db)?;
     civil::install(db)?;
     db.register_scalar_function::<ParseInterval>("bq_parse_interval")?;
+    db.register_scalar_function::<CheckInterval>("bq_interval_check")?;
+    db.register_scalar_function::<interval_literal::ParseLiteral>("bq_parse_interval_literal")?;
     db.register_scalar_function::<JustifyHours>("bq_justify_hours")?;
     db.register_scalar_function::<JustifyDays>("bq_justify_days")?;
     db.register_scalar_function::<JustifyInterval>("bq_justify_interval")?;

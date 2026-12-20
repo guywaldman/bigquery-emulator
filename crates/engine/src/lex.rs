@@ -710,6 +710,8 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
         Other,
         Big,
         Float,
+        Array,
+        FloatArray,
         Range,
     }
     let kinds: Vec<_> = (0..stmt.column_count())
@@ -731,6 +733,11 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
                     OrderingKind::Range
                 }
                 LogicalTypeId::Float | LogicalTypeId::Double => OrderingKind::Float,
+                LogicalTypeId::List => match ty.child(0).id() {
+                    LogicalTypeId::Float | LogicalTypeId::Double => OrderingKind::FloatArray,
+                    LogicalTypeId::Struct | LogicalTypeId::List => OrderingKind::Other,
+                    _ => OrderingKind::Array,
+                },
                 _ => OrderingKind::Other,
             }
         })
@@ -740,7 +747,10 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
     }
     let tokens = tokens(sql, false);
     if !tokens.first()?.text.eq_ignore_ascii_case("SELECT")
-        || tokens.iter().any(|t| !t.quoted && t.text == ";")
+        || tokens
+            .iter()
+            .enumerate()
+            .any(|(i, t)| !t.quoted && t.text == ";" && i + 1 != tokens.len())
         || tokens
             .get(1)
             .is_some_and(|t| t.text.eq_ignore_ascii_case("DISTINCT"))
@@ -762,7 +772,22 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
             return None;
         }
         index += 1;
-        sources.push(&sql[name.start..name.end]);
+        let mut last = name;
+        while tokens.get(index).is_some_and(|t| t.text == ".") {
+            let field = tokens.get(index + 1)?;
+            if !field.quoted
+                && !field
+                    .text
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+            {
+                return None;
+            }
+            last = field;
+            index += 2;
+        }
+        sources.push(&sql[name.start..last.end]);
         let name = if tokens
             .get(index)
             .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case("AS"))
@@ -772,7 +797,7 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
             index += 1;
             alias
         } else {
-            name
+            last
         };
         names.push(&name.text);
         match tokens.get(index)? {
@@ -816,10 +841,33 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
         {
             return None;
         }
+        let mut last = key;
+        while tokens.get(i + 1).is_some_and(|t| t.text == ".") {
+            let field = tokens.get(i + 2)?;
+            if !field.quoted
+                && !field
+                    .text
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+            {
+                return None;
+            }
+            last = field;
+            i += 2;
+        }
+        let key_end = last.end;
+        let qualified = key_end != key.end;
         let matches = names
             .iter()
             .enumerate()
-            .filter(|(_, name)| name.eq_ignore_ascii_case(&key.text))
+            .filter(|(index, name)| {
+                if qualified {
+                    sources[*index].eq_ignore_ascii_case(&sql[key.start..key_end])
+                } else {
+                    name.eq_ignore_ascii_case(&last.text)
+                }
+            })
             .map(|(i, _)| i)
             .collect::<Vec<_>>();
         let computed = tokens.get(i + 1).is_some_and(|t| t.text == "(");
@@ -856,7 +904,7 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
         }
         if !computed && matches.len() == 1 && kinds[matches[0]] != OrderingKind::Other {
             let source = sources[matches[0]];
-            let mut end = key.end;
+            let mut end = key_end;
             let arithmetic = if kinds[matches[0]] == OrderingKind::Big {
                 match (tokens.get(i + 1), tokens.get(i + 2)) {
                     (Some(op), Some(value))
@@ -886,7 +934,7 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
                 let direction = if desc { "DESC" } else { "ASC" };
                 let lower_nulls = if desc { "LAST" } else { "FIRST" };
                 let upper_nulls = if desc { "FIRST" } else { "LAST" };
-                let null_index = if end == key.end { i + 1 } else { i + 2 };
+                let null_index = if end == key_end { i + 1 } else { i + 2 };
                 let whole_nulls = if tokens
                     .get(null_index)
                     .is_some_and(|t| t.text.eq_ignore_ascii_case("NULLS"))
@@ -913,6 +961,18 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
                 format!(
                     "bq_internal.big_scaled({})",
                     arithmetic.as_deref().unwrap_or(source)
+                )
+            } else if matches!(
+                kinds[matches[0]],
+                OrderingKind::Array | OrderingKind::FloatArray
+            ) {
+                let finite = if kinds[matches[0]] == OrderingKind::FloatArray {
+                    ", finite := NOT coalesce(isnan(__bq_item), false)"
+                } else {
+                    ""
+                };
+                format!(
+                    "list_transform({source}, lambda __bq_item: struct_pack(present := __bq_item IS NOT NULL{finite}, value := __bq_item))"
                 )
             } else {
                 let direction = if tokens
@@ -955,6 +1015,7 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
         }
         match tokens.get(i) {
             None => break,
+            Some(t) if !t.quoted && t.text == ";" && i + 1 == tokens.len() => break,
             Some(t) if !t.quoted && t.text == "," => i += 1,
             Some(t)
                 if !t.quoted

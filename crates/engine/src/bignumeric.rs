@@ -3,7 +3,9 @@ use std::{error::Error, sync::Arc};
 use duckdb::{
     Connection,
     arrow::{
-        array::{Array, Float64Array, Int64Array, RecordBatch, StringArray, StructArray},
+        array::{
+            Array, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, StructArray,
+        },
         datatypes::{DataType, Field, Fields},
     },
     vscalar::arrow::{ArrowFunctionSignature, VArrowScalar},
@@ -12,6 +14,57 @@ use num_bigint::{BigInt, Sign};
 
 struct Arithmetic;
 struct NumericSquare;
+struct Angle;
+impl VArrowScalar for Angle {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8, DataType::Boolean, DataType::Boolean],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let degrees = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        let numeric = input
+            .column(2)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        // Keep guard digits before rounding to the output scale.
+        let pi = BigInt::parse_bytes(b"3141592653589793238462643383279502884197169399375105820974944592307816406286208998628034825342117067982148086513282306647093844609550582231725359408128481117450284102701938521105559", 10).unwrap();
+        let scale = BigInt::from(10u8).pow(180);
+        let mut out = Vec::with_capacity(values.len());
+        for i in 0..values.len() {
+            if values.is_null(i) || degrees.is_null(i) || numeric.is_null(i) {
+                out.push(None);
+                continue;
+            }
+            let n = parse_scaled(values.value(i), false).ok_or("invalid numeric value")?;
+            let (numerator, denominator) = if degrees.value(i) {
+                (n * 180 * &scale, pi.clone())
+            } else {
+                (n * &pi, BigInt::from(180) * &scale)
+            };
+            let unit = if numeric.value(i) {
+                BigInt::from(10u8).pow(29)
+            } else {
+                BigInt::from(1)
+            };
+            let result = rounded(numerator, &(denominator * &unit)) * unit;
+            out.push(Some(result.to_string()));
+        }
+        Ok(Arc::new(StringArray::from(out)))
+    }
+}
 impl VArrowScalar for NumericSquare {
     type State = ();
     fn signatures() -> Vec<ArrowFunctionSignature> {
@@ -392,6 +445,7 @@ fn rounded(n: BigInt, d: &BigInt) -> BigInt {
 }
 
 pub fn install(db: &Connection) -> duckdb::Result<()> {
+    db.register_scalar_function::<Angle>("bq_numeric_angle")?;
     db.register_scalar_function::<NumericSquare>("bq_numeric_square")?;
     db.register_scalar_function::<NumericProduct>("bq_numeric_product")?;
     db.register_scalar_function::<NumericBinaryStats>("bq_numeric_binary_stats")?;

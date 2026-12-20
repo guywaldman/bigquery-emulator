@@ -384,6 +384,8 @@ async fn string_agg_preserves_binary_values() {
     for sql in [
         "SELECT STRING_AGG(b'a', CAST(NULL AS BYTES))",
         "SELECT STRING_AGG('a', CAST(NULL AS STRING))",
+        "SELECT STRING_AGG('a', NULL)",
+        "SELECT STRING_AGG(b'a', NULL)",
     ] {
         let (status, body) = query(&app, sql).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{sql}: {body}");

@@ -32,6 +32,7 @@ mod grouping_ordinals;
 mod grouping_projection;
 mod handler_scope;
 mod implicit_correlated_unnest;
+mod interval_expression;
 mod lexer;
 mod literals;
 mod match_recognize;
@@ -149,7 +150,7 @@ pub fn translate_typed(
             .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
     });
     let sql = query_blocks::rewrite(sql, struct_star::rewrite)?;
-    let sql = group_rows::rewrite(&sql)?;
+    let sql = group_rows::rewrite_scoped(&sql)?;
     let sql = query_blocks::rewrite(&sql, rewrite_aliases)?;
     let sql = grouping_ordinals::rewrite(&sql)?;
     let sql = query_blocks::rewrite(&sql, grouping_projection::rewrite)?;
@@ -332,7 +333,16 @@ pub fn translate_typed(
                 out.push_str("')");
             } else {
                 let decoded = literals::decode_string(&value, c, raw_string)?;
-                let literal = format!("'{}'", decoded.replace('\'', "''"));
+                let literal = if decoded.contains('\0') {
+                    use core::fmt::Write;
+                    let mut hex = String::with_capacity(decoded.len() * 2);
+                    for byte in decoded.bytes() {
+                        write!(hex, "{byte:02x}").map_err(|_| "invalid string literal")?;
+                    }
+                    format!("decode(from_hex('{hex}'))")
+                } else {
+                    format!("'{}'", decoded.replace('\'', "''"))
+                };
                 if let Some(zone) = default_time_zone.as_ref()
                     && out.trim_end().ends_with("TIMESTAMPTZ")
                 {
@@ -628,6 +638,9 @@ pub fn translate_typed(
                     }
                     "COUNTIF" => out.push_str("COUNT_IF"),
                     "GENERATE_ARRAY" => out.push_str("bq_internal.generate_array"),
+                    "NEW_UUID" if chars[i..].iter().find(|c| !c.is_whitespace()) == Some(&'(') => {
+                        out.push_str("main.uuid")
+                    }
                     "EXCEPT" if out.trim_end().ends_with('*') => out.push_str("EXCLUDE"),
                     _ => out.push_str(&word),
                 };
@@ -1132,6 +1145,109 @@ fn rewrite_typed_array(
     Ok(None)
 }
 
+#[inline(never)]
+fn rewrite_collated_aggregate(
+    upper: &str,
+    chars: &[char],
+    open: usize,
+    depth: usize,
+    names: &mut RewriteNames<'_>,
+) -> Result<Option<(String, usize)>, &'static str> {
+    if matches!(upper, "STRING_AGG" | "ARRAY_AGG") && chars.get(open) == Some(&'(') {
+        let (args, end) = function_args(chars, open)?;
+        if let [arg] = args.as_slice()
+            && let Some(rest) = arg.trim().get(8..)
+            && arg
+                .trim()
+                .get(..8)
+                .is_some_and(|v| v.eq_ignore_ascii_case("DISTINCT"))
+            && let Some((value, spec)) = functions::unwrap_collation(rest.trim())
+        {
+            let value = rewrite_functions_nested(&value, depth + 1, names)?;
+            let input = if upper == "STRING_AGG" {
+                format!("list_filter(list({value}), lambda __value: __value IS NOT NULL)")
+            } else {
+                format!("list({value})")
+            };
+            let rows = format!(
+                "list_transform({input}, lambda __value: struct_pack(v := __value, k := bq_collation_key(__value, {spec})))"
+            );
+            let values = format!(
+                "list_transform([{rows}], lambda __rows: list_transform([list_select(__rows, list_grade_up(list_transform(__rows, lambda __item: __item.k)))], lambda __sorted: list_transform(list_filter(__sorted, lambda __item, __i: __i = 1 OR __item.k IS DISTINCT FROM __sorted[__i - 1].k), lambda __item: __item.v))[1])[1]"
+            );
+            let result = if upper == "STRING_AGG" {
+                format!("bq_aggregate_strings({values})")
+            } else {
+                values
+            };
+            return Ok(Some((
+                format!("(CASE WHEN bq_collation_key('', {spec}) IS NOT NULL THEN {result} END)"),
+                end,
+            )));
+        }
+    }
+    if matches!(upper, "MIN" | "MAX") && chars.get(open) == Some(&'(') {
+        let (args, end) = function_args(chars, open)?;
+        if let [arg] = args.as_slice()
+            && let Some((value, spec)) = functions::unwrap_collation(arg)
+            && value.trim().split('.').all(|name| {
+                let mut chars = name.chars();
+                chars
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+        {
+            let value = rewrite_functions_nested(&value, depth + 1, names)?;
+            let aggregate = if upper == "MIN" { "arg_min" } else { "arg_max" };
+            let mut window_end = recursive_sets::skip_trivia(chars, end)?;
+            let window = if chars.get(window_end..window_end + 4).is_some_and(|word| {
+                word.iter()
+                    .copied()
+                    .map(|c| c.to_ascii_uppercase())
+                    .eq("OVER".chars())
+            }) && chars
+                .get(window_end + 4)
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != '_')
+            {
+                window_end = recursive_sets::skip_trivia(chars, window_end + 4)?;
+                let start = window_end;
+                if chars.get(window_end) == Some(&'(') {
+                    window_end = crate::lexer::parenthesis_end(chars, window_end)?;
+                } else if matches!(chars.get(window_end), Some('`' | '"')) {
+                    window_end =
+                        skip_quoted(chars, window_end).ok_or("unterminated window name")?;
+                } else {
+                    while chars
+                        .get(window_end)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    {
+                        window_end += 1;
+                    }
+                }
+                if start == window_end {
+                    return Err("invalid window specification");
+                }
+                let body: String = chars[start..window_end].iter().collect();
+                format!(
+                    " OVER {}",
+                    rewrite_functions_nested(&body, depth + 1, names)?
+                )
+            } else {
+                window_end = end;
+                String::new()
+            };
+            return Ok(Some((
+                format!(
+                    "(CASE WHEN bq_collation_key('', {spec}) IS NOT NULL THEN {aggregate}({value}, bq_collation_key({value}, {spec})){window} END)"
+                ),
+                window_end,
+            )));
+        }
+    }
+    Ok(None)
+}
+
 fn rewrite_functions_mode(
     sql: &str,
     depth: usize,
@@ -1596,27 +1712,45 @@ fn rewrite_functions_mode(
                     let first: String = chars[unit..unit_end].iter().collect();
                     let connector: String = chars[to..to_end].iter().collect();
                     let last: String = chars[finish..finish_end].iter().collect();
+                    let interval_fields = ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"];
+                    let start = interval_fields
+                        .iter()
+                        .position(|field| first.eq_ignore_ascii_case(field));
+                    let end = interval_fields
+                        .iter()
+                        .position(|field| last.eq_ignore_ascii_case(field));
                     if connector.eq_ignore_ascii_case("TO")
-                        && ((first.eq_ignore_ascii_case("YEAR")
-                            && (last.eq_ignore_ascii_case("SECOND")
-                                || last.eq_ignore_ascii_case("MONTH")))
-                            || (first.eq_ignore_ascii_case("DAY")
-                                && last.eq_ignore_ascii_case("SECOND"))
-                            || (first.eq_ignore_ascii_case("HOUR")
-                                && last.eq_ignore_ascii_case("SECOND")))
+                        && start.zip(end).is_some_and(|(a, b)| a < b)
                     {
                         let literal: String = chars[sign..literal_end].iter().collect();
-                        let value = if last.eq_ignore_ascii_case("MONTH") {
-                            format!("{literal} || ' 0 0:0:0'")
-                        } else if first.eq_ignore_ascii_case("DAY") {
-                            format!("'0-0 ' || {literal}")
-                        } else if first.eq_ignore_ascii_case("HOUR") {
-                            format!("'0-0 0 ' || {literal}")
-                        } else {
-                            literal
-                        };
-                        out.push_str(&format!("CAST(bq_parse_interval({value}) AS INTERVAL)"));
+                        out.push_str(&format!("CAST(bq_parse_interval_literal({literal}, '{first}', '{last}') AS INTERVAL)"));
                         i = finish_end;
+                        continue;
+                    }
+                }
+                if !matches!(chars.get(sign), Some('\'' | '"'))
+                    && let Some(unit) = interval_expression::end(&chars, sign)?
+                {
+                    let expression: String = chars[sign..unit].iter().collect();
+                    let mut unit_end = unit;
+                    while chars.get(unit_end).is_some_and(|c| c.is_ascii_alphabetic()) {
+                        unit_end += 1;
+                    }
+                    let unit_name: String = chars[unit..unit_end].iter().collect();
+                    if !interval_expression::native_constant(&expression, &unit_name) {
+                        out.push_str(
+                            "bq_internal.`checked_interval`(INTERVAL (bq_internal.`interval_int`(",
+                        );
+                        out.extend(chars[i..sign].iter());
+                        out.push_str(&rewrite_functions_nested(
+                            expression.trim(),
+                            depth + 1,
+                            names,
+                        )?);
+                        out.push_str(")) ");
+                        out.push_str(&unit_name);
+                        out.push(')');
+                        i = unit_end;
                         continue;
                     }
                 }
@@ -1779,6 +1913,13 @@ fn rewrite_functions_mode(
                 i = end;
                 continue;
             }
+            if let Some((replacement, end)) =
+                rewrite_collated_aggregate(&upper, &chars, open, depth, names)?
+            {
+                out.push_str(&replacement);
+                i = end;
+                continue;
+            }
             if upper == "COUNT" && chars.get(open) == Some(&'(') {
                 let (args, end) = function_args(&chars, open)?;
                 if let [arg] = args.as_slice()
@@ -1866,12 +2007,25 @@ fn rewrite_functions_mode(
                         | "POWER"
                         | "SINH"
                         | "COSH"
+                        | "SIN"
+                        | "COS"
+                        | "TAN"
+                        | "RADIANS"
+                        | "DEGREES"
                 )
             {
                 let (args, end) = function_args(&chars, open)?;
                 let args = args
                     .iter()
-                    .map(|arg| rewrite_functions_nested(arg, depth + 1, names))
+                    .map(|arg| {
+                        if matches!(upper.as_str(), "RADIANS" | "DEGREES")
+                            && arg.trim().eq_ignore_ascii_case("NULL")
+                        {
+                            Ok("CAST(NULL AS DOUBLE)".to_string())
+                        } else {
+                            rewrite_functions_nested(arg, depth + 1, names)
+                        }
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 let safe = out
                     .get(out.len().saturating_sub(5)..)
@@ -2603,6 +2757,7 @@ fn rewrite_functions_mode(
                     && !matches!(
                         upper.as_str(),
                         "JSON_OBJECT"
+                            | "CONCAT"
                             | "ARRAY_ZIP"
                             | "ENCODE_VECTOR"
                             | "EUCLIDEAN_DISTANCE"
@@ -3762,7 +3917,7 @@ fn rewrite_function_dispatch(
                 "(SELECT CASE WHEN __bq_repeat.v IS NULL OR __bq_repeat.n IS NULL THEN NULL WHEN __bq_repeat.n < 0 THEN error('repeat count cannot be negative') WHEN __bq_repeat.size = 0 THEN __bq_repeat.v WHEN __bq_repeat.n > 10485760 // greatest(__bq_repeat.size, 1) THEN error('repeat output too large') ELSE repeat(__bq_repeat.v, __bq_repeat.n) END FROM (SELECT v, n, CASE WHEN typeof(v) = 'BLOB' THEN octet_length(v::BLOB) ELSE strlen(v::VARCHAR) END AS size FROM (SELECT {value} AS v, {count} AS n)) AS __bq_repeat)"
             )
         }
-        ("CONCAT", [value]) => format!("bq_internal.`concat_one`({value})"),
+        ("CONCAT", [value]) => concat_argument(value),
         ("CONCAT", [_, _, ..]) => {
             if args
                 .iter()
@@ -3791,7 +3946,7 @@ fn rewrite_function_dispatch(
                         if value.trim().eq_ignore_ascii_case("NULL") {
                             null.clone()
                         } else {
-                            format!("__bq_concat.c{index}")
+                            concat_argument(&format!("__bq_concat.c{index}"))
                         }
                     })
                     .collect();
@@ -3801,6 +3956,7 @@ fn rewrite_function_dispatch(
                     values.join(") || (")
                 )
             } else {
+                let args: Vec<_> = args.iter().map(|arg| concat_argument(arg)).collect();
                 format!("(({}))", args.join(") || ("))
             }
         }
@@ -4069,7 +4225,7 @@ fn rewrite_function_dispatch(
                     result = format!("main.`+`({result}, {}({value}))", funcs[index]);
                 }
             }
-            result
+            format!("bq_internal.`checked_interval`({result})")
         }
         ("APPLY", [value, lambda]) => {
             let (parameter, body) = lambda.split_once("->").ok_or("APPLY requires a lambda")?;
@@ -4705,6 +4861,11 @@ fn rewrite_function_dispatch(
             format!("bq_internal.`json_value_array`({value}, '$')")
         }
         ("JSON_VALUE_ARRAY" | "JSON_EXTRACT_STRING_ARRAY", [value, path]) => {
+            let path = if upper == "JSON_EXTRACT_STRING_ARRAY" {
+                format!("bq_json_legacy_path({path})")
+            } else {
+                path.clone()
+            };
             format!("bq_internal.`json_value_array`({value}, {path})")
         }
         (
@@ -4875,6 +5036,11 @@ fn rewrite_function_dispatch(
             )
         }
         ("JSON_VALUE" | "JSON_EXTRACT_SCALAR", [value, path]) => {
+            let path = if upper == "JSON_EXTRACT_SCALAR" {
+                format!("bq_json_legacy_path({path})")
+            } else {
+                path.clone()
+            };
             format!("bq_internal.`json_value`({value}, {path})")
         }
         ("JSON_QUERY", [value, path]) => {
@@ -4886,7 +5052,7 @@ fn rewrite_function_dispatch(
             format!("bq_internal.`json_query_mode`({value}, {path})")
         }
         ("JSON_EXTRACT", [value, path]) => {
-            format!("bq_internal.`json_query`({value}, {path})")
+            format!("bq_internal.`json_query`({value}, bq_json_legacy_path({path}))")
         }
         ("LAX_INT64", [value]) => format!("bq_internal.`lax_int64`({value})"),
         ("JSON_FLATTEN", [value]) => format!("bq_internal.`json_flatten`({value})"),
@@ -4895,6 +5061,11 @@ fn rewrite_function_dispatch(
             format!("bq_internal.`json_query_array`({value}, '$')")
         }
         ("JSON_QUERY_ARRAY" | "JSON_EXTRACT_ARRAY", [value, path]) => {
+            let path = if upper == "JSON_EXTRACT_ARRAY" {
+                format!("bq_json_legacy_path({path})")
+            } else {
+                path.clone()
+            };
             format!("bq_internal.`json_query_array`({value}, {path})")
         }
         ("EXTRACT", [arg]) => {
@@ -5193,6 +5364,13 @@ fn rewrite_function_dispatch(
             }
         }
         ("STRING_AGG" | "ARRAY_CONCAT_AGG", args) if !args.is_empty() => {
+            if upper == "STRING_AGG"
+                && args
+                    .get(1)
+                    .is_some_and(|arg| arg.trim().eq_ignore_ascii_case("NULL"))
+            {
+                return Err("Illegal NULL separator in STRING_AGG");
+            }
             let joined = args.join(",");
             let limit = clause(&joined, "LIMIT");
             let (body, n) = limit.unwrap_or((&joined, ""));
@@ -5253,6 +5431,13 @@ fn rewrite_function_dispatch(
                 } else {
                     String::new()
                 };
+                if upper == "STRING_AGG"
+                    && rest
+                        .first()
+                        .is_some_and(|arg| arg.trim().eq_ignore_ascii_case("NULL"))
+                {
+                    return Err("Illegal NULL separator in STRING_AGG");
+                }
                 if rest.len() > 1
                     || (upper == "ARRAY_CONCAT_AGG" && (!rest.is_empty() || starts_distinct(value)))
                 {
@@ -5356,6 +5541,35 @@ fn kll_named_argument<'a>(arg: &'a str, expected: &str) -> Result<&'a str, &'sta
 }
 
 #[inline(never)]
+fn concat_argument(value: &str) -> String {
+    let value = value.trim();
+    for name in [
+        "bq_internal.`string_cast`",
+        "bq_internal.`safe_string_cast`",
+    ] {
+        if value
+            .get(..name.len())
+            .is_some_and(|part| part.eq_ignore_ascii_case(name))
+        {
+            let chars: Vec<char> = value.chars().collect();
+            let open = name.chars().count();
+            if chars.get(open) == Some(&'(')
+                && crate::lexer::parenthesis_end(&chars, open).ok() == Some(chars.len())
+            {
+                return value.to_string();
+            }
+        }
+    }
+    if let Some(zone) = time_zone::sql() {
+        format!(
+            "list_extract(list_transform([({value})], lambda __bq_concat_value: CASE WHEN typeof(__bq_concat_value) = 'TIMESTAMP WITH TIME ZONE' THEN cast_to_type(bq_format_timestamp_zone(epoch_us(TRY_CAST(__bq_concat_value AS TIMESTAMPTZ)), {zone}), bq_internal.`concat_one`(__bq_concat_value)) ELSE bq_internal.`concat_one`(__bq_concat_value) END), 1)"
+        )
+    } else {
+        format!("bq_internal.`concat_one`({value})")
+    }
+}
+
+#[inline(never)]
 fn percentile_argument(value: &str) -> String {
     let value = value.trim();
     if value.contains(['.', 'e', 'E']) && value.parse::<f64>().is_ok() {
@@ -5379,6 +5593,19 @@ fn rewrite_cast(
         if let Some((value, typ)) = clause(&raw_arg, "AS") {
             let typ = typ.trim();
             let upper_type = typ.to_ascii_uppercase();
+            if upper_type == "INTERVAL" {
+                let value = rewrite_functions_nested(value.trim(), depth + 1, names)?;
+                let binding = names.get(false)?;
+                let parsed =
+                    format!("CAST(bq_parse_interval(CAST({binding} AS VARCHAR)) AS INTERVAL)");
+                let parsed = if upper == "SAFE_CAST" {
+                    format!("TRY({parsed})")
+                } else {
+                    parsed
+                };
+                out.push_str(&format!("list_extract(list_transform([{value}], lambda {binding}: CASE WHEN typeof({binding}) = 'INTERVAL' THEN CAST({binding} AS INTERVAL) ELSE {parsed} END), 1)"));
+                return Ok(Some(end));
+            }
             if upper_type.starts_with("MAP<") && upper_type.ends_with('>') {
                 let target = structured_type(typ, 0)?;
                 if value.trim().eq_ignore_ascii_case("NULL") {

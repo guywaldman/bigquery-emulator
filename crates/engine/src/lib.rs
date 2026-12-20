@@ -308,6 +308,7 @@ pub fn cacheable_query(sql: &str) -> bool {
                     | "SESSION_USER"
                     | "RAND"
                     | "GENERATE_UUID"
+                    | "NEW_UUID"
                     | "ERROR"
             )
         {

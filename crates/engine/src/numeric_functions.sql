@@ -347,3 +347,10 @@ CREATE OR REPLACE MACRO bq_internal.stddev_samp_checked
     (n DECIMAL(38,9)) AS sqrt(bq_internal.variance_samp_checked(n)),
     (n STRUCT(__bq_bignumeric VARCHAR)) AS sqrt(bq_internal.variance_samp_checked(n)),
     (n) AS main.stddev_samp(n);
+CREATE OR REPLACE MACRO bq_internal.interval_int(value BIGINT) AS value;
+CREATE OR REPLACE MACRO bq_internal.checked_interval(value INTERVAL) AS
+    list_extract(list_transform([value], lambda v:
+        CASE WHEN v IS NULL THEN NULL
+             WHEN bq_interval_check(date_part('year', v) * 12 + date_part('month', v),
+                 date_part('day', v), date_part('hour', v) * 3600000000 + date_part('minute', v) * 60000000 + date_part('microsecond', v))
+             THEN v END), 1);

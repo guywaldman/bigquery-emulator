@@ -28,7 +28,25 @@ fn model(format: &str, kind: &str, output: bool) -> Result<Model, Box<dyn Error>
             ("AM", "%p", "meridian"),
             ("PM", "%p", "meridian"),
         ];
-        if rest.get(..2).is_some_and(|s| s.eq_ignore_ascii_case("FF"))
+        let text_element = ["MONTH", "MON", "DAY", "DY"].into_iter().find(|token| {
+            rest.get(..token.len())
+                .is_some_and(|part| part.eq_ignore_ascii_case(token))
+        });
+        if output && let Some(token) = text_element {
+            if kind == "TIME" {
+                return Err("Invalid temporal format model".into());
+            }
+            let original = &rest[..token.len()];
+            let case = if original.as_bytes()[0].is_ascii_lowercase() {
+                "lower"
+            } else if original.as_bytes()[1].is_ascii_lowercase() {
+                "title"
+            } else {
+                "upper"
+            };
+            result.push_str(&format!("{{{token}_{case}}}"));
+            rest = &rest[token.len()..];
+        } else if rest.get(..2).is_some_and(|s| s.eq_ignore_ascii_case("FF"))
             && rest.len() >= 3
             && matches!(rest.as_bytes()[2], b'1'..=b'6')
         {
@@ -210,6 +228,23 @@ fn format_value(
         return Ok(datetime.format(&model.format).to_string());
     }
     let mut format = model.format.clone();
+    for (element, pattern) in [("MONTH", "%B"), ("MON", "%b"), ("DAY", "%A"), ("DY", "%a")] {
+        for case in ["lower", "title", "upper"] {
+            let marker = format!("{{{element}_{case}}}");
+            if format.contains(&marker) {
+                let mut name = datetime.format(pattern).to_string();
+                if case == "lower" {
+                    name.make_ascii_lowercase();
+                } else if case == "upper" {
+                    name.make_ascii_uppercase();
+                }
+                if element == "DAY" {
+                    name = format!("{name:<9}");
+                }
+                format = format.replace(&marker, &name);
+            }
+        }
+    }
     if let Some(digits) = model.fraction {
         let fraction = datetime.nanosecond() / 10_u32.pow(9 - digits);
         format = format.replace(

@@ -475,3 +475,17 @@ fn scalar_parameter_formats_and_safe_errors() {
         assert_eq!(error.to_string(), format!("Invalid {typ} parameter value"));
     }
 }
+
+#[test]
+fn interval_parameters_enforce_component_bounds() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    for value in [
+        "10000-1 0 0:0:0",
+        "0-0 3660001 0:0:0",
+        "P10000Y1M",
+        "P3660001D",
+    ] {
+        let config = json!({"queryParameters":[{"name":"i","parameterType":{"type":"INTERVAL"},"parameterValue":{"value":value}}]});
+        assert!(engine.query("p", "SELECT @i", &config).is_err(), "{value}");
+    }
+}

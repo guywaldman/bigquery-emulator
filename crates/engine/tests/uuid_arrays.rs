@@ -27,3 +27,20 @@ fn approx_top_count_has_signed_count() {
         vec![json!({"typ":"ARRAY<STRUCT<`value` UUID, count INT64>>", "n":2})]
     );
 }
+
+#[test]
+fn new_uuid_returns_fresh_typed_values() {
+    let engine = Engine::open(None).unwrap();
+    let result = engine.query("p", "SELECT TYPEOF(NEW_UUID()) AS typ, REGEXP_CONTAINS(CAST(NEW_UUID() AS STRING), r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$') AS valid, (SELECT COUNT(DISTINCT NEW_UUID()) FROM UNNEST([1,2,3])) AS n", &json!({})).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![json!({"typ":"UUID", "valid":true, "n":3})]
+    );
+    let first = engine
+        .query("p", "SELECT CAST(NEW_UUID() AS STRING) AS v", &json!({}))
+        .unwrap();
+    let second = engine
+        .query("p", "SELECT CAST(NEW_UUID() AS STRING) AS v", &json!({}))
+        .unwrap();
+    assert_ne!(first.rows[0]["v"], second.rows[0]["v"]);
+}

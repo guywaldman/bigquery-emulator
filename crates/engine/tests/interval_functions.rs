@@ -378,3 +378,53 @@ fn gap_fill_physical_and_subquery_sources() {
         );
     }
 }
+
+#[test]
+fn cast_interval_string_and_invalid_inputs() {
+    let e = Engine::open(None).unwrap();
+    let q = "SELECT EXTRACT(MONTH FROM CAST('1-2' AS INTERVAL)) AS m, EXTRACT(HOUR FROM SAFE_CAST('PT1H2M' AS INTERVAL)) AS h, SAFE_CAST('1' AS INTERVAL) IS NULL AS a, SAFE_CAST('P1' AS INTERVAL) IS NULL AS b, CAST(INTERVAL 1 DAY AS INTERVAL) = INTERVAL 1 DAY AS c";
+    assert_eq!(
+        e.query("p", q, &json!({})).unwrap().rows,
+        vec![json!({"m":2,"h":1,"a":true,"b":true,"c":true})]
+    );
+    assert!(
+        e.query("p", "SELECT CAST('1' AS INTERVAL)", &json!({}))
+            .is_err()
+    );
+}
+
+#[test]
+fn compound_interval_literal_ranges() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT CAST(INTERVAL '-20 30' MONTH TO DAY AS STRING) a, CAST(INTERVAL '8 -20 17' MONTH TO HOUR AS STRING) b, CAST(INTERVAL '2-11 28 16:15' YEAR TO MINUTE AS STRING) c, CAST(INTERVAL '28 16' DAY TO HOUR AS STRING) d, CAST(INTERVAL '-16:15' HOUR TO MINUTE AS STRING) e, CAST(INTERVAL '-15:14.25' MINUTE TO SECOND AS STRING) f";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            json!({"a":"-1-8 30 0:0:0", "b":"0-8 -20 17:0:0", "c":"2-11 28 16:15:0", "d":"0-0 28 16:0:0", "e":"0-0 0 -16:15:0", "f":"0-0 0 -0:15:14.25"})
+        ]
+    );
+    for sql in [
+        "SELECT INTERVAL '1 2 3' MONTH TO DAY",
+        "SELECT INTERVAL '1:60' HOUR TO MINUTE",
+        "SELECT INTERVAL '1:2:3:4' HOUR TO SECOND",
+    ] {
+        assert!(e.query("p", sql, &json!({})).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn compound_interval_bounds_and_leading_minutes() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT CAST(INTERVAL '-100:14' MINUTE TO SECOND AS STRING) AS m, CAST(INTERVAL '2000000:0:0' HOUR TO SECOND AS STRING) AS h";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(r.rows[0]["m"], "0-0 0 -1:40:14");
+    assert_eq!(r.rows[0]["h"], "0-0 0 2000000:0:0");
+    for sql in [
+        "SELECT INTERVAL '10000-1 0' YEAR TO DAY",
+        "SELECT INTERVAL '0 3660001' MONTH TO DAY",
+        "SELECT INTERVAL '87840000:0:1' HOUR TO SECOND",
+    ] {
+        assert!(e.query("p", sql, &json!({})).is_err(), "{sql}");
+    }
+}

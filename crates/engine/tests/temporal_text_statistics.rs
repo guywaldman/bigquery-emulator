@@ -116,3 +116,15 @@ fn having_comparison_on_null_avg() {
     let result = engine.query("p", sql, &json!({})).unwrap();
     assert!(result.rows.is_empty());
 }
+
+#[test]
+fn temporal_cast_named_format_elements() {
+    let engine = Engine::open(None).unwrap();
+    let q = "SELECT CAST(DATE '2026-04-28' AS STRING FORMAT 'DAY|Day|day|DY|Dy|dy') AS d, CAST(DATE '2026-04-28' AS STRING FORMAT 'MONTH|Month|month|MON|Mon|mon') AS m, SAFE_CAST(TIME '12:00:00' AS STRING FORMAT 'DAY') AS bad";
+    assert_eq!(
+        engine.query("p", q, &json!({})).unwrap().rows,
+        vec![
+            json!({"d":"TUESDAY  |Tuesday  |tuesday  |TUE|Tue|tue", "m":"APRIL|April|april|APR|Apr|apr", "bad":null})
+        ]
+    );
+}

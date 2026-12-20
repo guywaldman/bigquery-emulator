@@ -409,7 +409,12 @@ CREATE OR REPLACE MACRO bq_internal.safe_divide
         CASE WHEN v.x IS NULL OR v.y IS NULL THEN NULL WHEN v.y = 0 THEN NULL
              ELSE bq_internal.checked_float(v.x, v.y, main."/"(v.x, v.y), true) END), 1);
 CREATE OR REPLACE MACRO bq_internal.concat_one
+    (a DECIMAL(38,9)) AS CASE WHEN a IS NULL THEN NULL ELSE rtrim(rtrim(CAST(a AS VARCHAR), '0'), '.') END,
+    (a INTERVAL) AS bq_format_interval(a),
+    (a STRUCT(__bq_bignumeric VARCHAR)) AS a.__bq_bignumeric,
     (a INTEGER) AS CASE WHEN a IS NULL THEN NULL ELSE concat(a) END,
+    (a BIGINT) AS CASE WHEN a IS NULL THEN NULL ELSE concat(a) END,
+    (a DOUBLE) AS CASE WHEN a IS NULL THEN NULL ELSE concat(a) END,
     (a VARCHAR) AS a,
     (a BLOB) AS a,
     (a) AS CASE WHEN a IS NULL THEN NULL ELSE concat(a) END;

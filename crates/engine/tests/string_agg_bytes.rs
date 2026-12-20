@@ -67,3 +67,15 @@ fn bytes_aggregation() {
         .is_err()
     );
 }
+
+#[test]
+fn string_agg_rejects_untyped_null_separator() {
+    let e = Engine::open(None).unwrap();
+    for q in [
+        "SELECT STRING_AGG('a', NULL)",
+        "SELECT STRING_AGG(b'a', NULL)",
+        "SELECT STRING_AGG('a', NULL ORDER BY 1)",
+    ] {
+        assert!(e.query("p", q, &json!({})).is_err(), "{q}");
+    }
+}

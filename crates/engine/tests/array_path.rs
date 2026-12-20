@@ -143,3 +143,41 @@ fn implicit_array_from_items_follow_outer_rows() {
         vec![json!({"id":1}), json!({"id":2})]
     );
 }
+
+#[test]
+fn indexed_array_paths_index_each_list() {
+    let engine = Engine::open(None).unwrap();
+    for (sql, expected) in [
+        (
+            "SELECT FLATTEN([STRUCT([1,2,3] AS a), STRUCT([4,5])].a[OFFSET(1)]) AS v",
+            json!([2, 5]),
+        ),
+        (
+            "SELECT FLATTEN([STRUCT([STRUCT(1 AS x), STRUCT(2)] AS a), STRUCT([STRUCT(3), STRUCT(4)])].a[ORDINAL(2)].x) AS v",
+            json!([2, 4]),
+        ),
+        (
+            "SELECT FLATTEN([STRUCT([1,2,3] AS a), STRUCT([4,5])].a[SAFE_OFFSET(2)]) AS v",
+            json!([3, null]),
+        ),
+        (
+            "SELECT FLATTEN(t.a[OFFSET(1)]) AS v FROM (SELECT [STRUCT([1,2] AS a), STRUCT([3,4])] AS t)",
+            json!([2, 4]),
+        ),
+    ] {
+        assert_eq!(
+            engine.query("p", sql, &json!({})).unwrap().rows,
+            vec![json!({"v":expected})],
+            "{sql}"
+        );
+    }
+    assert!(
+        engine
+            .query(
+                "p",
+                "SELECT FLATTEN([STRUCT([1] AS a), STRUCT([])].a[OFFSET(0)])",
+                &json!({})
+            )
+            .is_err()
+    );
+}

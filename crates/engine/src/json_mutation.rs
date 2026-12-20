@@ -21,6 +21,100 @@ struct JsonLaxNumber;
 struct JsonFloat64;
 struct JsonGeography;
 struct JsonKeys;
+struct JsonLegacyPath;
+impl VArrowScalar for JsonLegacyPath {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8],
+            DataType::Utf8,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let mut out = Vec::with_capacity(values.len());
+        for row in 0..values.len() {
+            if values.is_null(row) {
+                out.push(None);
+                continue;
+            }
+            let chars: Vec<char> = values.value(row).chars().collect();
+            let mut path = String::new();
+            let mut i = 0;
+            while i < chars.len() {
+                if chars[i] == '"' {
+                    path.push(chars[i]);
+                    i += 1;
+                    while i < chars.len() {
+                        let c = chars[i];
+                        path.push(c);
+                        i += 1;
+                        if c == '\\' && i < chars.len() {
+                            path.push(chars[i]);
+                            i += 1;
+                        } else if c == '"' {
+                            break;
+                        }
+                    }
+                } else if chars[i] == '['
+                    && chars
+                        .get(i + 1)
+                        .is_some_and(|c| *c == '\'' || c.is_alphabetic() || *c == '_')
+                {
+                    i += 1;
+                    let quoted = chars[i] == '\'';
+                    if quoted {
+                        i += 1;
+                    }
+                    let mut key = String::new();
+                    while i < chars.len()
+                        && if quoted {
+                            chars[i] != '\''
+                        } else {
+                            chars[i] != ']'
+                        }
+                    {
+                        if quoted && chars[i] == '\\' {
+                            i += 1;
+                            if i >= chars.len() {
+                                return Err("Invalid JSONPath".into());
+                            }
+                            if !matches!(chars[i], '\\' | '\'') {
+                                key.push('\\');
+                            }
+                        }
+                        key.push(chars[i]);
+                        i += 1;
+                    }
+                    if !quoted && !key.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                        return Err("Invalid JSONPath".into());
+                    }
+                    if quoted {
+                        if chars.get(i) != Some(&'\'') {
+                            return Err("Invalid JSONPath".into());
+                        }
+                        i += 1;
+                    }
+                    if chars.get(i) != Some(&']') {
+                        return Err("Invalid JSONPath".into());
+                    }
+                    i += 1;
+                    path.push('.');
+                    path.push_str(&serde_json::to_string(&key)?);
+                } else {
+                    path.push(chars[i]);
+                    i += 1;
+                }
+            }
+            out.push(Some(path));
+        }
+        Ok(Arc::new(StringArray::from(out)))
+    }
+}
 struct ContainsSubstr;
 impl VArrowScalar for ContainsSubstr {
     type State = ();
@@ -166,12 +260,13 @@ impl VArrowScalar for JsonKeys {
                 output.push(None);
                 continue;
             };
-            if !["strict", "lax", "lax recursive"].contains(&mode.as_str()) {
-                return Err("Invalid JSON_KEYS mode".into());
-            }
             let depth: Option<i64> = serde_json::from_str(depths.value(i))?;
             if depth.is_some_and(|n| n <= 0) {
                 return Err("Invalid JSON_KEYS max_depth".into());
+            }
+            let mode = mode.to_ascii_lowercase();
+            if !["strict", "lax", "lax recursive"].contains(&mode.as_str()) {
+                return Err("Invalid JSON_KEYS mode".into());
             }
             let value: Value = serde_json::from_str(roots.value(i))?;
             let mut keys = std::collections::BTreeSet::new();
@@ -1501,6 +1596,7 @@ pub(crate) fn install(db: &Connection) -> Result<(), duckdb::Error> {
     db.register_scalar_function::<JsonStrip>("bq_json_strip")?;
     db.register_scalar_function::<JsonParse>("bq_parse_json")?;
     db.register_scalar_function::<JsonKeys>("bq_json_keys")?;
+    db.register_scalar_function::<JsonLegacyPath>("bq_json_legacy_path")?;
     db.register_scalar_function::<ContainsSubstr>("bq_contains_substr")?;
     db.register_scalar_function::<JsonGeography>("bq_json_special")?;
     #[cfg(feature = "geo")]

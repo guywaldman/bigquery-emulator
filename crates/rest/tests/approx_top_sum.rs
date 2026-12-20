@@ -127,3 +127,29 @@ async fn pipe_aggregate_and_strict_corresponding() {
         assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
     }
 }
+
+#[tokio::test]
+async fn top_sum_accepts_float_weights() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let sql = "SELECT APPROX_TOP_SUM(x,w,2)[OFFSET(0)].sum AS v FROM (SELECT 'a' AS x,1.5 AS w UNION ALL SELECT 'a',2.5 UNION ALL SELECT 'b',1.0)";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(body["rows"][0]["f"][0]["v"], "4.0");
+    assert_eq!(body["schema"]["fields"][0]["type"], "FLOAT");
+}

@@ -317,6 +317,15 @@ def verified_error(expected, status, response, sql=""):
     assertion_payload = re.fullmatch(r"ERROR:\s*generic::out_of_range:\s*Assert failed: (.+)", expected)
     if assertion_payload:
         return message == "Assertion failed: " + assertion_payload[1]
+    interval_range = re.fullmatch(
+        r"ERROR:\s*generic::out_of_range:\s*Interval field (months|days|microseconds) '(-?\d+)' is out of range (-?\d+) to (\d+)\s*",
+        expected,
+    )
+    if interval_range:
+        field, raw, low, high = interval_range.groups()
+        limit = {"months": 120_000, "days": 3_660_000, "microseconds": 316_224_000_000_000_000}[field]
+        value = int(raw)
+        return int(low) == -limit and int(high) == limit and not -limit <= value <= limit and message == f"Interval field {field} '{value}' is out of range -{limit} to {limit}"
     frame = re.fullmatch(
         r"ERROR:\s*generic::out_of_range:\s*Window frame offset for PRECEDING or FOLLOWING must be non-negative, but was (-[0-9]+(?:\.[0-9]+)?)\s*",
         expected,

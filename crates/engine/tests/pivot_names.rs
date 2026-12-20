@@ -173,3 +173,54 @@ fn pivot_multiple_aggregates_on_literal_subquery() {
     let r = e.query("p", "SELECT TYPEOF(total_a) typ, total_a+n_a v FROM (SELECT 'a' k,42 v) PIVOT(SUM(v) AS total,COUNT(*) AS n FOR k IN ('a'))", &json!({})).unwrap();
     assert_eq!(r.rows, vec![json!({"typ":"INT64","v":43})]);
 }
+
+#[test]
+fn pivot_null_value_preserves_name_and_integer_sum_type() {
+    let e = Engine::open(None).unwrap();
+    e.query("p", "CREATE TABLE tp AS SELECT 1 AS x, CAST(NULL AS INT64) AS y, 4 AS z UNION ALL SELECT 2,100,8", &json!({})).unwrap();
+    let q = "SELECT * FROM (SELECT x,y,z FROM tp) PIVOT(SUM(z) FOR y IN (100,NULL)) ORDER BY x";
+    let r = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            json!({"x":1,"_100":null,"NULL":4}),
+            json!({"x":2,"_100":8,"NULL":null})
+        ]
+    );
+    assert_eq!(r.schema["fields"][2]["name"], "NULL");
+    assert_eq!(r.schema["fields"][2]["type"], "INTEGER");
+    let r = e
+        .query(
+            "p",
+            "SELECT NULL FROM (SELECT x,y,z FROM tp) PIVOT(SUM(z) FOR y IN (100,NULL))",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.schema["fields"][0]["name"], "f0_");
+}
+
+#[test]
+fn pivot_does_not_name_anonymous_source_null() {
+    let e = Engine::open(None).unwrap();
+    let q = "SELECT * FROM (SELECT NULL, 'a' AS k, 2 AS v) PIVOT(SUM(v) FOR k IN ('a'))";
+    let r = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(r.schema["fields"][0]["name"], "f0_");
+}
+
+#[test]
+fn pivot_null_name_does_not_rename_anonymous_source() {
+    let e = Engine::open(None).unwrap();
+    let q = "SELECT * FROM (SELECT NULL, 'a' AS k, 2 AS v) PIVOT(SUM(v) FOR k IN ('a',NULL))";
+    let r = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(r.schema["fields"][0]["name"], "f0_");
+}
+
+#[test]
+fn pivot_single_unaliased_null_counts_matching_rows() {
+    let e = Engine::open(None).unwrap();
+    let q = "SELECT * FROM (SELECT x,y FROM UNNEST([STRUCT(1 AS x, CAST(NULL AS INT64) AS y),STRUCT(2, NULL),STRUCT(3,1)])) PIVOT(COUNT(x) FOR y IN (NULL))";
+    let r = e.query("p", q, &json!({})).unwrap();
+    assert_eq!(r.rows, vec![json!({"NULL":2})]);
+    assert_eq!(r.schema["fields"][0]["name"], "NULL");
+    assert_eq!(r.schema["fields"][0]["type"], "INTEGER");
+}

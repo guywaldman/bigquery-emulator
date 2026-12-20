@@ -453,8 +453,33 @@ pub(crate) fn bignumeric(value: &str) -> Result<String> {
     Ok(out)
 }
 
-pub(crate) fn interval_parameter(value: &str) -> Result<duckdb::types::Value> {
+fn interval_parts(
+    months: i32,
+    days: i32,
+    micros: i64,
+    allow_wide: bool,
+) -> Result<duckdb::types::Value> {
     use duckdb::types::Value;
+    if !(-120_000..=120_000).contains(&months)
+        || !(-3_660_000..=3_660_000).contains(&days)
+        || !(-316_224_000_000_000_000..=316_224_000_000_000_000).contains(&micros)
+    {
+        return Err(Error::Invalid("invalid interval parameter".into()));
+    }
+    Ok(match micros.checked_mul(1000) {
+        Some(nanos) => Value::Interval {
+            months,
+            days,
+            nanos,
+        },
+        None if allow_wide => {
+            Value::Text(format!("{months} months {days} days {micros} microseconds"))
+        }
+        None => return Err(Error::Invalid("invalid interval parameter".into())),
+    })
+}
+
+pub(crate) fn interval_parameter(value: &str) -> Result<duckdb::types::Value> {
     let invalid = || Error::Invalid("invalid interval parameter".into());
     if value.starts_with('P') {
         static ISO: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
@@ -489,23 +514,14 @@ pub(crate) fn interval_parameter(value: &str) -> Result<duckdb::types::Value> {
         } else {
             fraction
         };
-        let Some(nanos) = seconds
-            .checked_mul(1_000_000_000)
-            .and_then(|v| v.checked_add(fraction))
-        else {
-            let micros = seconds
-                .checked_mul(1_000_000)
-                .and_then(|v| v.checked_add(fraction / 1000))
-                .ok_or_else(invalid)?;
-            return Ok(Value::Text(format!(
-                "{months} months {days} days {micros} microseconds"
-            )));
-        };
-        return Ok(Value::Interval {
-            months,
-            days,
-            nanos,
-        });
+        let micros = seconds
+            .checked_mul(1_000_000)
+            .and_then(|v| v.checked_add(fraction / 1000))
+            .ok_or_else(invalid)?;
+        return interval_parts(months, days, micros, true);
+    }
+    if !value.chars().any(char::is_whitespace) && value.contains('-') {
+        return interval_parameter(&format!("{value} 0 0:0:0"));
     }
     let mut parts = value.split_whitespace();
     let year_month = parts.next().ok_or_else(invalid)?;
@@ -575,17 +591,13 @@ pub(crate) fn interval_parameter(value: &str) -> Result<duckdb::types::Value> {
     } else {
         fraction.parse::<i64>().map_err(|_| invalid())? * 10_i64.pow(9 - fraction.len() as u32)
     };
-    let nanos = hours
+    let micros = hours
         .checked_mul(3600)
         .and_then(|v| v.checked_add(minutes.checked_mul(60)?.checked_add(seconds)?))
-        .and_then(|v| v.checked_mul(1_000_000_000))
-        .and_then(|v| v.checked_add(fraction))
+        .and_then(|v| v.checked_mul(1_000_000))
+        .and_then(|v| v.checked_add(fraction / 1000))
         .ok_or_else(invalid)?;
-    Ok(Value::Interval {
-        months,
-        days,
-        nanos: if negative { -nanos } else { nanos },
-    })
+    interval_parts(months, days, if negative { -micros } else { micros }, false)
 }
 
 pub(crate) fn parameter_sql_type(

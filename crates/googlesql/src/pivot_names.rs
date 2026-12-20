@@ -131,7 +131,7 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     };
     let aggregate_tokens: Vec<char> = aggregates.chars().collect();
     if tokens(&aggregate_tokens)?.iter().any(|word| {
-        ["RAND", "GENERATE_UUID"].contains(&word.word.as_str())
+        ["RAND", "GENERATE_UUID", "NEW_UUID"].contains(&word.word.as_str())
             && skip_trivia(&aggregate_tokens, word.end)
                 .ok()
                 .and_then(|i| aggregate_tokens.get(i))
@@ -300,13 +300,6 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
             return Ok(Cow::Borrowed(sql));
         }
         let value = value.trim();
-        if value.eq_ignore_ascii_case("NULL")
-            && alias.is_none()
-            && aliases.len() == 1
-            && aliases[0].is_none()
-        {
-            return Ok(Cow::Borrowed(sql));
-        }
         let (key, default) = if value.eq_ignore_ascii_case("NULL") {
             ("null".to_string(), "NULL".to_string())
         } else if let Ok(n) = value.parse::<u64>() {
@@ -490,13 +483,21 @@ mod tests {
         for sql in [
             "SELECT 'PIVOT(--literal)' AS s",
             "SELECT * FROM t PIVOT(SUM(v) FOR k IN (1))",
-            "SELECT * FROM (SELECT x,y FROM t) PIVOT(COUNT(x) FOR y IN (NULL))",
             "SELECT * FROM (SELECT x,y FROM t) PIVOT(COUNT(x) FOR y IN (-1))",
             "SELECT * FROM (SELECT x,y FROM t) PIVOT(COUNT(x) FOR y IN ('`abc`'))",
             "SELECT * FROM (SELECT x,y FROM t) PIVOT(COUNT(x) FOR y IN (' abc '))",
         ] {
             assert_eq!(rewrite(sql).unwrap(), sql);
         }
+    }
+
+    #[test]
+    fn unaliased_null_pivot_has_a_named_column() {
+        let sql = "SELECT * FROM (SELECT x,y FROM t) PIVOT(COUNT(x) FOR y IN (NULL))";
+        assert_eq!(
+            rewrite(sql).unwrap(),
+            "SELECT * FROM (SELECT * EXCLUDE (`__bq_pivot_0`), `__bq_pivot_0` AS `NULL` FROM (SELECT x,y FROM t)  PIVOT(COUNT(x) FOR y IN (NULL AS __bq_pivot_0)))"
+        );
     }
 
     #[test]

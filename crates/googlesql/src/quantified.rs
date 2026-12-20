@@ -6,6 +6,53 @@ use alloc::{
     vec::Vec,
 };
 
+fn struct_subquery(sql: &str) -> Result<String, &'static str> {
+    let chars: Vec<char> = sql.chars().collect();
+    let words = crate::recursive_sets::tokens(&chars)?;
+    let mut edits = Vec::new();
+    let mut names: Option<Vec<String>> = None;
+    for word in &words {
+        if word.depth == 0
+            && word.word == "SELECT"
+            && let Some((replacement, end)) =
+                crate::value_table::rewrite(&chars, word.end, false, 0)?
+        {
+            let prefix = "SELECT struct_pack(";
+            let mut replacement = replacement;
+            if replacement.starts_with(prefix) {
+                let body: Vec<char> = replacement.chars().collect();
+                let (fields, _) = function_args(&body, prefix.len() - 1)?;
+                let parsed: Option<Vec<_>> = fields.iter().map(|f| f.split_once(":=")).collect();
+                if let Some(parsed) = parsed {
+                    if let Some(names) = &names {
+                        if names.len() == parsed.len() {
+                            let fields: Vec<_> = names
+                                .iter()
+                                .zip(parsed)
+                                .map(|(name, (_, value))| format!("{name} := {value}"))
+                                .collect();
+                            replacement = format!("SELECT struct_pack({}) ", fields.join(", "));
+                        }
+                    } else {
+                        names = Some(
+                            parsed
+                                .iter()
+                                .map(|(name, _)| name.trim().to_string())
+                                .collect(),
+                        );
+                    }
+                }
+            }
+            edits.push((word.start, end, replacement));
+        }
+    }
+    let mut result = chars;
+    for (start, end, replacement) in edits.into_iter().rev() {
+        result.splice(start..end, replacement.chars());
+    }
+    Ok(result.into_iter().collect())
+}
+
 pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     crate::cancellation::check()?;
     let bytes = sql.as_bytes();
@@ -164,18 +211,30 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                 literal_contents = Some(plain_contents);
                 collation = Some(spec);
             }
-            if !op.contains("LIKE")
-                && let Some((plain_lhs, plain_contents, spec)) =
-                    collated_literals(&lhs, &contents, tuple, unnest)?
-            {
-                lhs = Cow::Owned(plain_lhs);
-                literal_contents = Some(plain_contents);
-                collation = Some(spec);
+            if !op.contains("LIKE") {
+                let collated = if tuple {
+                    match collated_literals(&lhs, &contents, tuple, unnest)? {
+                        Some(result) => Some(result),
+                        None => collated_like_source(&lhs, &contents, unnest)?,
+                    }
+                } else {
+                    collated_like_source(&lhs, &contents, unnest)?
+                };
+                if let Some((plain_lhs, plain_contents, spec)) = collated {
+                    lhs = Cow::Owned(plain_lhs);
+                    literal_contents = Some(plain_contents);
+                    collation = Some(spec);
+                }
             }
             let contents = if let Some(contents) = literal_contents {
                 contents
             } else if tuple && has_collation {
                 tuple_args.join(", ")
+            } else {
+                contents
+            };
+            let contents = if !unnest && !tuple {
+                struct_subquery(&contents)?
             } else {
                 contents
             };
@@ -391,6 +450,46 @@ pub(super) fn collated_like_source(
         if depth >= 64 {
             return Err("collation nesting limit exceeded");
         }
+        let chars: Vec<char> = s.chars().collect();
+        let tokens = crate::recursive_sets::tokens(&chars)?;
+        let unions: Vec<_> = tokens
+            .iter()
+            .filter(|t| t.depth == 0 && t.word == "UNION")
+            .collect();
+        if !unions.is_empty() {
+            let mut output = String::new();
+            let mut start = 0;
+            for union in unions {
+                let arm: String = chars[start..union.start].iter().collect();
+                let Some(arm) = query(&arm, spec, depth + 1)? else {
+                    return Ok(None);
+                };
+                output.push_str(&arm);
+                let mut end = union.end;
+                if let Some(next) = tokens.iter().find(|t| t.start >= end && t.depth == 0)
+                    && matches!(next.word.as_str(), "ALL" | "DISTINCT")
+                    && chars[end..next.start].iter().all(|c| c.is_whitespace())
+                {
+                    end = next.end;
+                }
+                output.push(' ');
+                output.extend(chars[union.start..end].iter());
+                output.push(' ');
+                start = end;
+            }
+            let arm: String = chars[start..].iter().collect();
+            let Some(arm) = query(&arm, spec, depth + 1)? else {
+                return Ok(None);
+            };
+            output.push_str(&arm);
+            return Ok(Some(output));
+        }
+        if tokens
+            .iter()
+            .any(|t| t.depth == 0 && matches!(t.word.as_str(), "INTERSECT" | "EXCEPT"))
+        {
+            return Ok(None);
+        }
         let rest = s.trim().get(6..).unwrap_or("").trim();
         let (projection, from) =
             crate::clause(rest, "FROM").map_or((rest, None), |(p, f)| (p, Some(f)));
@@ -402,8 +501,29 @@ pub(super) fn collated_like_source(
         if items.len() != 1 {
             return Ok(None);
         }
-        let Some(projection) = value(&items[0], spec, depth + 1)? else {
-            return Ok(None);
+        let projection = items[0].trim();
+        let projection = if projection
+            .get(..6)
+            .is_some_and(|v| v.eq_ignore_ascii_case("UNNEST"))
+        {
+            let chars: Vec<char> = projection.chars().collect();
+            let open = crate::recursive_sets::skip_trivia(&chars, 6)?;
+            if chars.get(open) != Some(&'(') {
+                return Ok(None);
+            }
+            let (args, end) = function_args(&chars, open)?;
+            if end != chars.len() || args.len() != 1 {
+                return Ok(None);
+            }
+            let Some(input) = array(&args[0], spec, depth + 1)? else {
+                return Ok(None);
+            };
+            format!("UNNEST({input})")
+        } else {
+            let Some(projection) = value(projection, spec, depth + 1)? else {
+                return Ok(None);
+            };
+            projection
         };
         Ok(Some(match from {
             Some(from) => format!("SELECT {projection} FROM {from}"),
@@ -419,7 +539,16 @@ pub(super) fn collated_like_source(
     } else if crate::first_keyword(source).eq_ignore_ascii_case("SELECT") {
         query(source, &mut spec, 0)?
     } else {
-        None
+        let chars: Vec<char> = format!("({source})").chars().collect();
+        let (items, _) = function_args(&chars, 0)?;
+        let mut output = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(item) = value(&item, &mut spec, 0)? else {
+                return Ok(None);
+            };
+            output.push(item);
+        }
+        Some(output.join(", "))
     };
     let (Some(source), Some(spec)) = (source, spec) else {
         return Ok(None);

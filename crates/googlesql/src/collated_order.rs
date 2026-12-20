@@ -90,15 +90,25 @@ fn rewrite_block(sql: &str) -> Result<Cow<'_, str>, &'static str> {
         }
     }
     let mut in_order = vec![false];
+    let mut in_partition = vec![false];
     let mut changes = Vec::new();
     for (n, token) in tokens.iter().enumerate() {
         in_order.resize(token.depth + 1, false);
+        in_partition.resize(token.depth + 1, false);
         if token.text.eq_ignore_ascii_case("BY")
             && n > 0
             && tokens[n - 1].depth == token.depth
             && tokens[n - 1].text.eq_ignore_ascii_case("ORDER")
         {
             in_order[token.depth] = true;
+            in_partition[token.depth] = false;
+        } else if token.text.eq_ignore_ascii_case("BY")
+            && n > 0
+            && tokens[n - 1].depth == token.depth
+            && tokens[n - 1].text.eq_ignore_ascii_case("PARTITION")
+        {
+            in_partition[token.depth] = true;
+            in_order[token.depth] = false;
         } else if [
             "FROM",
             "WHERE",
@@ -117,6 +127,27 @@ fn rewrite_block(sql: &str) -> Result<Cow<'_, str>, &'static str> {
         .any(|word| token.text.eq_ignore_ascii_case(word))
         {
             in_order[token.depth] = false;
+            in_partition[token.depth] = false;
+        }
+        if token.text.eq_ignore_ascii_case("COLLATE")
+            && (in_order[token.depth] || in_partition[token.depth])
+            && n > 0
+            && tokens[n - 1].depth == token.depth
+            && (tokens[n - 1].text == "," || tokens[n - 1].text.eq_ignore_ascii_case("BY"))
+            && tokens
+                .get(n + 1)
+                .is_some_and(|t| t.text == "(" && t.depth == token.depth)
+        {
+            let open = tokens[n + 1].start;
+            let (args, end) = crate::function_args(&chars, open)?;
+            if let [value, spec] = args.as_slice() {
+                changes.push((
+                    token.start,
+                    end,
+                    format!("bq_collation_key({value}, {spec})"),
+                ));
+                continue;
+            }
         }
         if !token.text.eq_ignore_ascii_case("COLLATE")
             || !in_order[token.depth]

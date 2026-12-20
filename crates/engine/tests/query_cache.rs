@@ -7,6 +7,7 @@ fn cache_eligibility_excludes_tables_volatile_calls_and_unknown_functions() {
     ));
     for sql in [
         "SELECT RAND()",
+        "SELECT NEW_UUID()",
         "SELECT CURRENT_TIMESTAMP()",
         "SELECT custom.fn(1)",
         "SELECT * FROM unnest",

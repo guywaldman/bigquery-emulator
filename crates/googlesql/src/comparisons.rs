@@ -124,9 +124,38 @@ fn rewrite_like(sql: String) -> Result<String, &'static str> {
                     }
                     let pattern: String = chars[next..end].iter().collect();
                     let value = before[start..].to_string();
+                    let left = crate::functions::unwrap_collation(&value);
+                    let right = crate::functions::unwrap_collation(&pattern);
+                    let normalized =
+                        |s: &str| s.trim().trim_matches(['\'', '"']).to_ascii_lowercase();
+                    if let (Some((_, a)), Some((_, b))) = (&left, &right)
+                        && !normalized(a).is_empty()
+                        && !normalized(b).is_empty()
+                        && normalized(a) != normalized(b)
+                    {
+                        return Err("Conflicting collations");
+                    }
+                    let spec = left
+                        .as_ref()
+                        .map(|v| &v.1)
+                        .filter(|v| !normalized(v).is_empty())
+                        .or_else(|| {
+                            right
+                                .as_ref()
+                                .map(|v| &v.1)
+                                .filter(|v| !normalized(v).is_empty())
+                        });
+                    let value = left.as_ref().map_or(value.as_str(), |v| &v.0);
+                    let pattern = right.as_ref().map_or(pattern.as_str(), |v| &v.0);
+                    let comparison = if let Some(spec) = spec.filter(|v| normalized(v) != "binary")
+                    {
+                        format!("bq_collated_like({value}, {pattern}, {spec})")
+                    } else {
+                        format!("bq_like({value}, {pattern})")
+                    };
                     out.truncate(start);
                     out.push_str(&format!(
-                        "{}bq_like({value}, {pattern})",
+                        "{}{comparison}",
                         if negated { "NOT " } else { "" }
                     ));
                     i = end;
@@ -1504,6 +1533,17 @@ fn rewrite_membership(sql: String) -> Result<String, &'static str> {
                         return Err("IN subquery must return one column");
                     }
                     let query = &operands[0];
+                    if let Some((value, query, spec)) =
+                        crate::quantified::collated_like_source(&left, query, false)?
+                    {
+                        out.truncate(start);
+                        out.push_str(&format!(
+                            "bq_collation_key({value}, {spec}) {}IN (SELECT bq_collation_key(COLUMNS(*), {spec}) FROM ({query}) AS __bq_in)",
+                            if negated { "NOT " } else { "" }
+                        ));
+                        i = finish;
+                        continue;
+                    }
                     if let Some(expression) =
                         struct_unnest_membership(&left, query, negated, "__bq_struct_in_")
                     {
@@ -1572,12 +1612,34 @@ fn rewrite_membership(sql: String) -> Result<String, &'static str> {
                     && !operands.is_empty()
                     && (structured(&left) || operands.iter().any(|s| structured(s)))
                 {
-                    let collated = crate::functions::unwrap_collation(&left);
+                    let mut collation: Option<String> = None;
+                    let mut has_collation = false;
+                    for value in core::iter::once(&left).chain(operands.iter()) {
+                        if let Some((_, spec)) = crate::functions::unwrap_collation(value) {
+                            has_collation = true;
+                            let normalized = spec.trim().trim_matches(['\'', '"']);
+                            if normalized.is_empty() {
+                                continue;
+                            }
+                            if collation.as_ref().is_some_and(|other| {
+                                !other
+                                    .trim()
+                                    .trim_matches(['\'', '"'])
+                                    .eq_ignore_ascii_case(normalized)
+                            }) {
+                                return Err("Conflicting collations");
+                            }
+                            collation = Some(spec);
+                        }
+                    }
                     let key = |value: &str| {
-                        if let Some((_, spec)) = &collated {
+                        if has_collation {
                             let raw = crate::functions::unwrap_collation(value)
                                 .map_or_else(|| value.to_string(), |(v, _)| v);
-                            format!("bq_collation_key({raw}, {spec})")
+                            format!(
+                                "bq_collation_key({raw}, {})",
+                                collation.as_deref().unwrap_or("''")
+                            )
                         } else {
                             value.to_string()
                         }

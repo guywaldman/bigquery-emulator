@@ -36,6 +36,19 @@ def response(fields, rows):
 
 
 class ExpectedValuesTest(unittest.TestCase):
+    def test_interval_range_error_requires_exact_field_and_value(self):
+        expected = "ERROR: generic::out_of_range: Interval field months '120001' is out of range -120000 to 120000"
+        def error(message, reason="invalidQuery"):
+            return {"error": {"message": message, "errors": [{"reason": reason}]}}
+        message = "Interval field months '120001' is out of range -120000 to 120000"
+        self.assertTrue(verified_error(expected, 400, error(message)))
+        self.assertFalse(verified_error(expected, 500, error(message)))
+        self.assertFalse(verified_error(expected, 400, error(message, "other")))
+        self.assertFalse(verified_error(expected, 400, error(message.replace("120001", "120002"))))
+        self.assertFalse(verified_error(expected, 400, error("Invalid query")))
+        self.assertFalse(verified_error(expected.replace("120001", "120000"), 400, error(message.replace("120001", "120000"))))
+        self.assertFalse(verified_error(expected.replace("months", "days"), 400, error(message.replace("months", "days"))))
+
     def test_align_error_requires_exact_reason_and_align_operator(self):
         def actual(message, reason="invalidQuery"):
             return {"error": {"message": message, "errors": [{"reason": reason}]}}

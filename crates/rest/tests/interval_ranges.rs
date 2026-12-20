@@ -281,3 +281,34 @@ async fn correlated_array_and_scalar_subqueries() {
             .all(|f| f["type"] == "INTEGER")
     );
 }
+
+#[tokio::test]
+async fn cast_interval_strings_and_invalid_values() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let sql = "SELECT SAFE_CAST('1-2' AS INTERVAL) AS a, SAFE_CAST('PT1H2M' AS INTERVAL) AS b, SAFE_CAST('1' AS INTERVAL) AS c, SAFE_CAST('P1' AS INTERVAL) AS d";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(
+        body["rows"][0]["f"],
+        json!([{"v":"1-2 0 0:0:0"},{"v":"0-0 0 1:2:0"},{"v":null},{"v":null}])
+    );
+    for field in body["schema"]["fields"].as_array().unwrap() {
+        assert_eq!(field["type"], "INTERVAL");
+    }
+}
