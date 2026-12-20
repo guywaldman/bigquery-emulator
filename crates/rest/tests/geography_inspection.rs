@@ -19,7 +19,7 @@ async fn geography_inspection_null_and_wkb_values() {
             Request::post("/bigquery/v2/projects/p/queries")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                    json!({"query":sql,"useLegacySql":false,"timeoutMs":200000}).to_string(),
                 ))
                 .unwrap(),
         )
@@ -29,6 +29,7 @@ async fn geography_inspection_null_and_wkb_values() {
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["jobComplete"], true, "{body}");
     assert_eq!(
         body["rows"][0]["f"],
         json!([{"v":"true"},{"v":"-1"},{"v":"2"},{"v":"2"},{"v":"POINT(1 2)"},{"v":null}])
@@ -60,7 +61,7 @@ async fn spherical_area_length_and_predicates() {
             Request::post("/bigquery/v2/projects/p/queries")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                    json!({"query":sql,"useLegacySql":false,"timeoutMs":200000}).to_string(),
                 ))
                 .unwrap(),
         )
@@ -70,6 +71,7 @@ async fn spherical_area_length_and_predicates() {
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["jobComplete"], true, "{body}");
     let row = body["rows"][0]["f"].as_array().unwrap();
     let radius = 6_371_008.8_f64;
     assert!(
@@ -108,7 +110,7 @@ async fn geography_expression_and_null_keep_logical_schema() {
             Request::post("/bigquery/v2/projects/p/queries")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                    json!({"query":sql,"useLegacySql":false,"timeoutMs":200000}).to_string(),
                 ))
                 .unwrap(),
         )
@@ -118,6 +120,7 @@ async fn geography_expression_and_null_keep_logical_schema() {
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["jobComplete"], true, "{body}");
     assert_eq!(
         body["rows"][0]["f"],
         json!([{"v":"GEOGRAPHY"},{"v":"POINT(1 2)"},{"v":"POINT(1 2)"},{"v":null}])
@@ -144,7 +147,7 @@ async fn point_aggregates_preserve_duplicates_for_centroid() {
             Request::post("/bigquery/v2/projects/p/queries")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                    json!({"query":sql,"useLegacySql":false,"timeoutMs":200000}).to_string(),
                 ))
                 .unwrap(),
         )
@@ -154,6 +157,7 @@ async fn point_aggregates_preserve_duplicates_for_centroid() {
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["jobComplete"], true, "{body}");
     assert_eq!(body["rows"][0]["f"][0]["v"], "MULTIPOINT(1 -1, 1 2, 1 5)");
     assert!(
         (body["rows"][0]["f"][1]["v"]
@@ -183,7 +187,7 @@ async fn composed_topology_and_centroid_distance() {
             Request::post("/bigquery/v2/projects/p/queries")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({"query":query,"useLegacySql":false}).to_string(),
+                    json!({"query":query,"useLegacySql":false,"timeoutMs":200000}).to_string(),
                 ))
                 .unwrap(),
         )
@@ -193,6 +197,7 @@ async fn composed_topology_and_centroid_distance() {
     let body: Value =
         serde_json::from_slice(&to_bytes(r.into_body(), 1_000_000).await.unwrap()).unwrap();
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["jobComplete"], true, "{body}");
     assert_eq!(body["schema"]["fields"][0]["type"], "BOOLEAN");
     assert_eq!(
         body["rows"][0]["f"],
@@ -204,7 +209,7 @@ async fn composed_topology_and_centroid_distance() {
             Request::post("/bigquery/v2/projects/p/queries")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({"query":query,"useLegacySql":false}).to_string(),
+                    json!({"query":query,"useLegacySql":false,"timeoutMs":200000}).to_string(),
                 ))
                 .unwrap(),
         )
@@ -214,6 +219,7 @@ async fn composed_topology_and_centroid_distance() {
     let body: Value =
         serde_json::from_slice(&to_bytes(r.into_body(), 1_000_000).await.unwrap()).unwrap();
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["jobComplete"], true, "{body}");
     assert!(
         body["rows"][0]["f"][0]["v"]
             .as_str()
@@ -245,7 +251,7 @@ async fn line_topology_and_symmetric_centroid_values() {
                 Request::post("/bigquery/v2/projects/p/queries")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        json!({"query":q,"useLegacySql":false}).to_string(),
+                        json!({"query":q,"useLegacySql":false,"timeoutMs":200000}).to_string(),
                     ))
                     .unwrap(),
             )
@@ -255,6 +261,7 @@ async fn line_topology_and_symmetric_centroid_values() {
         let body: Value =
             serde_json::from_slice(&to_bytes(r.into_body(), 1_000_000).await.unwrap()).unwrap();
         assert_eq!(status, StatusCode::OK, "{q}: {body}");
+        assert_eq!(body["jobComplete"], true, "{q}: {body}");
         assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
         assert_eq!(body["rows"][0]["f"][0]["v"], "1");
     }

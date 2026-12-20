@@ -822,7 +822,39 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
             .filter(|(_, name)| name.eq_ignore_ascii_case(&key.text))
             .map(|(i, _)| i)
             .collect::<Vec<_>>();
-        if matches.len() == 1 && kinds[matches[0]] != OrderingKind::Other {
+        let computed = tokens.get(i + 1).is_some_and(|t| t.text == "(");
+        if computed {
+            let mut level = 0usize;
+            let mut close = i + 1;
+            let mut has_range = false;
+            while let Some(token) = tokens.get(close) {
+                if !token.quoted {
+                    if token.text == "(" {
+                        level += 1;
+                    } else if token.text == ")" {
+                        level = level.checked_sub(1)?;
+                        if level == 0 {
+                            break;
+                        }
+                    }
+                }
+                has_range |= names.iter().enumerate().any(|(index, name)| {
+                    kinds[index] == OrderingKind::Range && name.eq_ignore_ascii_case(&token.text)
+                });
+                close += 1;
+            }
+            if level != 0 || !has_range {
+                return None;
+            }
+            let end = tokens.get(close)?.end;
+            replacements.push((
+                key.start,
+                end,
+                format!("bq_internal.sort_key({})", &sql[key.start..end]),
+            ));
+            i = close;
+        }
+        if !computed && matches.len() == 1 && kinds[matches[0]] != OrderingKind::Other {
             let source = sources[matches[0]];
             let mut end = key.end;
             let arithmetic = if kinds[matches[0]] == OrderingKind::Big {
@@ -908,7 +940,8 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
             .get(i)
             .is_some_and(|t| t.text.eq_ignore_ascii_case("NULLS"))
         {
-            if matches.len() == 1
+            if !computed
+                && matches.len() == 1
                 && matches!(kinds[matches[0]], OrderingKind::Big | OrderingKind::Float)
             {
                 return None;

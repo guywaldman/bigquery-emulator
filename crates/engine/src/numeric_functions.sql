@@ -25,6 +25,30 @@ CREATE OR REPLACE MACRO bq_internal.safe_cast_int64(n) AS list_extract(list_tran
     WHEN typeof(v) IN ('FLOAT', 'DOUBLE') THEN TRY_CAST(round(TRY_CAST(v AS DOUBLE)) AS BIGINT)
     WHEN typeof(v) = 'STRUCT(__bq_bignumeric VARCHAR)' THEN TRY_CAST((TRY_CAST(v AS STRUCT(__bq_bignumeric VARCHAR))).__bq_bignumeric AS BIGINT)
     ELSE TRY_CAST(v AS BIGINT) END), 1);
+CREATE OR REPLACE MACRO bq_internal.cast_wide_integer(n) AS list_extract(list_transform([n], lambda v:
+    CASE WHEN typeof(v) = 'VARCHAR' THEN
+        CASE WHEN v IS NULL THEN NULL
+        WHEN regexp_matches(trim(CAST(v AS VARCHAR)), '^[+-]?0[xX]') THEN
+            CASE WHEN starts_with(trim(CAST(v AS VARCHAR)), '-') THEN -CAST(substr(trim(CAST(v AS VARCHAR)), 2) AS HUGEINT)
+                 WHEN starts_with(trim(CAST(v AS VARCHAR)), '+') THEN CAST(substr(trim(CAST(v AS VARCHAR)), 2) AS HUGEINT)
+                 ELSE CAST(trim(CAST(v AS VARCHAR)) AS HUGEINT) END
+        WHEN regexp_full_match(trim(CAST(v AS VARCHAR)), '[+-]?[0-9]+') THEN CAST(v AS HUGEINT)
+        ELSE CAST('invalid integer value' AS HUGEINT) END
+    WHEN typeof(v) IN ('FLOAT', 'DOUBLE') THEN CAST(round(TRY_CAST(v AS DOUBLE)) AS HUGEINT)
+    WHEN typeof(v) = 'STRUCT(__bq_bignumeric VARCHAR)' THEN CAST((TRY_CAST(v AS STRUCT(__bq_bignumeric VARCHAR))).__bq_bignumeric AS HUGEINT)
+    ELSE CAST(v AS HUGEINT) END), 1);
+CREATE OR REPLACE MACRO bq_internal.safe_cast_wide_integer(n) AS list_extract(list_transform([n], lambda v:
+    CASE WHEN typeof(v) = 'VARCHAR' THEN
+        CASE WHEN v IS NULL THEN NULL
+        WHEN regexp_matches(trim(CAST(v AS VARCHAR)), '^[+-]?0[xX]') THEN
+            CASE WHEN starts_with(trim(CAST(v AS VARCHAR)), '-') THEN -TRY_CAST(substr(trim(CAST(v AS VARCHAR)), 2) AS HUGEINT)
+                 WHEN starts_with(trim(CAST(v AS VARCHAR)), '+') THEN TRY_CAST(substr(trim(CAST(v AS VARCHAR)), 2) AS HUGEINT)
+                 ELSE TRY_CAST(trim(CAST(v AS VARCHAR)) AS HUGEINT) END
+        WHEN regexp_full_match(trim(CAST(v AS VARCHAR)), '[+-]?[0-9]+') THEN TRY_CAST(v AS HUGEINT)
+        ELSE NULL END
+    WHEN typeof(v) IN ('FLOAT', 'DOUBLE') THEN TRY_CAST(round(TRY_CAST(v AS DOUBLE)) AS HUGEINT)
+    WHEN typeof(v) = 'STRUCT(__bq_bignumeric VARCHAR)' THEN TRY_CAST((TRY_CAST(v AS STRUCT(__bq_bignumeric VARCHAR))).__bq_bignumeric AS HUGEINT)
+    ELSE TRY_CAST(v AS HUGEINT) END), 1);
 CREATE OR REPLACE MACRO bq_internal.cast_bool(n) AS list_extract(list_transform([n], lambda v:
     CASE WHEN typeof(v) = 'VARCHAR' THEN CASE WHEN v IS NULL THEN NULL WHEN lower(CAST(v AS VARCHAR)) = 'true' THEN true WHEN lower(CAST(v AS VARCHAR)) = 'false' THEN false ELSE CAST('invalid BOOL value' AS BOOLEAN) END
     ELSE CAST(v AS BOOLEAN) END), 1);
@@ -220,6 +244,21 @@ CREATE OR REPLACE MACRO bq_internal.window_numeric_sum
 CREATE OR REPLACE MACRO bq_internal.window_numeric_result
     (n STRUCT(__bq_bignumeric VARCHAR), value) AS bq_internal.big_result(value),
     (n, value) AS value;
+CREATE OR REPLACE MACRO bq_internal.window_max_input
+    (n STRUCT(__bq_range_start DATE, __bq_range_end DATE)) AS CASE WHEN n IS NULL THEN NULL ELSE struct_pack(key := bq_internal.range_key(n), value := n) END,
+    (n STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP)) AS CASE WHEN n IS NULL THEN NULL ELSE struct_pack(key := bq_internal.range_key(n), value := n) END,
+    (n STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ)) AS CASE WHEN n IS NULL THEN NULL ELSE struct_pack(key := bq_internal.range_key(n), value := n) END,
+    (n) AS bq_internal.window_numeric_input(n);
+CREATE OR REPLACE MACRO bq_internal.window_min_range_input
+    (n STRUCT(__bq_range_start DATE, __bq_range_end DATE)) AS CASE WHEN n IS NULL THEN NULL ELSE struct_pack(key := bq_internal.range_key(n), value := n) END,
+    (n STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP)) AS CASE WHEN n IS NULL THEN NULL ELSE struct_pack(key := bq_internal.range_key(n), value := n) END,
+    (n STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ)) AS CASE WHEN n IS NULL THEN NULL ELSE struct_pack(key := bq_internal.range_key(n), value := n) END,
+    (n) AS bq_internal.window_min_input(n);
+CREATE OR REPLACE MACRO bq_internal.window_max_result
+    (n STRUCT(__bq_range_start DATE, __bq_range_end DATE), value) AS value.value,
+    (n STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP), value) AS value.value,
+    (n STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ), value) AS value.value,
+    (n, value) AS bq_internal.window_numeric_result(n, value);
 CREATE OR REPLACE MACRO bq_internal.window_numeric_avg
     (n BIGINT, native_avg, total, count) AS native_avg,
     (n DOUBLE, native_avg, total, count) AS native_avg,

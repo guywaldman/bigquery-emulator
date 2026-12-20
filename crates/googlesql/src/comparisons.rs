@@ -1360,6 +1360,11 @@ fn rewrite_membership(sql: String) -> Result<String, &'static str> {
                 && let Some(start) = simple_operand_start(before_operand)
             {
                 let mut start = start;
+                if before_operand[start..].eq_ignore_ascii_case("END")
+                    && let Some(case_start) = preceding_case_start(before_operand)
+                {
+                    start = case_start;
+                }
                 if start > 0 && matches!(before_operand.as_bytes()[start - 1], b'-' | b'+') {
                     let prefix = before_operand[..start - 1].trim_end();
                     let unary = prefix.is_empty()

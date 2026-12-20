@@ -1,4 +1,6 @@
 use crate::lexer::{function_args, parenthesis_end, skip_comment, skip_quoted};
+#[path = "match_recognize_stars.rs"]
+mod stars;
 use alloc::{
     borrow::Cow,
     format,
@@ -19,6 +21,29 @@ fn identifier(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn pattern_clause(input: &str) -> Option<(&str, &str)> {
+    let chars: Vec<char> = input.chars().collect();
+    let token = crate::recursive_sets::tokens(&chars)
+        .ok()?
+        .into_iter()
+        .find(|t| {
+            t.depth == 0
+                && t.word == "PATTERN"
+                && crate::recursive_sets::skip_trivia(&chars, t.end)
+                    .ok()
+                    .is_some_and(|i| chars.get(i) == Some(&'('))
+        })?;
+    let before = chars[..token.start]
+        .iter()
+        .map(|c| c.len_utf8())
+        .sum::<usize>();
+    let after = chars[..token.end]
+        .iter()
+        .map(|c| c.len_utf8())
+        .sum::<usize>();
+    Some((input[..before].trim_end(), input[after..].trim_start()))
+}
+
 pub(super) fn wrap(spec: &str) -> Result<(String, String), &'static str> {
     let spec = spec.trim();
     let chars: Vec<char> = spec.chars().collect();
@@ -31,15 +56,34 @@ pub(super) fn wrap(spec: &str) -> Result<(String, String), &'static str> {
     }
     let (head, define) =
         super::clause(&inner, "DEFINE").ok_or("MATCH_RECOGNIZE requires DEFINE")?;
-    let (head, pattern) =
-        super::clause(head, "PATTERN").ok_or("MATCH_RECOGNIZE requires PATTERN")?;
+    let (head, pattern) = pattern_clause(head).ok_or("MATCH_RECOGNIZE requires PATTERN")?;
     let pattern = pattern.trim();
     if !pattern.starts_with('(') || !pattern.ends_with(')') {
         return Err("invalid MATCH_RECOGNIZE pattern");
     }
     let raw_symbols: Vec<&str> = pattern[1..pattern.len() - 1].split_whitespace().collect();
+    let reluctant_pair = raw_symbols.len() == 2
+        && raw_symbols
+            .iter()
+            .all(|s| s.strip_suffix("+?").is_some_and(identifier));
+    let reluctant_single =
+        raw_symbols.len() == 1 && raw_symbols[0].strip_suffix("+?").is_some_and(identifier);
+    let star_sequence = reluctant_pair
+        || ((2..=8).contains(&raw_symbols.len())
+            || raw_symbols.len() == 1 && raw_symbols[0].ends_with("*?"))
+            && raw_symbols.iter().all(|s| {
+                s.strip_suffix("*?")
+                    .or_else(|| s.strip_suffix('*'))
+                    .is_some_and(identifier)
+            });
     let pair_repeated = raw_symbols.len() == 2 && raw_symbols.iter().all(|s| s.ends_with('+'));
-    let quantifier = if raw_symbols.len() == 1 {
+    let empty_alternative =
+        raw_symbols.len() == 1 && raw_symbols[0].strip_suffix('|').is_some_and(identifier);
+    let quantifier = if reluctant_single {
+        None
+    } else if empty_alternative {
+        Some('?')
+    } else if raw_symbols.len() == 1 {
         raw_symbols[0]
             .chars()
             .last()
@@ -52,14 +96,23 @@ pub(super) fn wrap(spec: &str) -> Result<(String, String), &'static str> {
     let symbols: Vec<&str> = raw_symbols
         .iter()
         .map(|s| {
-            if quantifier.is_some() || pair_repeated {
+            if reluctant_pair || reluctant_single {
+                s.strip_suffix("+?").unwrap()
+            } else if star_sequence {
+                s.strip_suffix("*?")
+                    .or_else(|| s.strip_suffix('*'))
+                    .unwrap()
+            } else if quantifier.is_some() || pair_repeated {
                 &s[..s.len() - 1]
             } else {
                 *s
             }
         })
         .collect();
-    if symbols.is_empty() || symbols.len() > 2 || !symbols.iter().all(|s| identifier(s)) {
+    if symbols.is_empty()
+        || (!star_sequence && symbols.len() > 2)
+        || !symbols.iter().all(|s| identifier(s))
+    {
         return Err("unsupported MATCH_RECOGNIZE pattern");
     }
     let mut predicates = Vec::new();
@@ -81,7 +134,10 @@ pub(super) fn wrap(spec: &str) -> Result<(String, String), &'static str> {
         predicates.push(found.ok_or("missing MATCH_RECOGNIZE definition")?);
     }
     if args(define)?.len() != symbols.len()
-        || (symbols.len() == 2 && symbols[0].eq_ignore_ascii_case(symbols[1]))
+        || symbols
+            .iter()
+            .enumerate()
+            .any(|(i, s)| symbols[..i].iter().any(|p| p.eq_ignore_ascii_case(s)))
     {
         return Err("unsupported MATCH_RECOGNIZE definitions");
     }
@@ -119,6 +175,17 @@ pub(super) fn wrap(spec: &str) -> Result<(String, String), &'static str> {
         }
         ps
     };
+    if star_sequence {
+        return stars::wrap(
+            &symbols,
+            &predicates,
+            &partition,
+            order,
+            measures,
+            overlap,
+            &raw_symbols,
+        );
+    }
     // Only aggregate expressions are accepted: a scalar expression would otherwise be
     // evaluated once per grouped match rather than once per matched row.
     let measures = args(measures)?;
@@ -137,6 +204,23 @@ pub(super) fn wrap(spec: &str) -> Result<(String, String), &'static str> {
         if upper == "MATCH_NUMBER()" {
             number = true;
             projected.push(format!("c.__bq_mr_match AS {alias}"));
+            continue;
+        }
+        if !nullable && upper.starts_with("STRING_AGG(") && upper.ends_with(')') {
+            let value = &expression.trim()[11..expression.trim().len() - 1];
+            let (body, limit) = super::clause(value, "LIMIT")
+                .map_or((value, String::new()), |(v, n)| (v, format!(" LIMIT {n}")));
+            let ordering = if super::clause(body, "ORDER BY").is_some()
+                || body
+                    .trim_start()
+                    .to_ascii_uppercase()
+                    .starts_with("DISTINCT ")
+            {
+                String::new()
+            } else {
+                " ORDER BY r.__bq_mr_i".to_string()
+            };
+            projected.push(format!("STRING_AGG({body}{ordering}{limit}) AS {alias}"));
             continue;
         }
         if upper.starts_with("ARRAY_AGG(") && upper.ends_with(')') {
@@ -164,7 +248,7 @@ pub(super) fn wrap(spec: &str) -> Result<(String, String), &'static str> {
             projected.push(m.clone());
             continue;
         }
-        if !["MIN(", "MAX(", "SUM(", "AVG(", "COUNT("]
+        if !["MIN(", "MAX(", "SUM(", "AVG(", "COUNT(", "ANY_VALUE("]
             .iter()
             .any(|f| upper.starts_with(f))
             || !upper.ends_with(')')
@@ -181,6 +265,13 @@ pub(super) fn wrap(spec: &str) -> Result<(String, String), &'static str> {
             let (expr, alias) =
                 super::clause(measure, "AS").ok_or("invalid MATCH_RECOGNIZE measure")?;
             let expr = expr.trim();
+            if expr.parse::<i64>().is_ok()
+                || ["NULL", "TRUE", "FALSE"]
+                    .iter()
+                    .any(|word| expr.eq_ignore_ascii_case(word))
+            {
+                continue;
+            }
             let open = expr
                 .find('(')
                 .ok_or("unsupported MATCH_RECOGNIZE measure")?;
@@ -317,6 +408,42 @@ pub(super) fn wrap(spec: &str) -> Result<(String, String), &'static str> {
     Ok((prefix, suffix))
 }
 
+fn source_start(chars: &[char], end: usize) -> Result<usize, &'static str> {
+    if chars.get(end.wrapping_sub(1)) != Some(&')') {
+        let mut start = end;
+        while start > 0
+            && (chars[start - 1].is_ascii_alphanumeric()
+                || matches!(chars[start - 1], '_' | '.' | '`'))
+        {
+            start -= 1;
+        }
+        return Ok(start);
+    }
+    let mut stack = Vec::new();
+    let mut i = 0;
+    while i < end {
+        if let Some(next) = skip_comment(chars, i)? {
+            i = next;
+            continue;
+        }
+        if matches!(chars[i], '\'' | '"' | '`') {
+            i = skip_quoted(chars, i).ok_or("unterminated quote")?;
+            continue;
+        }
+        if chars[i] == '(' {
+            stack.push(i);
+        }
+        if chars[i] == ')' {
+            let start = stack.pop().ok_or("unbalanced parenthesis")?;
+            if i + 1 == end {
+                return Ok(start);
+            }
+        }
+        i += 1;
+    }
+    Ok(end)
+}
+
 pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     rewrite_depth(sql, 0)
 }
@@ -373,13 +500,7 @@ fn rewrite_depth(sql: &str, depth: usize) -> Result<Cow<'_, str>, &'static str> 
                 i = end;
                 continue;
             }
-            let mut source_start = source_end;
-            while source_start > 0
-                && (chars[source_start - 1].is_ascii_alphanumeric()
-                    || matches!(chars[source_start - 1], '_' | '.' | '`'))
-            {
-                source_start -= 1;
-            }
+            let source_start = source_start(&chars, source_end)?;
             if source_start == source_end {
                 return Err("unsupported MATCH_RECOGNIZE source");
             }

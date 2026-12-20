@@ -47,3 +47,14 @@ fn pipe_join_using() {
     let r = e.query("p", sql, &json!({})).unwrap();
     assert_eq!(r.rows[0], json!({"x":1,"v":"a","w":"b"}));
 }
+
+#[test]
+fn aggregate_suffix_orders_groups_by_aggregate() {
+    let e = Engine::open(None).unwrap();
+    let sql = "FROM (SELECT 1 AS k,'a' AS v UNION ALL SELECT 2,'a' UNION ALL SELECT 3,'b') |> AGGREGATE COUNT(*) AS n DESC GROUP BY v";
+    let result = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![json!({"v":"a","n":2}), json!({"v":"b","n":1})]
+    );
+}

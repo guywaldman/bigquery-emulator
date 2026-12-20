@@ -6,6 +6,32 @@ use alloc::{
     vec::Vec,
 };
 
+pub(super) fn inside_pivot(sql: &str) -> bool {
+    if !sql
+        .as_bytes()
+        .windows(5)
+        .any(|part| part.eq_ignore_ascii_case(b"PIVOT"))
+    {
+        return false;
+    }
+    let chars: Vec<char> = sql.chars().collect();
+    let Ok(words) = tokens(&chars) else {
+        return false;
+    };
+    for pivot in words.iter().filter(|word| word.word == "PIVOT").rev() {
+        let Ok(open) = skip_trivia(&chars, pivot.end) else {
+            continue;
+        };
+        if chars.get(open) != Some(&'(') {
+            continue;
+        }
+        if super::lexer::parenthesis_end(&chars, open).is_err() {
+            return true;
+        }
+    }
+    false
+}
+
 fn identifier(value: &str) -> Option<&str> {
     let value = value.trim();
     let value = value
@@ -94,18 +120,45 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
         return Ok(Cow::Borrowed(sql));
     }
     let (index, pivot) = pivots[0];
-    let Some(from) = words[..index].iter().rev().find(|w| w.depth == 0) else {
-        return Ok(Cow::Borrowed(sql));
-    };
-    if from.word != "FROM" {
+    let open = skip_trivia(&chars, pivot.end)?;
+    if chars.get(open) != Some(&'(') {
         return Ok(Cow::Borrowed(sql));
     }
+    let end = super::lexer::parenthesis_end(&chars, open)?;
+    let args: String = chars[open + 1..end - 1].iter().collect();
+    let Some((aggregates, rest)) = super::clause(&args, "FOR") else {
+        return Ok(Cow::Borrowed(sql));
+    };
+    let aggregate_tokens: Vec<char> = aggregates.chars().collect();
+    if tokens(&aggregate_tokens)?.iter().any(|word| {
+        ["RAND", "GENERATE_UUID"].contains(&word.word.as_str())
+            && skip_trivia(&aggregate_tokens, word.end)
+                .ok()
+                .and_then(|i| aggregate_tokens.get(i))
+                == Some(&'(')
+    }) {
+        return Err("volatile PIVOT aggregates are unsupported");
+    }
+    let Some(from) = words[..index]
+        .iter()
+        .rev()
+        .find(|w| w.depth == 0 && w.word == "FROM")
+    else {
+        return Ok(Cow::Borrowed(sql));
+    };
     let source_start = skip_trivia(&chars, from.end)?;
     if chars.get(source_start) != Some(&'(') {
         return Ok(Cow::Borrowed(sql));
     }
     let source_end = super::lexer::parenthesis_end(&chars, source_start)?;
-    if skip_trivia(&chars, source_end)? != pivot.start {
+    let alias: String = chars[source_end..pivot.start].iter().collect();
+    let alias = alias.trim();
+    let alias = alias
+        .strip_prefix("AS ")
+        .or_else(|| alias.strip_prefix("as "))
+        .unwrap_or(alias)
+        .trim();
+    if !alias.is_empty() && identifier(alias).is_none() {
         return Ok(Cow::Borrowed(sql));
     }
     let source: String = chars[source_start + 1..source_end - 1].iter().collect();
@@ -122,15 +175,6 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     else {
         return Ok(Cow::Borrowed(sql));
     };
-    let open = skip_trivia(&chars, pivot.end)?;
-    if chars.get(open) != Some(&'(') {
-        return Ok(Cow::Borrowed(sql));
-    }
-    let end = super::lexer::parenthesis_end(&chars, open)?;
-    let args: String = chars[open + 1..end - 1].iter().collect();
-    let Some((aggregates, rest)) = super::clause(&args, "FOR") else {
-        return Ok(Cow::Borrowed(sql));
-    };
     let Some((pivot_field, values)) = super::clause(rest, "IN") else {
         return Ok(Cow::Borrowed(sql));
     };
@@ -144,6 +188,9 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     }
     let mut aliases = Vec::new();
     let mut sum_inputs = Vec::new();
+    let mut avg_inputs = Vec::new();
+    let mut array_ignore_nulls = Vec::new();
+    let mut normalized = Vec::new();
     for aggregate in &aggregate_items {
         let (expr, alias) = super::clause(aggregate, "AS")
             .map_or((aggregate.as_str(), None), |(a, b)| (a, identifier(b)));
@@ -157,10 +204,25 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
             if end != chars.len() || args.len() != 1 {
                 return Ok(Cow::Borrowed(sql));
             }
-            let Some(input) = identifier(&args[0]) else {
+            let input = args[0].trim();
+            if input.is_empty() || super::starts_distinct(input) {
                 return Ok(Cow::Borrowed(sql));
-            };
+            }
             Some(input.to_string())
+        } else {
+            None
+        };
+        let avg_input = if expr[..open].trim().eq_ignore_ascii_case("AVG") {
+            let chars: Vec<char> = expr.chars().collect();
+            let (args, end) = super::function_args(&chars, open)?;
+            if end != chars.len()
+                || args.len() != 1
+                || args[0].trim().is_empty()
+                || super::starts_distinct(&args[0])
+            {
+                return Ok(Cow::Borrowed(sql));
+            }
+            Some(args[0].trim().to_string())
         } else {
             None
         };
@@ -172,6 +234,13 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                 "LOGICAL_AND",
                 "LOGICAL_OR",
                 "STRING_AGG",
+                "AVG",
+                "MIN",
+                "MAX",
+                "BIT_AND",
+                "BIT_OR",
+                "BIT_XOR",
+                "ARRAY_AGG",
             ]
             .iter()
             .any(|s| expr[..open].trim().eq_ignore_ascii_case(s))
@@ -183,8 +252,33 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
         {
             return Ok(Cow::Borrowed(sql));
         }
+        let mut aggregate_sql = aggregate.clone();
+        let mut ignore_limit = None;
+        if expr[..open].trim().eq_ignore_ascii_case("ARRAY_AGG") {
+            let chars: Vec<char> = expr.chars().collect();
+            let (args, end) = super::function_args(&chars, open)?;
+            if end != chars.len() {
+                return Ok(Cow::Borrowed(sql));
+            }
+            let args = args.join(", ");
+            let (body, limit) = super::clause(&args, "LIMIT")
+                .map_or((args.as_str(), None), |(body, n)| (body, Some(n)));
+            if let Some((value, order)) = super::clause(body, "IGNORE NULLS") {
+                if limit.is_some_and(|n| n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit())) {
+                    return Ok(Cow::Borrowed(sql));
+                }
+                ignore_limit = Some(limit.map(str::to_string));
+                aggregate_sql = format!(
+                    "ARRAY_AGG({value} {order}){}",
+                    alias.map_or(String::new(), |a| format!(" AS `{a}`"))
+                );
+            }
+        }
         aliases.push(alias.map(str::to_string));
         sum_inputs.push(sum_input);
+        avg_inputs.push(avg_input);
+        array_ignore_nulls.push(ignore_limit);
+        normalized.push(aggregate_sql);
     }
     let value_chars: Vec<char> = values.trim().chars().collect();
     if value_chars.first() != Some(&'(') {
@@ -252,7 +346,7 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
         }
         prefix.push('_');
     }
-    let has_sum = sum_inputs.iter().any(Option::is_some);
+    let has_sum = sum_inputs.iter().any(Option::is_some) || avg_inputs.iter().any(Option::is_some);
     let native_aliases: Vec<_> = aliases
         .iter()
         .enumerate()
@@ -279,6 +373,13 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                 hidden_columns.push(format!("{prefix}{i}_{prefix}type_{j}"));
             }
         }
+        for (j, input) in avg_inputs.iter().enumerate() {
+            if input.is_some() {
+                for kind in ["avg_type", "avg_total", "avg_count"] {
+                    hidden_columns.push(format!("{prefix}{i}_{prefix}{kind}_{j}"));
+                }
+            }
+        }
     }
     let mut selected = Vec::new();
     let mut output_names: Vec<String> = Vec::new();
@@ -303,8 +404,24 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
             }
             output_names.push(output.clone());
             let native = &native_columns[position * aliases.len() + j];
-            let expression = if sum_inputs[j].is_some() {
-                format!("cast_to_type(`{native}`, `{prefix}{position}_{prefix}type_{j}`)")
+            let expression = if let Some(limit) = &array_ignore_nulls[j] {
+                let filtered = format!(
+                    "list_filter(`{native}`, lambda __bq_pivot_item: __bq_pivot_item IS NOT NULL)"
+                );
+                let filtered = limit.as_ref().map_or(filtered.clone(), |n| {
+                    format!("list_slice({filtered}, 1, {n})")
+                });
+                format!(
+                    "list_extract(list_transform([{filtered}], lambda __bq_pivot_values: CASE WHEN len(__bq_pivot_values) = 0 THEN NULL ELSE __bq_pivot_values END), 1)"
+                )
+            } else if avg_inputs[j].is_some() {
+                format!(
+                    "bq_internal.`window_numeric_avg`(`{prefix}{position}_{prefix}avg_type_{j}`, `{native}`, `{prefix}{position}_{prefix}avg_total_{j}`, `{prefix}{position}_{prefix}avg_count_{j}`)"
+                )
+            } else if sum_inputs[j].is_some() {
+                format!(
+                    "bq_internal.`window_numeric_sum`(`{prefix}{position}_{prefix}type_{j}`, `{native}`)"
+                )
             } else {
                 format!("`{native}`")
             };
@@ -323,9 +440,9 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
         .map(|n| format!("`{n}`"))
         .collect::<Vec<_>>()
         .join(", ");
-    let source: String = chars[source_start..source_end].iter().collect();
+    let source: String = chars[source_start..pivot.start].iter().collect();
     let aggregates = if has_sum {
-        let mut rendered = aggregate_items
+        let mut rendered = normalized
             .iter()
             .enumerate()
             .map(|(i, aggregate)| {
@@ -338,12 +455,21 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
             .collect::<Vec<_>>();
         for (i, input) in sum_inputs.iter().enumerate() {
             if let Some(input) = input {
-                rendered.push(format!("ANY_VALUE(`{input}`) AS {prefix}type_{i}"));
+                rendered.push(format!("ANY_VALUE({input}) AS {prefix}type_{i}"));
+            }
+        }
+        for (i, input) in avg_inputs.iter().enumerate() {
+            if let Some(input) = input {
+                rendered.push(format!("ANY_VALUE({input}) AS {prefix}avg_type_{i}"));
+                rendered.push(format!(
+                    "SUM(bq_internal.`window_avg_input`({input})) AS {prefix}avg_total_{i}"
+                ));
+                rendered.push(format!("COUNT({input}) AS {prefix}avg_count_{i}"));
             }
         }
         rendered.join(", ")
     } else {
-        aggregates.to_string()
+        normalized.join(", ")
     };
     let replacement = format!(
         "(SELECT * EXCLUDE ({excludes}), {} FROM {source} PIVOT({aggregates} FOR {pivot_field} IN ({in_values})))",

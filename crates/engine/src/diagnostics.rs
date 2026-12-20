@@ -103,6 +103,17 @@ pub(crate) fn query(
     } else if text.starts_with("Parser Error:") {
         "Syntax error in query".into()
     } else if let Some(message) = [
+        "Duplicate map key",
+        "Duplicate map key argument",
+        "Map key already exists",
+        "Map key does not exist",
+        "Map key not found",
+    ]
+    .into_iter()
+    .find(|message| text.lines().next() == Some(format!("Invalid Input Error: {message}").as_str()))
+    {
+        message.into()
+    } else if let Some(message) = [
         "Sequence step cannot be 0",
         "Sequence arguments cannot be NaN",
         "Sequence step cannot be infinite",

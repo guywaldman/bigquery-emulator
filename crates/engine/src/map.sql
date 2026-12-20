@@ -22,7 +22,7 @@ CREATE OR REPLACE MACRO bq_internal.map_contains_key(m, k) AS
 CREATE OR REPLACE MACRO bq_internal.map_subscript(m, k, safe) AS
     list_extract(list_transform([struct_pack(m := m, k := k)], lambda x:
       CASE WHEN x.m IS NULL THEN NULL WHEN len(bq_internal.map_matches(x.m, x.k)) = 0
-        THEN CASE WHEN safe THEN NULL ELSE error('Map key does not exist') END
+        THEN CASE WHEN safe THEN NULL ELSE error('Map key not found') END
         ELSE list_extract(bq_internal.map_matches(x.m, x.k), 1).value END), 1);
 CREATE OR REPLACE MACRO bq_internal.map_cardinality(m) AS len(m.__bq_map);
 CREATE OR REPLACE MACRO bq_internal.map_empty(m) AS len(m.__bq_map) = 0;

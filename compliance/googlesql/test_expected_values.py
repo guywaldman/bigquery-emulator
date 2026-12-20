@@ -36,6 +36,56 @@ def response(fields, rows):
 
 
 class ExpectedValuesTest(unittest.TestCase):
+    def test_align_error_requires_exact_reason_and_align_operator(self):
+        def actual(message, reason="invalidQuery"):
+            return {"error": {"message": message, "errors": [{"reason": reason}]}}
+
+        messages = [
+            "Timestamp values must be unique within a partition",
+            "Timestamp value in a time-series cannot be NULL",
+            "ALIGN PERIOD evaluated to NULL",
+            "ALIGN PERIOD must be positive",
+            "ALIGN PERIOD multiplier must be positive",
+        ]
+        for message in messages:
+            expected = "ERROR: generic::out_of_range: " + message
+            sql = "SELECT * FROM data ALIGN (TIMESTAMP ts PERIOD INTERVAL 1 MINUTE)"
+            self.assertTrue(verified_error(expected, 400, actual(message), sql))
+            self.assertFalse(verified_error(expected, 500, actual(message), sql))
+            self.assertFalse(verified_error(expected, 400, actual("Invalid query"), sql))
+            self.assertFalse(verified_error(expected, 400, actual(message, "other"), sql))
+            self.assertFalse(verified_error(expected, 400, actual(message), "SELECT 'ALIGN ('"))
+            self.assertFalse(verified_error(expected, 400, actual(message), "SELECT * FROM data /* ALIGN ( */"))
+            self.assertFalse(verified_error(expected, 400, actual(message), sql + " WHERE ERROR('x')"))
+        self.assertFalse(verified_error("ERROR: generic::out_of_range: " + messages[0], 400, actual(messages[1]), sql))
+
+    def test_map_error_requires_exact_reason_and_unambiguous_literal_key(self):
+        def actual(message):
+            return {"error": {"message": message, "errors": [{"reason": "invalidQuery"}]}}
+
+        cases = [
+            ("Duplicate map key", "Duplicate map keys are not allowed, but got multiple instances of key: NULL", "SELECT MAP_FROM_ARRAY([(NULL, 1), (CAST(NULL AS STRING), 2)])"),
+            ("Map key not found", 'Key not found in map: "b"', "SELECT MAP_FROM_ARRAY([('a', 1)])[KEY('b')]"),
+            ("Map key already exists", 'Key already exists in map: "a"', "SELECT MAP_INSERT(MAP_FROM_ARRAY([('a', 1)]), 'a', 3)"),
+            ("Map key does not exist", 'Key does not exist in map: "c"', "SELECT MAP_REPLACE(MAP_FROM_ARRAY([('a', 1)]), 'c', 3)"),
+            ("Duplicate map key argument", "Key provided more than once as argument: nan", "SELECT MAP_INSERT(MAP_FROM_ARRAY([(0.0, 1)]), CAST('nan' AS DOUBLE), 2, CAST('nan' AS DOUBLE), 3)"),
+        ]
+        for message, reason, sql in cases:
+            expected = "ERROR: generic::out_of_range: " + reason
+            self.assertTrue(verified_error(expected, 400, actual(message), sql), sql)
+            self.assertFalse(verified_error(expected, 400, actual("Invalid query"), sql))
+            self.assertFalse(verified_error(expected, 400, actual(message), sql + " FROM t"))
+            self.assertFalse(verified_error(expected, 500, actual(message), sql))
+        expected = 'ERROR: generic::out_of_range: Key provided more than once as argument: "a"'
+        sql = "SELECT MAP_INSERT(MAP_FROM_ARRAY([('z', 1)]), 'a', 1, 'a', 2, 'b', 3, 'b', 4)"
+        self.assertFalse(verified_error(expected, 400, actual("Duplicate map key argument"), sql))
+        self.assertFalse(verified_error(expected.replace('"a"', '"b"'), 400, actual("Duplicate map key argument"), "SELECT MAP_INSERT(MAP_FROM_ARRAY([('z',1)]), 'a',1,'a',2)"))
+        self.assertFalse(verified_error(expected, 400, actual("Duplicate map key argument"), "SELECT IF(FALSE, MAP_INSERT(MAP_FROM_ARRAY([('z',1)]), 'a',1,'a',2), ERROR('Duplicate map key argument'))"))
+        self.assertFalse(verified_error(expected, 400, actual("Duplicate map key argument"), "SELECT MAP_INSERT(MAP_FROM_ARRAY([('z',1)]), 'a', ERROR('Duplicate map key argument'), 'a',2)"))
+        self.assertFalse(verified_error(expected, 400, actual("Duplicate map key argument"), "SELECT MAP_INSERT(MAP_FROM_ARRAY([('z',1)]), 'a', MAP_INSERT(MAP_FROM_ARRAY([('x',0)]), 'b',1,'b',2), 'a',2)"))
+        source_error = 'ERROR: generic::out_of_range: Duplicate map keys are not allowed, but got multiple instances of key: "a"'
+        self.assertFalse(verified_error(source_error, 400, actual("Duplicate map key"), "SELECT MAP_FROM_ARRAY([('a', MAP_FROM_ARRAY([('b',1),('b',2)])),('a',1)])"))
+
     def test_uuid_mapping_requires_matching_logical_type(self):
         parsed = parse_expected('ARRAY<STRUCT<ARRAY<>>>[{ARRAY<UUID>[00000000-0000-0000-0000-000000000001]}]')
         typ = parsed[0].children[0]

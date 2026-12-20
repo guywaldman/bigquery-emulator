@@ -3,7 +3,10 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 mod aggregate_filter;
+mod aggregate_order;
+mod align;
 mod arithmetic;
+mod array_group;
 mod array_reduce;
 mod array_search;
 mod array_struct;
@@ -27,6 +30,7 @@ mod group_all;
 mod group_rows;
 mod grouping_ordinals;
 mod grouping_projection;
+mod handler_scope;
 mod implicit_correlated_unnest;
 mod lexer;
 mod literals;
@@ -46,6 +50,7 @@ mod unnest_join;
 mod unpivot;
 mod unsigned_params;
 mod value_table;
+mod window_order;
 mod window_range;
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -149,6 +154,15 @@ pub fn translate_typed(
     let sql = grouping_ordinals::rewrite(&sql)?;
     let sql = query_blocks::rewrite(&sql, grouping_projection::rewrite)?;
     let sql = group_all::rewrite(&sql)?;
+    let sql = if sql
+        .as_bytes()
+        .windows(5)
+        .any(|w| w.eq_ignore_ascii_case(b"ALIGN"))
+    {
+        query_blocks::rewrite(&sql, align::rewrite)?
+    } else {
+        alloc::borrow::Cow::Borrowed(sql.as_ref())
+    };
     let sql = gap_fill::rewrite(&sql)?;
     let sql = range_sessionize::rewrite(&sql)?;
     let sql = hop_tumble::rewrite(&sql)?;
@@ -164,6 +178,7 @@ pub fn translate_typed(
     let sql = window_range::rewrite(&sql)?;
     #[cfg(feature = "collation")]
     let sql = collated_order::rewrite(&sql)?;
+    let sql = window_order::rewrite(&sql)?;
     let sql = query_blocks::rewrite(&sql, collated_unnest::rewrite)?;
     let sql = quantified::rewrite(&sql)?;
     cancellation::check()?;
@@ -2073,7 +2088,16 @@ fn rewrite_functions_mode(
                             format!("`{name}`")
                         }
                     };
-                    if unaliased && struct_array {
+                    let expand_fields = struct_array
+                        && (unaliased
+                            || (!alias.starts_with('`')
+                                && !alias.eq_ignore_ascii_case(&offset)
+                                && sql
+                                    .to_ascii_lowercase()
+                                    .match_indices(&alias.to_ascii_lowercase())
+                                    .count()
+                                    == 1));
+                    if expand_fields {
                         out.push_str(&format!("(SELECT unnest(_bq_item), _bq_ordinal - 1 AS {} FROM UNNEST({arg}) WITH ORDINALITY AS _bq_offset_items(_bq_item, _bq_ordinal)) ", quote(&offset)));
                     } else {
                         out.push_str(&format!("(SELECT _bq_item AS {}, _bq_ordinal - 1 AS {} FROM UNNEST({arg}) WITH ORDINALITY AS _bq_offset_items(_bq_item, _bq_ordinal)) ", quote(&alias), quote(&offset)));
@@ -2237,6 +2261,7 @@ fn rewrite_functions_mode(
                         | "ARRAY_INCLUDES_ALL"
                         | "ARRAY_FILTER"
                         | "ARRAY_TRANSFORM"
+                        | "APPLY"
                         | "ARRAY_REDUCE"
                         | "ARRAY_IS_DISTINCT"
                         | "ARRAY_DISTINCT"
@@ -2455,7 +2480,7 @@ fn rewrite_functions_mode(
                     "VAR_POP" | "VAR_SAMP" | "VARIANCE" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP"
                 ) && args.len() == 1
                     && stat_aggregation::safe_operand(&args[0]);
-                let args: Vec<String> = args
+                let mut args: Vec<String> = args
                     .iter()
                     .enumerate()
                     .map(|(index, s)| {
@@ -2469,9 +2494,10 @@ fn rewrite_functions_mode(
                                 && zip_parameters.ends_with(')');
                             if (upper == "ARRAY_REDUCE" && (1..=3).contains(&index))
                                 || zip_lambda
+                                || (upper == "APPLY" && index == 0 && args.len() == 1)
                                 || (matches!(
                                     upper.as_str(),
-                                    "ARRAY_FILTER" | "ARRAY_TRANSFORM" | "MAP_FILTER"
+                                    "ARRAY_FILTER" | "ARRAY_TRANSFORM" | "MAP_FILTER" | "APPLY"
                                 ) && index == 1)
                                 || upper == "MAP_REPLACE"
                             {
@@ -2484,6 +2510,15 @@ fn rewrite_functions_mode(
                         rewrite_functions_nested(s, depth + 1, names)
                     })
                     .collect::<Result<_, _>>()?;
+                if upper == "APPLY" && args.len() == 1 && out.trim_end().ends_with('.') {
+                    let dot = out.trim_end().len() - 1;
+                    let before = out[..dot].trim_end();
+                    let start =
+                        chained_apply_receiver(before).ok_or("invalid chained APPLY input")?;
+                    let receiver = before[start..].to_string();
+                    out.truncate(start);
+                    args.insert(0, receiver);
+                }
                 let mut safe = out
                     .get(out.len().saturating_sub(5)..)
                     .is_some_and(|suffix| suffix.eq_ignore_ascii_case("SAFE."))
@@ -3009,7 +3044,9 @@ fn rewrite_function_dispatch(
             };
             let qualifier = if distinct { "DISTINCT " } else { "" };
             let input = if upper == "MIN" {
-                format!("bq_internal.`window_min_input`({value})")
+                format!("bq_internal.`window_min_range_input`({value})")
+            } else if upper == "MAX" {
+                format!("bq_internal.`window_max_input`({value})")
             } else if upper == "AVG" {
                 format!("bq_internal.`window_avg_input`({value})")
             } else {
@@ -3033,7 +3070,7 @@ fn rewrite_function_dispatch(
                 let result = if upper == "SUM" {
                     "window_numeric_sum"
                 } else {
-                    "window_numeric_result"
+                    "window_max_result"
                 };
                 format!("bq_internal.`{result}`({value}, {upper}({qualifier}{input}) {clause})")
             }
@@ -3131,6 +3168,15 @@ fn rewrite_function_dispatch(
                 || value.to_string(),
                 |filter| format!("CASE WHEN ({filter}) THEN ({value}) END"),
             );
+            if !window && pivot_names::inside_pivot(out) {
+                return Ok((
+                    format!(
+                        "{upper}({}{value})",
+                        if distinct { "DISTINCT " } else { "" }
+                    ),
+                    safe,
+                ));
+            }
             let suffix = if distinct { "_distinct_agg" } else { "_agg" };
             format!(
                 "bq_internal.`{}{suffix}`({value})",
@@ -3464,7 +3510,7 @@ fn rewrite_function_dispatch(
                 let (_, close) = function_args(chars, at)?;
                 let body: String = chars[at + 1..close - 1].iter().collect();
                 *i = close;
-                let safe = !body.contains(['(', '?', '@']);
+                let safe = safe_corr_inline_window(&body);
                 (
                     format!("({})", rewrite_functions_nested(&body, depth + 1, names)?),
                     safe,
@@ -4025,6 +4071,17 @@ fn rewrite_function_dispatch(
             }
             result
         }
+        ("APPLY", [value, lambda]) => {
+            let (parameter, body) = lambda.split_once("->").ok_or("APPLY requires a lambda")?;
+            let parameter = parameter.trim();
+            if !valid_struct_alias(parameter) || body.trim().is_empty() {
+                return Err("invalid APPLY lambda");
+            }
+            let body = comparisons::rewrite(body.trim().to_string())?;
+            let body = if safe { format!("TRY({body})") } else { body };
+            safe = false;
+            format!("list_extract(list_transform([{value}], lambda {parameter}: {body}), 1)")
+        }
         ("ARRAY_FILTER", [array, lambda]) => {
             if let Some(result) = array_search::indexed_lambda(array, lambda, true)? {
                 result
@@ -4088,6 +4145,7 @@ fn rewrite_function_dispatch(
         }
         ("IFERROR", [value, fallback]) => {
             safe = false;
+            let value = handler_scope::inline_scalar(value).unwrap_or_else(|| value.clone());
             if clause(out, "HAVING").is_some()
                 && clause(out, "QUALIFY").is_none()
                 && clause(out, "ORDER BY").is_none()
@@ -4101,8 +4159,30 @@ fn rewrite_function_dispatch(
                 )
             }
         }
-        ("ISERROR", [value]) => format!("(TRY(struct_pack(value := {value})) IS NULL)"),
-        ("NULLIFERROR", [value]) => format!("TRY({value})"),
+        ("ISERROR", [value]) => {
+            let value = handler_scope::inline_scalar(value).unwrap_or_else(|| value.clone());
+            if clause(out, "HAVING").is_some()
+                && clause(out, "QUALIFY").is_none()
+                && clause(out, "ORDER BY").is_none()
+            {
+                format!(
+                    "(SELECT __bq_try_result IS NULL FROM (SELECT TRY(struct_pack(value := {value})) AS __bq_try_result))"
+                )
+            } else {
+                format!("(TRY(struct_pack(value := {value})) IS NULL)")
+            }
+        }
+        ("NULLIFERROR", [value]) => {
+            let value = handler_scope::inline_scalar(value).unwrap_or_else(|| value.clone());
+            if clause(out, "HAVING").is_some()
+                && clause(out, "QUALIFY").is_none()
+                && clause(out, "ORDER BY").is_none()
+            {
+                format!("(SELECT TRY({value}))")
+            } else {
+                format!("TRY({value})")
+            }
+        }
         ("NULLIF", [left, right]) => format!(
             "list_extract(list_transform([struct_pack(a := {left}, b := {right})], lambda v: CASE WHEN bq_internal.`eq`(v.a, v.b) THEN NULL ELSE v.a END), 1)"
         ),
@@ -4349,6 +4429,18 @@ fn rewrite_function_dispatch(
         ) => {
             let op = if function.ends_with("_ADD") { "+" } else { "-" };
             let typ = function.split('_').next().unwrap();
+            let literal: Vec<char> = value.trim().chars().collect();
+            let value = if typ == "TIMESTAMP"
+                && literal.first() == Some(&'\'')
+                && skip_quoted(&literal, 0) == Some(literal.len())
+            {
+                timestamp_from_micros(&format!(
+                    "bq_parse_timestamp_zone({value}, {})",
+                    time_zone::sql().as_deref().unwrap_or("'UTC'")
+                ))
+            } else {
+                value.clone()
+            };
             let typ = if typ == "TIMESTAMP" {
                 "TIMESTAMPTZ"
             } else {
@@ -4961,7 +5053,22 @@ fn rewrite_function_dispatch(
                 }
             }
         }
-        ("ARRAY_AGG", [arg]) => {
+        ("ARRAY_AGG", args) if !args.is_empty() => {
+            let joined;
+            let arg = if let [arg] = args {
+                arg
+            } else if clause(&args[0], "ORDER BY").is_some() {
+                joined = args.join(", ");
+                &joined
+            } else {
+                return Err("invalid ARRAY_AGG arguments");
+            };
+            if clause(arg, "GROUP BY").is_some() {
+                if window {
+                    return Err("unsupported multi-level ARRAY_AGG window");
+                }
+                return Ok((array_group::render(arg)?, safe));
+            }
             if let Some((value, having)) = clause(arg, "HAVING") {
                 if window || starts_distinct(value) {
                     return Err("unsupported ARRAY_AGG HAVING modifier");
@@ -5043,8 +5150,15 @@ fn rewrite_function_dispatch(
             }
             let limit = clause(arg, "LIMIT");
             let arg = limit.map_or(arg.as_str(), |(expr, _)| expr);
-            let ignore = clause(arg, "IGNORE NULLS");
-            let respect = clause(arg, "RESPECT NULLS");
+            let ordering = clause(arg, "ORDER BY");
+            let aggregate_input = ordering.map_or(arg, |(input, _)| input);
+            let order = if let Some((_, order)) = ordering {
+                format!(" ORDER BY {}", aggregate_order::rewrite(order)?)
+            } else {
+                String::new()
+            };
+            let ignore = clause(aggregate_input, "IGNORE NULLS");
+            let respect = clause(aggregate_input, "RESPECT NULLS");
             if window
                 && (limit.is_some()
                     || ignore.is_some()
@@ -5054,7 +5168,7 @@ fn rewrite_function_dispatch(
             {
                 return Err("aggregate clauses are unsupported in window ARRAY_AGG");
             }
-            let list = if let Some((expression, order)) = ignore {
+            let list = if let Some((expression, _)) = ignore {
                 let value = if starts_distinct(expression) {
                     expression[8..].trim_start()
                 } else {
@@ -5063,11 +5177,11 @@ fn rewrite_function_dispatch(
                 if value.is_empty() {
                     return Err("invalid ARRAY_AGG expression");
                 }
-                format!("list({expression} {order}) FILTER (WHERE {value} IS NOT NULL)")
-            } else if let Some((expression, order)) = respect {
-                format!("list({expression} {order})")
+                format!("list({expression}{order}) FILTER (WHERE {value} IS NOT NULL)")
+            } else if let Some((expression, _)) = respect {
+                format!("list({expression}{order})")
             } else {
-                format!("list({arg})")
+                format!("list({aggregate_input}{order})")
             };
             if let Some((_, n)) = limit {
                 if n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit()) {
@@ -5107,7 +5221,7 @@ fn rewrite_function_dispatch(
                 let [value, rest @ ..] = items.as_slice() else {
                     return Err("aggregate requires a value");
                 };
-                let ordering = order.map_or(String::new(), |(_, ordering)| {
+                let ordering = if let Some((_, ordering)) = order {
                     let value = value.trim();
                     let expression = starts_distinct(value).then(|| value[8..].trim());
                     let order = ordering.trim();
@@ -5133,10 +5247,12 @@ fn rewrite_function_dispatch(
                         if terms.is_empty() {
                             String::new()
                         } else {
-                            format!(" ORDER BY {}", terms.join(", "))
+                            format!(" ORDER BY {}", aggregate_order::rewrite(&terms.join(", "))?)
                         }
                     }
-                });
+                } else {
+                    String::new()
+                };
                 if rest.len() > 1
                     || (upper == "ARRAY_CONCAT_AGG" && (!rest.is_empty() || starts_distinct(value)))
                 {
@@ -5521,6 +5637,9 @@ fn rewrite_cast(
             && let Some(target) = match typ.to_ascii_uppercase().as_str() {
                 "STRING" => Some("VARCHAR"),
                 "INT64" => Some("BIGINT"),
+                "INT32" => Some("INTEGER"),
+                "UINT32" => Some("UINTEGER"),
+                "UINT64" => Some("UBIGINT"),
                 "FLOAT64" => Some("DOUBLE"),
                 "BOOL" | "BOOLEAN" => Some("BOOLEAN"),
                 "NUMERIC" | "DECIMAL" => Some("DECIMAL(38,9)"),
@@ -5567,6 +5686,15 @@ fn rewrite_cast(
                     "cast_int64"
                 };
                 out.push_str(&format!("bq_internal.`{function}`({value})"));
+            } else if matches!(target, "INTEGER" | "UINTEGER" | "UBIGINT") {
+                let function = if upper == "SAFE_CAST" {
+                    "safe_cast_wide_integer"
+                } else {
+                    "cast_wide_integer"
+                };
+                out.push_str(&format!(
+                    "{cast}(bq_internal.`{function}`({value}) AS {target})"
+                ));
             } else {
                 out.push_str(&format!(
                     "{cast}(bq_internal.`unwrap_bignumeric`({value}) AS {target})"
@@ -5847,6 +5975,33 @@ fn starts_distinct(value: &str) -> bool {
             .get(8..)
             .is_some_and(|s| s.starts_with(char::is_whitespace))
 }
+fn safe_corr_inline_window(body: &str) -> bool {
+    let prefix = "bq_internal.`sort_key`(";
+    let mut remainder = body;
+    while let Some(start) = remainder.find(prefix) {
+        if remainder[..start].contains(['(', '?', '@']) {
+            return false;
+        }
+        let input = &remainder[start + prefix.len()..];
+        let Some(end) = input.find(')') else {
+            return false;
+        };
+        let input_name = input[..end].trim();
+        if input_name.is_empty()
+            || !input_name.split('.').all(|part| {
+                valid_struct_alias(part) || {
+                    let chars: Vec<char> = part.chars().collect();
+                    chars.first() == Some(&'"') && skip_quoted(&chars, 0) == Some(chars.len())
+                }
+            })
+        {
+            return false;
+        }
+        remainder = &input[end + 1..];
+    }
+    !remainder.contains(['(', '?', '@'])
+}
+
 fn safe_corr_named_window(sql: &str, name: &str) -> bool {
     let Some((_, windows)) = clause(sql, "WINDOW") else {
         return false;
@@ -5913,6 +6068,45 @@ fn clause<'a>(input: &'a str, words: &str) -> Option<(&'a str, &'a str)> {
         i += 1;
     }
     None
+}
+
+fn chained_apply_receiver(sql: &str) -> Option<usize> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut stack = Vec::new();
+    let mut i = 0;
+    let mut last = None;
+    while i < chars.len() {
+        if matches!(chars[i], '\'' | '"' | '`') {
+            i = skip_quoted(&chars, i)?;
+        } else if let Some(end) = skip_comment(&chars, i).ok()? {
+            i = end;
+        } else {
+            if chars[i] == '(' {
+                stack.push(i);
+            } else if chars[i] == ')' {
+                let open = stack.pop()?;
+                if i + 1 == chars.len() {
+                    last = Some(open);
+                }
+            }
+            i += 1;
+        }
+    }
+    let open = last?;
+    let mut start = open;
+    while start > 0
+        && (chars[start - 1].is_ascii_alphanumeric() || matches!(chars[start - 1], '_' | '.' | '`'))
+    {
+        start -= 1;
+    }
+    let name: String = chars[start..open].iter().collect();
+    if ["SELECT", "WHEN", "THEN", "ELSE", "WHERE", "BY"]
+        .iter()
+        .any(|keyword| name.eq_ignore_ascii_case(keyword))
+    {
+        start = open;
+    }
+    Some(chars[..start].iter().map(|c| c.len_utf8()).sum())
 }
 
 fn simple_operand_start(out: &str) -> Option<usize> {

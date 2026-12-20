@@ -220,3 +220,15 @@ fn timestamp_format_handles_iso_year() {
         vec![json!({"utc":"01/01/21 20 %g", "local":"2020-12-31 16:30:00"})]
     );
 }
+
+#[test]
+fn timestamp_add_coerces_string_literals_in_the_query_time_zone() {
+    let e = Engine::open(None).unwrap();
+    let config =
+        json!({"connectionProperties":[{"key":"time_zone","value":"America/Los_Angeles"}]});
+    let q = "SELECT UNIX_SECONDS(TIMESTAMP_ADD('2024-01-01 00:00:00', INTERVAL 1 HOUR)) a, UNIX_SECONDS(TIMESTAMP_SUB('2024-01-01 00:00:00+00', INTERVAL 1 HOUR)) b";
+    assert_eq!(
+        e.query("p", q, &config).unwrap().rows,
+        vec![json!({"a":1704099600,"b":1704063600})]
+    );
+}

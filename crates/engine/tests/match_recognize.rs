@@ -256,3 +256,56 @@ fn explicit_measure_order_and_scalar_constants() {
         );
     }
 }
+
+#[test]
+fn greedy_star_sequences_and_symbol_measures() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let source =
+        "WITH t AS (SELECT x AS v, pos + 1 AS i FROM UNNEST([1,1,2,2,3,1]) x WITH OFFSET pos)";
+    for (skip, expected) in [
+        (
+            "",
+            vec![
+                json!({"m":1,"n":4,"a":1,"b":2}),
+                json!({"m":2,"n":0,"a":null,"b":null}),
+                json!({"m":3,"n":1,"a":1,"b":null}),
+            ],
+        ),
+        (
+            "AFTER MATCH SKIP TO NEXT ROW",
+            vec![
+                json!({"m":1,"n":4,"a":1,"b":2}),
+                json!({"m":2,"n":3,"a":1,"b":2}),
+                json!({"m":3,"n":2,"a":null,"b":2}),
+                json!({"m":4,"n":1,"a":null,"b":2}),
+                json!({"m":5,"n":0,"a":null,"b":null}),
+                json!({"m":6,"n":1,"a":1,"b":null}),
+            ],
+        ),
+    ] {
+        let spec = format!(
+            "ORDER BY i MEASURES MATCH_NUMBER() AS m, COUNT(*) AS n, MAX(a.v) AS a, MAX(b.v) AS b {skip} PATTERN (a* b*) DEFINE a AS v=1, b AS v=2"
+        );
+        for sql in [
+            format!("{source} SELECT * FROM t MATCH_RECOGNIZE({spec}) ORDER BY m"),
+            format!("{source} FROM t |> MATCH_RECOGNIZE({spec}) |> ORDER BY m"),
+        ] {
+            let result = engine
+                .query("p", &sql, &json!({}))
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            assert_eq!(result.rows, expected, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn star_patterns_preserve_literals_and_reject_overlapping_predicates() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    let sql = "WITH t AS (SELECT 1 AS x UNION ALL SELECT 2) SELECT * FROM t MATCH_RECOGNIZE(ORDER BY x MEASURES STRING_AGG('CLASSIFIER()') AS s PATTERN(a* b*) DEFINE a AS x=1,b AS x=2)";
+    assert_eq!(
+        engine.query("p", sql, &json!({})).unwrap().rows,
+        vec![json!({"s":"CLASSIFIER(),CLASSIFIER()"})]
+    );
+    let sql = "WITH t AS (SELECT 1 AS x) SELECT * FROM t MATCH_RECOGNIZE(ORDER BY x MEASURES COUNT(*) AS n PATTERN(a* b*) DEFINE a AS TRUE,b AS TRUE)";
+    assert!(engine.query("p", sql, &json!({})).is_err());
+}

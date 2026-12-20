@@ -90,3 +90,34 @@ fn nested_handlers_catch_only_errors_from_their_own_expression() {
             .is_err()
     );
 }
+
+#[test]
+fn handlers_catch_errors_in_single_expression_subqueries() {
+    let engine = Engine::open(None).unwrap();
+    let sql = "SELECT ISERROR((SELECT 1/0 AS v)) a, NULLIFERROR((SELECT 1/0)) b, IFERROR((SELECT 1/0 AS v), 42) c, ISERROR((SELECT NULL AS v)) d, IFERROR((SELECT NULL AS v), 42) e, IFERROR((SELECT x AS v), 42) f FROM UNNEST([7]) x";
+    assert_eq!(
+        engine.query("p", sql, &json!({})).unwrap().rows,
+        vec![json!({"a":true,"b":null,"c":42.0,"d":false,"e":null,"f":7})]
+    );
+    assert!(
+        engine
+            .query("p", "SELECT (SELECT 1/0)", &json!({}))
+            .is_err()
+    );
+}
+
+#[test]
+fn error_checks_in_having_keep_group_scope() {
+    let engine = Engine::open(None).unwrap();
+    let from = "FROM UNNEST([STRUCT(0 AS a, 0 AS b), STRUCT(1, 10), STRUCT(2, 20)]) GROUP BY a";
+    let sql = format!("SELECT MAX(b) AS v {from} HAVING ISERROR(a + 1/a)");
+    assert_eq!(
+        engine.query("p", &sql, &json!({})).unwrap().rows,
+        vec![json!({"v":0})]
+    );
+    let sql = format!("SELECT MAX(b) AS v {from} HAVING NULLIFERROR(a + 1/a) IS NULL");
+    assert_eq!(
+        engine.query("p", &sql, &json!({})).unwrap().rows,
+        vec![json!({"v":0})]
+    );
+}

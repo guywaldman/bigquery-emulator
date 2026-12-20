@@ -39,12 +39,23 @@ CREATE OR REPLACE MACRO bq_internal.range_frame_offset
 CREATE OR REPLACE MACRO bq_internal.range_key(r) AS
     struct_pack(lower_present := r.__bq_range_start IS NOT NULL, lower_bound := r.__bq_range_start,
                 upper_missing := r.__bq_range_end IS NULL, upper_bound := r.__bq_range_end);
+CREATE OR REPLACE MACRO bq_internal.sort_key
+    (r STRUCT(__bq_range_start DATE, __bq_range_end DATE)) AS list_extract(list_transform([r], lambda v: CASE WHEN v IS NULL THEN NULL ELSE bq_internal.range_key(v) END), 1),
+    (r STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP)) AS list_extract(list_transform([r], lambda v: CASE WHEN v IS NULL THEN NULL ELSE bq_internal.range_key(v) END), 1),
+    (r STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ)) AS list_extract(list_transform([r], lambda v: CASE WHEN v IS NULL THEN NULL ELSE bq_internal.range_key(v) END), 1),
+    (r STRUCT(__bq_bignumeric VARCHAR)) AS list_extract(list_transform([r], lambda v: CASE WHEN v IS NULL THEN NULL ELSE bq_internal.big_scaled(v) END), 1),
+    (r INTEGER) AS list_extract(list_transform([r], lambda v: CASE WHEN v IS NULL THEN NULL ELSE struct_pack(finite := true, value := v) END), 1),
+    (r) AS list_extract(list_transform([r], lambda v: CASE WHEN v IS NULL THEN NULL ELSE struct_pack(
+        finite := NOT (typeof(v) IN ('FLOAT', 'DOUBLE') AND coalesce(isnan(TRY_CAST(v AS DOUBLE)), false)), value := v) END), 1);
 CREATE OR REPLACE MACRO bq_internal.eq
     (a BIGINT, b BIGINT) AS a = b,
     (a BOOLEAN, b BOOLEAN) AS a = b,
     (a DATE, b DATE) AS a = b,
     (a TIMESTAMP, b TIMESTAMP) AS a = b,
     (a TIMESTAMPTZ, b TIMESTAMPTZ) AS a = b,
+    (a STRUCT(__bq_range_start DATE, __bq_range_end DATE), b STRUCT(__bq_range_start DATE, __bq_range_end DATE)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE a.__bq_range_start IS NOT DISTINCT FROM b.__bq_range_start AND a.__bq_range_end IS NOT DISTINCT FROM b.__bq_range_end END,
+    (a STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP), b STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE a.__bq_range_start IS NOT DISTINCT FROM b.__bq_range_start AND a.__bq_range_end IS NOT DISTINCT FROM b.__bq_range_end END,
+    (a STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ), b STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ)) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE a.__bq_range_start IS NOT DISTINCT FROM b.__bq_range_start AND a.__bq_range_end IS NOT DISTINCT FROM b.__bq_range_end END,
     (a STRUCT(__bq_bignumeric VARCHAR), b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_scaled(a) = bq_internal.big_scaled(b),
     (a STRUCT(__bq_bignumeric VARCHAR), b BIGINT) AS bq_internal.big_scaled(a) = bq_internal.big_scaled(b),
     (a BIGINT, b STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.big_scaled(a) = bq_internal.big_scaled(b),

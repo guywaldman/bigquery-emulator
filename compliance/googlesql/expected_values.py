@@ -84,6 +84,173 @@ class Unsupported(ValueError):
     pass
 
 
+def _map_literal(text):
+    text = text.strip()
+    cast = re.fullmatch(r"(?is)CAST\s*\(\s*(.*?)\s+AS\s+(STRING|FLOAT|FLOAT64|DOUBLE|INT64|INT32|UINT64|UINT32)\s*\)", text)
+    if cast:
+        value = _map_literal(cast[1])
+        if value == ("null",):
+            return value
+        target = cast[2].upper()
+        if target in ("FLOAT", "FLOAT64", "DOUBLE") and value[0] == "string" and value[1].lower() in ("nan", "inf", "-inf"):
+            return ("float", value[1].lower())
+        if target == "STRING" and value[0] == "string":
+            return value
+        if value[0] == "number":
+            number = value[1]
+            if target in ("INT64", "INT32", "UINT64", "UINT32"):
+                bounds = {"INT64": (-2**63, 2**63 - 1), "INT32": (-2**31, 2**31 - 1), "UINT64": (0, 2**64 - 1), "UINT32": (0, 2**32 - 1)}
+                low, high = bounds[target]
+                if number == number.to_integral_value() and low <= number <= high:
+                    return value
+            if target in ("FLOAT", "FLOAT64", "DOUBLE"):
+                converted = float(number)
+                if target == "FLOAT":
+                    converted = struct.unpack("f", struct.pack("f", converted))[0]
+                if Decimal.from_float(converted) == number:
+                    return value
+        raise Unsupported("map key cast")
+    if text.upper() == "NULL":
+        return ("null",)
+    if re.fullmatch(r"(?i)nan|inf|-inf", text):
+        return ("float", text.lower())
+    if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", text):
+        return ("number", Decimal(text))
+    if len(text) >= 2 and text[0] in "\"'" and text[-1] == text[0] and "\\" not in text:
+        value = text[1:-1].replace(text[0] * 2, text[0])
+        if text[0] in value:
+            raise Unsupported("SQL quote")
+        return ("string", value)
+    if text.startswith("[") and text.endswith("]"):
+        inner = text[1:-1].strip()
+        return ("array", tuple(_map_literal(x) for x in split_items(inner)) if inner else ())
+    raise Unsupported("nonliteral map key")
+
+
+def _map_key(text):
+    text = text.strip()
+    if text.startswith("ARRAY<STRING>"):
+        return _map_literal(text[len("ARRAY<STRING>"):])
+    return _map_literal(text)
+
+
+def _map_call(text, function):
+    match = re.fullmatch(r"(?is)" + function + r"\s*\((.*)\)", text.strip())
+    if not match:
+        raise Unsupported("map call")
+    return split_items(match[1])
+
+
+def _map_array_keys(text):
+    args = _map_call(text, "MAP_FROM_ARRAY")
+    if len(args) != 1 or not args[0].startswith("[") or not args[0].endswith("]"):
+        raise Unsupported("map source")
+    inner = args[0][1:-1].strip()
+    if not inner:
+        return []
+    keys = []
+    for item in split_items(inner):
+        if not item.startswith("(") or not item.endswith(")"):
+            raise Unsupported("map pair")
+        pair = split_items(item[1:-1])
+        if len(pair) != 2:
+            raise Unsupported("map pair")
+        _map_literal(pair[1])
+        keys.append(_map_literal(pair[0]))
+    return keys
+
+
+def _unique_duplicate(keys):
+    seen, duplicates = set(), set()
+    for key in keys:
+        if key in seen:
+            duplicates.add(key)
+        seen.add(key)
+    if len(duplicates) != 1:
+        raise Unsupported("ambiguous map key")
+    return next(iter(duplicates))
+
+
+def _compatible_map_keys(keys):
+    if any(key[0] == "number" and (abs(key[1]) > 2**53 or Decimal.from_float(float(key[1])) != key[1]) for key in keys):
+        return False
+    kinds = {key[0] for key in keys if key[0] != "null"}
+    if len(kinds) <= 1:
+        return True
+    if kinds != {"number", "float"}:
+        return False
+    return all(key[0] != "number" or Decimal.from_float(float(key[1])) == key[1] for key in keys)
+
+
+def _verified_map_error(expected, message, sql):
+    reasons = {
+        "Duplicate map key": "Duplicate map keys are not allowed, but got multiple instances of key: ",
+        "Duplicate map key argument": "Key provided more than once as argument: ",
+        "Map key already exists": "Key already exists in map: ",
+        "Map key does not exist": "Key does not exist in map: ",
+        "Map key not found": "Key not found in map: ",
+    }
+    prefix = reasons.get(message)
+    marker = "ERROR: generic::out_of_range: " + (prefix or "")
+    if not prefix or not expected.strip().startswith(marker):
+        return False
+    try:
+        wanted = _map_key(expected.strip()[len(marker):])
+        match = re.fullmatch(r"(?is)\s*SELECT\s+(.+?)\s*;?\s*", sql)
+        if not match or re.search(r"--|/\*|#|\bERROR\s*\(", sql, re.I):
+            return False
+        expr = match[1].strip().removesuffix(";").strip()
+        if message == "Duplicate map key":
+            keys = _map_array_keys(expr)
+            if not _compatible_map_keys(keys):
+                return False
+            actual = _unique_duplicate(keys)
+        elif message == "Map key not found":
+            subscript = re.fullmatch(r"(?is)(MAP_FROM_ARRAY\s*\(.*\))\s*\[\s*KEY\s*\((.*)\)\s*\]", expr)
+            if not subscript:
+                return False
+            keys, actual = _map_array_keys(subscript[1]), _map_literal(subscript[2])
+            if not _compatible_map_keys(keys + [actual]) or actual in keys:
+                return False
+        else:
+            call = re.fullmatch(r"(?is)(MAP_INSERT_OR_REPLACE|MAP_INSERT|MAP_REPLACE)\s*\((.*)\)", expr)
+            if not call:
+                return False
+            function = call[1].upper()
+            args = split_items(call[2])
+            source = _map_array_keys(args[0])
+            tail = args[1:]
+            if function == "MAP_REPLACE" and tail and "->" in tail[-1]:
+                if not re.fullmatch(r"(?is)\s*[A-Z_][A-Z_0-9]*\s*->\s*[A-Z_0-9+*/%().\s-]+", tail[-1]) or re.search(r"[A-Z_][A-Z_0-9]*\s*\(", tail[-1], re.I):
+                    return False
+                keys = [_map_literal(x) for x in tail[:-1]]
+            else:
+                if len(tail) % 2:
+                    return False
+                keys = [_map_literal(tail[i]) for i in range(0, len(tail), 2)]
+                for i in range(1, len(tail), 2):
+                    _map_literal(tail[i])
+            if not _compatible_map_keys(source + keys):
+                return False
+            if message == "Duplicate map key argument":
+                actual = _unique_duplicate(keys)
+            else:
+                if len(set(keys)) != len(keys):
+                    return False
+                if message == "Map key already exists" and function == "MAP_INSERT":
+                    matching = set(keys) & set(source)
+                elif message == "Map key does not exist" and function == "MAP_REPLACE":
+                    matching = set(keys) - set(source)
+                else:
+                    return False
+                if len(matching) != 1:
+                    return False
+                actual = next(iter(matching))
+        return actual == wanted
+    except (Unsupported, InvalidOperation, ValueError, IndexError, OverflowError):
+        return False
+
+
 def verified_error(expected, status, response, sql=""):
     error = response.get("error", {})
     if (
@@ -94,6 +261,31 @@ def verified_error(expected, status, response, sql=""):
     ):
         return False
     message = error.get("message", "")
+    align_errors = {
+        "Timestamp values must be unique within a partition",
+        "Timestamp value in a time-series cannot be NULL",
+        "ALIGN PERIOD evaluated to NULL",
+        "ALIGN PERIOD must be positive",
+        "ALIGN PERIOD multiplier must be positive",
+    }
+    align_expected = re.fullmatch(r"ERROR:\s*generic::out_of_range:\s*(.*?)\s*", expected)
+    if align_expected and align_expected[1] in align_errors and message == align_expected[1]:
+        tokens = re.findall(
+            r'''(?:--|#)[^\n]*|/\*.*?\*/|'(?:\\.|''|[^'])*'|"(?:\\.|""|[^"])*"|`(?:\\.|``|[^`])*`|[A-Za-z_][A-Za-z_0-9]*|[^\s]''',
+            sql,
+            re.S,
+        )
+        tokens = [token for token in tokens if not token.startswith(("--", "#", "/*"))]
+        if any(token.upper() == "ERROR" and i + 1 < len(tokens) and tokens[i + 1] == "(" for i, token in enumerate(tokens)):
+            return False
+        return any(
+            tokens[i].upper() == "ALIGN" and tokens[i + 1] == "("
+            and tokens[i - 1].upper() not in {"SELECT", "FROM", "AS"}
+            and (tokens[i - 1] == ")" or re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*|`[^`]+`", tokens[i - 1]))
+            for i in range(1, len(tokens) - 1)
+        )
+    if _verified_map_error(expected, message, sql):
+        return True
     user_error = re.fullmatch(r"ERROR:\s*generic::out_of_range:\s*(.*?)\s*", expected)
     if user_error and message == user_error[1] and re.fullmatch(r"[A-Za-z0-9_ ]+", message):
         tokens = re.findall(
@@ -512,6 +704,8 @@ def split_items(text):
             quote = c
         elif c in pairs:
             stack.append(pairs[c])
+        elif c == ">" and i > 0 and text[i - 1] == "-":
+            continue
         elif c in ">]})":
             if not stack:
                 raise Unsupported("unbalanced value")

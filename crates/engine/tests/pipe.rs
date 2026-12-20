@@ -129,3 +129,91 @@ fn pipe_if_only_runs_selected_branch() {
             .is_err()
     );
 }
+
+#[test]
+fn pipe_with_preserves_input_and_cte_scope() {
+    let engine = Engine::open(None).unwrap();
+    engine
+        .query("p", "CREATE TABLE kv AS SELECT 1 AS k", &json!({}))
+        .unwrap();
+    for (sql, expected) in [
+        (
+            "FROM kv |> WITH kv AS (SELECT 2 AS k) |> SELECT k AS old_k, (SELECT k FROM kv) AS new_k",
+            vec![json!({"old_k":1,"new_k":2})],
+        ),
+        (
+            "WITH kv AS (SELECT 1 AS k) SELECT (SELECT k FROM kv) AS old_k |> WITH kv AS (SELECT k+1 AS k FROM kv) |> CROSS JOIN kv",
+            vec![json!({"old_k":1,"k":2})],
+        ),
+        (
+            "SELECT NULL AS x |> WITH kv AS (SELECT 1 AS k UNION ALL SELECT 2), kv2 AS (FROM kv |> SET k=k+10) |> WITH kv3 AS (FROM kv2 |> SET k=k+100) |> WITH kv AS (FROM kv3 |> SET k=k+1000) |> CROSS JOIN kv |> ORDER BY k",
+            vec![json!({"x":null,"k":1111}), json!({"x":null,"k":1112})],
+        ),
+        (
+            "SELECT 1 AS a -- input comment\n |> WITH c AS (SELECT 2 AS b -- cte comment\n) -- stage comment\n |> CROSS JOIN c",
+            vec![json!({"a":1,"b":2})],
+        ),
+        (
+            "FROM (SELECT 1 AS a) |> AS t |> WITH unused AS (SELECT 2 AS b) |> SELECT t.a",
+            vec![json!({"a":1})],
+        ),
+    ] {
+        let result = engine
+            .query("p", sql, &json!({}))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(result.rows, expected, "{sql}");
+    }
+    assert!(
+        engine
+            .query(
+                "p",
+                "SELECT 1 |> WITH x AS (SELECT 1), x AS (SELECT 2)",
+                &json!({})
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn pipe_analytic_filter_and_named_windows() {
+    let engine = Engine::open(None).unwrap();
+    let sql = "FROM (SELECT x FROM UNNEST([1,2,3]) x) |> WHERE RANK() OVER (ORDER BY x)=2";
+    assert_eq!(
+        engine.query("p", sql, &json!({})).unwrap().rows,
+        vec![json!({"x":2})]
+    );
+    let sql = "FROM (SELECT x FROM UNNEST([1,2,3]) x) |> WHERE (RANK() OVER (ORDER BY x)=2)";
+    assert_eq!(
+        engine.query("p", sql, &json!({})).unwrap().rows,
+        vec![json!({"x":2})]
+    );
+    let sql = "FROM (SELECT x FROM UNNEST([1,2,3]) x) |> WHERE (SELECT MAX(n) FROM (SELECT RANK() OVER (ORDER BY y) AS n FROM UNNEST([1,2]) y))=2 |> ORDER BY x";
+    assert_eq!(
+        engine.query("p", sql, &json!({})).unwrap().rows,
+        vec![json!({"x":1}), json!({"x":2}), json!({"x":3})]
+    );
+    let sql = "FROM (SELECT x FROM UNNEST([1,2,3]) x) |> EXTEND SUM(x) OVER (w) AS running WINDOW w AS (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) # comment\n |> WHERE x > 1 |> ORDER BY x";
+    assert_eq!(
+        engine.query("p", sql, &json!({})).unwrap().rows,
+        vec![json!({"x":2,"running":3}), json!({"x":3,"running":6})]
+    );
+}
+
+#[test]
+fn pipe_union_by_name_checks_columns() {
+    let engine = Engine::open(None).unwrap();
+    let sql = "FROM (SELECT 1 AS k, 'a' AS v) |> UNION ALL BY NAME (SELECT 'b' AS v, 2 AS k) |> ORDER BY k";
+    assert_eq!(
+        engine.query("p", sql, &json!({})).unwrap().rows,
+        vec![json!({"k":1,"v":"a"}), json!({"k":2,"v":"b"})]
+    );
+    assert!(
+        engine
+            .query(
+                "p",
+                "FROM (SELECT 1 AS a) |> UNION ALL BY NAME (SELECT 2 AS b)",
+                &json!({})
+            )
+            .is_err()
+    );
+}
