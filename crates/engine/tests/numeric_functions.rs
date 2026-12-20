@@ -2,6 +2,88 @@ use bq_engine::Engine;
 use serde_json::json;
 
 #[test]
+fn numeric_round_retains_numeric_type() {
+    let engine = Engine::open(None).unwrap();
+    let r = engine.query("p", "SELECT ROUND(NUMERIC '2.45', 1) AS p, ROUND(NUMERIC '-2.45', 1) AS n, TYPEOF(ROUND(NUMERIC '2.45', 1)) AS t", &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![json!({"p":"2.500000000", "n":"-2.500000000", "t":"NUMERIC"})]
+    );
+    assert_eq!(r.schema["fields"][0]["type"], "NUMERIC");
+    assert_eq!(r.schema["fields"][1]["type"], "NUMERIC");
+    let r = engine.query("p", "SELECT ROUND(NUMERIC '12.5') AS a, ROUND(NUMERIC '149', -1) AS b, ROUND(CAST(NULL AS NUMERIC), 1) AS n, TYPEOF(ROUND(1.25, 1)) AS f", &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![json!({"a":"13.000000000", "b":"150.000000000", "n":null, "f":"FLOAT64"})]
+    );
+    assert!(
+        r.schema["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take(3)
+            .all(|f| f["type"] == "NUMERIC")
+    );
+    let r = engine
+        .query(
+            "p",
+            "SELECT ROUND(NUMERIC '9007199254740993.456789123', 2) AS v",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows, vec![json!({"v":"9007199254740993.460000000"})]);
+    let r = engine.query("p", "SELECT ROUND(NUMERIC '9007199254740993.456789123', n) AS v FROM UNNEST([1, 2]) n ORDER BY n", &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            json!({"v":"9007199254740993.500000000"}),
+            json!({"v":"9007199254740993.460000000"})
+        ]
+    );
+    let config = json!({"queryParameters":[{"name":"n", "parameterType":{"type":"INT64"}, "parameterValue":{"value":"2"}}]});
+    let r = engine
+        .query(
+            "p",
+            "SELECT ROUND(NUMERIC '9007199254740993.456789123', @n) AS v",
+            &config,
+        )
+        .unwrap();
+    assert_eq!(r.rows, vec![json!({"v":"9007199254740993.460000000"})]);
+    let r = engine.query("p", "SELECT ROUND(NUMERIC '1.25', 9223372036854775807) AS hi, ROUND(NUMERIC '1.25', -9223372036854775808) AS lo", &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![json!({"hi":"1.250000000", "lo":"0.000000000"})]
+    );
+    let r = engine
+        .query(
+            "p",
+            "SELECT ROUND(MIN(x), n) AS v FROM (SELECT BIGNUMERIC '1.25' x, 1 n) GROUP BY n",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows[0]["v"]["__bq_bignumeric"], "1.3");
+    let max = "NUMERIC '99999999999999999999999999999.999999999'";
+    assert!(
+        engine
+            .query("p", &format!("SELECT ROUND({max}, 0)"), &json!({}))
+            .is_err()
+    );
+    let r = engine
+        .query(
+            "p",
+            &format!("SELECT SAFE.ROUND({max}, 0) AS v"),
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows, vec![json!({"v":null})]);
+    let sql = format!(
+        "SELECT SAFE.ROUND(x, n) AS v FROM UNNEST([STRUCT(NUMERIC '1.2' AS x, 0 AS n), STRUCT({max} AS x, 0 AS n)]) WITH OFFSET AS i ORDER BY i"
+    );
+    let r = engine.query("p", &sql, &json!({})).unwrap();
+    assert_eq!(r.rows, vec![json!({"v":"1.000000000"}), json!({"v":null})]);
+}
+
+#[test]
 fn float_rounding_extremes() {
     let engine = Engine::open(None).unwrap();
     for (sql, expected) in [

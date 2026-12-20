@@ -168,7 +168,17 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     if !prefix.trim().is_empty() {
         return Ok(Cow::Borrowed(sql));
     }
-    let columns = super::clause(select, "FROM").map_or(select, |(columns, _)| columns);
+    let first_select = [
+        "UNION ALL",
+        "UNION DISTINCT",
+        "INTERSECT DISTINCT",
+        "EXCEPT DISTINCT",
+    ]
+    .iter()
+    .filter_map(|keyword| super::clause(select, keyword).map(|(head, _)| head))
+    .min_by_key(|head| head.len())
+    .unwrap_or(select);
+    let columns = super::clause(first_select, "FROM").map_or(first_select, |(columns, _)| columns);
     let column_chars: Vec<char> = format!("({columns})").chars().collect();
     let (column_items, _) = super::function_args(&column_chars, 0)?;
     let Some(columns): Option<Vec<_>> = column_items.iter().map(|s| source_column(s)).collect()
@@ -311,6 +321,8 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
             && identifier(literal) == Some(literal)
         {
             (format!("s{literal}"), literal.to_string())
+        } else if alias.is_some() {
+            (format!("e{value}"), String::new())
         } else {
             return Ok(Cow::Borrowed(sql));
         };

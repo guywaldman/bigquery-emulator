@@ -105,3 +105,73 @@ fn aggregate_bignumeric_percentile_preserves_exact_scale_and_type() {
     assert_eq!(r.schema["fields"][0]["type"], "BIGNUMERIC");
     assert_eq!(r.rows[0]["p"], json!(null));
 }
+
+#[test]
+fn bignumeric_window_percentiles_order_values_numerically() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT DISTINCT PERCENTILE_CONT(x, BIGNUMERIC '0' IGNORE NULLS) OVER() AS lo, PERCENTILE_CONT(x, BIGNUMERIC '0.5' IGNORE NULLS) OVER() AS mid, PERCENTILE_CONT(x, BIGNUMERIC '1' IGNORE NULLS) OVER() AS hi FROM UNNEST([BIGNUMERIC '-100', BIGNUMERIC '-2', BIGNUMERIC '0', BIGNUMERIC '10', BIGNUMERIC '100', CAST(NULL AS BIGNUMERIC)]) x";
+    let result = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(result.rows[0]["lo"]["__bq_bignumeric"], "-100");
+    assert_eq!(result.rows[0]["mid"]["__bq_bignumeric"], "0");
+    assert_eq!(result.rows[0]["hi"]["__bq_bignumeric"], "100");
+    assert!(
+        result.schema["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["type"] == "BIGNUMERIC")
+    );
+    let sql = "SELECT DISTINCT PERCENTILE_CONT(x, BIGNUMERIC '0.5' RESPECT NULLS) OVER() AS p FROM UNNEST([CAST(NULL AS BIGNUMERIC), BIGNUMERIC '-100', BIGNUMERIC '-2', BIGNUMERIC '10']) x";
+    let result = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(result.rows[0]["p"]["__bq_bignumeric"], "-51");
+}
+
+#[test]
+fn bignumeric_discrete_window_percentiles_use_exact_rank_and_order() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT DISTINCT PERCENTILE_DISC(x, BIGNUMERIC '0.5') OVER() AS mid, PERCENTILE_DISC(x, BIGNUMERIC '0.50000000000000000000000000000000000001') OVER() AS after, PERCENTILE_DISC(x, BIGNUMERIC '0') OVER() AS lo, PERCENTILE_DISC(x, BIGNUMERIC '1') OVER() AS hi FROM UNNEST([BIGNUMERIC '-10', BIGNUMERIC '-100', BIGNUMERIC '-2', BIGNUMERIC '10']) x";
+    let result = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(result.rows[0]["mid"]["__bq_bignumeric"], "-10");
+    assert_eq!(result.rows[0]["after"]["__bq_bignumeric"], "-2");
+    assert_eq!(result.rows[0]["lo"]["__bq_bignumeric"], "-100");
+    assert_eq!(result.rows[0]["hi"]["__bq_bignumeric"], "10");
+    let sql = "SELECT DISTINCT PERCENTILE_DISC(x, BIGNUMERIC '0.5' RESPECT NULLS) OVER() AS p FROM UNNEST([CAST(NULL AS BIGNUMERIC),BIGNUMERIC '-100',BIGNUMERIC '-10',BIGNUMERIC '-2',BIGNUMERIC '10']) x";
+    let result = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(result.rows[0]["p"]["__bq_bignumeric"], "-10");
+    let sql = "SELECT DISTINCT PERCENTILE_DISC(x, BIGNUMERIC '0.50000000000000000000000000000000000001') OVER() AS p FROM UNNEST([1,2]) x";
+    assert_eq!(e.query("p", sql, &json!({})).unwrap().rows[0]["p"], 2);
+    let config = json!({"parameterMode":"NAMED","queryParameters":[{"name":"q","parameterType":{"type":"BIGNUMERIC"},"parameterValue":{"value":"0.50000000000000000000000000000000000001"}}]});
+    let sql = "SELECT DISTINCT PERCENTILE_DISC(x, @q) OVER() AS p FROM UNNEST([BIGNUMERIC '-10',BIGNUMERIC '-100',BIGNUMERIC '-2',BIGNUMERIC '10']) x";
+    assert_eq!(
+        e.query("p", sql, &config).unwrap().rows[0]["p"]["__bq_bignumeric"],
+        "-2"
+    );
+    let result = e.query("p", "SELECT DISTINCT PERCENTILE_DISC(x, 0.375) OVER() AS p FROM UNNEST([NUMERIC '-99999999999999999999999999999.999999999',NUMERIC '0',NUMERIC '99999999999999999999999999999.999999999']) x", &json!({})).unwrap();
+    assert_eq!(result.rows[0]["p"], "0.000000000");
+    assert_eq!(result.schema["fields"][0]["type"], "NUMERIC");
+    assert!(
+        e.query(
+            "p",
+            "SELECT PERCENTILE_DISC(x, '0.5') OVER() FROM UNNEST([BIGNUMERIC '1']) x",
+            &json!({})
+        )
+        .is_err()
+    );
+    assert!(
+        e.query(
+            "p",
+            "SELECT PERCENTILE_DISC(x, '0.5' RESPECT NULLS) OVER() FROM UNNEST([1,2]) x",
+            &json!({})
+        )
+        .is_err()
+    );
+    assert!(
+        e.query(
+            "p",
+            "SELECT PERCENTILE_DISC(x, -1e-100) OVER() FROM UNNEST([BIGNUMERIC '1']) x",
+            &json!({})
+        )
+        .is_err()
+    );
+    assert!(e.query("p", "SELECT PERCENTILE_DISC(x, BIGNUMERIC '1.1') OVER() FROM UNNEST([CAST(NULL AS BIGNUMERIC)]) x", &json!({})).is_err());
+}

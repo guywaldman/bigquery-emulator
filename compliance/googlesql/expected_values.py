@@ -261,6 +261,25 @@ def verified_error(expected, status, response, sql=""):
     ):
         return False
     message = error.get("message", "")
+    function_errors = {
+        **{f"The offset to the function {name} must not be {reason}": name
+           for name in ("LAG", "LEAD") for reason in ("null", "negative")},
+        **{f"The N value for the NthValue function must {reason}": "NTH_VALUE"
+           for reason in ("not be NULL", "be positive")},
+        **{f"The N value (number of buckets) for the NTILE function must {reason}": "NTILE"
+           for reason in ("not be NULL", "be positive")},
+        **{f"The second argument to {name} function {reason}": name
+           for name in ("APPROX_TOP_COUNT", "APPROX_TOP_SUM")
+           for reason in ("must not be NULL", "must be positive", "cannot be greater than 100000")},
+    }
+    if message in function_errors and expected.strip() == "ERROR: generic::out_of_range: " + message:
+        tokens = re.findall(
+            r'''(?:--|#)[^\n]*|/\*.*?\*/|'(?:\\.|''|[^'])*'|"(?:\\.|""|[^"])*"|`(?:\\.|``|[^`])*`|[A-Za-z_][A-Za-z_0-9]*|[^\s]''',
+            sql, re.S,
+        )
+        tokens = [t for t in tokens if not t.startswith(("--", "#", "/*"))]
+        calls = {tokens[i].upper() for i in range(len(tokens) - 1) if tokens[i + 1] == "("}
+        return function_errors[message] in calls and "ERROR" not in calls
     align_errors = {
         "Timestamp values must be unique within a partition",
         "Timestamp value in a time-series cannot be NULL",

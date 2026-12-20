@@ -397,7 +397,7 @@ fn rewrite_float_order(sql: String) -> Result<String, &'static str> {
     }
     let start = order + tail.len() - trimmed.len() + 2;
     let order_tail = &sql[start..];
-    let end = ["LIMIT", "OFFSET", "QUALIFY"]
+    let mut end = ["LIMIT", "OFFSET", "QUALIFY"]
         .into_iter()
         .filter_map(|word| {
             top_level_keyword_end(order_tail, word)
@@ -407,6 +407,21 @@ fn rewrite_float_order(sql: String) -> Result<String, &'static str> {
         })
         .min()
         .unwrap_or(order_tail.len());
+    let chars: Vec<char> = order_tail.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if matches!(chars[i], '\'' | '"' | '`') {
+            i = crate::lexer::skip_quoted(&chars, i).ok_or("unterminated quote")?;
+        } else if let Some(next) = crate::lexer::skip_comment(&chars, i)? {
+            if next == chars.len() && (chars[i] == '#' || chars[i..].starts_with(&['-', '-'])) {
+                end = end.min(chars[..i].iter().map(|c| c.len_utf8()).sum());
+                break;
+            }
+            i = next;
+        } else {
+            i += 1;
+        }
+    }
     let wrapped = format!("({})", &order_tail[..end]);
     let chars: Vec<char> = wrapped.chars().collect();
     let (items, _) = crate::function_args(&chars, 0)?;
@@ -488,13 +503,13 @@ fn rewrite_float_order(sql: String) -> Result<String, &'static str> {
     if wrap && output_names_only {
         let inner = sql[..order - "ORDER".len()].trim_end();
         return Ok(format!(
-            "SELECT * FROM ({inner}) AS __bq_ordered ORDER BY {}{}",
+            "SELECT * FROM ({inner}) AS __bq_ordered ORDER BY {}\n{}",
             rewritten.join(", "),
             &order_tail[end..]
         ));
     }
     Ok(format!(
-        "{} {}{}",
+        "{} {}\n{}",
         &sql[..start],
         rewritten.join(", "),
         &order_tail[end..]

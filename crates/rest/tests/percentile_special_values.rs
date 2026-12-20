@@ -112,3 +112,39 @@ async fn named_percentiles_and_covariance_nonfinite() {
         json!([{"v":"true"},{"v":"true"},{"v":"true"}])
     );
 }
+
+#[tokio::test]
+async fn continuous_percentiles_of_all_null_float_are_null() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let sql = "SELECT DISTINCT PERCENTILE_CONT(x, 0 IGNORE NULLS) OVER() AS a, PERCENTILE_CONT(x, 0.5 IGNORE NULLS) OVER() AS b, PERCENTILE_CONT(x, 1) OVER() AS c FROM UNNEST([CAST(NULL AS FLOAT64)]) x";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["rows"][0]["f"],
+        json!([{"v":null},{"v":null},{"v":null}])
+    );
+    assert!(
+        body["schema"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["type"] == "FLOAT")
+    );
+}

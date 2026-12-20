@@ -224,3 +224,15 @@ fn pivot_single_unaliased_null_counts_matching_rows() {
     assert_eq!(r.schema["fields"][0]["name"], "NULL");
     assert_eq!(r.schema["fields"][0]["type"], "INTEGER");
 }
+
+#[test]
+fn pivot_sum_union_input_and_explicit_expression_values_keep_types() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT * FROM (SELECT CAST('NaN' AS FLOAT64) AS x, 1 AS y UNION ALL SELECT CAST('NaN' AS FLOAT64), 2 UNION ALL SELECT 1.0, 11) PIVOT(SUM(y) FOR x IN (CAST('NaN' AS FLOAT64) AS nan, 1.0 AS one))";
+    let result = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(result.rows, vec![json!({"nan":3,"one":11})]);
+    assert_eq!(result.schema["fields"][0]["type"], "INTEGER");
+    assert_eq!(result.schema["fields"][1]["type"], "INTEGER");
+    let sql = "SELECT * FROM (SELECT 'a' AS k, 9223372036854775807 AS v UNION ALL SELECT 'a', 1) PIVOT(SUM(v) FOR k IN ('a'))";
+    assert!(e.query("p", sql, &json!({})).is_err());
+}

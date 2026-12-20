@@ -1,4 +1,7 @@
-CREATE OR REPLACE MACRO bq_internal.range_start(r) AS r.__bq_range_start;
+CREATE OR REPLACE MACRO bq_internal.range_start
+    (r STRUCT(__bq_range_start DATE, __bq_range_end DATE)) AS CAST(r.__bq_range_start AS DATE),
+    (r STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP)) AS CAST(r.__bq_range_start AS TIMESTAMP),
+    (r STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ)) AS CAST(r.__bq_range_start AS TIMESTAMPTZ);
 CREATE OR REPLACE MACRO bq_internal.range_construct(a, b) AS
     CASE WHEN a IS NOT NULL AND b IS NOT NULL AND a >= b THEN error('Invalid range bounds')
          ELSE struct_pack(__bq_range_start := a, __bq_range_end := b) END;
@@ -6,7 +9,10 @@ CREATE OR REPLACE MACRO bq_internal.make_range
     (a DATE, b DATE) AS bq_internal.range_construct(a, b),
     (a TIMESTAMP, b TIMESTAMP) AS bq_internal.range_construct(a, b),
     (a TIMESTAMPTZ, b TIMESTAMPTZ) AS bq_internal.range_construct(a, b);
-CREATE OR REPLACE MACRO bq_internal.range_end(r) AS r.__bq_range_end;
+CREATE OR REPLACE MACRO bq_internal.range_end
+    (r STRUCT(__bq_range_start DATE, __bq_range_end DATE)) AS CAST(r.__bq_range_end AS DATE),
+    (r STRUCT(__bq_range_start TIMESTAMP, __bq_range_end TIMESTAMP)) AS CAST(r.__bq_range_end AS TIMESTAMP),
+    (r STRUCT(__bq_range_start TIMESTAMPTZ, __bq_range_end TIMESTAMPTZ)) AS CAST(r.__bq_range_end AS TIMESTAMPTZ);
 CREATE OR REPLACE MACRO bq_internal.range_is_start_unbounded(r) AS
     CASE WHEN r IS NULL THEN NULL ELSE r.__bq_range_start IS NULL END;
 CREATE OR REPLACE MACRO bq_internal.range_is_end_unbounded(r) AS
@@ -41,9 +47,9 @@ CREATE OR REPLACE MACRO bq_internal.month_bucket(v, width INTERVAL, origin) AS
         n := CAST(floor(date_diff('month', origin, v) /
              (date_part('year', width) * 12 + date_part('month', width))) AS BIGINT)
     )], lambda q: cast_to_type(
-        CASE WHEN main."+"(q.origin, to_months(q.n * q.months)) > q.v
-             THEN main."+"(q.origin, to_months((q.n - 1) * q.months))
-             ELSE main."+"(q.origin, to_months(q.n * q.months)) END, q.v)), 1);
+        CASE WHEN main."+"(q.origin, to_months(CAST(q.n * q.months AS BIGINT))) > q.v
+             THEN main."+"(q.origin, to_months(CAST((q.n - 1) * q.months AS BIGINT)))
+             ELSE main."+"(q.origin, to_months(CAST(q.n * q.months AS BIGINT))) END, q.v)), 1);
 CREATE OR REPLACE MACRO bq_internal.date_bucket(v DATE, width INTERVAL, origin DATE := DATE '1950-01-01') AS
     CASE WHEN v IS NULL OR width IS NULL OR origin IS NULL THEN NULL
          WHEN width <= INTERVAL '0' SECOND THEN error('bucket width must be positive')

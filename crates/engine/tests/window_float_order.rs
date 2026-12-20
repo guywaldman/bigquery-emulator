@@ -2,6 +2,33 @@ use bq_engine::Engine;
 use serde_json::json;
 
 #[test]
+fn trailing_comments_preserve_ordering() {
+    let e = Engine::open(None).unwrap();
+    let base = "SELECT id + 0 AS id FROM UNNEST([STRUCT(1 AS id, 1.0 AS x), STRUCT(2 AS id, CAST('NaN' AS FLOAT64) AS x), STRUCT(3 AS id, CAST('-inf' AS FLOAT64) AS x)]) ORDER BY x";
+    let expected = e.query("p", base, &json!({})).unwrap().rows;
+    for suffix in ["-- trailing", "# trailing"] {
+        let sql = format!("{base} {suffix}");
+        assert_eq!(e.query("p", &sql, &json!({})).unwrap().rows, expected);
+        let sql = format!("SELECT 1 AS x ORDER BY 1 {suffix}");
+        assert_eq!(
+            e.query("p", &sql, &json!({})).unwrap().rows,
+            vec![json!({"x":1})]
+        );
+        let sql = format!(
+            "SELECT x FROM UNNEST([1.0, CAST('NaN' AS FLOAT64), CAST('-inf' AS FLOAT64)]) x ORDER BY x {suffix}"
+        );
+        assert_eq!(
+            e.query("p", &sql, &json!({})).unwrap().rows,
+            vec![
+                json!({"x":"NaN"}),
+                json!({"x":"-Infinity"}),
+                json!({"x":1.0})
+            ]
+        );
+    }
+}
+
+#[test]
 fn nan_sorts_before_finite_values_in_window_and_aggregate() {
     let e = Engine::open(None).unwrap();
     let sql = "SELECT id, ROW_NUMBER() OVER (ORDER BY x) AS rn FROM UNNEST([STRUCT(1 AS id, 1.0 AS x),STRUCT(2 AS id, CAST('NaN' AS FLOAT64) AS x),STRUCT(3 AS id, CAST('-inf' AS FLOAT64) AS x)]) ORDER BY id";

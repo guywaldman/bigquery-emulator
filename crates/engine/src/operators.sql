@@ -13,6 +13,7 @@ CREATE OR REPLACE MACRO bq_internal.range_frame_key
     (v INTEGER) AS CAST(v AS HUGEINT),
     (v UINTEGER) AS CAST(v AS HUGEINT),
     (v UBIGINT) AS CAST(v AS HUGEINT),
+    (v HUGEINT) AS v,
     (v DECIMAL(38,9)) AS CAST(replace(CAST(v AS VARCHAR), '.', '') AS HUGEINT),
     (v) AS v;
 CREATE OR REPLACE MACRO bq_internal.range_frame_required(n) AS
@@ -33,6 +34,7 @@ CREATE OR REPLACE MACRO bq_internal.range_frame_offset
     (v INTEGER, n, subtracting) AS bq_internal.range_frame_required(n),
     (v UINTEGER, n, subtracting) AS bq_internal.range_frame_required(n),
     (v UBIGINT, n, subtracting) AS bq_internal.range_frame_required(n),
+    (v HUGEINT, n, subtracting) AS bq_internal.range_frame_required(n),
     (v FLOAT, n, subtracting) AS bq_internal.range_frame_required(n),
     (v DOUBLE, n, subtracting) AS bq_internal.range_frame_required(n),
     (v, n, subtracting) AS bq_internal.range_frame_required(n);

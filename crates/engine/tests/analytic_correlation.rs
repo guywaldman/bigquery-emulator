@@ -21,6 +21,20 @@ fn window_correlation_requires_two_complete_pairs() {
         )
         .unwrap();
     assert!(r.rows.iter().all(|row| row["c"] == json!(1.0)));
+    let r = e.query("p", "SELECT CORR(x,y) OVER () AS c FROM (SELECT 1 AS x, 3 AS y UNION ALL SELECT 2, 1 UNION ALL SELECT 3, 2)", &json!({})).unwrap();
+    assert!(
+        r.rows
+            .iter()
+            .all(|row| (row["c"].as_f64().unwrap() + 0.5).abs() < 1e-14)
+    );
+    let r = e
+        .query(
+            "p",
+            "SELECT CORR(x,y) OVER () AS c FROM (SELECT 1 AS x, 2 AS y UNION ALL SELECT 2, 1)",
+            &json!({}),
+        )
+        .unwrap();
+    assert!(r.rows.iter().all(|row| row["c"] == json!(-1.0)));
 }
 
 #[test]

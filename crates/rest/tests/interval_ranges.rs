@@ -312,3 +312,75 @@ async fn cast_interval_strings_and_invalid_values() {
         assert_eq!(field["type"], "INTERVAL");
     }
 }
+
+#[tokio::test]
+async fn bucket_null_arguments_preserve_logical_types() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let sql = "SELECT DATE_BUCKET('2020-02-15', NULL) AS d, DATETIME_BUCKET(NULL, NULL) AS dt, TIMESTAMP_BUCKET(NULL, NULL) AS ts, DATE_BUCKET('1950-01-04', INTERVAL 2 DAY) AS v";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["rows"][0]["f"],
+        json!([{"v":null},{"v":null},{"v":null},{"v":"1950-01-03"}])
+    );
+    let types: Vec<_> = body["schema"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(types, ["DATE", "DATETIME", "TIMESTAMP", "DATE"]);
+}
+
+#[tokio::test]
+async fn null_range_endpoints_preserve_types() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let sql = "SELECT RANGE_START(CAST(NULL AS RANGE<DATE>)) AS d, RANGE_END(CAST(NULL AS RANGE<DATETIME>)) AS dt, RANGE_START(CAST(NULL AS RANGE<TIMESTAMP>)) AS ts";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["rows"][0]["f"],
+        json!([{"v":null},{"v":null},{"v":null}])
+    );
+    let types: Vec<_> = body["schema"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(types, ["DATE", "DATETIME", "TIMESTAMP"]);
+}

@@ -127,3 +127,19 @@ fn covariance_nonfinite_and_complete_pairs() {
         vec![json!({"v":null})]
     );
 }
+
+#[test]
+fn percentile_cont_empty_float_partitions_return_null() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT DISTINCT g, PERCENTILE_CONT(x, 0 IGNORE NULLS) OVER(PARTITION BY g) AS a, PERCENTILE_CONT(x, 0.375 IGNORE NULLS) OVER(PARTITION BY g) AS b, PERCENTILE_CONT(x, 0.5) OVER(PARTITION BY g) AS c, PERCENTILE_CONT(x, 1) OVER(PARTITION BY g) AS d FROM UNNEST([STRUCT(1 AS g, CAST(NULL AS FLOAT64) AS x), STRUCT(2 AS g, 2.0 AS x), STRUCT(2 AS g, 4.0 AS x)]) ORDER BY g";
+    let result = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![
+            json!({"g":1,"a":null,"b":null,"c":null,"d":null}),
+            json!({"g":2,"a":2.0,"b":2.75,"c":3.0,"d":4.0})
+        ]
+    );
+    let fields = result.schema["fields"].as_array().unwrap();
+    assert!(fields[1..].iter().all(|f| f["type"] == "FLOAT"));
+}

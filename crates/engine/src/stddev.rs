@@ -384,7 +384,12 @@ impl<const MODE: u8> Aggregate for FloatPair<MODE> {
             if self.m2_x <= 0.0 || self.m2_y <= 0.0 {
                 f64::NAN
             } else {
-                (self.cross / (self.m2_x.sqrt() * self.m2_y.sqrt())).clamp(-1.0, 1.0)
+                let denominator = if self.m2_x == self.m2_y {
+                    self.m2_x
+                } else {
+                    self.m2_x.sqrt() * self.m2_y.sqrt()
+                };
+                (self.cross / denominator).clamp(-1.0, 1.0)
             }
         } else {
             let divisor = (self.count - u64::from(MODE == 1)) as f64;

@@ -11,6 +11,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from query_request import fetch_pages, query, query_failed
+
 from expected_values import (
     Unsupported,
     Sequence,
@@ -67,31 +69,19 @@ active_time_zone = None
 
 
 def req(url, body):
-    try:
-        properties = list(body.get("connectionProperties", []))
-        if active_session and not body.get("createSession"):
-            properties.append({"key": "session_id", "value": active_session})
-        if active_time_zone:
-            properties.append({"key": "time_zone", "value": active_time_zone})
-        if properties:
-            body = {**body, "connectionProperties": properties}
-        q = urllib.request.Request(
-            url, json.dumps(body).encode(), {"Content-Type": "application/json"}
-        )
-        with urllib.request.urlopen(q, timeout=4) as x:
-            return x.status, json.load(x)
-    except urllib.error.HTTPError as e:
-        try:
-            return e.code, json.load(e)
-        except:
-            return e.code, {}
-    except Exception as e:
-        return 0, {"transport": str(e)}
+    properties = list(body.get("connectionProperties", []))
+    if active_session and not body.get("createSession"):
+        properties.append({"key": "session_id", "value": active_session})
+    if active_time_zone:
+        properties.append({"key": "time_zone", "value": active_time_zone})
+    if properties:
+        body = {**body, "connectionProperties": properties}
+    return query(url, body)
 
 
 def start_session(url):
     status, response = req(url, {"query": "SELECT 1", "createSession": True})
-    if status != 200:
+    if query_failed(url, status, response) is not False:
         return None
     job = response.get("jobReference", {}).get("jobId")
     if not job:
@@ -109,37 +99,6 @@ def start_session(url):
         return None
 
 
-def fetch_pages(url, response):
-    total = int(response.get("totalRows", len(response.get("rows", []))))
-    if total > 10000:
-        raise Unsupported("result exceeds pagination bound")
-    rows = list(response.get("rows", []))
-    token = response.get("pageToken")
-    seen = set()
-    job_id = response.get("jobReference", {}).get("jobId")
-    while token:
-        if not job_id or token in seen:
-            raise Unsupported("invalid pagination token")
-        seen.add(token)
-        page_url = (
-            url
-            + "/"
-            + urllib.parse.quote(job_id, safe="")
-            + "?"
-            + urllib.parse.urlencode({"pageToken": token, "maxResults": 100})
-        )
-        try:
-            with urllib.request.urlopen(page_url, timeout=4) as page:
-                data = json.load(page)
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            raise Unsupported("pagination request failed") from exc
-        rows.extend(data.get("rows", []))
-        if len(rows) > total:
-            raise Unsupported("pagination row count mismatch")
-        token = data.get("pageToken")
-    if len(rows) != total:
-        raise Unsupported("incomplete response")
-    return {**response, "rows": rows}
 
 
 def parse(block):
@@ -210,7 +169,8 @@ def depends_on_failed_fixture(sql, fixtures):
     failed = [
         f
         for f in fixtures
-        if f["status"] == "skip"
+        if f.get("failed")
+        or f["status"] == "skip"
         or f["status"] == 0
         or isinstance(f["status"], int)
         and f["status"] >= 400
@@ -242,7 +202,12 @@ def prepare_fixture(url, dataset, setup_ok, sql):
             "maxResults": 100,
         },
     )
-    return {**entry, "status": status, "error": str(result.get("error", ""))[:200]}
+    return {
+        **entry,
+        "status": status,
+        "error": str(result.get("error") or result.get("errors") or "")[:200],
+        "failed": query_failed(url, status, result) is not False,
+    }
 
 
 def may_mutate(sql):
@@ -304,10 +269,10 @@ try:
             fixture_history = []
             reset_count = 0
             dirty = False
-            setup_status, _ = req(
+            setup_status, setup_result = req(
                 url, {"query": "CREATE SCHEMA " + ds, "useLegacySql": False}
             )
-            setup_ok = setup_status < 400 and setup_status != 0
+            setup_ok = query_failed(url, setup_status, setup_result) is False
             contents = f.read_text(errors="replace")
             needs_session = bool(
                 re.search(r"\bCREATE\s+TEMP(?:ORARY)?\s+(?:AGGREGATE\s+)?FUNCTION\b", contents, re.I)
@@ -327,10 +292,10 @@ try:
                     reset_count += 1
                     ds = f"f{idx}_{reset_count}"
                     active_session = None
-                    setup_status, _ = req(
+                    setup_status, setup_result = req(
                         url, {"query": "CREATE SCHEMA " + ds, "useLegacySql": False}
                     )
-                    setup_ok = setup_status < 400 and setup_status != 0
+                    setup_ok = query_failed(url, setup_status, setup_result) is False
                     if needs_session:
                         active_session = start_session(url)
                         setup_ok = setup_ok and active_session is not None
@@ -462,7 +427,10 @@ try:
                     record("failure_runtime", str((status, j))[:300])
                     continue
                 negative = ex.startswith("ERROR:")
-                error = status >= 400 or bool(j.get("errors"))
+                error = query_failed(url, status, j)
+                if error is None:
+                    record("failure_runtime", "unable to verify query job status: " + str((status, j))[:250])
+                    continue
                 if error and depends_on_failed_fixture(sql, fixture):
                     record("unverified_failed_fixture", str((status, j))[:300])
                     continue
@@ -509,7 +477,7 @@ try:
                                 "maxResults": 100,
                             },
                         )
-                        if state_status != 200 or state.get("errors"):
+                        if query_failed(url, state_status, state) is not False:
                             raise Unsupported("DML state query failed")
                         matches = dml_affected_rows_match(j, affected) and compare_response(
                             fetch_pages(url, state), parsed
@@ -563,7 +531,7 @@ try:
                                 "parameterMode": "NAMED",
                                 "queryParameters": params,
                             })
-                            if probe_status != 200 or probe_response.get("errors"):
+                            if query_failed(url, probe_status, probe_response) is not False:
                                 raise Unsupported("null array projection failed")
                             matches = compare_response(fetch_pages(url, probe_response), projected)
                             j = probe_response

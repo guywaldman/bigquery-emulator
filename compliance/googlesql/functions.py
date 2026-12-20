@@ -33,6 +33,8 @@ import re
 import urllib.error
 import urllib.request
 
+from scalar_values import cpp_string_bytes_comparison
+
 spec = importlib.util.spec_from_file_location("runner", "e2e/run.py")
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
@@ -250,21 +252,13 @@ with m.server(log_level="info") as (env, proc):
             got = data["rows"][0]["f"][0]["v"]
             t, want = c["expected"]
             c["actual"] = [typ, got]
-            driver_bytes = (
-                options.upstream_aliases
-                and (
-                    c["function"] in ("lpad_bytes", "rpad_bytes")
-                    or (c["function"] == "repeat" and c["args"][0][0] == "BYTES")
-                )
-                and t == "STRING"
+            bytes_equal = cpp_string_bytes_comparison(
+                c["function"], c["args"], c["expected"], typ, got, options.upstream_aliases
             )
+            driver_bytes = bytes_equal is not None
             if driver_bytes:
                 c["comparison"] = "C++ std::string result compared to SQL BYTES"
-                equal = (
-                    typ == "BYTES"
-                    and got is not None
-                    and base64.b64decode(got, validate=True) == want.encode("utf-8")
-                )
+                equal = bytes_equal
             elif got is None or want is None:
                 equal = got is None and want is None
             elif t == "FLOAT":

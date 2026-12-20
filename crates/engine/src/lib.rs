@@ -9,6 +9,7 @@ pub use external_arrow::{external_arrow_batch, external_arrow_batch_with_precisi
 pub use temporal::{format_pico_timestamp, parse_pico_timestamp};
 mod catalog;
 pub use catalog::validate_external_config;
+mod bit_aggregate_bytes;
 mod collation;
 mod conditional_struct;
 mod count_having;
@@ -407,6 +408,7 @@ impl Engine {
     pub fn open(path: Option<&Path>) -> Result<Self> {
         let db = connection::EngineConnection::open(path)?;
         db.register_aggregates(|raw| unsafe {
+            bit_aggregate_bytes::install(raw)?;
             count_having::install(raw)?;
             hll::install_aggregates(raw)?;
             string_agg_bytes::install(raw)?;

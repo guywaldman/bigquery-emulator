@@ -188,6 +188,7 @@ struct ScalarCsc;
 struct ScalarSech;
 struct ScalarCsch;
 struct ScalarCoth;
+struct ScalarCot;
 fn reciprocal_trig(
     input: RecordBatch,
     function: fn(f64) -> f64,
@@ -206,7 +207,7 @@ fn reciprocal_trig(
         }
         let value = values.value(i);
         let divisor = function(value);
-        if divisor == 0.0 || (value.is_infinite() && matches!(name, "SEC" | "CSC")) {
+        if divisor == 0.0 {
             return Err(format!("{name} domain error").into());
         }
         out.push(Some(1.0 / divisor));
@@ -234,6 +235,7 @@ reciprocal_trig_impl!(ScalarCsc, sin, "CSC");
 reciprocal_trig_impl!(ScalarSech, cosh, "SECH");
 reciprocal_trig_impl!(ScalarCsch, sinh, "CSCH");
 reciprocal_trig_impl!(ScalarCoth, tanh, "COTH");
+reciprocal_trig_impl!(ScalarCot, tan, "COT");
 
 pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<ArithmeticError>("bq_arithmetic_error")?;
@@ -243,6 +245,7 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<ScalarSech>("bq_scalar_sech")?;
     db.register_scalar_function::<ScalarCsch>("bq_scalar_csch")?;
     db.register_scalar_function::<ScalarCoth>("bq_scalar_coth")?;
+    db.register_scalar_function::<ScalarCot>("bq_scalar_cot")?;
     db.register_scalar_function::<Round>("bq_big_round")?;
     db.register_scalar_function::<Average>("bq_big_average")
 }

@@ -70,3 +70,44 @@ fn declared_range_columns_and_ctas_preserve_element_type() {
         "DATE"
     );
 }
+
+#[test]
+fn null_range_endpoints_keep_element_type() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT RANGE_START(CAST(NULL AS RANGE<DATE>)) AS d, RANGE_END(CAST(NULL AS RANGE<DATETIME>)) AS dt, RANGE_START(CAST(NULL AS RANGE<TIMESTAMP>)) AS ts, TYPEOF(RANGE_START(CAST(NULL AS RANGE<DATE>))) AS td, TYPEOF(RANGE_END(CAST(NULL AS RANGE<DATETIME>))) AS tdt, TYPEOF(RANGE_START(CAST(NULL AS RANGE<TIMESTAMP>))) AS tts, RANGE_START(NULL) AS n";
+    let result = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![
+            json!({"d":null,"dt":null,"ts":null,"td":"DATE","tdt":"DATETIME","tts":"TIMESTAMP","n":null})
+        ]
+    );
+    let types: Vec<_> = result.schema["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "DATE",
+            "DATETIME",
+            "TIMESTAMP",
+            "STRING",
+            "STRING",
+            "STRING",
+            "INTEGER"
+        ]
+    );
+    let result = e.query("p", "SELECT RANGE_START(r) AS a, RANGE_END(r) AS b FROM UNNEST([CAST(NULL AS RANGE<DATE>), RANGE<DATE> '[2024-01-01, UNBOUNDED)']) r", &json!({})).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![
+            json!({"a":null,"b":null}),
+            json!({"a":"2024-01-01","b":null})
+        ]
+    );
+    assert_eq!(result.schema["fields"][0]["type"], "DATE");
+    assert_eq!(result.schema["fields"][1]["type"], "DATE");
+}

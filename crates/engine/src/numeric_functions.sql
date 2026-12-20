@@ -107,11 +107,14 @@ CREATE OR REPLACE MACRO bq_internal.corr_checked
     (a, b) AS CASE WHEN count(CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN 1 END) < 2 THEN NULL ELSE main.corr(a, b) END;
 CREATE OR REPLACE MACRO bq_internal.round_big(n STRUCT(__bq_bignumeric VARCHAR), places, mode) AS
     bq_internal.big_result(bq_big_round(bq_big_scaled(n.__bq_bignumeric), CAST(places AS BIGINT), mode));
+CREATE OR REPLACE MACRO bq_internal.big_round_variable
+    (n STRUCT(__bq_bignumeric VARCHAR), places) AS bq_internal.round_big(n, places, 'ROUND_HALF_AWAY_FROM_ZERO'),
+    (n, places) AS CASE WHEN typeof(n) IN ('FLOAT', 'DOUBLE') THEN cast_to_type(bq_round_float(TRY_CAST(n AS DOUBLE), CAST(places AS BIGINT)), n) ELSE cast_to_type((bq_internal.round_big(bq_internal.big_cast(n, false, false, true), places, 'ROUND_HALF_AWAY_FROM_ZERO')).__bq_bignumeric, n) END;
 CREATE OR REPLACE MACRO bq_internal.big_round
     (n STRUCT(__bq_bignumeric VARCHAR)) AS bq_internal.round_big(n, 0, 'ROUND_HALF_AWAY_FROM_ZERO'),
-    (n) AS main.round(n),
+    (n) AS cast_to_type(main.round(n), n),
     (n STRUCT(__bq_bignumeric VARCHAR), places) AS bq_internal.round_big(n, places, 'ROUND_HALF_AWAY_FROM_ZERO'),
-    (n, places) AS CASE WHEN typeof(n) IN ('FLOAT', 'DOUBLE') THEN cast_to_type(bq_round_float(TRY_CAST(n AS DOUBLE), CAST(places AS BIGINT)), n) ELSE main.round(n, CAST(places AS INTEGER)) END,
+    (n, places) AS CASE WHEN typeof(n) IN ('FLOAT', 'DOUBLE') THEN cast_to_type(bq_round_float(TRY_CAST(n AS DOUBLE), CAST(places AS BIGINT)), n) ELSE cast_to_type(main.round(n, CAST(places AS INTEGER)), n) END,
     (n STRUCT(__bq_bignumeric VARCHAR), places, mode) AS bq_internal.round_big(n, places, mode),
     (n DECIMAL(38,9), places, mode) AS CAST(
         (bq_internal.round_big(bq_internal.big_cast(n, false, false, true), places, mode)).__bq_bignumeric
@@ -286,6 +289,19 @@ CREATE OR REPLACE MACRO bq_internal.top_weight
     (n STRUCT(__bq_bignumeric VARCHAR)) AS CASE WHEN bq_internal.big_scaled(n) < 0 THEN error('invalid weight') ELSE n END,
     (n) AS CASE WHEN n < 0 OR isnan(TRY_CAST(n AS DOUBLE)) THEN error('invalid weight') ELSE n END;
 
+CREATE OR REPLACE MACRO bq_internal.percentile_disc_exact(values, q) AS
+    CASE WHEN q IS NULL THEN NULL
+         WHEN typeof(q) NOT IN ('TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT', 'FLOAT', 'DOUBLE', 'STRUCT(__bq_bignumeric VARCHAR)') AND NOT starts_with(typeof(q), 'DECIMAL(') THEN error('invalid percentile')
+         WHEN typeof(q) IN ('FLOAT', 'DOUBLE') AND (TRY_CAST(q AS DOUBLE) < 0 OR TRY_CAST(q AS DOUBLE) > 1 OR isnan(TRY_CAST(q AS DOUBLE))) THEN error('invalid percentile')
+         WHEN bq_big_percentile_index(bq_internal.aggregate_numeric_text(q), coalesce(len(values), 0)) IS NULL THEN NULL
+         ELSE list_extract(values, bq_big_percentile_index(bq_internal.aggregate_numeric_text(q), len(values))) END;
+CREATE OR REPLACE MACRO bq_internal.percentile_disc_result
+    (n STRUCT(__bq_bignumeric VARCHAR), q STRUCT(__bq_bignumeric VARCHAR), native, values) AS bq_internal.percentile_disc_exact(values, q),
+    (n STRUCT(__bq_bignumeric VARCHAR), q DECIMAL(38,9), native, values) AS bq_internal.percentile_disc_exact(values, q),
+    (n STRUCT(__bq_bignumeric VARCHAR), q, native, values) AS bq_internal.percentile_disc_exact(values, q),
+    (n, q STRUCT(__bq_bignumeric VARCHAR), native, values) AS bq_internal.percentile_disc_exact(values, q),
+    (n, q DECIMAL(38,9), native, values) AS bq_internal.percentile_disc_exact(values, q),
+    (n, q, native, values) AS CASE WHEN typeof(q) IN ('VARCHAR', 'BOOLEAN', 'BLOB') THEN error('invalid percentile') ELSE native END;
 CREATE OR REPLACE MACRO bq_internal.percentile_respect_disc(values, q) AS
     CASE WHEN q IS NULL THEN NULL WHEN q < 0 OR q > 1 OR isnan(q) THEN error('invalid percentile')
     ELSE list_extract(values, greatest(1, CAST(ceil(main."*"(q, len(values))) AS BIGINT))) END;

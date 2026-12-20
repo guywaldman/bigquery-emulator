@@ -2533,6 +2533,10 @@ fn rewrite_functions_mode(
                         | "MERGE_POINT_UINT64"
                         | "MERGE_POINT_FLOAT64"
                         | "ANY_VALUE"
+                        | "LAG"
+                        | "LEAD"
+                        | "NTH_VALUE"
+                        | "NTILE"
                         | "PERCENTILE_CONT"
                         | "PERCENTILE_DISC"
                         | "ARRAY_AGG"
@@ -2552,6 +2556,7 @@ fn rewrite_functions_mode(
                         | "SECH"
                         | "CSCH"
                         | "COTH"
+                        | "COT"
                         | "UNICODE"
                         | "REVERSE"
                         | "TRANSLATE"
@@ -2583,6 +2588,11 @@ fn rewrite_functions_mode(
                         | "SUBSTRING"
                         | "UNIX_DATE"
                         | "DATE_FROM_UNIX_DATE"
+                        | "RANGE_START"
+                        | "RANGE_END"
+                        | "DATE_BUCKET"
+                        | "DATETIME_BUCKET"
+                        | "TIMESTAMP_BUCKET"
                         | "TIMESTAMP_DIFF"
                         | "TIMESTAMP_SECONDS"
                         | "TIMESTAMP_MILLIS"
@@ -2636,7 +2646,8 @@ fn rewrite_functions_mode(
                     "VAR_POP" | "VAR_SAMP" | "VARIANCE" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP"
                 ) && args.len() == 1
                     && stat_aggregation::safe_operand(&args[0]);
-                let mut args: Vec<String> = args
+                let args_original = args;
+                let mut args: Vec<String> = args_original
                     .iter()
                     .enumerate()
                     .map(|(index, s)| {
@@ -2650,7 +2661,7 @@ fn rewrite_functions_mode(
                                 && zip_parameters.ends_with(')');
                             if (upper == "ARRAY_REDUCE" && (1..=3).contains(&index))
                                 || zip_lambda
-                                || (upper == "APPLY" && index == 0 && args.len() == 1)
+                                || (upper == "APPLY" && index == 0 && args_original.len() == 1)
                                 || (matches!(
                                     upper.as_str(),
                                     "ARRAY_FILTER" | "ARRAY_TRANSFORM" | "MAP_FILTER" | "APPLY"
@@ -2666,6 +2677,23 @@ fn rewrite_functions_mode(
                         rewrite_functions_nested(s, depth + 1, names)
                     })
                     .collect::<Result<_, _>>()?;
+                if matches!(
+                    upper.as_str(),
+                    "DATE_BUCKET" | "DATETIME_BUCKET" | "TIMESTAMP_BUCKET"
+                ) {
+                    for index in [0, 2] {
+                        if let (Some(original), Some(value)) =
+                            (args_original.get(index), args.get_mut(index))
+                        {
+                            if temporal_literal(original, "DATE") == original.trim()
+                                && temporal_literal(value, "DATE") != value.trim()
+                                && !value.trim().eq_ignore_ascii_case("NULL")
+                            {
+                                *value = format!("CAST({value} AS VARCHAR)");
+                            }
+                        }
+                    }
+                }
                 if upper == "APPLY" && args.len() == 1 && out.trim_end().ends_with('.') {
                     let dot = out.trim_end().len() - 1;
                     let before = out[..dot].trim_end();
@@ -2884,6 +2912,33 @@ fn rewrite_function_dispatch(
         i,
     } = context;
     let value = match (upper, args) {
+        (function @ ("LAG" | "LEAD"), [value]) if window => format!("{function}({value})"),
+        (function @ ("LAG" | "LEAD"), [value, offset, rest @ ..]) if window && rest.len() <= 1 => {
+            let default = rest.first().map_or(String::new(), |v| format!(", {v}"));
+            let arg = names.get(false)?;
+            format!(
+                "{function}({value}, list_extract(list_transform([({offset})], lambda {arg}: CASE WHEN {arg} IS NULL THEN error('The offset to the function {function} must not be null') WHEN {arg} < 0 THEN error('The offset to the function {function} must not be negative') ELSE {arg} END), 1){default})"
+            )
+        }
+        ("NTH_VALUE", [value, n]) if window => {
+            let (n, modifier) = if let Some((n, "")) = clause(n, "IGNORE NULLS") {
+                (n, " IGNORE NULLS")
+            } else if let Some((n, "")) = clause(n, "RESPECT NULLS") {
+                (n, " RESPECT NULLS")
+            } else {
+                (n.as_str(), "")
+            };
+            let arg = names.get(false)?;
+            format!(
+                "NTH_VALUE({value}, list_extract(list_transform([({n})], lambda {arg}: CASE WHEN {arg} IS NULL THEN error('The N value for the NthValue function must not be NULL') WHEN {arg} <= 0 THEN error('The N value for the NthValue function must be positive') ELSE {arg} END), 1){modifier})"
+            )
+        }
+        ("NTILE", [n]) if window => {
+            let arg = names.get(false)?;
+            format!(
+                "NTILE(list_extract(list_transform([({n})], lambda {arg}: CASE WHEN {arg} IS NULL THEN error('The N value (number of buckets) for the NTILE function must not be NULL') WHEN {arg} <= 0 THEN error('The N value (number of buckets) for the NTILE function must be positive') ELSE {arg} END), 1))"
+            )
+        }
         (
             name @ ("EXTRACT_RELATIVE_RANK_INT64"
             | "EXTRACT_RELATIVE_RANK_UINT64"
@@ -3139,10 +3194,25 @@ fn rewrite_function_dispatch(
         ("ROUND" | "TRUNC" | "FLOOR" | "CEIL" | "CEILING", [value]) => {
             format!("bq_internal.`big_{}`({value})", upper.to_ascii_lowercase())
         }
-        ("ROUND" | "TRUNC", [value, places]) => format!(
-            "bq_internal.`big_{}`({value}, {places})",
-            upper.to_ascii_lowercase()
-        ),
+        ("TRUNC", [value, places]) => format!("bq_internal.`big_trunc`({value}, {places})"),
+        ("ROUND", [value, places]) => {
+            let places = places.trim();
+            let literal = places.parse::<i64>().is_ok_and(|n| (-38..=38).contains(&n))
+                || places
+                    .trim_start_matches(['+', '-'])
+                    .strip_prefix("CAST(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .and_then(|s| clause(s, "AS"))
+                    .is_some_and(|(value, typ)| {
+                        typ.eq_ignore_ascii_case("BIGINT")
+                            && value
+                                .trim()
+                                .parse::<i64>()
+                                .is_ok_and(|n| (0..=38).contains(&n))
+                    });
+            let name = if literal { "round" } else { "round_variable" };
+            format!("bq_internal.`big_{name}`({value}, {places})")
+        }
         ("ROUND", [value, places, mode]) => {
             format!("bq_internal.`big_round`({value}, {places}, {mode})")
         }
@@ -3284,7 +3354,7 @@ fn rewrite_function_dispatch(
         ("SPLIT_SUBSTR", [value, delimiter, start, count]) => {
             format!("bq_split_substr({value}, {delimiter}, {start}, {count})")
         }
-        (name @ ("SEC" | "CSC" | "SECH" | "CSCH" | "COTH"), [value]) => format!(
+        (name @ ("SEC" | "CSC" | "SECH" | "CSCH" | "COTH" | "COT"), [value]) => format!(
             "bq_scalar_{}(CAST({value} AS DOUBLE))",
             name.to_ascii_lowercase()
         ),
@@ -3296,7 +3366,19 @@ fn rewrite_function_dispatch(
         ("BIT_LENGTH", [value]) => format!("(bq_internal.`byte_length`({value}) * 8)"),
         ("TYPEOF", [value]) => format!("bq_type_name(typeof({value}))"),
         ("RANGE", [start, end]) => format!("bq_internal.`make_range`({start}, {end})"),
-        ("BIT_AND" | "BIT_OR" | "BIT_XOR", [arg]) => {
+        ("BIT_AND" | "BIT_OR" | "BIT_XOR", args @ [_, ..]) if args.len() <= 2 => {
+            let arg = &args[0];
+            let mode = args
+                .get(1)
+                .map(|arg| {
+                    let (name, value) =
+                        arg.split_once("=>").ok_or("mode argument must be named")?;
+                    if !name.trim().eq_ignore_ascii_case("mode") || value.trim().is_empty() {
+                        return Err("invalid bitwise aggregate mode");
+                    }
+                    Ok(value.trim())
+                })
+                .transpose()?;
             let arg = arg.trim();
             let (distinct, arg) = if arg
                 .get(..8)
@@ -3317,7 +3399,11 @@ fn rewrite_function_dispatch(
                 return Err("WHERE is unsupported for window bit aggregates");
             }
             let value = if value.eq_ignore_ascii_case("NULL") {
-                "CAST(NULL AS BIGINT)"
+                if mode.is_some() {
+                    "CAST(NULL AS BLOB)"
+                } else {
+                    "CAST(NULL AS BIGINT)"
+                }
             } else {
                 value
             };
@@ -3325,6 +3411,16 @@ fn rewrite_function_dispatch(
                 || value.to_string(),
                 |filter| format!("CASE WHEN ({filter}) THEN ({value}) END"),
             );
+            if let Some(mode) = mode {
+                return Ok((
+                    format!(
+                        "bq_{}_bytes_mode({}{value}, {mode})",
+                        upper.to_ascii_lowercase(),
+                        if distinct { "DISTINCT " } else { "" }
+                    ),
+                    safe,
+                ));
+            }
             if !window && pivot_names::inside_pivot(out) {
                 return Ok((
                     format!(
@@ -4434,6 +4530,31 @@ fn rewrite_function_dispatch(
                 "(SELECT CASE WHEN __bq_array IS NULL OR __bq_targets IS NULL THEN NULL ELSE {condition} END FROM (SELECT {array} AS __bq_array, {target} AS __bq_targets))"
             )
         }
+        ("RANGE_START" | "RANGE_END", [value]) if value.trim().eq_ignore_ascii_case("NULL") => {
+            "CAST(NULL AS BIGINT)".into()
+        }
+        (name @ ("RANGE_START" | "RANGE_END"), [value]) => format!("{name}({value})"),
+        (
+            "DATE_BUCKET" | "DATETIME_BUCKET" | "TIMESTAMP_BUCKET",
+            [value, width] | [value, width, _],
+        ) => {
+            let target = match upper {
+                "DATE_BUCKET" => "DATE",
+                "DATETIME_BUCKET" => "DATETIME",
+                _ => "TIMESTAMPTZ",
+            };
+            let value = temporal_literal(value, target);
+            let width = if width.trim().eq_ignore_ascii_case("NULL") {
+                "CAST(NULL AS INTERVAL)".to_string()
+            } else {
+                width.clone()
+            };
+            let origin = args
+                .get(2)
+                .map(|v| format!(", {}", temporal_literal(v, target)))
+                .unwrap_or_default();
+            format!("{}({value}, {width}{origin})", upper)
+        }
         ("ARRAY_REDUCE", _) => array_reduce::render(args, names)?,
         ("ARRAY_DISTINCT", [value]) => {
             let collated = quantified::collated_like_source("NULL", value, true)?;
@@ -4651,14 +4772,33 @@ fn rewrite_function_dispatch(
             let start = date(start);
             let end = date(end);
             let step = args.get(2).map_or("INTERVAL 1 DAY", String::as_str);
+            let interval = names.get(false)?;
             format!(
-                "list_transform(generate_series({start}, {end}, {step}), lambda x: CAST(x AS DATE))"
+                "list_extract(list_transform([({step})], lambda {interval}: CASE WHEN {interval} = INTERVAL 0 DAY THEN error('Sequence step cannot be 0') ELSE list_transform(generate_series({start}, {end}, {interval}), lambda x: CAST(x AS DATE)) END), 1)"
             )
         }
-        ("GENERATE_TIMESTAMP_ARRAY", [start, end, step]) => format!(
-            "list_transform(generate_series(make_timestamp(epoch_us({start})), make_timestamp(epoch_us({end})), {step}), lambda x: {})",
-            timestamp_from_micros("epoch_us(x)")
-        ),
+        ("GENERATE_TIMESTAMP_ARRAY", [start, end, step]) => {
+            let timestamp = |value: &str| {
+                let value = value.trim();
+                let chars: Vec<_> = value.chars().collect();
+                if value.eq_ignore_ascii_case("NULL") {
+                    "CAST(NULL AS TIMESTAMPTZ)".into()
+                } else if chars.first() == Some(&'\'')
+                    && skip_quoted(&chars, 0) == Some(chars.len())
+                {
+                    timestamp_from_micros(&format!("bq_parse_timestamp({value})"))
+                } else {
+                    value.to_string()
+                }
+            };
+            let start = timestamp(start);
+            let end = timestamp(end);
+            let interval = names.get(false)?;
+            format!(
+                "list_extract(list_transform([({step})], lambda {interval}: CASE WHEN {interval} = INTERVAL 0 DAY THEN error('Sequence step cannot be 0') ELSE list_transform(generate_series(make_timestamp(epoch_us({start})), make_timestamp(epoch_us({end})), {interval}), lambda x: {}) END), 1)",
+                timestamp_from_micros("epoch_us(x)")
+            )
+        }
         (function @ ("DATETIME_TRUNC" | "TIME_TRUNC"), [value, part]) => {
             if function == "TIME_TRUNC" {
                 let part = date_part(part)?;
@@ -4720,6 +4860,9 @@ fn rewrite_function_dispatch(
             )
         }
         ("APPROX_TOP_SUM", [value, weight, n]) => {
+            let invalid = format!(
+                "WHEN {n} IS NULL THEN error('The second argument to APPROX_TOP_SUM function must not be NULL') WHEN {n} <= 0 THEN error('The second argument to APPROX_TOP_SUM function must be positive') WHEN {n} > 100000 THEN error('The second argument to APPROX_TOP_SUM function cannot be greater than 100000')"
+            );
             let chars: Vec<_> = value.chars().collect();
             let numeric = value
                 .trim_start_matches('-')
@@ -4742,16 +4885,16 @@ fn rewrite_function_dispatch(
                 || (value.starts_with('\'') && skip_quoted(&chars, 0) == Some(chars.len()));
             if constant {
                 format!(
-                    "(CASE WHEN {n} IS NULL OR {n} <= 0 THEN error('invalid top count') WHEN count(*) = 0 THEN NULL ELSE [struct_pack(value := first({value}), sum := bq_internal.`big_sum`(bq_internal.`top_weight`({weight})))] END)"
+                    "(CASE {invalid} WHEN count(*) = 0 THEN NULL ELSE [struct_pack(value := first({value}), sum := bq_internal.`big_sum`(bq_internal.`top_weight`({weight})))] END)"
                 )
             } else {
                 format!(
-                    "(CASE WHEN {n} IS NULL OR {n} <= 0 THEN error('invalid top count') ELSE (SELECT list(struct_pack(value := v, sum := total) ORDER BY CAST(bq_big_scaled((TRY_CAST(total AS STRUCT(__bq_bignumeric VARCHAR))).__bq_bignumeric) AS BIGNUM) DESC NULLS LAST, CASE WHEN starts_with(typeof(total), 'DECIMAL') OR typeof(total) IN ('BIGINT', 'INTEGER', 'SMALLINT', 'TINYINT') THEN TRY_CAST(total AS DECIMAL(38,9)) END DESC NULLS LAST, TRY_CAST(total AS DOUBLE) DESC NULLS LAST) FROM (SELECT p.v AS v, bq_internal.`big_sum`(p.w) AS total FROM UNNEST(list(struct_pack(v := {value}, w := bq_internal.`top_weight`({weight})))) AS t(p) GROUP BY p.v ORDER BY CAST(bq_big_scaled((TRY_CAST(total AS STRUCT(__bq_bignumeric VARCHAR))).__bq_bignumeric) AS BIGNUM) DESC NULLS LAST, CASE WHEN starts_with(typeof(total), 'DECIMAL') OR typeof(total) IN ('BIGINT', 'INTEGER', 'SMALLINT', 'TINYINT') THEN TRY_CAST(total AS DECIMAL(38,9)) END DESC NULLS LAST, TRY_CAST(total AS DOUBLE) DESC NULLS LAST LIMIT {n})) END)"
+                    "(CASE {invalid} ELSE (SELECT list(struct_pack(value := v, sum := total) ORDER BY CAST(bq_big_scaled((TRY_CAST(total AS STRUCT(__bq_bignumeric VARCHAR))).__bq_bignumeric) AS BIGNUM) DESC NULLS LAST, CASE WHEN starts_with(typeof(total), 'DECIMAL') OR typeof(total) IN ('BIGINT', 'INTEGER', 'SMALLINT', 'TINYINT') THEN TRY_CAST(total AS DECIMAL(38,9)) END DESC NULLS LAST, TRY_CAST(total AS DOUBLE) DESC NULLS LAST) FROM (SELECT p.v AS v, bq_internal.`big_sum`(p.w) AS total FROM UNNEST(list(struct_pack(v := {value}, w := bq_internal.`top_weight`({weight})))) AS t(p) GROUP BY p.v ORDER BY CAST(bq_big_scaled((TRY_CAST(total AS STRUCT(__bq_bignumeric VARCHAR))).__bq_bignumeric) AS BIGNUM) DESC NULLS LAST, CASE WHEN starts_with(typeof(total), 'DECIMAL') OR typeof(total) IN ('BIGINT', 'INTEGER', 'SMALLINT', 'TINYINT') THEN TRY_CAST(total AS DECIMAL(38,9)) END DESC NULLS LAST, TRY_CAST(total AS DOUBLE) DESC NULLS LAST LIMIT {n})) END)"
                 )
             }
         }
         ("APPROX_TOP_COUNT", [value, n]) => format!(
-            "list_transform(list_slice(list_reverse_sort(list_transform(map_entries(histogram(struct_pack(v := {value}))), lambda e: struct_pack(n := e.value, v := e.key.v))), 1, {n}), lambda e: struct_pack(value := e.v, count := CAST(e.n AS BIGINT)))"
+            "(CASE WHEN {n} IS NULL THEN error('The second argument to APPROX_TOP_COUNT function must not be NULL') WHEN {n} <= 0 THEN error('The second argument to APPROX_TOP_COUNT function must be positive') WHEN {n} > 100000 THEN error('The second argument to APPROX_TOP_COUNT function cannot be greater than 100000') ELSE list_transform(list_slice(list_reverse_sort(list_transform(map_entries(histogram(struct_pack(v := {value}))), lambda e: struct_pack(n := e.value, v := e.key.v))), 1, {n}), lambda e: struct_pack(value := e.v, count := CAST(e.n AS BIGINT))) END)"
         ),
         ("JSON_VALUE" | "JSON_EXTRACT_SCALAR", [value]) => {
             format!("bq_internal.`json_value`({value}, '$')")
@@ -5203,12 +5346,10 @@ fn rewrite_function_dispatch(
                 let function = if upper == "PERCENTILE_CONT" {
                     "percentile_respect_cont"
                 } else {
-                    "percentile_respect_disc"
+                    "percentile_disc_exact"
                 };
                 let order = if stat_aggregation::safe_operand(value) {
-                    format!(
-                        "({value} IS NOT NULL), CASE WHEN typeof({value}) IN ('FLOAT', 'DOUBLE') AND isnan(TRY_CAST({value} AS DOUBLE)) THEN 0 ELSE 1 END, {value} NULLS FIRST"
-                    )
+                    format!("bq_internal.`sort_key`({value}) NULLS FIRST")
                 } else {
                     format!("{value} NULLS FIRST")
                 };
@@ -5264,19 +5405,24 @@ fn rewrite_function_dispatch(
                     );
                     let rank = if upper == "PERCENTILE_CONT" {
                         format!(
-                            "bq_internal.`stat_lt`(CAST(floor(({q}) * ({count} - 1)) AS DOUBLE), CAST({nans} AS DOUBLE))"
+                            "({count} > 0 AND bq_internal.`stat_lt`(CAST(floor(({q}) * ({count} - 1)) AS DOUBLE), CAST({nans} AS DOUBLE)))"
                         )
                     } else {
                         format!(
-                            "bq_internal.`stat_le`(CAST(greatest(1, ceil(CAST(({q}) AS DOUBLE) * CAST({count} AS DOUBLE))) AS DOUBLE), CAST({nans} AS DOUBLE))"
+                            "bq_internal.`stat_le`(CAST(greatest(1, ceil(bq_internal.`percentile_as_double`({q}) * CAST({count} AS DOUBLE))) AS DOUBLE), CAST({nans} AS DOUBLE))"
                         )
                     };
+                    let native_q = if upper == "PERCENTILE_DISC" {
+                        format!("bq_internal.`percentile_as_double`({q})")
+                    } else {
+                        q.clone()
+                    };
                     let native = format!(
-                        "bq_internal.`percentile_order_result`({value}, {function}(bq_internal.`percentile_order_input`({value}), {q}) {over}, {rank})"
+                        "bq_internal.`percentile_order_result`({value}, {function}(bq_internal.`percentile_order_input`({value}), {native_q}) {over}, {rank})"
                     );
                     if upper == "PERCENTILE_CONT" {
                         let values = format!(
-                            "list({value} ORDER BY {value}) FILTER (WHERE {value} IS NOT NULL) {over}"
+                            "list({value} ORDER BY bq_internal.`sort_key`({value})) FILTER (WHERE {value} IS NOT NULL) {over}"
                         );
                         let floating =
                             format!("quantile_cont(CAST({value} AS DOUBLE), {q}) {over}");
@@ -5284,7 +5430,12 @@ fn rewrite_function_dispatch(
                             "bq_internal.`percentile_numeric_or_native`({value}, {q}, {native}, {values}, {floating})"
                         )
                     } else {
-                        native
+                        let values = format!(
+                            "list({value} ORDER BY bq_internal.`sort_key`({value})) FILTER (WHERE {value} IS NOT NULL) {over}"
+                        );
+                        format!(
+                            "bq_internal.`percentile_disc_result`({value}, {q}, {native}, {values})"
+                        )
                     }
                 } else {
                     format!("{function}({value}, {q})")

@@ -47,3 +47,37 @@ fn named_window_and_noninteger_keys_are_preserved() {
         vec![1, 2, 1]
     );
 }
+
+#[test]
+fn unsigned_range_frame_extremes() {
+    let e = Engine::open(None).unwrap();
+    let sql = "WITH t AS (SELECT 1 AS id, CAST(NULL AS UINT64) AS x UNION ALL SELECT 2, 0 UNION ALL SELECT 3, 1 UNION ALL SELECT 4, 3 UNION ALL SELECT 5, 18446744073709551613 UNION ALL SELECT 6, 18446744073709551614 UNION ALL SELECT 7, 18446744073709551615) SELECT id, TYPEOF(x) AS ty, CAST(x AS STRING) AS x, MIN(id) OVER w AS lo, MAX(id) OVER w AS hi FROM t WINDOW w AS (ORDER BY x RANGE BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING) ORDER BY id";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            json!({"id":1,"x":null,"ty":"UINT64","lo":1,"hi":1}),
+            json!({"id":2,"x":"0","ty":"UINT64","lo":1,"hi":1}),
+            json!({"id":3,"x":"1","ty":"UINT64","lo":1,"hi":1}),
+            json!({"id":4,"x":"3","ty":"UINT64","lo":1,"hi":3}),
+            json!({"id":5,"x":"18446744073709551613","ty":"UINT64","lo":1,"hi":4}),
+            json!({"id":6,"x":"18446744073709551614","ty":"UINT64","lo":1,"hi":4}),
+            json!({"id":7,"x":"18446744073709551615","ty":"UINT64","lo":1,"hi":5}),
+        ]
+    );
+}
+
+#[test]
+fn hugeint_range_frame_boundaries() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT x, MIN(x) OVER (ORDER BY x RANGE BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING) AS lo, MAX(x) OVER (ORDER BY x RANGE BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING) AS hi FROM UNNEST([CAST(0 AS HUGEINT), CAST(1 AS HUGEINT), CAST(3 AS HUGEINT)]) x ORDER BY x";
+    let r = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            json!({"x":"0","lo":null,"hi":null}),
+            json!({"x":"1","lo":null,"hi":null}),
+            json!({"x":"3","lo":"0","hi":"1"})
+        ]
+    );
+}

@@ -428,3 +428,51 @@ fn compound_interval_bounds_and_leading_minutes() {
         assert!(e.query("p", sql, &json!({})).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn temporal_bucket_null_and_literal_arguments() {
+    let e = Engine::open(None).unwrap();
+    let sql = "SELECT DATE_BUCKET(NULL, INTERVAL 3 DAY) AS a, DATE_BUCKET('2020-02-15', NULL) AS b, DATE_BUCKET('2020-02-15', INTERVAL 3 DAY, NULL) AS c, DATE_BUCKET(NULL, NULL) AS d, DATE_BUCKET(NULL, NULL, NULL) AS e, DATETIME_BUCKET(NULL, NULL) AS f, TIMESTAMP_BUCKET(NULL, NULL) AS g, DATE_BUCKET('1950-01-04', INTERVAL 2 DAY) AS h";
+    let result = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![
+            json!({"a":null,"b":null,"c":null,"d":null,"e":null,"f":null,"g":null,"h":"1950-01-03"})
+        ]
+    );
+    let types: Vec<_> = result.schema["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "DATE",
+            "DATE",
+            "DATE",
+            "DATE",
+            "DATE",
+            "DATETIME",
+            "TIMESTAMP",
+            "DATE"
+        ]
+    );
+    assert!(
+        e.query(
+            "p",
+            "SELECT DATE_BUCKET(DATE '2024-01-01', INTERVAL 0 DAY)",
+            &json!({})
+        )
+        .is_err()
+    );
+    assert!(
+        e.query(
+            "p",
+            "SELECT DATE_BUCKET(CAST('2024-01-01' AS STRING), INTERVAL 1 DAY)",
+            &json!({})
+        )
+        .is_err()
+    );
+}

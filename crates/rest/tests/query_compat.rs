@@ -6,6 +6,118 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 #[tokio::test]
+async fn grouping_with_trailing_line_comment() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(&app, "SELECT a, CASE WHEN a IS NULL THEN r'missing--x' ELSE r'ok' END AS label FROM (SELECT 1 AS a) t GROUP BY ROLLUP(a) ORDER BY a -- trailing comment").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["rows"],
+        json!([{"f":[{"v":null},{"v":"missing--x"}]},{"f":[{"v":"1"},{"v":"ok"}]}])
+    );
+}
+
+#[tokio::test]
+async fn timestamp_array_zero_step_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(&app, "SELECT GENERATE_TIMESTAMP_ARRAY(TIMESTAMP '2024-01-01 00:00:00+00', TIMESTAMP '2024-01-01 02:00:00+00', INTERVAL 0 HOUR)").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["message"], "Sequence step cannot be 0");
+    let (status, body) = query(&app, "SELECT GENERATE_TIMESTAMP_ARRAY(TIMESTAMP '2024-01-01 00:00:00+00', TIMESTAMP '2024-01-01 02:00:00+00', INTERVAL 1 HOUR) AS v").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["schema"]["fields"][0]["type"], "TIMESTAMP");
+    assert_eq!(
+        body["rows"][0]["f"][0]["v"],
+        json!([{"v":"1704067200.000000"},{"v":"1704070800.000000"},{"v":"1704074400.000000"}])
+    );
+}
+
+#[tokio::test]
+async fn approximate_top_count_validates_result_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    for sql in [
+        "SELECT APPROX_TOP_COUNT(x, 0) FROM UNNEST([1]) x",
+        "SELECT APPROX_TOP_COUNT(x, CAST(NULL AS INT64)) FROM UNNEST([1]) x",
+        "SELECT APPROX_TOP_COUNT(x, 100001) FROM UNNEST([1]) x",
+        "SELECT APPROX_TOP_SUM(x, x, 100001) FROM UNNEST([1]) x",
+    ] {
+        let (status, body) = query(&app, sql).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{sql}: {body}");
+    }
+    let (status, body) = query(
+        &app,
+        "SELECT APPROX_TOP_COUNT(x, 1)[OFFSET(0)].count AS c FROM UNNEST([1,1,2]) x",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
+    assert_eq!(body["rows"][0]["f"][0]["v"], "2");
+}
+
+#[tokio::test]
+async fn invalid_window_function_arguments_return_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    for sql in [
+        "SELECT LAG(x, -1) OVER (ORDER BY x) FROM UNNEST([1,2]) x",
+        "SELECT LEAD(x, CAST(NULL AS INT64)) OVER (ORDER BY x) FROM UNNEST([1,2]) x",
+        "SELECT NTH_VALUE(x, 0) OVER (ORDER BY x) FROM UNNEST([1,2]) x",
+        "SELECT NTILE(CAST(NULL AS INT64)) OVER (ORDER BY x) FROM UNNEST([1,2]) x",
+    ] {
+        let (status, body) = query(&app, sql).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{sql}: {body}");
+    }
+    let (status, body) = query(
+        &app,
+        "SELECT LAG(x, 1, 9) OVER (ORDER BY x) AS lagged FROM UNNEST([1,2]) x ORDER BY x",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
+    assert_eq!(body["rows"], json!([{"f":[{"v":"9"}]},{"f":[{"v":"1"}]}]));
+}
+
+#[tokio::test]
+async fn date_array_zero_step_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(
+        &app,
+        "SELECT GENERATE_DATE_ARRAY('2016-01-01', '2017-01-01', INTERVAL 0 DAY)",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = query(
+        &app,
+        "SELECT GENERATE_DATE_ARRAY('2016-01-01', '2016-01-02') AS dates",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["schema"]["fields"][0]["type"], "DATE");
+    assert_eq!(
+        body["rows"][0]["f"][0]["v"],
+        json!([{"v":"2016-01-01"}, {"v":"2016-01-02"}])
+    );
+}
+
+#[tokio::test]
 async fn untyped_null_result_has_integer_schema() {
     let dir = tempfile::tempdir().unwrap();
     let app = bq_rest::router(
@@ -956,11 +1068,135 @@ async fn bytes_bit_aggregates_return_bytes_and_validate_lengths() {
         json!([{"f":[{"v":"YWA="},{"v":"YWM="},{"v":"AAM="}]}])
     );
     assert_eq!(body["schema"]["fields"][0]["type"], "BYTES");
+    let (status, body) = query(&app, "SELECT BIT_AND(x, mode => 'PAD') AS a, BIT_OR(x, mode => 'PAD') AS o, BIT_XOR(x, mode => 'PAD') AS z FROM UNNEST([b'\\x01\\x02', b'\\x01', b'\\x01\\x02\\x03']) x").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["rows"],
+        json!([{"f":[{"v":"AQAA"},{"v":"AQID"},{"v":"AQAD"}]}])
+    );
+    assert!(
+        body["schema"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["type"] == "BYTES")
+    );
     assert_eq!(
         query(&app, "SELECT BIT_AND(x) FROM UNNEST([b'a', b'aa']) x")
             .await
             .0,
         StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn large_unsigned_ctas_window_range_uses_unscaled_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = bq_engine::Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    let app = bq_rest::router(
+        engine,
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(&app, "CREATE TABLE d.t AS SELECT 1 id, CAST(NULL AS INT64) a, CAST(NULL AS UINT64) x UNION ALL SELECT 2, 0, 0 UNION ALL SELECT 3, 1, 1 UNION ALL SELECT 4, 3, 3 UNION ALL SELECT 5, 9223372036854775807, 18446744073709551615").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = query(&app, "SELECT id, MIN(id) OVER w lo, MAX(id) OVER w hi FROM d.t WINDOW w AS (ORDER BY x RANGE BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING) ORDER BY id").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["rows"],
+        json!([
+            {"f":[{"v":"1"},{"v":"1"},{"v":"1"}]},
+            {"f":[{"v":"2"},{"v":"1"},{"v":"1"}]},
+            {"f":[{"v":"3"},{"v":"1"},{"v":"1"}]},
+            {"f":[{"v":"4"},{"v":"1"},{"v":"3"}]},
+            {"f":[{"v":"5"},{"v":"1"},{"v":"4"}]}
+        ])
+    );
+    assert!(
+        body["schema"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["type"] == "INTEGER")
+    );
+}
+
+#[tokio::test]
+async fn cot_zero_uses_error_or_safe_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    assert_eq!(
+        query(&app, "SELECT COT(0)").await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, body) = query(
+        &app,
+        "SELECT SAFE.COT(0) AS z, COT(1) AS v, IS_NAN(COT(IEEE_DIVIDE(1,0))) AS inf, IS_NAN(SEC(IEEE_DIVIDE(-1,0))) AS sec, IS_NAN(CSC(IEEE_DIVIDE(1,0))) AS csc",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["rows"][0]["f"][0]["v"].is_null());
+    assert_eq!(body["rows"][0]["f"][2]["v"], "true");
+    assert_eq!(body["rows"][0]["f"][3]["v"], "true");
+    assert_eq!(body["rows"][0]["f"][4]["v"], "true");
+    assert_eq!(body["schema"]["fields"][0]["type"], "FLOAT");
+}
+
+#[tokio::test]
+async fn numeric_round_returns_numeric_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(
+        &app,
+        "SELECT ROUND(NUMERIC '2.45', 1) AS p, ROUND(NUMERIC '-2.45', 1) AS n",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["rows"],
+        json!([{"f":[{"v":"2.500000000"},{"v":"-2.500000000"}]}])
+    );
+    assert!(
+        body["schema"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["type"] == "NUMERIC")
+    );
+    let (status, body) = query(&app, "SELECT ROUND(NUMERIC '9007199254740993.456789123', n) AS v FROM UNNEST([1, 2]) n ORDER BY n").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["rows"],
+        json!([{"f":[{"v":"9007199254740993.500000000"}]},{"f":[{"v":"9007199254740993.460000000"}]}])
+    );
+    assert_eq!(body["schema"]["fields"][0]["type"], "NUMERIC");
+}
+
+#[tokio::test]
+async fn window_correlation_same_values_is_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(dir.path().to_owned(), None),
+    );
+    let (status, body) = query(
+        &app,
+        "SELECT CORR(x,y) OVER () AS c FROM (SELECT 1 AS x,1 AS y UNION ALL SELECT 2,2)",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["schema"]["fields"][0]["type"], "FLOAT");
+    assert_eq!(
+        body["rows"],
+        json!([{"f":[{"v":"1.0"}]},{"f":[{"v":"1.0"}]}])
     );
 }
 

@@ -2,6 +2,60 @@ use bq_engine::Engine;
 use serde_json::json;
 
 #[test]
+fn approximate_top_count_limits_are_validated() {
+    let e = Engine::open(None).unwrap();
+    for (n, reason) in [
+        ("0", "must be positive"),
+        ("-1", "must be positive"),
+        ("CAST(NULL AS INT64)", "must not be NULL"),
+        ("100001", "cannot be greater than 100000"),
+    ] {
+        for (name, function) in [
+            ("APPROX_TOP_COUNT", format!("APPROX_TOP_COUNT(x, {n})")),
+            ("APPROX_TOP_SUM", format!("APPROX_TOP_SUM(x, x, {n})")),
+        ] {
+            let sql = format!("SELECT {function} FROM UNNEST([1, 2]) x");
+            let err = e.query("p", &sql, &json!({})).err().unwrap();
+            if name == "APPROX_TOP_COUNT" {
+                assert_eq!(
+                    err.to_string(),
+                    format!("The second argument to {name} function {reason}"),
+                    "{sql}"
+                );
+            }
+        }
+    }
+    for (value, reason) in [
+        (json!("0"), "must be positive"),
+        (json!("-1"), "must be positive"),
+        (serde_json::Value::Null, "must not be NULL"),
+        (json!("100001"), "cannot be greater than 100000"),
+    ] {
+        let cfg = json!({"queryParameters":[{"name":"n","parameterType":{"type":"INT64"},"parameterValue":{"value":value}}]});
+        for (name, function) in [
+            ("APPROX_TOP_COUNT", "APPROX_TOP_COUNT(x, @n)"),
+            ("APPROX_TOP_SUM", "APPROX_TOP_SUM(x, x, @n)"),
+        ] {
+            let sql = format!("SELECT {function} FROM UNNEST([1]) x");
+            let err = e.query("p", &sql, &cfg).err().unwrap();
+            if name == "APPROX_TOP_COUNT" {
+                assert_eq!(
+                    err.to_string(),
+                    format!("The second argument to {name} function {reason}"),
+                    "{sql}"
+                );
+            }
+        }
+    }
+    let sql = "SELECT APPROX_TOP_COUNT(x, @n)[OFFSET(0)].count AS c FROM UNNEST([1,1,2]) x";
+    let config = json!({"queryParameters":[{"name":"n","parameterType":{"type":"INT64"},"parameterValue":{"value":"1"}}]});
+    assert_eq!(
+        e.query("p", sql, &config).unwrap().rows,
+        vec![json!({"c":2})]
+    );
+}
+
+#[test]
 fn approximate_top_count() {
     let e = Engine::open(None).unwrap();
     let sql = "SELECT APPROX_TOP_COUNT(x,1)[OFFSET(0)].value AS x FROM UNNEST(['a','a','b']) x";

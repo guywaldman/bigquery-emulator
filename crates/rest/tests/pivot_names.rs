@@ -223,3 +223,50 @@ async fn pivot_single_unaliased_null_counts_matching_rows() {
     assert_eq!(body["schema"]["fields"][0]["name"], "NULL");
     assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
 }
+
+#[tokio::test]
+async fn pivot_sum_with_union_and_constant_expressions_keeps_int64_schema() {
+    let root = tempfile::tempdir().unwrap();
+    let app = bq_rest::router(
+        bq_engine::Engine::open(None).unwrap(),
+        bq_export::Destinations::new(root.path().to_owned(), None),
+    );
+    let sql = "SELECT * FROM (SELECT CAST('NaN' AS FLOAT64) AS x, 1 AS y UNION ALL SELECT CAST('NaN' AS FLOAT64), 2 UNION ALL SELECT 1.0, 11) PIVOT(SUM(y) FOR x IN (CAST('NaN' AS FLOAT64) AS nan, 1.0 AS one))";
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":sql,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"][0]["f"], json!([{"v":"3"},{"v":"11"}]));
+    let types: Vec<_> = body["schema"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(types, ["INTEGER", "INTEGER"]);
+    let overflow = "SELECT * FROM (SELECT 'a' AS k, 9223372036854775807 AS v UNION ALL SELECT 'a', 1) PIVOT(SUM(v) FOR k IN ('a'))";
+    let response = app
+        .oneshot(
+            Request::post("/bigquery/v2/projects/p/queries")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query":overflow,"useLegacySql":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}

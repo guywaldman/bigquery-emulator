@@ -154,7 +154,7 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     }
     let (from, order) = crate::clause(from, "ORDER BY").map_or((from, None), |(f, o)| (f, Some(o)));
     if let Some(order) = order {
-        let chars: Vec<char> = format!("({})", order.trim().trim_end_matches(';'))
+        let chars: Vec<char> = format!("({}\n)", order.trim().trim_end_matches(';'))
             .chars()
             .collect();
         let (terms, _) = crate::function_args(&chars, 0)?;

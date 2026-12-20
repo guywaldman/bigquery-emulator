@@ -246,6 +246,49 @@ impl VArrowScalar for NumericVariance {
         Ok(Arc::new(Float64Array::from(output)))
     }
 }
+struct BigPercentileIndex;
+impl VArrowScalar for BigPercentileIndex {
+    type State = ();
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8, DataType::Int64],
+            DataType::Int64,
+        )]
+    }
+    fn invoke(_: &(), input: RecordBatch) -> Result<Arc<dyn Array>, Box<dyn Error>> {
+        let quantiles = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let lengths = input
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let scale = BigInt::from(10u8).pow(38);
+        let mut result = Vec::with_capacity(input.num_rows());
+        for i in 0..input.num_rows() {
+            if quantiles.is_null(i) {
+                result.push(None);
+                continue;
+            }
+            let q = parse_scaled(quantiles.value(i), false).ok_or("invalid percentile")?;
+            if q < BigInt::from(0) || q > scale {
+                return Err("invalid percentile".into());
+            }
+            if lengths.is_null(i) || lengths.value(i) == 0 {
+                result.push(None);
+                continue;
+            }
+            let rank = q * lengths.value(i);
+            let rounded = (&rank + &scale - 1u8) / &scale;
+            let index: i64 = rounded.to_string().parse()?;
+            result.push(Some(index.max(1)));
+        }
+        Ok(Arc::new(Int64Array::from(result)))
+    }
+}
 struct BigPercentile;
 impl VArrowScalar for BigPercentile {
     type State = ();
@@ -529,6 +572,7 @@ pub fn install(db: &Connection) -> duckdb::Result<()> {
     db.register_scalar_function::<NumericArithmetic>("bq_numeric_arithmetic")?;
     db.register_scalar_function::<NumericInterpolate>("bq_numeric_interpolate")?;
     db.register_scalar_function::<BigPercentile>("bq_big_percentile")?;
+    db.register_scalar_function::<BigPercentileIndex>("bq_big_percentile_index")?;
     db.register_scalar_function::<Arithmetic>("bq_big_arithmetic")?;
     db.register_scalar_function::<Cast>("bq_big_cast")?;
     db.register_scalar_function::<Scaled>("bq_big_scaled")?;

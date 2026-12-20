@@ -36,6 +36,29 @@ def response(fields, rows):
 
 
 class ExpectedValuesTest(unittest.TestCase):
+    def test_function_errors_require_matching_reason_and_function(self):
+        def error(message, reason="invalidQuery"):
+            return {"error": {"message": message, "errors": [{"reason": reason}]}}
+        cases = [
+            ("LAG", "The offset to the function LAG must not be negative"),
+            ("LEAD", "The offset to the function LEAD must not be null"),
+            ("NTH_VALUE", "The N value for the NthValue function must be positive"),
+            ("NTILE", "The N value (number of buckets) for the NTILE function must not be NULL"),
+            ("APPROX_TOP_COUNT", "The second argument to APPROX_TOP_COUNT function must be positive"),
+            ("APPROX_TOP_SUM", "The second argument to APPROX_TOP_SUM function cannot be greater than 100000"),
+        ]
+        for function, message in cases:
+            expected = "ERROR: generic::out_of_range: " + message
+            sql = f"SELECT {function}(x, @n) FROM t"
+            self.assertTrue(verified_error(expected, 400, error(message), sql))
+            self.assertFalse(verified_error(expected, 500, error(message), sql))
+            self.assertFalse(verified_error(expected, 400, error(message, "other"), sql))
+            self.assertFalse(verified_error(expected, 400, error("Invalid query"), sql))
+            self.assertFalse(verified_error(expected + " extra", 400, error(message), sql))
+            self.assertFalse(verified_error(expected, 400, error(message), f"SELECT '{function}('"))
+            self.assertFalse(verified_error(expected, 400, error(message), f"SELECT 1 /* {function}( */"))
+            self.assertFalse(verified_error(expected, 400, error(message), sql + " WHERE ERROR('x')"))
+
     def test_interval_range_error_requires_exact_field_and_value(self):
         expected = "ERROR: generic::out_of_range: Interval field months '120001' is out of range -120000 to 120000"
         def error(message, reason="invalidQuery"):
