@@ -1773,7 +1773,7 @@ impl Engine {
                         });
                 if preflight
                     .as_ref()
-                    .is_err_and(|e| e.to_string().contains("unordered_map::at: key not found"))
+                    .is_err_and(|e| lex::correlated_binding_error(&e.to_string()))
                 {
                     prepared_sql = rewritten;
                 }
@@ -1867,10 +1867,7 @@ impl Engine {
                         }
                     }
                     Err(error)
-                        if !internal
-                            && error
-                                .to_string()
-                                .contains("unordered_map::at: key not found") =>
+                        if !internal && lex::correlated_binding_error(&error.to_string()) =>
                     {
                         prepared_sql = lex::retry_correlated_generated_array(&prepared_sql)
                             .or_else(|| lex::retry_correlated_equality(&prepared_sql))

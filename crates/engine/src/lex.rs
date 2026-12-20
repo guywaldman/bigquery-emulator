@@ -96,6 +96,15 @@ pub(super) fn has_lateral_array_subquery(sql: &str) -> bool {
         })
 }
 
+pub(super) fn correlated_binding_error(error: &str) -> bool {
+    matches!(
+        error.lines().next().map(str::trim),
+        Some(
+            "Invalid Error: unordered_map::at" | "Invalid Error: unordered_map::at: key not found"
+        )
+    )
+}
+
 pub(super) fn retry_correlated_generated_array(sql: &str) -> Option<String> {
     retry_correlated_generated_array_inner(sql, 0)
 }
@@ -921,6 +930,20 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
 #[cfg(test)]
 mod correlation_tests {
     use super::*;
+
+    #[test]
+    fn recognizes_platform_specific_correlated_binding_errors() {
+        for error in [
+            "Invalid Error: unordered_map::at",
+            "Invalid Error: unordered_map::at: key not found",
+        ] {
+            assert!(correlated_binding_error(error));
+        }
+        assert!(!correlated_binding_error("Invalid Error: another error"));
+        assert!(!correlated_binding_error(
+            "Invalid Error: unordered_map::at: different failure"
+        ));
+    }
 
     #[test]
     fn generated_array_retry_rejects_exposed_source_structs_and_mutations() {
