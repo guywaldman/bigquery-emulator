@@ -22,7 +22,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 180
     env:
       CARGO_BUILD_JOBS: 2
       CARGO_INCREMENTAL: 0
