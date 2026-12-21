@@ -2710,13 +2710,11 @@ fn rewrite_functions_mode(
                     for index in [0, 2] {
                         if let (Some(original), Some(value)) =
                             (args_original.get(index), args.get_mut(index))
+                            && temporal_literal(original, "DATE") == original.trim()
+                            && temporal_literal(value, "DATE") != value.trim()
+                            && !value.trim().eq_ignore_ascii_case("NULL")
                         {
-                            if temporal_literal(original, "DATE") == original.trim()
-                                && temporal_literal(value, "DATE") != value.trim()
-                                && !value.trim().eq_ignore_ascii_case("NULL")
-                            {
-                                *value = format!("CAST({value} AS VARCHAR)");
-                            }
+                            *value = format!("CAST({value} AS VARCHAR)");
                         }
                     }
                 }

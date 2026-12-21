@@ -20,7 +20,7 @@ async fn temporary_tables_preserve_array_values_and_nested_updates() {
         ),
     ];
     for (sql, expected) in cases {
-        let (status, body) = super::common::query_sql(&app, &sql).await;
+        let (status, body) = super::common::query_sql(&app, sql).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["rows"], expected, "{body}");
         if sql.contains("ARRAY<INT64>") {

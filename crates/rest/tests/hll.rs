@@ -6,7 +6,7 @@ async fn extract_bigquery_sketch_and_null() {
     let root = tempfile::tempdir().unwrap();
     let app = super::common::router(root.path());
     let query = "SELECT HLL_COUNT.EXTRACT(FROM_BASE64('CHAQAhgCIAiCBw0QAhgKIA8yBZ2FAe8z')) AS n, HLL_COUNT.EXTRACT(CAST(NULL AS BYTES)) AS empty";
-    let (status, body) = super::common::query_sql(&app, &query).await;
+    let (status, body) = super::common::query_sql(&app, query).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["rows"][0]["f"], json!([{"v":"2"},{"v":"0"}]));
     assert!(

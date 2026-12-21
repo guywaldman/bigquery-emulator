@@ -566,12 +566,11 @@ impl GraphRewriter<'_> {
                 .iter()
                 .find(|l| target_label.is_none_or(|name| l.name.eq_ignore_ascii_case(name)))
                 .ok_or_else(invalid)?;
-            if let Some(previous) = previous {
-                if !nodes[previous].0.alias.eq_ignore_ascii_case(&node.alias)
-                    || node.keys.is_empty()
-                {
-                    return Err(invalid());
-                }
+            if let Some(previous) = previous
+                && (!nodes[previous].0.alias.eq_ignore_ascii_case(&node.alias)
+                    || node.keys.is_empty())
+            {
+                return Err(invalid());
             }
             let sql_alias = if previous.is_some() {
                 format!("__bq_graph_repeat_{}", nodes.len())

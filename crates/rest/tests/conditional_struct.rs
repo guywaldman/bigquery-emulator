@@ -24,7 +24,7 @@ async fn conditional_and_concat_struct_schemas_follow_first_operand() {
         assert_eq!(body["rows"][0]["f"][0]["v"]["f"], expected);
     }
     let query = "WITH q AS (SELECT [STRUCT(11 AS a,111 AS b)] l, [STRUCT(22.5 AS c,222 AS d)] r) SELECT ARRAY_CONCAT(l,r) v FROM q";
-    let (status, body) = super::common::query_sql(&app, &query).await;
+    let (status, body) = super::common::query_sql(&app, query).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["schema"]["fields"][0]["fields"][0]["name"], "a");
     assert_eq!(body["schema"]["fields"][0]["fields"][0]["type"], "FLOAT");
@@ -64,7 +64,7 @@ async fn nested_untyped_null_uses_later_struct_field_names() {
     let root = tempfile::tempdir().unwrap();
     let app = super::common::router(root.path());
     let query = "WITH q AS (SELECT IF(FALSE,STRUCT(NULL AS nested),NULL) n, IF(FALSE,STRUCT(STRUCT(11 AS a,111 AS b) AS nested),NULL) l, STRUCT(STRUCT(22 AS c,222 AS d) AS nested) r) SELECT COALESCE(n,l,r) v FROM q";
-    let (status, body) = super::common::query_sql(&app, &query).await;
+    let (status, body) = super::common::query_sql(&app, query).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let fields = &body["schema"]["fields"][0]["fields"][0]["fields"];
     assert_eq!(fields.as_array().unwrap().len(), 2);

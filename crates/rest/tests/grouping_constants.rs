@@ -5,7 +5,7 @@ async fn grouping_ordinals_reference_literal_projection() {
     let dir = tempfile::tempdir().unwrap();
     let app = super::common::router(dir.path());
     let query = "WITH KeyValue AS (SELECT 1 AS key) SELECT key, 1 AS constant, GROUPING(key) AS grp_key FROM KeyValue GROUP BY GROUPING SETS(key, 2, 1) ORDER BY key";
-    let (status, body) = super::common::query_sql(&app, &query).await;
+    let (status, body) = super::common::query_sql(&app, query).await;
     assert!(status.is_success(), "{body}");
     assert_eq!(
         body["rows"],
@@ -25,7 +25,7 @@ async fn grouping_sets_order_nan_before_finite_values() {
     let dir = tempfile::tempdir().unwrap();
     let app = super::common::router(dir.path());
     let query = "WITH t AS (SELECT x FROM UNNEST([1.0, CAST('NaN' AS FLOAT64), 2.0]) x) SELECT x, COUNT(*) AS n FROM t GROUP BY GROUPING SETS(x, ()) ORDER BY 1";
-    let (status, body) = super::common::query_sql(&app, &query).await;
+    let (status, body) = super::common::query_sql(&app, query).await;
     assert!(status.is_success(), "{body}");
     assert_eq!(body["schema"]["fields"][0]["type"], "FLOAT");
     assert_eq!(

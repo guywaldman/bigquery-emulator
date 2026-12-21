@@ -1595,7 +1595,7 @@ impl Runner<'_> {
                     &s.default.as_ref().map(&expr),
                 )?,
                 K::SingleAssignment(s) => {
-                    self.assign(&[s.variable.name.clone()], &[expr(&s.value)])?
+                    self.assign(std::slice::from_ref(&s.variable.name), &[expr(&s.value)])?
                 }
                 K::AssignmentFromStruct(s) => {
                     let Expr::StructConstructorWithParens { fields, .. } = &s.value else {

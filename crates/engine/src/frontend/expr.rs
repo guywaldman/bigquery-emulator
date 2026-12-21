@@ -550,7 +550,9 @@ impl super::Lowerer<'_> {
                     }
                     ("$case_no_value", _) if a.len() >= 3 && a.len() % 2 == 1 => {
                         let arms = a[..a.len() - 1]
-                            .chunks_exact(2)
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|p| format!(" WHEN {} THEN {}", p[0], p[1]))
                             .collect::<String>();
                         format!("(CASE{arms} ELSE {} END)", a.last()?)
@@ -561,7 +563,9 @@ impl super::Lowerer<'_> {
                             && matches!(args[0].ty(), Type::Bool | Type::Int64 | Type::String) =>
                     {
                         let arms = a[1..a.len() - 1]
-                            .chunks_exact(2)
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|p| format!(" WHEN {} THEN {}", p[0], p[1]))
                             .collect::<String>();
                         format!("(CASE {}{arms} ELSE {} END)", a[0], a.last()?)

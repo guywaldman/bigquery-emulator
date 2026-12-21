@@ -3,14 +3,15 @@ use bigquerysql::catalog::{CatalogError, Table};
 use bigquerysql::{Catalog, Column, SimpleTable, Type};
 use std::sync::Arc;
 
+type TableCache = std::collections::HashMap<(String, String, String), Arc<dyn Table>>;
+
 pub(super) struct EngineCatalog<'a> {
     pub engine: &'a Engine,
     pub db: Option<&'a duckdb::Connection>,
     pub project: &'a str,
     pub dataset: Option<&'a str>,
     pub session: bool,
-    pub tables:
-        std::cell::RefCell<std::collections::HashMap<(String, String, String), Arc<dyn Table>>>,
+    pub tables: std::cell::RefCell<TableCache>,
 }
 
 impl Catalog for EngineCatalog<'_> {
@@ -69,10 +70,10 @@ impl Catalog for EngineCatalog<'_> {
             .map(serde_json::from_str::<serde_json::Value>)
             .transpose()
             .map_err(|_| CatalogError::NotFound)?;
-        if let Some(resource) = &resource {
-            if resource["type"] != "TABLE" || !resource["externalDataConfiguration"].is_null() {
-                return Err(CatalogError::NotFound);
-            }
+        if let Some(resource) = &resource
+            && (resource["type"] != "TABLE" || !resource["externalDataConfiguration"].is_null())
+        {
+            return Err(CatalogError::NotFound);
         }
         let fields = resource
             .as_ref()

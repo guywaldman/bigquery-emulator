@@ -854,8 +854,7 @@ impl Engine {
                 p,
                 sql,
                 config,
-                QueryMode::GoogleSql,
-                returning.as_ref(),
+                (QueryMode::GoogleSql, returning.as_ref()),
                 plan,
                 consume,
             )
@@ -892,7 +891,7 @@ impl Engine {
         config: &Value,
         consume: impl FnMut(arrow_array::RecordBatch) -> Result<()> + Send,
     ) -> Result<()> {
-        self.stream_mode(p, sql, config, QueryMode::Native, None, None, consume)
+        self.stream_mode(p, sql, config, (QueryMode::Native, None), None, consume)
     }
     /// Binds one query or DML statement without executing it.
     pub fn validate_query(&self, p: &str, sql: &str, config: &Value) -> Result<()> {
@@ -910,8 +909,7 @@ impl Engine {
             p,
             sql,
             config,
-            QueryMode::DryRun,
-            returning.as_ref(),
+            (QueryMode::DryRun, returning.as_ref()),
             None,
             |_| Ok(()),
         )
@@ -1347,11 +1345,11 @@ impl Engine {
         p: &str,
         sql: &str,
         config: &Value,
-        mode: QueryMode,
-        returning: Option<&dml_returning::Clause>,
+        mode: (QueryMode, Option<&dml_returning::Clause>),
         plan: Option<&mut PlanCapture>,
         mut consume: impl FnMut(arrow_array::RecordBatch) -> Result<()> + Send,
     ) -> Result<()> {
+        let (mode, returning) = mode;
         if let Some(control) = &self.cancellation {
             control.check()?;
         }
@@ -1778,10 +1776,12 @@ impl Engine {
                 prepared_sql =
                     self.prepare_query_sql(db, prepared_sql, &values, session.is_some())?;
             }
-            if mode == QueryMode::GoogleSql && keyword == "INSERT" && !special_insert {
-                if let Some(rewritten) = prepare_record_insert(db, &prepared_sql, &values)? {
-                    prepared_sql = rewritten;
-                }
+            if mode == QueryMode::GoogleSql
+                && keyword == "INSERT"
+                && !special_insert
+                && let Some(rewritten) = prepare_record_insert(db, &prepared_sql, &values)?
+            {
+                prepared_sql = rewritten;
             }
             let query_error = |error| {
                 diagnostics::query(
@@ -2052,7 +2052,7 @@ impl Engine {
         } else {
             dml_returning::parse(sql)
         };
-        self.stream_mode(p, sql, config, mode, returning.as_ref(), None, |batch| {
+        self.stream_mode(p, sql, config, (mode, returning.as_ref()), None, |batch| {
             if schema.is_none() {
                 schema = Some(schema_from_arrow(&batch.schema()));
             }
@@ -2458,7 +2458,7 @@ fn prepare_legacy_statement<'a>(
     query_error: &impl Fn(duckdb::Error) -> Error,
 ) -> Result<duckdb::Statement<'a>> {
     let candidate_stmt = if prepared_sql.contains("STRUCT(")
-        && let Some(candidate) = lex::retry_unnest_struct_fields(&prepared_sql)
+        && let Some(candidate) = lex::retry_unnest_struct_fields(prepared_sql)
     {
         match db.prepare(&candidate) {
             Ok(stmt) => {
@@ -2482,9 +2482,9 @@ fn prepare_legacy_statement<'a>(
     let mut stmt = if let Some(stmt) = candidate_stmt {
         stmt
     } else {
-        let mut initial = db.prepare(&prepared_sql);
+        let mut initial = db.prepare(prepared_sql);
         if initial.is_err()
-            && let Some(rewritten) = array_path::rewrite_implicit(db, &prepared_sql, cancellation)?
+            && let Some(rewritten) = array_path::rewrite_implicit(db, prepared_sql, cancellation)?
             && let Ok(stmt) = db.prepare(&rewritten)
         {
             *prepared_sql = rewritten;
@@ -2502,7 +2502,7 @@ fn prepare_legacy_statement<'a>(
                 let referenced_column = error
                     .to_string()
                     .starts_with("Binder Error: Referenced column ");
-                if let Some(candidate) = lex::retry_unnest_struct_fields(&prepared_sql) {
+                if let Some(candidate) = lex::retry_unnest_struct_fields(prepared_sql) {
                     match db.prepare(&candidate) {
                         Ok(stmt) => {
                             *prepared_sql = candidate;
@@ -2521,21 +2521,21 @@ fn prepare_legacy_statement<'a>(
                 }
             }
             Err(error) if lex::correlated_binding_error(&error.to_string()) => {
-                *prepared_sql = lex::retry_correlated_binding(&prepared_sql).ok_or(error)?;
-                db.prepare(&prepared_sql).map_err(query_error)?
+                *prepared_sql = lex::retry_correlated_binding(prepared_sql).ok_or(error)?;
+                db.prepare(prepared_sql).map_err(query_error)?
             }
             Err(error)
                 if error.to_string().contains("(STRUCT(")
                     && !error.to_string().contains("__bq_map") =>
             {
-                *prepared_sql = lex::struct_subscripts(db, &prepared_sql).ok_or(error)?;
-                db.prepare(&prepared_sql).map_err(query_error)?
+                *prepared_sql = lex::struct_subscripts(db, prepared_sql).ok_or(error)?;
+                db.prepare(prepared_sql).map_err(query_error)?
             }
             result => result.map_err(query_error)?,
         }
     };
-    if let Some(ordered) = grouping_order::rewrite(&prepared_sql, &stmt)
-        .or_else(|| lex::bignumeric_order(&prepared_sql, &stmt))
+    if let Some(ordered) = grouping_order::rewrite(prepared_sql, &stmt)
+        .or_else(|| lex::bignumeric_order(prepared_sql, &stmt))
     {
         drop(stmt);
         stmt = db.prepare(&ordered).map_err(query_error)?;

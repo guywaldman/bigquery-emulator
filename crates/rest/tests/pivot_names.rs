@@ -83,7 +83,7 @@ async fn integer_pivot_unpivot_keeps_type_and_json() {
         bq_export::Destinations::new(root.path().to_owned(), None),
     );
     let query = "SELECT k,v,TYPEOF(v) AS typ,TO_JSON_STRING(STRUCT(v AS v)) AS j FROM (SELECT * FROM (SELECT k,v FROM p2) PIVOT(SUM(v) AS total FOR k IN ('a','b'))) UNPIVOT(v FOR k IN (total_a,total_b)) ORDER BY k";
-    let (status, body) = super::common::query_sql(&app, &query).await;
+    let (status, body) = super::common::query_sql(&app, query).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["schema"]["fields"][1]["type"], "INTEGER");
     assert_eq!(
@@ -154,7 +154,7 @@ async fn pivot_sum_with_union_and_constant_expressions_keeps_int64_schema() {
     let root = tempfile::tempdir().unwrap();
     let app = super::common::router(root.path());
     let sql = "SELECT * FROM (SELECT CAST('NaN' AS FLOAT64) AS x, 1 AS y UNION ALL SELECT CAST('NaN' AS FLOAT64), 2 UNION ALL SELECT 1.0, 11) PIVOT(SUM(y) FOR x IN (CAST('NaN' AS FLOAT64) AS nan, 1.0 AS one))";
-    let (status, body) = super::common::query_sql(&app, &sql).await;
+    let (status, body) = super::common::query_sql(&app, sql).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["rows"][0]["f"], json!([{"v":"3"},{"v":"11"}]));
     let types: Vec<_> = body["schema"]["fields"]

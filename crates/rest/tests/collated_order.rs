@@ -8,7 +8,7 @@ async fn collation_order_and_case_return_expected_values_and_schema() {
     let root = tempfile::tempdir().unwrap();
     let app = super::common::router(root.path());
     let sql = "SELECT x, RANK() OVER (ORDER BY x COLLATE 'en_US') AS r, CASE COLLATE(x,'und:ci') WHEN 'a' THEN 1 ELSE 0 END AS matches FROM UNNEST(['B','a','A']) x ORDER BY x COLLATE 'en_US'";
-    let (status, body) = super::common::query_sql(&app, &sql).await;
+    let (status, body) = super::common::query_sql(&app, sql).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body["schema"]["fields"]

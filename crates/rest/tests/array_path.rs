@@ -13,7 +13,7 @@ async fn nested_struct_paths_preserve_values_and_schema() {
         ),
         ("SELECT FLATTEN([1,2].x) AS v", json!(null), false),
     ] {
-        let (status, body) = super::common::query_sql(&app, &query).await;
+        let (status, body) = super::common::query_sql(&app, query).await;
         if ok {
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["rows"][0]["f"][0]["v"], expected);

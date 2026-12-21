@@ -23,7 +23,7 @@ async fn aggregates_aliases_and_window_arithmetic() {
             json!([{"f":[{"v":"1"},{"v":"0"}]},{"f":[{"v":"2"},{"v":"0"}]},{"f":[{"v":"3"},{"v":"0"}]}]),
         ),
     ] {
-        let (status, body) = super::common::query_sql(&app, &sql).await;
+        let (status, body) = super::common::query_sql(&app, sql).await;
         assert_eq!(status, StatusCode::OK, "{sql}: {body}");
         assert_eq!(body["rows"], rows, "{sql}");
     }

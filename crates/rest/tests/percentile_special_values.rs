@@ -72,7 +72,7 @@ async fn continuous_percentiles_of_all_null_float_are_null() {
     let root = tempfile::tempdir().unwrap();
     let app = super::common::router(root.path());
     let sql = "SELECT DISTINCT PERCENTILE_CONT(x, 0 IGNORE NULLS) OVER() AS a, PERCENTILE_CONT(x, 0.5 IGNORE NULLS) OVER() AS b, PERCENTILE_CONT(x, 1) OVER() AS c FROM UNNEST([CAST(NULL AS FLOAT64)]) x";
-    let (status, body) = super::common::query_sql(&app, &sql).await;
+    let (status, body) = super::common::query_sql(&app, sql).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body["rows"][0]["f"],

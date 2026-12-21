@@ -8,7 +8,7 @@ use tower::ServiceExt;
 
 async fn query(app: Router) -> Value {
     let sql = "SELECT CAST(NULL AS ARRAY<INT64>) AS a, ARRAY<INT64>[] AS b, STRUCT(CAST(NULL AS ARRAY<INT64>) AS c) AS s";
-    let (status, body) = super::common::query_sql(&app, &sql).await;
+    let (status, body) = super::common::query_sql(&app, sql).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body
 }

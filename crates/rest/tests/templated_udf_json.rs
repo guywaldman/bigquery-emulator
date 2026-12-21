@@ -6,7 +6,7 @@ async fn templated_udf_preserves_json_fields_and_struct_values() {
     let root = tempfile::tempdir().unwrap();
     let app = super::common::router(root.path());
     let query = r#"CREATE TEMP FUNCTION f(x ANY TYPE) AS (x.a); SELECT f(JSON '{"a":42}') j, f(STRUCT(42 AS a)) s, f(JSON '{"a":null}') n, f(JSON '{}') missing;"#;
-    let (status, body) = super::common::query_sql(&app, &query).await;
+    let (status, body) = super::common::query_sql(&app, query).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body["schema"]["fields"]
@@ -28,7 +28,7 @@ async fn composed_json_udfs_return_structs_in_aggregates() {
     let root = tempfile::tempdir().unwrap();
     let app = super::common::router(root.path());
     let query = r#"CREATE TEMP FUNCTION field(x ANY TYPE) AS (JSON_VALUE(x.a)); CREATE TEMP FUNCTION label(x ANY TYPE) AS (CASE WHEN field(x) = '1' THEN STRUCT('one' AS label, 1 AS weight) ELSE STRUCT('other' AS label, 0 AS weight) END); SELECT label(j).label AS label, SUM(label(j).weight) AS total FROM UNNEST([JSON '{"a":1}',JSON '{"a":2}',JSON '{"a":1}']) j GROUP BY label ORDER BY label;"#;
-    let (status, body) = super::common::query_sql(&app, &query).await;
+    let (status, body) = super::common::query_sql(&app, query).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["schema"]["fields"][0]["type"], "STRING");
     assert_eq!(body["schema"]["fields"][1]["type"], "INTEGER");
@@ -43,7 +43,7 @@ async fn script_results_preserve_nested_json_types_and_nulls() {
     let root = tempfile::tempdir().unwrap();
     let app = super::common::router(root.path());
     let query = r#"DECLARE unused INT64 DEFAULT 1; SELECT STRUCT(JSON 'null' AS j) AS s, [JSON 'null', JSON '{"x":1}'] AS a, CAST(NULL AS JSON) AS missing;"#;
-    let (status, body) = super::common::query_sql(&app, &query).await;
+    let (status, body) = super::common::query_sql(&app, query).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["schema"]["fields"][0]["fields"][0]["type"], "JSON");
     assert_eq!(body["schema"]["fields"][1]["type"], "JSON");

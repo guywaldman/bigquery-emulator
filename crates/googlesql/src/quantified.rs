@@ -205,14 +205,13 @@ pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
                 literal_contents = Some(plain_contents);
                 collation = Some(spec);
             }
-            if !op.contains("LIKE") {
-                if let Some((plain_lhs, plain_contents, spec)) =
+            if !op.contains("LIKE")
+                && let Some((plain_lhs, plain_contents, spec)) =
                     collated_like_source(&lhs, &contents, unnest)?
-                {
-                    lhs = Cow::Owned(plain_lhs);
-                    literal_contents = Some(plain_contents);
-                    collation = Some(spec);
-                }
+            {
+                lhs = Cow::Owned(plain_lhs);
+                literal_contents = Some(plain_contents);
+                collation = Some(spec);
             }
             let contents = if let Some(contents) = literal_contents {
                 contents

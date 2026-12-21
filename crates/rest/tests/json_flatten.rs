@@ -12,7 +12,7 @@ async fn flatten_preserves_json_type_values_and_empty_results() {
         ),
         ("SELECT JSON_FLATTEN(JSON '[1]') AS v WHERE FALSE", None),
     ] {
-        let (status, body) = super::common::query_sql(&app, &query).await;
+        let (status, body) = super::common::query_sql(&app, query).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         if let Some(expected) = rows {
             assert_eq!(body["rows"][0]["f"][0]["v"], expected);

@@ -38,7 +38,7 @@ async fn having_and_qualify_use_output_aliases() {
         ),
     ];
     for (sql, expected) in cases {
-        let (status, body) = super::common::query_sql(&app, &sql).await;
+        let (status, body) = super::common::query_sql(&app, sql).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["rows"], expected, "{body}");
         assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");

@@ -51,7 +51,7 @@ async fn bignumeric_window_percentile_uses_numeric_order() {
     let dir = tempfile::tempdir().unwrap();
     let app = super::common::router(dir.path());
     let sql = "SELECT DISTINCT PERCENTILE_CONT(x, BIGNUMERIC '0') OVER() AS lo, PERCENTILE_CONT(x, BIGNUMERIC '0.5') OVER() AS mid, PERCENTILE_CONT(x, BIGNUMERIC '1') OVER() AS hi FROM UNNEST([BIGNUMERIC '-100', BIGNUMERIC '-2', BIGNUMERIC '0', BIGNUMERIC '10', BIGNUMERIC '100']) x";
-    let (status, body) = super::common::query_sql(&app, &sql).await;
+    let (status, body) = super::common::query_sql(&app, sql).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body["rows"][0]["f"],
@@ -71,7 +71,7 @@ async fn discrete_bignumeric_percentile_uses_exact_rank() {
     let dir = tempfile::tempdir().unwrap();
     let app = super::common::router(dir.path());
     let sql = "SELECT DISTINCT PERCENTILE_DISC(x, BIGNUMERIC '0.5') OVER() AS mid, PERCENTILE_DISC(x, BIGNUMERIC '0.50000000000000000000000000000000000001') OVER() AS next FROM UNNEST([BIGNUMERIC '-10', BIGNUMERIC '-100', BIGNUMERIC '-2', BIGNUMERIC '10']) x";
-    let (status, body) = super::common::query_sql(&app, &sql).await;
+    let (status, body) = super::common::query_sql(&app, sql).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["rows"][0]["f"], json!([{"v":"-10"},{"v":"-2"}]));
     assert!(
@@ -82,7 +82,7 @@ async fn discrete_bignumeric_percentile_uses_exact_rank() {
             .all(|f| f["type"] == "BIGNUMERIC")
     );
     let sql = "SELECT DISTINCT PERCENTILE_DISC(x, 0.375) OVER() AS p FROM UNNEST([NUMERIC '-99999999999999999999999999999.999999999',NUMERIC '0',NUMERIC '99999999999999999999999999999.999999999']) x";
-    let (status, body) = super::common::query_sql(&app, &sql).await;
+    let (status, body) = super::common::query_sql(&app, sql).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["rows"][0]["f"][0]["v"], "0.000000000");
     assert_eq!(body["schema"]["fields"][0]["type"], "NUMERIC");

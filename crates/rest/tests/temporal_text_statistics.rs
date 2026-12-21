@@ -2,7 +2,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 
 async fn query(app: &axum::Router, sql: &str) -> Value {
-    let (status, body) = super::common::query_sql(&app, &sql).await;
+    let (status, body) = super::common::query_sql(app, sql).await;
     assert_eq!(status, StatusCode::OK, "{sql}: {body}");
     body
 }

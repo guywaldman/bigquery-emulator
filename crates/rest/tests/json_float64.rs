@@ -15,7 +15,7 @@ async fn strict_float64_from_json_reports_values_and_errors() {
             false,
         ),
     ] {
-        let (status, body) = super::common::query_sql(&app, &query).await;
+        let (status, body) = super::common::query_sql(&app, query).await;
         if ok {
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(

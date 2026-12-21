@@ -724,12 +724,11 @@ pub(super) fn execute(
         }
         values.extend(params);
     }
-    if let Some((query, params, _)) = &mut insert {
-        if let Some(rewritten) =
+    if let Some((query, params, _)) = &mut insert
+        && let Some(rewritten) =
             crate::union_struct::rewrite(&db, query, params, engine.cancellation.as_deref())?
-        {
-            *query = rewritten;
-        }
+    {
+        *query = rewritten;
     }
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema=? AND table_name=?)", duckdb::params![ns(p,d),t], |r| r.get(0))?;
     if exists && if_not_exists {

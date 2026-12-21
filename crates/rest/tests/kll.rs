@@ -6,7 +6,7 @@ async fn extract_bigquery_golden_sketches() {
     let root = tempfile::tempdir().unwrap();
     let app = super::common::router(root.path());
     let sql = "SELECT KLL_QUANTILES.EXTRACT_INT64(FROM_BASE64('CHEQCiAEigcYCBoQChoBASIBCioMEgoBAQEBAQEBAQEB'), 4) AS a, KLL_QUANTILES.EXTRACT_POINT_FLOAT64(FROM_BASE64('CHEQAiAKigcsCBoQChoIAAAAAADwWMAiCAAAAAAA0FjAKhIKEAAAAAAA8FjAAAAAAADQWMA='), 1.0) AS b";
-    let (status, body) = super::common::query_sql(&app, &sql).await;
+    let (status, body) = super::common::query_sql(&app, sql).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body["rows"][0]["f"],
@@ -22,7 +22,7 @@ async fn local_kll_roundtrip() {
     let root = tempfile::tempdir().unwrap();
     let app = super::common::router(root.path());
     let sql = "SELECT KLL_QUANTILES.EXTRACT_INT64(KLL_QUANTILES.INIT_INT64(x, weight => 3), 2) AS q FROM UNNEST([1,2,3]) x";
-    let (status, body) = super::common::query_sql(&app, &sql).await;
+    let (status, body) = super::common::query_sql(&app, sql).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body["rows"][0]["f"][0]["v"],

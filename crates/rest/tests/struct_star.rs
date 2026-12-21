@@ -30,7 +30,7 @@ async fn struct_star_modifiers_and_constant_expression() {
             json!([{"f":[{"v":"10"},{"v":"3"}]}]),
         ),
     ] {
-        let (status, body) = super::common::query_sql(&app, &sql).await;
+        let (status, body) = super::common::query_sql(&app, sql).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["rows"], rows, "{body}");
         assert_eq!(body["schema"]["fields"][0]["name"], "a");

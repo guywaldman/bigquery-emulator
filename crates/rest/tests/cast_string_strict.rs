@@ -13,7 +13,7 @@ async fn strict_string_casts() {
         ("SELECT CAST('1e3' AS INT64)", StatusCode::BAD_REQUEST),
         ("SELECT CAST('1' AS BOOL)", StatusCode::BAD_REQUEST),
     ] {
-        let (status, body) = super::common::query_sql(&app, &sql).await;
+        let (status, body) = super::common::query_sql(&app, sql).await;
         assert_eq!(status, expected, "{sql}: {body}");
         if status == StatusCode::OK {
             assert_eq!(
@@ -40,7 +40,7 @@ async fn timestamp_precision_is_checked() {
             StatusCode::OK,
         ),
     ] {
-        let (actual, body) = super::common::query_sql(&app, &sql).await;
+        let (actual, body) = super::common::query_sql(&app, sql).await;
         assert_eq!(actual, status, "{body}");
         if status == StatusCode::OK {
             assert_eq!(body["rows"], json!([{"f":[{"v":null}]}]));

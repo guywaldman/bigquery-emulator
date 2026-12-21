@@ -5,7 +5,7 @@ async fn aliased_struct_elements_expose_fields() {
     let dir = tempfile::tempdir().unwrap();
     let app = super::common::router(dir.path());
     let query = "WITH t AS (SELECT * FROM UNNEST([STRUCT(1 AS a, 'x' AS b), STRUCT(2, 'y')]) AS r) SELECT * FROM t ORDER BY a";
-    let (status, body) = super::common::query_sql(&app, &query).await;
+    let (status, body) = super::common::query_sql(&app, query).await;
     assert!(status.is_success(), "{body}");
     assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
     assert_eq!(body["schema"]["fields"][1]["type"], "STRING");
@@ -31,7 +31,7 @@ async fn struct_array_paths_and_quantified_values_remain_scalars() {
             json!([{"f":[{"v":"false"},{"v":"true"}]}]),
         ),
     ] {
-        let (status, body) = super::common::query_sql(&app, &query).await;
+        let (status, body) = super::common::query_sql(&app, query).await;
         assert!(status.is_success(), "{body}");
         assert_eq!(body["rows"], rows);
         assert_eq!(

@@ -109,13 +109,11 @@ pub(super) fn mark_fields(
                     .as_str()
                     .is_some_and(|n| n.eq_ignore_ascii_case(name))
                     && matches!(f["type"].as_str(), Some("RECORD" | "STRUCT"))
-            }) {
-                if let Some(eq) = tokens
-                    .iter()
-                    .find(|t| t.start >= path.span.end && t.end <= set.span.end && t.keyword("="))
-                {
-                    edits.push((bigquerysql::Span::new(eq.end, set.span.end), field.clone()));
-                }
+            }) && let Some(eq) = tokens
+                .iter()
+                .find(|t| t.start >= path.span.end && t.end <= set.span.end && t.keyword("="))
+            {
+                edits.push((bigquerysql::Span::new(eq.end, set.span.end), field.clone()));
             }
         }
     };
@@ -125,11 +123,8 @@ pub(super) fn mark_fields(
         }
         StatementKind::Merge(stmt) => {
             for clause in &stmt.when_clauses.clauses {
-                match &clause.action.kind {
-                    MergeActionKind::Update(items) => {
-                        update(items, stmt.alias.as_ref().map(|a| a.name.as_str()))
-                    }
-                    _ => {}
+                if let MergeActionKind::Update(items) = &clause.action.kind {
+                    update(items, stmt.alias.as_ref().map(|a| a.name.as_str()))
                 }
             }
             for clause in &stmt.when_clauses.clauses {

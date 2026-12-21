@@ -19,7 +19,7 @@ async fn range_order_pivot_numeric_and_apply_return_expected_rest_results() {
         ("SELECT (3).APPLY(x -> x+1) AS a", "INTEGER", json!("4")),
     ];
     for (sql, typ, expected) in cases {
-        let (status, body) = super::common::query_sql(&app, &sql).await;
+        let (status, body) = super::common::query_sql(&app, sql).await;
         assert_eq!(status, StatusCode::OK, "{sql}: {body}");
         assert_eq!(body["schema"]["fields"][0]["type"], typ);
         assert_eq!(body["rows"][0]["f"][0]["v"], expected);

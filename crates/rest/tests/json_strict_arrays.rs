@@ -13,7 +13,7 @@ async fn strict_json_arrays_preserve_values_schema_and_errors() {
         ("SELECT INT64_ARRAY(JSON '[1,null]')", false),
         ("SELECT SAFE.INT64(CAST(NULL AS STRING))", false),
     ] {
-        let (status, body) = super::common::query_sql(&app, &query).await;
+        let (status, body) = super::common::query_sql(&app, query).await;
         if ok {
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(
@@ -100,7 +100,7 @@ async fn strict_json_array_error_causes_are_distinct() {
             "JSON input is not a number",
         ),
     ] {
-        let (status, body) = super::common::query_sql(&app, &query).await;
+        let (status, body) = super::common::query_sql(&app, query).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["error"]["message"], message);
         assert_eq!(body["error"]["errors"][0]["reason"], "invalidQuery");

@@ -43,7 +43,7 @@ pub(super) fn tokens(chars: &[char]) -> Result<Vec<Token>, &'static str> {
             i = end;
         } else if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
             let start = i;
-            i = crate::lexer::word_end(&chars, i);
+            i = crate::lexer::word_end(chars, i);
             out.push(Token {
                 start,
                 end: i,

@@ -6,7 +6,7 @@ async fn intersect_structs_use_positional_fields() {
     let app = super::common::router(root.path());
     let query =
         "SELECT STRUCT(11 AS a,111 AS b) v INTERSECT DISTINCT SELECT STRUCT(11.0 AS c,111 AS d) v";
-    let (status, body) = super::common::query_sql(&app, &query).await;
+    let (status, body) = super::common::query_sql(&app, query).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["schema"]["fields"][0]["fields"][0]["name"], "a");
     assert_eq!(body["schema"]["fields"][0]["fields"][0]["type"], "FLOAT");
@@ -44,7 +44,7 @@ async fn leading_null_preserves_struct_names_in_union() {
     let root = tempfile::tempdir().unwrap();
     let app = super::common::router(root.path());
     let query = "SELECT NULL v UNION ALL SELECT STRUCT(11 AS a,111 AS b) UNION ALL SELECT STRUCT(22 AS c,222 AS d)";
-    let (status, body) = super::common::query_sql(&app, &query).await;
+    let (status, body) = super::common::query_sql(&app, query).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body["schema"]["fields"][0]["fields"]

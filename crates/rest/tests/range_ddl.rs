@@ -15,7 +15,7 @@ async fn declared_range_ctas_preserves_schema_and_value() {
         "CREATE TABLE d.t (id INT64, r RANGE<DATE>) AS SELECT 1, RANGE<DATE> '[2024-01-01, UNBOUNDED)'",
         "SELECT id, r FROM d.t",
     ] {
-        let (status, body) = super::common::query_sql(&app, &query).await;
+        let (status, body) = super::common::query_sql(&app, query).await;
         assert!(status.is_success(), "{body}");
         if query.starts_with("SELECT") {
             assert_eq!(body["schema"]["fields"][1]["type"], "RANGE");

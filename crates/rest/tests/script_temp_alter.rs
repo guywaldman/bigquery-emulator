@@ -10,7 +10,7 @@ async fn script_alters_temporary_table_columns() {
     let root = tempfile::tempdir().unwrap();
     let app = super::common::router(root.path());
     let sql = "CREATE TEMP TABLE t (a INT64); INSERT INTO t VALUES(42); ALTER TABLE t ADD COLUMN b STRING; ALTER TABLE t RENAME COLUMN a TO c; ALTER TABLE t DROP COLUMN b; SELECT c FROM t;";
-    let (status, body) = super::common::query_sql(&app, &sql).await;
+    let (status, body) = super::common::query_sql(&app, sql).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["rows"], json!([{"f":[{"v":"42"}]}]));
     assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");

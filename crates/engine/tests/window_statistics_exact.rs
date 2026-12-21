@@ -49,7 +49,7 @@ fn float_window_statistics_preserve_nan_and_scale() {
     );
     let q = "SELECT STDDEV_SAMP(x) OVER () AS s FROM UNNEST([8.98845e307,1.79769e308]) x";
     let r = e.query("p", q, &json!({})).unwrap();
-    assert!((r.rows[0]["s"].as_f64().unwrap() / 6.3557939473562235e307 - 1.0).abs() < 1e-14);
+    assert!((r.rows[0]["s"].as_f64().unwrap() / 6.355_793_947_356_224e307 - 1.0).abs() < 1e-14);
 }
 
 #[test]
