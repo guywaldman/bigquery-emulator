@@ -84,7 +84,10 @@ fn literal(value: &Value, ty: &Type) -> Option<String> {
             format!("DATE {}", quote(&date.format("%Y-%m-%d").to_string()))
         }
         Value::Timestamp(picos) if picos % 1_000_000 == 0 => {
-            format!("make_timestamptz({})", picos / 1_000_000)
+            format!(
+                "CAST(CAST(make_timestamp({}) AS VARCHAR) || '+00' AS TIMESTAMPTZ)",
+                picos / 1_000_000
+            )
         }
         Value::Time(nanos) if nanos % 1000 == 0 && *nanos < 86_400_000_000_000 => {
             let micros = nanos / 1000;
@@ -883,6 +886,11 @@ mod tests {
                 "SELECT TIMESTAMP '2024-02-29 12:30:00+00' AS v",
                 "TIMESTAMP",
                 json!("1709209800.000000000"),
+            ),
+            (
+                "SELECT TIMESTAMP '1969-12-31 18:59:59.123456-05:00' AS v",
+                "TIMESTAMP",
+                json!("-0.876544000"),
             ),
             ("SELECT 2.5 AS v", "FLOAT", json!(2.5)),
             (
