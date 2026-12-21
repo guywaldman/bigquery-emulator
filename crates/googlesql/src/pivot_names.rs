@@ -68,10 +68,14 @@ fn source_column(value: &str) -> Option<&str> {
 }
 
 pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
-    rewrite_nested(sql, 0)
+    rewrite_nested(sql, 0, &[])
 }
 
-fn rewrite_nested(sql: &str, depth: usize) -> Result<Cow<'_, str>, &'static str> {
+fn rewrite_nested<'a>(
+    sql: &'a str,
+    depth: usize,
+    scope: &[(String, Vec<String>)],
+) -> Result<Cow<'a, str>, &'static str> {
     if !sql
         .as_bytes()
         .windows(5)
@@ -82,7 +86,21 @@ fn rewrite_nested(sql: &str, depth: usize) -> Result<Cow<'_, str>, &'static str>
     if depth > 64 {
         return Err("pivot nesting too deep");
     }
+    if let Some(rewritten) = rewrite_with(sql, depth, scope)? {
+        return Ok(Cow::Owned(rewritten));
+    }
     let chars: Vec<char> = sql.chars().collect();
+    let first = skip_trivia(&chars, 0)?;
+    let first_end = super::lexer::word_end(&chars, first);
+    let scope = if chars[first..first_end]
+        .iter()
+        .collect::<String>()
+        .eq_ignore_ascii_case("WITH")
+    {
+        &[][..]
+    } else {
+        scope
+    };
     let mut out = String::new();
     let mut i = 0;
     while i < chars.len() {
@@ -97,7 +115,7 @@ fn rewrite_nested(sql: &str, depth: usize) -> Result<Cow<'_, str>, &'static str>
             let end = super::lexer::parenthesis_end(&chars, i)?;
             let inner: String = chars[i + 1..end - 1].iter().collect();
             out.push('(');
-            out.push_str(&rewrite_nested(&inner, depth + 1)?);
+            out.push_str(&rewrite_nested(&inner, depth + 1, scope)?);
             out.push(')');
             i = end;
         } else {
@@ -105,10 +123,120 @@ fn rewrite_nested(sql: &str, depth: usize) -> Result<Cow<'_, str>, &'static str>
             i += 1;
         }
     }
-    Ok(Cow::Owned(rewrite_top(&out)?.into_owned()))
+    Ok(Cow::Owned(rewrite_top(&out, scope)?.into_owned()))
 }
 
-fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
+fn select_columns(sql: &str) -> Result<Option<Vec<String>>, &'static str> {
+    let Some((prefix, select)) = super::clause(sql, "SELECT") else {
+        return Ok(None);
+    };
+    if !prefix.trim().is_empty() {
+        return Ok(None);
+    }
+    let end = [
+        "FROM",
+        "UNION ALL",
+        "UNION DISTINCT",
+        "INTERSECT DISTINCT",
+        "EXCEPT DISTINCT",
+    ]
+    .iter()
+    .filter_map(|word| super::clause(select, word).map(|(head, _)| head.len()))
+    .min()
+    .unwrap_or(select.len());
+    let items = crate::lexer::split_list(&select[..end])?;
+    for item in &items {
+        let chars: Vec<char> = item.chars().collect();
+        let words = tokens(&chars)?;
+        if words
+            .iter()
+            .any(|word| word.depth == 0 && word.word == "INTERVAL")
+            || words
+                .last()
+                .is_some_and(|word| ["NULL", "TRUE", "FALSE"].contains(&word.word.as_str()))
+        {
+            return Ok(None);
+        }
+    }
+    let Some(columns): Option<Vec<String>> = items
+        .iter()
+        .map(|s| source_column(s).map(ToString::to_string))
+        .collect()
+    else {
+        return Ok(None);
+    };
+    if columns.is_empty()
+        || columns.iter().enumerate().any(|(i, c)| {
+            columns[..i]
+                .iter()
+                .any(|other| other.eq_ignore_ascii_case(c))
+        })
+    {
+        return Ok(None);
+    }
+    Ok(Some(columns))
+}
+
+fn rewrite_with(
+    sql: &str,
+    depth: usize,
+    outer: &[(String, Vec<String>)],
+) -> Result<Option<String>, &'static str> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut cursor = skip_trivia(&chars, 0)?;
+    let end = super::lexer::word_end(&chars, cursor);
+    if !chars[cursor..end]
+        .iter()
+        .collect::<String>()
+        .eq_ignore_ascii_case("WITH")
+    {
+        return Ok(None);
+    }
+    cursor = skip_trivia(&chars, end)?;
+    let mut scope = outer.to_vec();
+    let mut out: String = chars[..cursor].iter().collect();
+    loop {
+        let start = cursor;
+        let end = super::lexer::word_end(&chars, cursor);
+        let name: String = chars[start..end].iter().collect();
+        if identifier(&name).is_none() || name.eq_ignore_ascii_case("RECURSIVE") {
+            return Ok(None);
+        }
+        cursor = skip_trivia(&chars, end)?;
+        let as_end = super::lexer::word_end(&chars, cursor);
+        if !chars[cursor..as_end]
+            .iter()
+            .collect::<String>()
+            .eq_ignore_ascii_case("AS")
+        {
+            return Ok(None);
+        }
+        cursor = skip_trivia(&chars, as_end)?;
+        if chars.get(cursor) != Some(&'(') {
+            return Ok(None);
+        }
+        let close = super::lexer::parenthesis_end(&chars, cursor)?;
+        let body: String = chars[cursor + 1..close - 1].iter().collect();
+        out.extend(&chars[start..cursor + 1]);
+        out.push_str(&rewrite_nested(&body, depth + 1, &scope)?);
+        out.push(')');
+        scope.push((name, select_columns(&body)?.unwrap_or_default()));
+        cursor = skip_trivia(&chars, close)?;
+        if chars.get(cursor) != Some(&',') {
+            out.push(' ');
+            let remainder: String = chars[cursor..].iter().collect();
+            out.push_str(&rewrite_nested(&remainder, depth + 1, &scope)?);
+            return Ok(Some(out));
+        }
+        out.push_str(", ");
+        cursor = skip_trivia(&chars, cursor + 1)?;
+    }
+}
+
+fn rewrite_top<'a>(
+    sql: &'a str,
+    scope: &[(String, Vec<String>)],
+) -> Result<Cow<'a, str>, &'static str> {
     let chars: Vec<char> = sql.chars().collect();
     let words = tokens(&chars)?;
     let pivots: Vec<_> = words
@@ -147,10 +275,28 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
         return Ok(Cow::Borrowed(sql));
     };
     let source_start = skip_trivia(&chars, from.end)?;
-    if chars.get(source_start) != Some(&'(') {
-        return Ok(Cow::Borrowed(sql));
-    }
-    let source_end = super::lexer::parenthesis_end(&chars, source_start)?;
+    let (source_end, columns): (usize, Vec<String>) = if chars.get(source_start) == Some(&'(') {
+        let source_end = super::lexer::parenthesis_end(&chars, source_start)?;
+        let source: String = chars[source_start + 1..source_end - 1].iter().collect();
+        let Some(columns) = select_columns(&source)? else {
+            return Ok(Cow::Borrowed(sql));
+        };
+        (source_end, columns)
+    } else {
+        let end = super::lexer::word_end(&chars, source_start);
+        let name: String = chars[source_start..end].iter().collect();
+        let Some((_, columns)) = scope
+            .iter()
+            .rev()
+            .find(|(n, _)| n.eq_ignore_ascii_case(&name))
+        else {
+            return Ok(Cow::Borrowed(sql));
+        };
+        if columns.is_empty() {
+            return Ok(Cow::Borrowed(sql));
+        }
+        (end, columns.clone())
+    };
     let alias: String = chars[source_end..pivot.start].iter().collect();
     let alias = alias.trim();
     let alias = alias
@@ -161,29 +307,6 @@ fn rewrite_top(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     if !alias.is_empty() && identifier(alias).is_none() {
         return Ok(Cow::Borrowed(sql));
     }
-    let source: String = chars[source_start + 1..source_end - 1].iter().collect();
-    let Some((prefix, select)) = super::clause(&source, "SELECT") else {
-        return Ok(Cow::Borrowed(sql));
-    };
-    if !prefix.trim().is_empty() {
-        return Ok(Cow::Borrowed(sql));
-    }
-    let first_select = [
-        "UNION ALL",
-        "UNION DISTINCT",
-        "INTERSECT DISTINCT",
-        "EXCEPT DISTINCT",
-    ]
-    .iter()
-    .filter_map(|keyword| super::clause(select, keyword).map(|(head, _)| head))
-    .min_by_key(|head| head.len())
-    .unwrap_or(select);
-    let columns = super::clause(first_select, "FROM").map_or(first_select, |(columns, _)| columns);
-    let column_items = crate::lexer::split_list(columns)?;
-    let Some(columns): Option<Vec<_>> = column_items.iter().map(|s| source_column(s)).collect()
-    else {
-        return Ok(Cow::Borrowed(sql));
-    };
     let Some((pivot_field, values)) = super::clause(rest, "IN") else {
         return Ok(Cow::Borrowed(sql));
     };

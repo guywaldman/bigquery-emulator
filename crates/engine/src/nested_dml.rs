@@ -371,15 +371,8 @@ pub(super) fn rewrite(
         }
         expression
     };
-    let predicate = replace(
-        where_index + 1,
-        assertion_index.unwrap_or(close),
-        &item,
-        &offset,
-    );
-    let field = format!("`{}`", name.replace('`', "\\`"));
-    let body = if let Some(start) = value_start {
-        let mut value = replace(start, where_index, &item, &offset);
+    let update_value = |start: usize, item: &str, offset: &str| {
+        let value = replace(start, where_index, item, offset);
         if let (Some(fields), Some(update_field)) = (struct_fields, update_field) {
             let members = fields
                 .iter()
@@ -394,8 +387,20 @@ pub(super) fn rewrite(
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            value = format!("IF({item} IS NULL, NULL, STRUCT({members}))");
+            format!("IF({item} IS NULL, NULL, STRUCT({members}))")
+        } else {
+            value
         }
+    };
+    let predicate = replace(
+        where_index + 1,
+        assertion_index.unwrap_or(close),
+        &item,
+        &offset,
+    );
+    let field = format!("`{}`", name.replace('`', "\\`"));
+    let body = if let Some(start) = value_start {
+        let value = update_value(start, &item, &offset);
         format!(
             "SELECT CASE WHEN bq_internal.`countif_bool`(({predicate})) IS TRUE THEN ({value}) ELSE {item} END FROM UNNEST({field}) AS {item} WITH OFFSET AS {offset} ORDER BY {offset}"
         )
@@ -423,23 +428,7 @@ pub(super) fn rewrite(
         let selected = format!("{row}.{hit}");
         let count = format!("(SELECT COUNTIF({selected}) FROM UNNEST({state}) AS {row})");
         let values = if let Some(start) = value_start {
-            let mut value = replace(start, where_index, &saved_item, &saved_offset);
-            if let (Some(fields), Some(update_field)) = (struct_fields, update_field) {
-                let members = fields
-                    .iter()
-                    .map(|field| {
-                        let name = field["name"].as_str().unwrap_or("");
-                        let quoted = format!("`{}`", name.replace('`', "\\`"));
-                        if name.eq_ignore_ascii_case(update_field) {
-                            format!("({value}) AS {quoted}")
-                        } else {
-                            format!("{saved_item}.{quoted} AS {quoted}")
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                value = format!("IF({saved_item} IS NULL, NULL, STRUCT({members}))");
-            }
+            let value = update_value(start, &saved_item, &saved_offset);
             format!(
                 "SELECT IF({selected}, ({value}), {saved_item}) FROM UNNEST({state}) AS {row} ORDER BY {saved_offset}"
             )

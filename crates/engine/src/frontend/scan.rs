@@ -52,7 +52,14 @@ pub(super) fn order_item(item: &OrderByItem, widen: bool) -> Option<String> {
         || item.collation.is_specified()
         || !matches!(
             item.column_ref.column.ty,
-            Type::Bool | Type::Int64 | Type::String | Type::Numeric | Type::Date | Type::Timestamp
+            Type::Bool
+                | Type::Int64
+                | Type::Float64
+                | Type::String
+                | Type::Numeric
+                | Type::BigNumeric
+                | Type::Date
+                | Type::Timestamp
         )
     {
         return None;
@@ -62,6 +69,8 @@ pub(super) fn order_item(item: &OrderByItem, widen: bool) -> Option<String> {
     }
     let key = if widen {
         format!("CAST({} AS HUGEINT)", col(&item.column_ref.column))
+    } else if matches!(item.column_ref.column.ty, Type::Float64 | Type::BigNumeric) {
+        format!("bq_internal.sort_key({})", col(&item.column_ref.column))
     } else {
         col(&item.column_ref.column)
     };
@@ -76,7 +85,7 @@ pub(super) fn order_item(item: &OrderByItem, widen: bool) -> Option<String> {
 }
 
 impl super::Lowerer<'_> {
-    fn grouping_sets(&self, scan: &AggregateScan) -> Option<String> {
+    fn aggregate_scan(&self, scan: &AggregateScan) -> Option<String> {
         let base = &scan.base;
         let keys = base
             .group_by_list
@@ -188,11 +197,13 @@ impl super::Lowerer<'_> {
         } else {
             format!("GROUPING SETS ({})", sets.join(", "))
         };
-        if group.is_empty() {
-            return None;
-        }
+        let group = if group.is_empty() {
+            String::new()
+        } else {
+            format!(" GROUP BY {group}")
+        };
         Some(format!(
-            "SELECT {} FROM ({input}) GROUP BY {group}",
+            "SELECT {} FROM ({input}){group}",
             output.join(", ")
         ))
     }
@@ -200,10 +211,19 @@ impl super::Lowerer<'_> {
     fn window_boundary(&self, boundary: &WindowFrameExpr) -> Option<String> {
         Some(match boundary {
             WindowFrameExpr::UnboundedPreceding => "UNBOUNDED PRECEDING".into(),
-            WindowFrameExpr::OffsetPreceding(e) => format!("{} PRECEDING", self.expr(e)?),
             WindowFrameExpr::CurrentRow => "CURRENT ROW".into(),
-            WindowFrameExpr::OffsetFollowing(e) => format!("{} FOLLOWING", self.expr(e)?),
             WindowFrameExpr::UnboundedFollowing => "UNBOUNDED FOLLOWING".into(),
+            WindowFrameExpr::OffsetPreceding(e) | WindowFrameExpr::OffsetFollowing(e) => {
+                format!(
+                    "bq_internal.range_frame_required({}) {}",
+                    self.expr(e)?,
+                    if matches!(boundary, WindowFrameExpr::OffsetPreceding(_)) {
+                        "PRECEDING"
+                    } else {
+                        "FOLLOWING"
+                    }
+                )
+            }
         })
     }
 
@@ -343,43 +363,13 @@ impl super::Lowerer<'_> {
                 }) {
                     return None;
                 }
-                if !a.base.grouping_set_list.is_empty() || !a.base.grouping_call_list.is_empty() {
-                    if a.base.group_by_list.len() > 1 && a.base.group_by_list.iter().any(|c| matches!(&c.expr, Expr::ColumnRef { column, .. } if column.table_name.as_ref() == "$pre_groupby")) { return None; }
-                    return self.grouping_sets(a);
-                }
-                let items = a
-                    .base
-                    .column_list
-                    .iter()
-                    .map(|column| {
-                        let c = a
-                            .base
-                            .group_by_list
-                            .iter()
-                            .chain(&a.base.aggregate_list)
-                            .find(|c| c.column.id == column.id)?;
-                        Some(format!("{} AS {}", self.expr(&c.expr)?, col(column)))
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                if items.is_empty() {
+                if (!a.base.grouping_set_list.is_empty() || !a.base.grouping_call_list.is_empty())
+                    && a.base.group_by_list.len() > 1
+                    && a.base.group_by_list.iter().any(|c| matches!(&c.expr, Expr::ColumnRef { column, .. } if column.table_name.as_ref() == "$pre_groupby"))
+                {
                     return None;
                 }
-                let group = a
-                    .base
-                    .group_by_list
-                    .iter()
-                    .map(|c| self.expr(&c.expr))
-                    .collect::<Option<Vec<_>>>()?;
-                let suffix = if group.is_empty() {
-                    String::new()
-                } else {
-                    format!(" GROUP BY {}", group.join(", "))
-                };
-                format!(
-                    "SELECT {} FROM ({}){suffix}",
-                    items.join(", "),
-                    self.scan(&a.input)?
-                )
+                return self.aggregate_scan(a);
             }
             Scan::Join(j) => {
                 let kind = j.join_type.label();
@@ -398,12 +388,18 @@ impl super::Lowerer<'_> {
                 if a.array_expr_list.len() != 1 || a.element_column_list.len() != 1 {
                     return None;
                 }
-                let input = match &a.input {
-                    Some(s) => self.scan(s)?,
-                    None => "SELECT 1 AS __dummy".into(),
-                };
                 let array = self.expr(&a.array_expr_list[0])?;
                 let element = col(&a.element_column_list[0]);
+                let (input, array) = match &a.input {
+                    Some(s) => {
+                        let name = format!("__bq_array_{}", a.element_column_list[0].id);
+                        (
+                            format!("SELECT *, {array} AS {name} FROM ({})", self.scan(s)?),
+                            name,
+                        )
+                    }
+                    None => ("SELECT 1 AS __dummy".into(), array),
+                };
                 let offset = a
                     .array_offset_column
                     .as_ref()
@@ -660,6 +656,177 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn null_window_offsets_report_validation_errors() {
+        let engine = Engine::open(None).unwrap();
+        let null = json!({"queryParameters":[{"name":"offset_val","parameterType":{"type":"INT64"},"parameterValue":{"value":null}}]});
+        let valid = json!({"queryParameters":[{"name":"offset_val","parameterType":{"type":"INT64"},"parameterValue":{"value":"2"}}]});
+        let negative = json!({"queryParameters":[{"name":"offset_val","parameterType":{"type":"INT64"},"parameterValue":{"value":"-1"}}]});
+        for frame in [
+            "@offset_val PRECEDING AND CURRENT ROW",
+            "2 PRECEDING AND @offset_val PRECEDING",
+            "@offset_val FOLLOWING AND 2 FOLLOWING",
+            "2 FOLLOWING AND @offset_val FOLLOWING",
+        ] {
+            let sql = format!(
+                "SELECT MIN(x) OVER w AS lo, MAX(x) OVER w AS hi FROM UNNEST([1,2,3]) x WINDOW w AS (ORDER BY x RANGE BETWEEN {frame})"
+            );
+            assert!(
+                frontend::try_prepare(&engine, "p", None, &sql, &null).is_some(),
+                "{sql}"
+            );
+            let error = engine.query("p", &sql, &null).err().unwrap().to_string();
+            assert!(
+                error.contains("boundary offset value cannot be null"),
+                "{sql}: {error}"
+            );
+            frontend::resolved_query(&engine, None, &sql, &valid);
+            assert!(engine.query("p", &sql, &negative).is_err(), "{sql}");
+        }
+        let positional = json!({"parameterMode":"POSITIONAL","queryParameters":[{"parameterType":{"type":"INT64"},"parameterValue":{"value":null}}]});
+        let sql = "SELECT MAX(x) OVER (ORDER BY x ROWS BETWEEN ? PRECEDING AND CURRENT ROW) FROM UNNEST([1,2]) x";
+        assert!(frontend::try_prepare(&engine, "p", None, sql, &positional).is_some());
+        assert!(engine.query("p", sql, &positional).is_err());
+        for frame in [
+            "CAST(NULL AS INT64) PRECEDING AND CURRENT ROW",
+            "CAST(NULL AS INT64) FOLLOWING AND 2 FOLLOWING",
+        ] {
+            let sql = format!(
+                "SELECT MIN(x) OVER (ORDER BY x ROWS BETWEEN {frame}) FROM UNNEST([1,2]) x"
+            );
+            assert!(engine.query("p", &sql, &json!({})).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn resolved_window_aggregates() {
+        let engine = Engine::open(None).unwrap();
+        for (sql, expected) in [
+            (
+                "SELECT x, SUM(x) OVER w AS s, AVG(x) OVER w AS a, MIN(x) OVER w AS lo, MAX(x) OVER w AS hi, COUNTIF(x > 1) OVER w AS c FROM UNNEST([1,2,3]) x WINDOW w AS (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY x",
+                vec![
+                    json!({"x":1,"s":1,"a":1.0,"lo":1,"hi":1,"c":0}),
+                    json!({"x":2,"s":3,"a":1.5,"lo":1,"hi":2,"c":1}),
+                    json!({"x":3,"s":5,"a":2.5,"lo":2,"hi":3,"c":2}),
+                ],
+            ),
+            (
+                "SELECT x, MIN(x) OVER w AS lo, MAX(x) OVER w AS hi FROM UNNEST([1.0, CAST('NaN' AS FLOAT64), 2.0]) x WINDOW w AS (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) ORDER BY x",
+                vec![
+                    json!({"x":"NaN","lo":"NaN","hi":"NaN"}),
+                    json!({"x":1.0,"lo":1.0,"hi":1.0}),
+                    json!({"x":2.0,"lo":2.0,"hi":2.0}),
+                ],
+            ),
+            (
+                "SELECT AVG(x) OVER () AS a FROM UNNEST([NUMERIC '9007199254740992.000000001', NUMERIC '9007199254740992.000000003']) x LIMIT 1",
+                vec![json!({"a":"9007199254740992.000000002"})],
+            ),
+            (
+                "SELECT AVG(x) OVER () AS a, MIN(x) OVER () AS lo, MAX(x) OVER () AS hi FROM UNNEST([BIGNUMERIC '1.00000000000000000000000000000000000001', BIGNUMERIC '3.00000000000000000000000000000000000001']) x LIMIT 1",
+                vec![
+                    json!({"a":{"__bq_bignumeric":"2.00000000000000000000000000000000000001"},"lo":{"__bq_bignumeric":"1.00000000000000000000000000000000000001"},"hi":{"__bq_bignumeric":"3.00000000000000000000000000000000000001"}}),
+                ],
+            ),
+        ] {
+            let result = frontend::resolved_query(&engine, None, sql, &json!({}));
+            assert_eq!(result.rows, expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn resolved_generated_arrays_are_lateral() {
+        let engine = Engine::open(None).unwrap();
+        let config = json!({});
+        for (sql, expected) in [
+            (
+                "SELECT GENERATE_ARRAY(3,1,-1) AS a, GENERATE_ARRAY(1,0) AS empty, GENERATE_ARRAY(1,CAST(NULL AS INT64)) AS missing",
+                vec![json!({"a":[3,2,1],"empty":[],"missing":null})],
+            ),
+            (
+                "SELECT n,x FROM UNNEST([2,0,NULL,3]) n CROSS JOIN UNNEST(GENERATE_ARRAY(1,n)) x WHERE x>1 ORDER BY n,x",
+                vec![
+                    json!({"n":2,"x":2}),
+                    json!({"n":3,"x":2}),
+                    json!({"n":3,"x":3}),
+                ],
+            ),
+            (
+                "SELECT n,x FROM UNNEST([0,2]) n LEFT JOIN UNNEST(GENERATE_ARRAY(1,n)) x ON x>1 ORDER BY n,x",
+                vec![json!({"n":0,"x":null}), json!({"n":2,"x":2})],
+            ),
+            (
+                "SELECT x FROM UNNEST(GENERATE_ARRAY(0.5,1.5,0.5)) x ORDER BY x",
+                vec![json!({"x":0.5}), json!({"x":1.0}), json!({"x":1.5})],
+            ),
+        ] {
+            assert_eq!(
+                frontend::resolved_query(&engine, None, sql, &config).rows,
+                expected,
+                "{sql}"
+            );
+        }
+        let params = json!({"parameterMode":"POSITIONAL", "queryParameters":[{"parameterType":{"type":"INT64"},"parameterValue":{"value":"3"}},{"parameterType":{"type":"INT64"},"parameterValue":{"value":"2"}}]});
+        let sql = "WITH t AS (SELECT ? AS n) SELECT x,n FROM t CROSS JOIN UNNEST(GENERATE_ARRAY(?,n)) x ORDER BY x";
+        assert_eq!(
+            frontend::resolved_query(&engine, None, sql, &params).rows,
+            vec![json!({"x":2,"n":3}), json!({"x":3,"n":3})]
+        );
+        assert!(
+            engine
+                .query("p", "SELECT GENERATE_ARRAY(1,3,0)", &config)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn resolved_float_and_bignumeric_order() {
+        let engine = Engine::open(None).unwrap();
+        let config = json!({});
+        for (sql, expected) in [
+            (
+                "SELECT x FROM UNNEST([1.0, CAST('NaN' AS FLOAT64), -1.0, NULL]) x ORDER BY x",
+                vec![
+                    json!({"x":null}),
+                    json!({"x":"NaN"}),
+                    json!({"x":-1.0}),
+                    json!({"x":1.0}),
+                ],
+            ),
+            (
+                "SELECT x FROM UNNEST([BIGNUMERIC '10', BIGNUMERIC '-2', BIGNUMERIC '2', NULL]) x ORDER BY x DESC NULLS FIRST",
+                vec![
+                    json!({"x":null}),
+                    json!({"x":{"__bq_bignumeric":"10"}}),
+                    json!({"x":{"__bq_bignumeric":"2"}}),
+                    json!({"x":{"__bq_bignumeric":"-2"}}),
+                ],
+            ),
+            (
+                "SELECT x, ROW_NUMBER() OVER (ORDER BY x) AS n FROM UNNEST([1.0, CAST('NaN' AS FLOAT64), -1.0]) x ORDER BY n",
+                vec![
+                    json!({"x":"NaN", "n":1}),
+                    json!({"x":-1.0, "n":2}),
+                    json!({"x":1.0, "n":3}),
+                ],
+            ),
+            (
+                "SELECT x, ROW_NUMBER() OVER (ORDER BY x DESC) AS n FROM UNNEST([BIGNUMERIC '10', BIGNUMERIC '-2', BIGNUMERIC '2']) x ORDER BY n",
+                vec![
+                    json!({"x":{"__bq_bignumeric":"10"}, "n":1}),
+                    json!({"x":{"__bq_bignumeric":"2"}, "n":2}),
+                    json!({"x":{"__bq_bignumeric":"-2"}, "n":3}),
+                ],
+            ),
+        ] {
+            assert_eq!(
+                frontend::resolved_query(&engine, None, sql, &config).rows,
+                expected,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
     fn resolved_scans_execute_and_unsupported_falls_back() {
         let engine = Engine::open(None).unwrap();
         engine
@@ -695,6 +862,14 @@ mod tests {
             (
                 "SELECT x, i FROM UNNEST([10,20]) x WITH OFFSET i ORDER BY i",
                 vec![json!({"x":10,"i":0}), json!({"x":20,"i":1})],
+            ),
+            (
+                "SELECT id, element FROM (SELECT 1 id, [2,3] arr UNION ALL SELECT 2, [7]) t, t.arr element ORDER BY id, element",
+                vec![
+                    json!({"id":1,"element":2}),
+                    json!({"id":1,"element":3}),
+                    json!({"id":2,"element":7}),
+                ],
             ),
             (
                 "SELECT COUNT(*) AS n FROM t WHERE x = 99",
@@ -733,13 +908,7 @@ mod tests {
                 vec![json!({"x":1}), json!({"x":2})],
             ),
         ] {
-            assert!(
-                frontend::try_prepare(&engine, "p", Some("d"), sql, &config).is_some(),
-                "not lowered: {sql}"
-            );
-            let result = engine
-                .query("p", sql, &config)
-                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let result = frontend::resolved_query(&engine, Some("d"), sql, &config);
             assert_eq!(result.rows, expected, "{sql}");
             assert_eq!(result.schema["fields"][0]["type"], "INTEGER", "{sql}");
         }
@@ -771,11 +940,7 @@ mod tests {
                 json!({"v":"1709209800.000000000"}),
             ),
         ] {
-            assert!(
-                frontend::try_prepare(&engine, "p", Some("d"), sql, &config).is_some(),
-                "not lowered: {sql}"
-            );
-            let result = engine.query("p", sql, &config).unwrap();
+            let result = frontend::resolved_query(&engine, Some("d"), sql, &config);
             assert_eq!(result.schema["fields"][0]["type"], expected_type, "{sql}");
             assert_eq!(result.rows, vec![expected], "{sql}");
         }
@@ -784,12 +949,8 @@ mod tests {
             ("SELECT 1 AS `$foo`", json!({"$foo":1})),
             ("SELECT 1 AS x, 2 AS x", json!({"x":1,"x_1":2})),
         ] {
-            assert!(
-                frontend::try_prepare(&engine, "p", Some("d"), sql, &config).is_some(),
-                "not lowered: {sql}"
-            );
             assert_eq!(
-                engine.query("p", sql, &config).unwrap().rows,
+                frontend::resolved_query(&engine, Some("d"), sql, &config).rows,
                 vec![expected],
                 "{sql}"
             );
@@ -807,20 +968,15 @@ mod tests {
                 json!({"a":[{"a":1},{"a":2}]}),
             ),
         ] {
-            assert!(
-                frontend::try_prepare(&engine, "p", Some("d"), sql, &config).is_some(),
-                "not lowered: {sql}"
-            );
             assert_eq!(
-                engine.query("p", sql, &config).unwrap().rows,
+                frontend::resolved_query(&engine, Some("d"), sql, &config).rows,
                 vec![expected],
                 "{sql}"
             );
         }
         let sql = r#"SELECT "x'; DELETE FROM t; --" AS safe"#;
-        assert!(frontend::try_prepare(&engine, "p", Some("d"), sql, &config).is_some());
         assert_eq!(
-            engine.query("p", sql, &config).unwrap().rows,
+            frontend::resolved_query(&engine, Some("d"), sql, &config).rows,
             vec![json!({"safe":"x'; DELETE FROM t; --"})]
         );
         assert_eq!(
@@ -841,21 +997,16 @@ mod tests {
                 json!({"v":{"a":1}}),
             ),
         ] {
-            assert!(
-                frontend::try_prepare(&engine, "p", Some("d"), sql, &config).is_some(),
-                "not lowered: {sql}"
-            );
             assert_eq!(
-                engine.query("p", sql, &config).unwrap().rows,
+                frontend::resolved_query(&engine, Some("d"), sql, &config).rows,
                 vec![expected],
                 "{sql}"
             );
         }
         engine.create_table("p", "d", json!({"tableReference":{"tableId":"writes"},"schema":{"fields":[{"name":"x","type":"INTEGER"},{"name":"y","type":"STRING"}]}})).unwrap();
         let pipe = "SELECT NULL AS x |> WITH kv AS (SELECT x AS key,y AS value FROM t), kv2 AS (FROM kv |> SET key=key+10) |> WITH kv3 AS (FROM kv2 |> SET key=key+100) |> WITH kv AS (FROM kv3 |> SET key=key+1000) |> CROSS JOIN kv |> ORDER BY key";
-        assert!(frontend::try_prepare(&engine, "p", Some("d"), pipe, &config).is_some());
         assert_eq!(
-            engine.query("p", pipe, &config).unwrap().rows,
+            frontend::resolved_query(&engine, Some("d"), pipe, &config).rows,
             vec![
                 json!({"x":null,"key":1111,"value":10}),
                 json!({"x":null,"key":1112,"value":20}),
@@ -863,8 +1014,7 @@ mod tests {
             ]
         );
         let sql = "INSERT INTO writes (y, x) VALUES ('first', 1), ('second', 2)";
-        assert!(frontend::try_prepare(&engine, "p", Some("d"), sql, &config).is_some());
-        let result = engine.query("p", sql, &config).unwrap();
+        let result = frontend::resolved_query(&engine, Some("d"), sql, &config);
         assert_eq!(result.dml_affected_rows, Some(2));
         assert_eq!(
             engine
@@ -874,9 +1024,8 @@ mod tests {
             vec![json!({"x":1,"y":"first"}), json!({"x":2,"y":"second"})]
         );
         let sql = "INSERT INTO writes (x, y) SELECT x, y FROM writes WHERE x = 1";
-        assert!(frontend::try_prepare(&engine, "p", Some("d"), sql, &config).is_some());
         assert_eq!(
-            engine.query("p", sql, &config).unwrap().dml_affected_rows,
+            frontend::resolved_query(&engine, Some("d"), sql, &config).dml_affected_rows,
             Some(1)
         );
         assert!(
@@ -895,15 +1044,13 @@ mod tests {
             vec![json!({"n":3})]
         );
         let sql = "UPDATE writes SET x = x + 10 WHERE y = 'first'";
-        assert!(frontend::try_prepare(&engine, "p", Some("d"), sql, &config).is_some());
         assert_eq!(
-            engine.query("p", sql, &config).unwrap().dml_affected_rows,
+            frontend::resolved_query(&engine, Some("d"), sql, &config).dml_affected_rows,
             Some(2)
         );
         let sql = "DELETE FROM writes WHERE x > 10";
-        assert!(frontend::try_prepare(&engine, "p", Some("d"), sql, &config).is_some());
         assert_eq!(
-            engine.query("p", sql, &config).unwrap().dml_affected_rows,
+            frontend::resolved_query(&engine, Some("d"), sql, &config).dml_affected_rows,
             Some(2)
         );
         assert_eq!(
@@ -946,13 +1093,7 @@ mod tests {
             ),
         ] {
             let sql = format!("SELECT x, SUM(v) OVER ({frame}) AS s FROM {input} ORDER BY x");
-            assert!(
-                frontend::try_prepare(&engine, "p", None, &sql, &config).is_some(),
-                "not lowered: {sql}"
-            );
-            let result = engine
-                .query("p", &sql, &config)
-                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let result = frontend::resolved_query(&engine, None, &sql, &config);
             assert_eq!(
                 result
                     .rows
@@ -964,8 +1105,7 @@ mod tests {
             );
         }
         let sql = "SELECT x, SUM(v) OVER (ORDER BY x) AS s FROM (SELECT 1 AS x, 1 AS v UNION ALL SELECT 2, @max_val-2 UNION ALL SELECT 3, 1 UNION ALL SELECT 4, @min_val+2 UNION ALL SELECT 5, @min_val UNION ALL SELECT 6, @max_val) ORDER BY x";
-        assert!(frontend::try_prepare(&engine, "p", None, sql, &config).is_some());
-        let rows = engine.query("p", sql, &config).unwrap().rows;
+        let rows = frontend::resolved_query(&engine, None, sql, &config).rows;
         assert_eq!(
             rows.iter()
                 .map(|row| row["s"].as_i64().unwrap())
@@ -1007,8 +1147,7 @@ mod tests {
             .unwrap();
         let config = json!({"defaultDataset":{"datasetId":"d"}});
         let sql = "SELECT n,d,a,s FROM typed";
-        assert!(frontend::try_prepare(&engine, "p", Some("d"), sql, &config).is_some());
-        let result = engine.query("p", sql, &config).unwrap();
+        let result = frontend::resolved_query(&engine, Some("d"), sql, &config);
         assert_eq!(
             result.rows,
             vec![json!({"n":"2.500000000","d":"2024-02-29","a":[1,2],"s":{"x":3}})]
@@ -1076,13 +1215,7 @@ mod tests {
                 vec![json!({"g":0}), json!({"g":1})],
             ),
         ] {
-            assert!(
-                frontend::try_prepare(&engine, "p", None, sql, &config).is_some(),
-                "not lowered: {sql}"
-            );
-            let result = engine
-                .query("p", sql, &config)
-                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let result = frontend::resolved_query(&engine, None, sql, &config);
             assert_eq!(result.rows, expected, "{sql}");
             assert_eq!(result.schema["fields"][0]["type"], "INTEGER", "{sql}");
         }
@@ -1110,15 +1243,8 @@ mod tests {
         };
         for (id, value) in [(1, "7"), (3, "9"), (2, "CAST(NULL AS INT64)")] {
             let sql = merge(id, value);
-            assert!(
-                frontend::try_prepare(&engine, "p", Some("d"), &sql, &config).is_some(),
-                "not lowered: {sql}"
-            );
             assert_eq!(
-                engine
-                    .query("p", &sql, &config)
-                    .unwrap_or_else(|e| panic!("{sql}: {e}"))
-                    .dml_affected_rows,
+                frontend::resolved_query(&engine, Some("d"), &sql, &config).dml_affected_rows,
                 Some(1)
             );
         }
@@ -1140,17 +1266,12 @@ mod tests {
             vec![json!({"id":1,"v":7}), json!({"id":3,"v":9})]
         );
         let missing_source = "MERGE t d USING (SELECT 3 AS id) s ON d.id=s.id WHEN NOT MATCHED BY SOURCE AND d.v=7 THEN DELETE";
-        assert!(frontend::try_prepare(&engine, "p", Some("d"), missing_source, &config).is_some());
         assert_eq!(
-            engine
-                .query("p", missing_source, &config)
-                .unwrap()
-                .dml_affected_rows,
+            frontend::resolved_query(&engine, Some("d"), missing_source, &config).dml_affected_rows,
             Some(1)
         );
         let sql = "TRUNCATE TABLE t";
-        assert!(frontend::try_prepare(&engine, "p", Some("d"), sql, &config).is_some());
-        engine.query("p", sql, &config).unwrap();
+        frontend::resolved_query(&engine, Some("d"), sql, &config);
         assert_eq!(
             engine
                 .query("p", "SELECT COUNT(*) AS n FROM t", &config)

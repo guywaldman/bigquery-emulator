@@ -125,6 +125,30 @@ fn literal(value: &Value, ty: &Type) -> Option<String> {
     })
 }
 
+fn simple_aggregate(name: &str, args: &[String], distinct: bool) -> Option<String> {
+    let distinct = if distinct { "DISTINCT " } else { "" };
+    Some(match (name, args) {
+        ("$count_star", []) if distinct.is_empty() => "count(*)".into(),
+        ("count", [x]) => format!("count({distinct}{x})"),
+        ("countif", [x]) => format!("count({distinct}CASE WHEN {x} THEN TRUE END)"),
+        ("any_value", [x]) if distinct.is_empty() => format!("any_value({x})"),
+        ("logical_and", [x]) => format!("bool_and({distinct}{x})"),
+        ("logical_or", [x]) => format!("bool_or({distinct}{x})"),
+        _ => return None,
+    })
+}
+
+fn ordered_aggregate_type(name: &str, ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Int64 | Type::Float64 | Type::Numeric | Type::BigNumeric
+    ) || matches!(name, "min" | "max")
+        && matches!(
+            ty,
+            Type::String | Type::Date | Type::Datetime | Type::Timestamp | Type::Time
+        )
+}
+
 impl super::Lowerer<'_> {
     pub(super) fn analytic(&self, call: &AnalyticCall, window: &str) -> Option<String> {
         if !matches!(call.function, Function::Builtin(_))
@@ -146,12 +170,30 @@ impl super::Lowerer<'_> {
         let name = call.function.name();
         let function = match (name.as_ref(), args.as_slice()) {
             ("row_number" | "rank" | "dense_rank", []) => format!("{name}()"),
-            ("$count_star", []) => "count(*)".into(),
-            ("count", [x]) => format!("count({x})"),
             ("sum", [x]) if call.ty == Type::Int64 => {
                 return Some(format!("CAST(sum({x}) OVER ({window}) AS BIGINT)"));
             }
-            _ => return None,
+            ("sum" | "avg" | "min" | "max", [x])
+                if ordered_aggregate_type(&name, call.args[0].ty()) =>
+            {
+                let over = format!("OVER ({window})");
+                let input = match name.as_ref() {
+                    "avg" => "window_avg_input",
+                    "min" => "window_min_range_input",
+                    "max" => "window_max_input",
+                    _ => "window_numeric_input",
+                };
+                let value = format!("bq_internal.{input}({x})");
+                return Some(match name.as_ref() {
+                    "avg" => format!(
+                        "bq_internal.window_numeric_avg({x}, avg({value}) {over}, sum({value}) {over}, count({value}) {over})"
+                    ),
+                    "min" => format!("bq_internal.window_min_result({x}, min({value}) {over})"),
+                    "max" => format!("bq_internal.window_max_result({x}, max({value}) {over})"),
+                    _ => format!("bq_internal.window_numeric_sum({x}, sum({value}) {over})"),
+                });
+            }
+            _ => simple_aggregate(&name, &args, false)?,
         };
         Some(format!("{function} OVER ({window})"))
     }
@@ -249,6 +291,9 @@ impl super::Lowerer<'_> {
                                 "CAST"
                             }
                         )
+                    }
+                    Type::Struct(_) | Type::Array(_) if !*return_null_on_error => {
+                        super::coerce::coerce(&value, expr.ty(), ty)?
                     }
                     _ if expr.ty() == ty && !matches!(ty, Type::Struct(_) | Type::Array(_)) => {
                         format!("CAST({value} AS {})", sql_type(ty)?)
@@ -382,6 +427,24 @@ impl super::Lowerer<'_> {
                     .iter()
                     .map(|e| self.expr(e))
                     .collect::<Option<Vec<_>>>()?;
+                let scalar_args = if name == "to_json"
+                    && matches!(
+                        args.as_slice(),
+                        [
+                            _,
+                            Expr::Literal {
+                                value: Value::Bool(false),
+                                ..
+                            }
+                        ]
+                    ) {
+                    &a[..1]
+                } else {
+                    &a
+                };
+                if let Some(sql) = googlesql::scalar_builtin(name, scalar_args, '"') {
+                    return Some(sql);
+                }
                 match (name, a.as_slice()) {
                     ("$equal", [x, y]) => format!("bq_internal.eq({x}, {y})"),
                     ("$not_equal", [x, y]) => format!("NOT bq_internal.eq({x}, {y})"),
@@ -413,6 +476,17 @@ impl super::Lowerer<'_> {
                             && args[1].ty() == &Type::Int64 =>
                     {
                         format!("bq_internal.subscript({a}, {i})")
+                    }
+                    (
+                        "$safe_array_at_offset" | "$array_at_ordinal" | "$safe_array_at_ordinal",
+                        [a, i],
+                    ) if matches!(args[0].ty(), Type::Array(_)) && args[1].ty() == &Type::Int64 => {
+                        let function = match name {
+                            "$safe_array_at_offset" => "array_safe_offset",
+                            "$array_at_ordinal" => "array_ordinal",
+                            _ => "array_safe_ordinal",
+                        };
+                        format!("bq_internal.{function}({a}, {i})")
                     }
                     ("$between", [x, lo, hi])
                         if matches!(args[0].ty(), Type::Int64 | Type::String) =>
@@ -470,6 +544,10 @@ impl super::Lowerer<'_> {
                         }
                     }
                     ("$make_array", _) => format!("CAST([{}] AS {})", a.join(", "), sql_type(ty)?),
+                    ("generate_array", [_, _] | [_, _, _]) if matches!(ty, Type::Array(inner) if matches!(inner.as_ref(), Type::Int64 | Type::Float64)) =>
+                    {
+                        format!("bq_internal.generate_array({})", a.join(", "))
+                    }
                     ("$case_no_value", _) if a.len() >= 3 && a.len() % 2 == 1 => {
                         let arms = a[..a.len() - 1]
                             .chunks_exact(2)
@@ -535,19 +613,16 @@ impl super::Lowerer<'_> {
                     ("starts_with", [x, y]) => format!("bq_starts_with({x}, {y})"),
                     ("ends_with", [x, y]) => format!("bq_ends_with({x}, {y})"),
                     ("concat", _) if !a.is_empty() => format!("({})", a.join(" || ")),
-                    ("json_value", [x]) => format!("bq_internal.json_value({x}, '$')"),
-                    ("json_value", [x, path]) => format!("bq_internal.json_value({x}, {path})"),
                     ("json_query", [x]) if args[0].ty() == &Type::Json => {
                         format!("bq_internal.json_query_mode({x}, '$')")
                     }
                     ("json_query", [x, path]) if args[0].ty() == &Type::Json => {
                         format!("bq_internal.json_query_mode({x}, {path})")
                     }
-                    ("json_type", [x]) => format!("bq_internal.json_kind({x})"),
                     ("parse_json", [x]) => {
                         format!("CAST(bq_parse_json({x}, 'exact', false) AS JSON)")
                     }
-                    ("lax_int64" | "lax_float64" | "lax_bool" | "lax_string", [x]) => {
+                    ("lax_bool" | "lax_string", [x]) => {
                         format!("bq_internal.{name}({x})")
                     }
                     ("abs", [x]) if matches!(ty, Type::Int64 | Type::Float64) => {
@@ -697,41 +772,18 @@ impl super::Lowerer<'_> {
                     return None;
                 }
                 let distinct = if call.distinct { "DISTINCT " } else { "" };
+                if let Some(value) = simple_aggregate(&name, &args, call.distinct) {
+                    return Some(value);
+                }
                 match (name.as_ref(), args.as_slice()) {
-                    ("$count_star", []) if !call.distinct => "count(*)".into(),
-                    ("count", [x]) => format!("count({distinct}{x})"),
-                    ("sum" | "avg", [x])
-                        if matches!(
-                            call.ty,
-                            Type::Int64 | Type::Float64 | Type::Numeric | Type::BigNumeric
-                        ) =>
+                    ("sum" | "avg" | "min" | "max", [x])
+                        if ordered_aggregate_type(&name, &call.ty) =>
                     {
                         format!(
                             "bq_internal.big_{name}{}({x})",
                             if call.distinct { "_distinct" } else { "" }
                         )
                     }
-                    ("min" | "max", [x])
-                        if matches!(
-                            call.ty,
-                            Type::Int64
-                                | Type::Float64
-                                | Type::Numeric
-                                | Type::BigNumeric
-                                | Type::String
-                                | Type::Date
-                                | Type::Datetime
-                                | Type::Timestamp
-                                | Type::Time
-                        ) =>
-                    {
-                        format!(
-                            "bq_internal.big_{name}{}({x})",
-                            if call.distinct { "_distinct" } else { "" }
-                        )
-                    }
-                    ("countif", [x]) => format!("count({distinct}CASE WHEN {x} THEN TRUE END)"),
-                    ("any_value", [x]) if !call.distinct => format!("any_value({x})"),
                     ("array_agg", [x]) => format!("list({distinct}{x})"),
                     ("string_agg", [x]) if call.args[0].ty() == &Type::String => {
                         format!("string_agg({distinct}{x}, ',')")
@@ -749,8 +801,6 @@ impl super::Lowerer<'_> {
                     {
                         format!("string_agg({x}, {delimiter})")
                     }
-                    ("logical_and", [x]) => format!("bool_and({distinct}{x})"),
-                    ("logical_or", [x]) => format!("bool_or({distinct}{x})"),
                     _ => return None,
                 }
             }
@@ -991,13 +1041,7 @@ mod tests {
         ] {
             let config = json!({"queryParameters":[{"name":"v", "parameterType":typ, "parameterValue":value}]});
             let sql = "SELECT @v AS v";
-            assert!(
-                super::super::try_prepare(&engine, "p", None, sql, &config).is_some(),
-                "{schema}"
-            );
-            let result = engine
-                .query("p", sql, &config)
-                .unwrap_or_else(|e| panic!("{schema}: {e}"));
+            let result = super::super::resolved_query(&engine, None, sql, &config);
             assert_eq!(result.schema["fields"][0]["type"], schema);
             assert_eq!(result.rows[0]["v"], expected);
         }
@@ -1041,13 +1085,7 @@ mod tests {
             ("SELECT BYTE_LENGTH(@x) AS v", "BYTES", "aGVsbG8=", json!(5)),
         ] {
             let config = json!({"queryParameters":[{"name":"x","parameterType":{"type":typ},"parameterValue":{"value":value}}]});
-            assert!(
-                super::super::try_prepare(&engine, "p", None, sql, &config).is_some(),
-                "{sql}"
-            );
-            let result = engine
-                .query("p", sql, &config)
-                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let result = super::super::resolved_query(&engine, None, sql, &config);
             assert_eq!(result.rows[0]["v"], expected, "{sql}");
         }
     }
@@ -1128,13 +1166,7 @@ mod tests {
             ),
         ] {
             let config = json!({});
-            assert!(
-                super::super::try_prepare(&engine, "p", None, sql, &config).is_some(),
-                "{sql}"
-            );
-            let result = engine
-                .query("p", sql, &config)
-                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let result = super::super::resolved_query(&engine, None, sql, &config);
             assert_eq!(result.rows[0]["v"], expected, "{sql}");
         }
         let nested = "SELECT (SELECT (SELECT x + y) FROM UNNEST([2]) y) AS v FROM UNNEST([1]) x";
@@ -1166,13 +1198,7 @@ mod tests {
             r#"SELECT ENDS_WITH(b"", b"") a, ENDS_WITH(b"", b"a") b, ENDS_WITH(NULL, b"abc") c, ENDS_WITH(b"\xE2\x82\xAC", b"\xac") d"#,
         ] {
             let config = json!({});
-            assert!(
-                super::super::try_prepare(&engine, "p", None, sql, &config).is_some(),
-                "{sql}"
-            );
-            let result = engine
-                .query("p", sql, &config)
-                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let result = super::super::resolved_query(&engine, None, sql, &config);
             assert_eq!(
                 result.rows,
                 vec![json!({"a":true,"b":false,"c":null,"d":true})],
@@ -1195,14 +1221,136 @@ mod tests {
             ),
         ] {
             let config = json!({});
-            assert!(
-                super::super::try_prepare(&engine, "p", None, sql, &config).is_some(),
-                "{sql}"
-            );
-            let result = engine
-                .query("p", sql, &config)
-                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let result = super::super::resolved_query(&engine, None, sql, &config);
             assert_eq!(result.rows[0]["v"], expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn bignumeric_arithmetic_without_typed_lowering() {
+        let engine = crate::Engine::open(None).unwrap();
+        let query = |expr: &str| format!("SELECT {}{expr}{} AS v", "(".repeat(33), ")".repeat(33));
+        let config = |value| json!({"queryParameters":[{"name":"n","parameterType":{"type":"BIGNUMERIC"},"parameterValue":{"value":value}}]});
+        let sql = query("(@n * 2 + 1) / 3");
+        let params = config("1.25");
+        assert!(super::super::try_prepare(&engine, "p", None, &sql, &params).is_none());
+        let result = engine.query("p", &sql, &params).unwrap();
+        assert_eq!(result.schema["fields"][0]["type"], "BIGNUMERIC");
+        assert_eq!(
+            result.rows[0]["v"]["__bq_bignumeric"],
+            "1.16666666666666666666666666666666666667"
+        );
+        let result = engine.query("p", &sql, &config("-1.25")).unwrap();
+        assert_eq!(result.rows[0]["v"]["__bq_bignumeric"], "-0.5");
+        assert!(engine.query("p", &query("@n / 0"), &params).is_err());
+        assert!(
+            engine
+                .query(
+                    "p",
+                    &query("@n * 10"),
+                    &config("578960446186580977117854925043439539266")
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn common_scalars_use_resolved_lowering() {
+        let engine = crate::Engine::open(None).unwrap();
+        for (sql, value) in [
+            ("SELECT ASCII('abc') AS v", json!(97)),
+            ("SELECT LEFT('abc', 2) AS v", json!("ab")),
+            ("SELECT [1,2][SAFE_OFFSET(-1)] AS v", json!(null)),
+            ("SELECT [1,2][SAFE_OFFSET(2)] AS v", json!(null)),
+            ("SELECT [1,2][ORDINAL(1)] AS v", json!(1)),
+            ("SELECT [1,2][SAFE_ORDINAL(0)] AS v", json!(null)),
+            ("SELECT RIGHT('abc', 2) AS v", json!("bc")),
+            ("SELECT CHR(0) AS v", json!("")),
+            ("SELECT CHR(233) AS v", json!("é")),
+            ("SELECT TO_HEX(b'Hi') AS v", json!("4869")),
+            (
+                r#"SELECT JSON_VALUE(JSON '{"a":42}', '$.a') AS v"#,
+                json!("42"),
+            ),
+            (
+                r#"SELECT JSON_EXTRACT_SCALAR('"text"') AS v"#,
+                json!("text"),
+            ),
+            (
+                r#"SELECT JSON_EXTRACT_SCALAR('{"a.b":42}', "$['a.b']") AS v"#,
+                json!("42"),
+            ),
+            ("SELECT JSON_TYPE(JSON 'null') AS v", json!("null")),
+            (
+                "SELECT JSON_ARRAY(10, 'foo', NULL) AS v",
+                json!("[10,\"foo\",null]"),
+            ),
+            ("SELECT JSON_ARRAY() AS v", json!("[]")),
+            (
+                "SELECT JSON_TYPE(TO_JSON(CAST(NULL AS INT64))) AS v",
+                json!("null"),
+            ),
+            ("SELECT LAX_INT64(JSON '42') AS v", json!(42)),
+            ("SELECT LAX_FLOAT64(JSON 'true') AS v", json!(null)),
+            ("SELECT UNICODE('é') AS v", json!(233)),
+            ("SELECT REVERSE('abé') AS v", json!("éba")),
+            ("SELECT REVERSE(CAST(NULL AS STRING)) AS v", json!(null)),
+            ("SELECT TRIM('  abc  ') AS v", json!("abc")),
+            ("SELECT LTRIM('xxabc', 'x') AS v", json!("abc")),
+            ("SELECT RTRIM('abcxx', 'x') AS v", json!("abc")),
+            ("SELECT REGEXP_CONTAINS('abc', '^a') AS v", json!(true)),
+            ("SELECT REGEXP_INSTR('abc123', '[0-9]+') AS v", json!(4)),
+            ("SELECT REGEXP_INSTR('éxéx', 'x', 2, 2) AS v", json!(4)),
+            ("SELECT REGEXP_REPLACE('abc', 'b', 'X') AS v", json!("aXc")),
+            ("SELECT EDIT_DISTANCE('cat', 'cut') AS v", json!(1)),
+            ("SELECT BIT_COUNT(7) AS v", json!(3)),
+            ("SELECT TO_BASE32(b'hello') AS v", json!("NBSWY3DP")),
+            (
+                "SELECT NORMALIZE_AND_CASEFOLD('Straße') AS v",
+                json!("strasse"),
+            ),
+            ("SELECT TO_CODE_POINTS('Aé') AS v", json!([65, 233])),
+            ("SELECT CODE_POINTS_TO_STRING([65, 233]) AS v", json!("Aé")),
+            (
+                "SELECT SAFE_CONVERT_BYTES_TO_STRING(b'abc') AS v",
+                json!("abc"),
+            ),
+        ] {
+            let result = super::super::resolved_query(&engine, None, sql, &json!({}));
+            assert_eq!(result.rows[0]["v"], value, "{sql}");
+            let expression = sql
+                .strip_prefix("SELECT ")
+                .unwrap()
+                .strip_suffix(" AS v")
+                .unwrap();
+            let fallback = format!(
+                "SELECT {}{expression}{} AS v",
+                "(".repeat(33),
+                ")".repeat(33)
+            );
+            assert!(super::super::try_prepare(&engine, "p", None, &fallback, &json!({})).is_none());
+            let result = engine
+                .query("p", &fallback, &json!({}))
+                .unwrap_or_else(|e| panic!("{fallback}: {e}"));
+            assert_eq!(result.rows[0]["v"], value, "{fallback}");
+        }
+        for sql in [
+            "SELECT SAFE.LEFT('abc', -1) AS v",
+            "SELECT SAFE.CHR(-1) AS v",
+        ] {
+            let result = engine.query("p", sql, &json!({})).unwrap();
+            assert_eq!(result.rows[0]["v"], json!(null), "{sql}");
+        }
+        let unsupported_option = "SELECT TO_JSON(1, stringify_wide_numbers => TRUE)";
+        assert!(
+            super::super::try_prepare(&engine, "p", None, unsupported_option, &json!({})).is_none()
+        );
+        for sql in [
+            "SELECT BIT_COUNT('not an integer')",
+            "SELECT REGEXP_INSTR('a')",
+            "SELECT [1,2][ORDINAL(0)]",
+        ] {
+            assert!(engine.query("p", sql, &json!({})).is_err(), "{sql}");
         }
     }
 }

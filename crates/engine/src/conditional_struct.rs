@@ -86,48 +86,23 @@ fn rewrite_inner(
         && tokens.get(from + 1).is_some_and(|t| t.text == "(")
         && tokens.get(from + 2).is_some_and(|t| t.keyword("SELECT"))
     {
-        let mut level = 0usize;
-        for token in tokens.iter().skip(from + 1) {
-            if token.quoted {
-                continue;
-            }
-            match token.text.as_str() {
-                "(" => level += 1,
-                ")" => {
-                    level = level.saturating_sub(1);
-                    if level == 0 {
-                        let start = tokens[from + 2].start;
-                        let inner = format!("{prefix}{}", &sql[start..token.start]);
-                        let mut inner_values = Vec::new();
-                        for (index, parameter) in tokens
-                            .iter()
-                            .filter(|t| !t.quoted && t.text == "?")
-                            .enumerate()
-                        {
-                            let Some(value) = values.get(index) else {
-                                return Ok(None);
-                            };
-                            if parameter.start < tokens[select].start
-                                || parameter.start >= start && parameter.start < token.start
-                            {
-                                inner_values.push(value.clone());
-                            }
-                        }
-                        if let Some(rewritten) =
-                            rewrite_inner(db, &inner, &inner_values, cancellation, depth_limit + 1)?
-                            && let Some(rewritten) = rewritten.strip_prefix(prefix)
-                        {
-                            let mut result = sql.to_owned();
-                            result.replace_range(start..token.start, rewritten);
-                            return Ok(Some(
-                                rewrite_inner(db, &result, values, cancellation, depth_limit + 1)?
-                                    .unwrap_or(result),
-                            ));
-                        }
-                        break;
-                    }
-                }
-                _ => {}
+        if let Some((start, end, inner_values)) =
+            union_struct::nested_query(&tokens, from, tokens[select].start, values)
+        {
+            let Some(inner_values) = inner_values else {
+                return Ok(None);
+            };
+            let inner = format!("{prefix}{}", &sql[start..end]);
+            if let Some(rewritten) =
+                rewrite_inner(db, &inner, &inner_values, cancellation, depth_limit + 1)?
+                && let Some(rewritten) = rewritten.strip_prefix(prefix)
+            {
+                let mut result = sql.to_owned();
+                result.replace_range(start..end, rewritten);
+                return Ok(Some(
+                    rewrite_inner(db, &result, values, cancellation, depth_limit + 1)?
+                        .unwrap_or(result),
+                ));
             }
         }
     }

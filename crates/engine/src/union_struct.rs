@@ -113,6 +113,27 @@ pub(super) fn projection(
     Ok(None)
 }
 
+pub(super) fn nested_query(
+    tokens: &[lex::Token],
+    from: usize,
+    prefix_end: usize,
+    values: &[duckdb::types::Value],
+) -> Option<(usize, usize, Option<Vec<duckdb::types::Value>>)> {
+    let start = tokens.get(from + 2)?.start;
+    let end = tokens[lex::closing_parenthesis(tokens, from + 1)?].start;
+    let params = (|| {
+        let mut params = Vec::new();
+        for (index, token) in tokens.iter().filter(|t| t.keyword("?")).enumerate() {
+            let value = values.get(index)?;
+            if token.start < prefix_end || (start..end).contains(&token.start) {
+                params.push(value.clone());
+            }
+        }
+        Some(params)
+    })();
+    Some((start, end, params))
+}
+
 pub(super) fn rewrite(
     db: &Connection,
     sql: &str,
@@ -225,60 +246,21 @@ fn rewrite_inner(
                 && tokens.get(i + 1).is_some_and(|t| t.text == "(")
                 && tokens.get(i + 2).is_some_and(|t| t.keyword("SELECT")) =>
             {
-                let mut level = 0usize;
-                for end in tokens.iter().skip(i + 1) {
-                    if end.quoted {
-                        continue;
-                    }
-                    match end.text.as_str() {
-                        "(" => level += 1,
-                        ")" => {
-                            level = level.saturating_sub(1);
-                            if level == 0 {
-                                let start = tokens[i + 2].start;
-                                let inner = format!("{prefix}{}", &sql[start..end.start]);
-                                let mut params = Vec::new();
-                                for (index, param) in tokens
-                                    .iter()
-                                    .filter(|t| !t.quoted && t.text == "?")
-                                    .enumerate()
-                                {
-                                    let Some(value) = values.get(index) else {
-                                        return Ok(None);
-                                    };
-                                    if param.start < prefix_end
-                                        || param.start >= start && param.start < end.start
-                                    {
-                                        params.push(value.clone());
-                                    }
-                                }
-                                if let Some(rewritten) = rewrite_inner(
-                                    db,
-                                    &inner,
-                                    &params,
-                                    cancellation,
-                                    nesting + 1,
-                                    true,
-                                )? && let Some(rewritten) = rewritten.strip_prefix(prefix)
-                                {
-                                    let mut result = sql.to_owned();
-                                    result.replace_range(start..end.start, rewritten);
-                                    return Ok(Some(
-                                        rewrite_inner(
-                                            db,
-                                            &result,
-                                            values,
-                                            cancellation,
-                                            nesting + 1,
-                                            false,
-                                        )?
-                                        .unwrap_or(result),
-                                    ));
-                                }
-                                break;
-                            }
-                        }
-                        _ => {}
+                if let Some((start, end, params)) = nested_query(&tokens, i, prefix_end, values) {
+                    let Some(params) = params else {
+                        return Ok(None);
+                    };
+                    let inner = format!("{prefix}{}", &sql[start..end]);
+                    if let Some(rewritten) =
+                        rewrite_inner(db, &inner, &params, cancellation, nesting + 1, true)?
+                        && let Some(rewritten) = rewritten.strip_prefix(prefix)
+                    {
+                        let mut result = sql.to_owned();
+                        result.replace_range(start..end, rewritten);
+                        return Ok(Some(
+                            rewrite_inner(db, &result, values, cancellation, nesting + 1, false)?
+                                .unwrap_or(result),
+                        ));
                     }
                 }
                 break;

@@ -2,6 +2,153 @@ use bq_engine::Engine;
 use serde_json::json;
 
 #[test]
+fn insert_struct_fields_use_ordinal_positions() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.query(
+        "p",
+        "CREATE TABLE `p.d.t` (id INT64, s STRUCT<a INT64,b INT64>)",
+        &json!({}),
+    )
+    .unwrap();
+    e.query(
+        "p",
+        "INSERT INTO `p.d.t` VALUES (1,STRUCT(10 AS b,20 AS a)), (2,STRUCT(30,40))",
+        &json!({}),
+    )
+    .unwrap();
+    let result = e
+        .query("p", "SELECT id,s FROM `p.d.t` ORDER BY id", &json!({}))
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        vec![
+            json!({"id":1,"s":{"a":10,"b":20}}),
+            json!({"id":2,"s":{"a":30,"b":40}})
+        ]
+    );
+    assert!(
+        e.query(
+            "p",
+            "INSERT INTO `p.d.t` VALUES (3,STRUCT(1 AS a,2 AS b,3 AS c))",
+            &json!({})
+        )
+        .is_err()
+    );
+    assert_eq!(
+        e.query("p", "SELECT COUNT(*) AS n FROM `p.d.t`", &json!({}))
+            .unwrap()
+            .rows,
+        vec![json!({"n":2})]
+    );
+    e.query(
+        "p",
+        "INSERT INTO `p.d.t` SELECT 3,STRUCT(50 AS b,60 AS a)",
+        &json!({}),
+    )
+    .unwrap();
+    assert_eq!(
+        e.query("p", "SELECT s FROM `p.d.t` WHERE id=3", &json!({}))
+            .unwrap()
+            .rows,
+        vec![json!({"s":{"a":50,"b":60}})]
+    );
+}
+
+#[test]
+fn many_struct_value_rows_preserve_positions_and_reject_trailing_syntax() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    e.query(
+        "p",
+        "CREATE TABLE `p.d.t` (id INT64, s STRUCT<a INT64,b INT64>)",
+        &json!({}),
+    )
+    .unwrap();
+    let rows = (0..1200)
+        .map(|i| {
+            if i % 2 == 0 {
+                format!("({i},STRUCT({i} AS b,{} AS a))", i + 1)
+            } else {
+                format!("({i},STRUCT({i},{}))", i + 1)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    e.query(
+        "p",
+        &format!("INSERT INTO `p.d.t` VALUES {rows}"),
+        &json!({}),
+    )
+    .unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT COUNT(*) AS n, SUM(s.a) AS a, SUM(s.b) AS b FROM `p.d.t`",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows, vec![json!({"n":1200,"a":719400,"b":720600})]);
+    assert!(e.query("p", "INSERT INTO `p.d.t` VALUES (1200,STRUCT(1 AS a,2 AS b)), (1201,STRUCT(3 AS a,4 AS b)) nonsense", &json!({})).is_err());
+    assert_eq!(
+        e.query("p", "SELECT COUNT(*) AS n FROM `p.d.t`", &json!({}))
+            .unwrap()
+            .rows,
+        vec![json!({"n":1200})]
+    );
+    let rows = (0..129)
+        .map(|i| {
+            if i == 0 || i == 128 {
+                format!("({},STRUCT(? AS a,NULL AS b))", i + 1200)
+            } else {
+                format!("({},STRUCT({i} AS b,{i} AS a))", i + 1200)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let config = json!({"queryParameters":[
+        {"parameterType":{"type":"INT64"},"parameterValue":{"value":"7"}},
+        {"parameterType":{"type":"INT64"},"parameterValue":{"value":"9"}}
+    ]});
+    e.query("p", &format!("INSERT INTO `p.d.t` VALUES {rows}"), &config)
+        .unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT id,s.a,s.b FROM `p.d.t` WHERE id IN (1200,1328) ORDER BY id",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            json!({"id":1200,"a":7,"b":null}),
+            json!({"id":1328,"a":9,"b":null})
+        ]
+    );
+    let mut bad = (0..128)
+        .map(|i| format!("({},STRUCT(1 AS a,2 AS b))", i + 2000))
+        .collect::<Vec<_>>();
+    bad.push("(3000,STRUCT(1 AS a,2 AS b,3 AS c))".into());
+    assert!(
+        e.query(
+            "p",
+            &format!("INSERT INTO `p.d.t` VALUES {}", bad.join(",")),
+            &json!({})
+        )
+        .is_err()
+    );
+    assert_eq!(
+        e.query("p", "SELECT COUNT(*) AS n FROM `p.d.t`", &json!({}))
+            .unwrap()
+            .rows,
+        vec![json!({"n":1329})]
+    );
+}
+
+#[test]
 fn updates_struct_fields_atomically() {
     let e = Engine::open(None).unwrap();
     e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))

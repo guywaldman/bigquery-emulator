@@ -144,6 +144,12 @@ pub(super) fn correlated_binding_error(error: &str) -> bool {
     )
 }
 
+pub(super) fn retry_correlated_binding(sql: &str) -> Option<String> {
+    retry_correlated_generated_array(sql)
+        .or_else(|| retry_correlated_equality(sql))
+        .or_else(|| retry_scalar_projection(sql))
+}
+
 pub(super) fn retry_correlated_generated_array(sql: &str) -> Option<String> {
     retry_correlated_generated_array_inner(sql, 0)
 }
@@ -970,18 +976,7 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
                     "list_transform({source}, lambda __bq_item: struct_pack(present := __bq_item IS NOT NULL{finite}, value := __bq_item))"
                 )
             } else {
-                let direction = if tokens
-                    .get(i + 1)
-                    .is_some_and(|t| t.text.eq_ignore_ascii_case("DESC"))
-                {
-                    "DESC"
-                } else {
-                    "ASC"
-                };
-                let nulls = if direction == "DESC" { "LAST" } else { "FIRST" };
-                format!(
-                    "CASE WHEN {source} IS NULL THEN NULL WHEN isnan({source}) THEN 0 ELSE 1 END {direction} NULLS {nulls}, {source}"
-                )
+                format!("bq_internal.sort_key({source})")
             };
             replacements.push((key.start, end, replacement));
         }
@@ -995,12 +990,6 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
             .get(i)
             .is_some_and(|t| t.text.eq_ignore_ascii_case("NULLS"))
         {
-            if !computed
-                && matches.len() == 1
-                && matches!(kinds[matches[0]], OrderingKind::Big | OrderingKind::Float)
-            {
-                return None;
-            }
             if !tokens.get(i + 1).is_some_and(|t| {
                 t.text.eq_ignore_ascii_case("FIRST") || t.text.eq_ignore_ascii_case("LAST")
             }) {
@@ -1035,6 +1024,25 @@ pub(super) fn bignumeric_order(sql: &str, stmt: &duckdb::Statement<'_>) -> Optio
 #[cfg(test)]
 mod correlation_tests {
     use super::*;
+
+    #[test]
+    fn legacy_float_order_uses_shared_sort_key() {
+        let engine = crate::Engine::open(None).unwrap();
+        let db = engine.lock().unwrap();
+        let sql = "SELECT x FROM (VALUES (1.0::DOUBLE), ('NaN'::DOUBLE), (NULL::DOUBLE), (-1.0::DOUBLE)) t(x) ORDER BY x DESC NULLS FIRST";
+        let stmt = db.prepare(sql).unwrap();
+        let rewritten = bignumeric_order(sql, &stmt).unwrap();
+        let mut stmt = db.prepare(&rewritten).unwrap();
+        let rows: Vec<Option<f64>> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert!(rows[0].is_none());
+        assert_eq!(rows[1], Some(1.0));
+        assert_eq!(rows[2], Some(-1.0));
+        assert!(rows[3].unwrap().is_nan());
+    }
 
     #[test]
     fn token_scopes_ignore_quoted_delimiters_and_keywords() {

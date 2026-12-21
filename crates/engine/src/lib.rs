@@ -7,6 +7,7 @@ mod connection;
 mod external_arrow;
 mod frontend;
 mod nested_dml;
+mod record_dml;
 pub use external_arrow::{external_arrow_batch, external_arrow_batch_with_precision};
 pub use temporal::{format_pico_timestamp, parse_pico_timestamp};
 mod catalog;
@@ -222,15 +223,14 @@ fn insert_projection(
     value: &str,
     repeated: bool,
     depth: usize,
-    source_type: Option<&str>,
+    source: Option<&Value>,
 ) -> Result<String> {
     if depth > 32 {
         return Err(Error::Invalid("schema nesting limit exceeded".into()));
     }
     if repeated {
         let item = format!("__bq_element_{depth}");
-        let element_type = source_type.and_then(|typ| typ.strip_suffix("[]"));
-        let projection = insert_projection(field, &item, false, depth + 1, element_type)?;
+        let projection = insert_projection(field, &item, false, depth + 1, source)?;
         return Ok(format!(
             "list_transform({value}, lambda {item}: {projection})"
         ));
@@ -247,7 +247,9 @@ fn insert_projection(
         ));
     }
     if matches!(field["type"].as_str(), Some("RECORD" | "STRUCT")) {
-        if source_type.is_some_and(|typ| !typ.to_ascii_uppercase().starts_with("STRUCT(")) {
+        if source
+            .is_some_and(|source| !matches!(source["type"].as_str(), Some("RECORD" | "STRUCT")))
+        {
             let mut target = types::sql_type(field)?;
             if field["mode"] == "REPEATED" {
                 target.truncate(target.len() - 2);
@@ -259,6 +261,12 @@ fn insert_projection(
         let fields = field["fields"]
             .as_array()
             .ok_or_else(|| Error::Invalid("invalid record schema".into()))?;
+        let source_fields = source.and_then(|source| source["fields"].as_array());
+        if source_fields.is_some_and(|source_fields| source_fields.len() != fields.len()) {
+            return Err(Error::Invalid(
+                "STRUCT field count does not match target".into(),
+            ));
+        }
         let parts = fields
             .iter()
             .enumerate()
@@ -272,17 +280,70 @@ fn insert_projection(
                     &source,
                     child["mode"] == "REPEATED",
                     depth + 1,
-                    None,
+                    source_fields.and_then(|fields| fields.get(index)),
                 )?;
                 Ok(format!("{} := {projection}", googlesql::ident(name)))
             })
             .collect::<Result<Vec<_>>>()?;
+        let arity = if source.is_none() {
+            format!(
+                " WHEN len(struct_keys({value})) <> {} THEN error('STRUCT field count does not match target')",
+                fields.len()
+            )
+        } else {
+            String::new()
+        };
         return Ok(format!(
-            "CASE WHEN {value} IS NULL THEN NULL ELSE struct_pack({}) END",
+            "CASE WHEN {value} IS NULL THEN NULL{arity} ELSE struct_pack({}) END",
             parts.join(", ")
         ));
     }
     Ok(value.to_owned())
+}
+
+fn coerce_insert_source(
+    db: &Connection,
+    source: &str,
+    values: &[duckdb::types::Value],
+    fields: &[Value],
+) -> Result<Option<String>> {
+    if !fields
+        .iter()
+        .any(|f| matches!(f["type"].as_str(), Some("RECORD" | "STRUCT")) || rows::is_bignumeric(f))
+    {
+        return Ok(None);
+    }
+    let mut stmt = db.prepare(&format!("SELECT * FROM ({source}\n) LIMIT 0"))?;
+    let stream = stmt.stream_arrow(duckdb::params_from_iter(values.iter()))?;
+    let schema = schema_from_arrow(&stream.get_schema());
+    drop(stream);
+    drop(stmt);
+    let actual = schema["fields"]
+        .as_array()
+        .ok_or_else(|| Error::Invalid("Invalid INSERT source".into()))?;
+    if actual.len() != fields.len() {
+        return Err(Error::Invalid(
+            "INSERT column count does not match source".into(),
+        ));
+    }
+    let columns = (0..fields.len())
+        .map(|i| format!("c{i}"))
+        .collect::<Vec<_>>();
+    let mut projection = Vec::with_capacity(fields.len());
+    for ((field, actual), name) in fields.iter().zip(actual).zip(&columns) {
+        projection.push(insert_projection(
+            field,
+            &format!("__bq_input.{name}"),
+            field["mode"] == "REPEATED",
+            0,
+            Some(actual),
+        )?);
+    }
+    Ok(Some(format!(
+        "WITH __bq_insert_source AS MATERIALIZED ({source}\n) SELECT {} FROM __bq_insert_source AS __bq_input({})",
+        projection.join(", "),
+        columns.join(", ")
+    )))
 }
 use googlesql::{ns, tbl};
 pub fn table_sql(p: &str, d: &str, t: &str) -> Result<String> {
@@ -869,14 +930,14 @@ impl Engine {
         let project = config["defaultDataset"]["projectId"].as_str().unwrap_or(p);
         let graph_sql = self.rewrite_graph(project, default, sql)?;
         let source = graph_sql.as_deref().unwrap_or(sql);
-        let frontend::QueryPreparation { sql, values, route } = frontend::QueryPreparation::new(
-            self,
+        let frontend::QueryPreparation { sql, values, route } = (frontend::Binder {
+            engine: self,
+            db: None,
             project,
-            default,
-            source,
+            dataset: default,
             config,
-            graph_sql.is_none(),
-        )?;
+        })
+        .prepare(source, graph_sql.is_none())?;
         self.describe_prepared(&sql, &values, route)
     }
     fn describe_prepared(
@@ -1362,12 +1423,13 @@ impl Engine {
                 "UPDATE and MERGE on parameterized BIGNUMERIC are unsupported".into(),
             ));
         }
-        let ddl_tokens =
-            if mode == QueryMode::GoogleSql && matches!(keyword.as_str(), "CREATE" | "DROP") {
-                lex::tokens(sql, true)
-            } else {
-                Vec::new()
-            };
+        let ddl_tokens = if mode == QueryMode::GoogleSql
+            && matches!(keyword.as_str(), "CREATE" | "DROP" | "ALTER")
+        {
+            lex::tokens(sql, true)
+        } else {
+            Vec::new()
+        };
         let _creation_guard = if keyword == "CREATE" {
             lex::ddl_table_target(&ddl_tokens, default_project, default)
                 .map(|target| {
@@ -1456,6 +1518,13 @@ impl Engine {
             return Ok(());
         }
         let location = config["location"].as_str().unwrap_or("US").to_owned();
+        let binder = frontend::Binder {
+            engine: self,
+            db: None,
+            project: default_project,
+            dataset: default,
+            config,
+        };
         let assertion_value = assertion
             .as_ref()
             .map(|a| {
@@ -1467,12 +1536,11 @@ impl Engine {
                         .ok_or_else(|| Error::Invalid("missing positional parameter".into()))?;
                     assertion_config["queryParameters"] = json!([parameter]);
                 }
-                bind_sql(
-                    default_project,
-                    default,
-                    &format!("SELECT CAST(({}) AS INT64)", a.expression),
-                    &assertion_config,
-                )
+                (frontend::Binder {
+                    config: &assertion_config,
+                    ..binder
+                })
+                .bind(&format!("SELECT CAST(({}) AS INT64)", a.expression))
             })
             .transpose()?;
         let returning_transaction = mode == QueryMode::GoogleSql && returning.is_some();
@@ -1540,12 +1608,7 @@ impl Engine {
                         &sql[..tokens[close + 1].start],
                         config,
                     )?;
-                    let (query, query_values) = bind_sql(
-                        default_project,
-                        default,
-                        &sql[tokens[close + 1].end..],
-                        config,
-                    )?;
+                    let (query, query_values) = binder.bind(&sql[tokens[close + 1].end..])?;
                     Some((
                         create,
                         create_values,
@@ -1572,21 +1635,27 @@ impl Engine {
             let source = nested.as_deref().unwrap_or(sql);
             let rewritten_returning = returning.map(|clause| clause.rewrite(source, &keyword));
             let source = rewritten_returning.as_deref().unwrap_or(source);
+            let marked = if matches!(keyword.as_str(), "UPDATE" | "MERGE") {
+                record_dml::mark(self, default_project, default, source)?
+            } else {
+                None
+            };
+            let source = marked.as_ref().map_or(source, |(sql, _, _)| sql.as_str());
             let frontend::QueryPreparation {
-                sql: translated,
+                sql: mut translated,
                 values,
                 route,
-            } = frontend::QueryPreparation::new(
-                self,
-                default_project,
-                default,
+            } = binder.prepare(
                 source,
-                config,
                 assertion.is_none()
                     && graph_sql.is_none()
                     && returning.is_none()
-                    && big_target.is_none(),
+                    && big_target.is_none()
+                    && marked.is_none(),
             )?;
+            if let Some((_, prefix, fields)) = &marked {
+                translated = record_dml::lower(&translated, prefix, fields)?;
+            }
             let rewritten = if keyword == "UPDATE" && route == frontend::Route::Legacy {
                 let numbered = if translated.contains('?') {
                     let mut numbered = translated.clone();
@@ -1701,12 +1770,18 @@ impl Engine {
             } else {
                 wildcard::expand(db, sql)?
             };
+            let special_insert = big_target.is_some();
             if let Some(target) = big_target {
                 prepared_sql = prepare_big_insert(db, prepared_sql, &values, target)?;
             }
             if route == frontend::Route::Legacy {
                 prepared_sql =
                     self.prepare_query_sql(db, prepared_sql, &values, session.is_some())?;
+            }
+            if mode == QueryMode::GoogleSql && keyword == "INSERT" && !special_insert {
+                if let Some(rewritten) = prepare_record_insert(db, &prepared_sql, &values)? {
+                    prepared_sql = rewritten;
+                }
             }
             let query_error = |error| {
                 diagnostics::query(
@@ -2081,9 +2156,109 @@ impl Engine {
     }
 }
 
+fn prepare_record_values(
+    sql: &str,
+    tokens: &[lex::Token],
+    start: usize,
+    fields: &[Value],
+) -> Result<String> {
+    let invalid = || Error::Invalid("Invalid INSERT values".into());
+    fn contains_bignumeric(field: &Value) -> bool {
+        rows::is_bignumeric(field)
+            || field["fields"]
+                .as_array()
+                .is_some_and(|f| f.iter().any(contains_bignumeric))
+    }
+    if fields.is_empty() {
+        return Err(invalid());
+    }
+    let mut output = Vec::new();
+    let mut index = start + 1;
+    loop {
+        if !tokens.get(index).is_some_and(|t| t.keyword("(")) {
+            return Err(invalid());
+        }
+        let close = lex::closing_parenthesis(tokens, index).ok_or_else(invalid)?;
+        let mut expression_start = tokens[index].end;
+        let mut nesting = Vec::new();
+        let mut row = Vec::new();
+        for token in &tokens[index + 1..=close] {
+            if token.quoted {
+                continue;
+            }
+            match token.text.as_str() {
+                "(" | "[" | "{" => nesting.push(token.text.as_str()),
+                ")" if token.start == tokens[close].start && nesting.is_empty() => {}
+                ")" | "]" | "}" => {
+                    let expected = match token.text.as_str() {
+                        ")" => "(",
+                        "]" => "[",
+                        _ => "{",
+                    };
+                    if nesting.pop() != Some(expected) {
+                        return Err(invalid());
+                    }
+                }
+                _ => {}
+            }
+            if (token.keyword(",") && nesting.is_empty()) || token.start == tokens[close].start {
+                let expr = sql[expression_start..token.start].trim();
+                let field = fields.get(row.len()).ok_or_else(invalid)?;
+                if expr.is_empty() {
+                    return Err(invalid());
+                }
+                let mut expression_tokens = tokens
+                    .iter()
+                    .filter(|t| t.start >= expression_start && t.end <= token.start);
+                let default = expression_tokens
+                    .next()
+                    .is_some_and(|t| t.keyword("DEFAULT"))
+                    && expression_tokens.next().is_none();
+                let value = if default {
+                    format!("{expr}\n")
+                } else if contains_bignumeric(field) {
+                    let projection = insert_projection(
+                        field,
+                        "__bq_value",
+                        field["mode"] == "REPEATED",
+                        0,
+                        None,
+                    )?;
+                    format!(
+                        "list_extract(list_transform([({expr}\n)], lambda __bq_value: {projection}), 1)"
+                    )
+                } else if matches!(field["type"].as_str(), Some("RECORD" | "STRUCT")) {
+                    record_dml::positional_expression(field, expr)?
+                } else {
+                    format!("{expr}\n")
+                };
+                row.push(value);
+                expression_start = token.end;
+            }
+        }
+        if !nesting.is_empty() || row.len() != fields.len() {
+            return Err(invalid());
+        }
+        output.push(format!("({})", row.join(", ")));
+        index = close + 1;
+        if tokens.get(index).is_some_and(|t| t.keyword(",")) {
+            index += 1;
+            continue;
+        }
+        if tokens.get(index).is_some_and(|t| t.keyword(";")) {
+            index += 1;
+        }
+        if index != tokens.len() {
+            return Err(invalid());
+        }
+        break;
+    }
+    Ok(output.join(", "))
+}
+
 fn prepare_big_insert(
     db: &duckdb::Connection,
-    mut prepared_sql: String,
+    prepared_sql: String,
     values: &[duckdb::types::Value],
     target: ParameterizedBigInsert,
 ) -> Result<String> {
@@ -2160,29 +2335,38 @@ fn prepare_big_insert(
         .filter(|token| !token.quoted && token.text == ";")
         .map_or(prepared_sql.len(), |token| token.start);
     let source = prepared_sql[source_start..source_end].trim();
+    let selected_fields = fields
+        .iter()
+        .map(|field| (*field).clone())
+        .collect::<Vec<_>>();
+    if tokens[next].keyword("VALUES")
+        && selected_fields
+            .iter()
+            .any(|f| matches!(f["type"].as_str(), Some("RECORD" | "STRUCT")))
+    {
+        let rows = prepare_record_values(&prepared_sql, &tokens, next, &selected_fields)?;
+        let columns = selected_fields
+            .iter()
+            .map(|field| {
+                field["name"]
+                    .as_str()
+                    .map(googlesql::ident)
+                    .ok_or_else(|| Error::Invalid("missing field name".into()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(format!(
+            "INSERT INTO {} ({}) VALUES {rows}",
+            target.target,
+            columns.join(", ")
+        ));
+    }
     let source = if tokens[next].text.eq_ignore_ascii_case("VALUES") {
         format!("SELECT * FROM ({source}\n)")
     } else {
         source.to_owned()
     };
-    let source_types = {
-        let mut describe = db.prepare(&format!("DESCRIBE {source}"))?;
-        let mut rows = describe.query(duckdb::params_from_iter(values.iter()))?;
-        let mut types = Vec::new();
-        while let Some(row) = rows.next()? {
-            types.push(row.get::<_, String>(1)?);
-        }
-        types
-    };
-    if source_types.len() != fields.len() {
-        return Err(Error::Invalid(
-            "INSERT column count does not match source".into(),
-        ));
-    }
-    let source_columns = (0..fields.len())
-        .map(|i| format!("c{i}"))
-        .collect::<Vec<_>>();
-    let columns = fields
+    let source = coerce_insert_source(db, &source, values, &selected_fields)?.unwrap_or(source);
+    let columns = selected_fields
         .iter()
         .map(|field| {
             field["name"]
@@ -2191,28 +2375,80 @@ fn prepare_big_insert(
                 .ok_or_else(|| Error::Invalid("missing field name".into()))
         })
         .collect::<Result<Vec<_>>>()?;
-    let projections = fields
-        .iter()
-        .zip(&source_columns)
-        .zip(&source_types)
-        .map(|((field, name), source_type)| {
-            insert_projection(
-                field,
-                &format!("__bq_input.{name}"),
-                field["mode"] == "REPEATED",
-                0,
-                Some(source_type),
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
-    prepared_sql = format!(
-        "INSERT INTO {} ({}) WITH __bq_insert_source AS MATERIALIZED ({source}\n) SELECT {} FROM __bq_insert_source AS __bq_input({})",
+    Ok(format!(
+        "INSERT INTO {} ({}) {source}",
         target.target,
-        columns.join(", "),
-        projections.join(", "),
-        source_columns.join(", ")
-    );
-    Ok(prepared_sql)
+        columns.join(", ")
+    ))
+}
+
+fn prepare_record_insert(
+    db: &Connection,
+    sql: &str,
+    values: &[duckdb::types::Value],
+) -> Result<Option<String>> {
+    let tokens = lex::tokens(sql, true);
+    if !tokens.first().is_some_and(|t| t.keyword("INSERT")) {
+        return Ok(None);
+    }
+    let start = if tokens.get(1).is_some_and(|t| t.keyword("INTO")) {
+        2
+    } else {
+        1
+    };
+    let Some(first) = tokens.get(start) else {
+        return Ok(None);
+    };
+    let mut end = start + 1;
+    while tokens.get(end).is_some_and(|t| t.text == ".") && tokens.get(end + 1).is_some() {
+        end += 2;
+    }
+    let mut source_index = end;
+    if tokens.get(source_index).is_some_and(|t| t.text == "(") {
+        source_index += 1;
+        while tokens.get(source_index).is_some_and(|t| t.text != ")") {
+            source_index += 1;
+        }
+        source_index += 1;
+    }
+    if tokens
+        .get(source_index)
+        .is_some_and(|t| t.keyword("VALUES"))
+        && tokens[source_index + 1..].iter().all(|t| {
+            let raw = &sql[t.start..t.end];
+            (!t.quoted
+                && (matches!(t.text.as_str(), "(" | ")" | "," | "+" | "-" | ";")
+                    || t.text.parse::<f64>().is_ok()
+                    || t.keyword("NULL")
+                    || t.keyword("TRUE")
+                    || t.keyword("FALSE")))
+                || raw.starts_with('\'')
+        })
+    {
+        return Ok(None);
+    }
+    let target = &sql[first.start..tokens[end - 1].end];
+    let mut stmt = db.prepare(&format!("SELECT * FROM {target} LIMIT 0"))?;
+    let stream = stmt.stream_arrow([])?;
+    let schema = schema_from_arrow(&stream.get_schema());
+    drop(stream);
+    drop(stmt);
+    let fields = schema["fields"].as_array().cloned().unwrap_or_default();
+    if !fields
+        .iter()
+        .any(|f| matches!(f["type"].as_str(), Some("RECORD" | "STRUCT")))
+    {
+        return Ok(None);
+    }
+    Ok(Some(prepare_big_insert(
+        db,
+        sql.to_owned(),
+        values,
+        ParameterizedBigInsert {
+            target: target.to_owned(),
+            fields,
+        },
+    )?))
 }
 
 fn prepare_legacy_statement<'a>(
@@ -2285,10 +2521,7 @@ fn prepare_legacy_statement<'a>(
                 }
             }
             Err(error) if lex::correlated_binding_error(&error.to_string()) => {
-                *prepared_sql = lex::retry_correlated_generated_array(&prepared_sql)
-                    .or_else(|| lex::retry_correlated_equality(&prepared_sql))
-                    .or_else(|| lex::retry_scalar_projection(&prepared_sql))
-                    .ok_or(error)?;
+                *prepared_sql = lex::retry_correlated_binding(&prepared_sql).ok_or(error)?;
                 db.prepare(&prepared_sql).map_err(query_error)?
             }
             Err(error)
@@ -2690,5 +2923,22 @@ mod cancellation_registration_tests {
         assert!(control.register(&second).is_err());
         drop(one);
         assert!(control.interrupts.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod insert_values_tests {
+    use super::*;
+
+    #[test]
+    fn positional_array_projection_preserves_null_elements() {
+        let db = Connection::open_in_memory().unwrap();
+        let sql = "VALUES ([struct_pack(b := 7, a := 8), NULL])";
+        let fields = vec![
+            json!({"name":"items","type":"RECORD","mode":"REPEATED","fields":[{"name":"a","type":"INTEGER"},{"name":"b","type":"INTEGER"}]}),
+        ];
+        let projected = prepare_record_values(sql, &lex::tokens(sql, true), 0, &fields).unwrap();
+        let row: (i64, i64, bool) = db.query_row(&format!("SELECT items[1].a, items[1].b, items[2] IS NULL FROM (VALUES {projected}) t(items)"), [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(row, (7, 8, true));
     }
 }

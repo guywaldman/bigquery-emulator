@@ -35,8 +35,15 @@ fn project_path(
     if list_type.id() != LogicalTypeId::List {
         return Ok(None);
     }
-    let mut element_type = list_type.child(0);
-    let mut expression = root.to_owned();
+    project_fields(root.to_owned(), list_type.child(0), fields, cancel)
+}
+
+fn project_fields(
+    mut expression: String,
+    mut element_type: LogicalTypeHandle,
+    fields: &[&str],
+    cancel: Option<&QueryCancellation>,
+) -> Result<Option<String>> {
     for field in fields {
         if let Some(cancel) = cancel {
             cancel.check()?;
@@ -376,31 +383,8 @@ fn indexed_path(
                 }
             }
         }
-        for field in tail {
-            if let Some(cancel) = cancel {
-                cancel.check()?;
-            }
-            if element_type.id() != LogicalTypeId::Struct {
-                return Ok(None);
-            }
-            let Some(index) = (0..element_type.num_children())
-                .find(|i| element_type.child_name(*i).eq_ignore_ascii_case(field))
-            else {
-                return Ok(None);
-            };
-            let next = element_type.child(index);
-            expression = format!(
-                "list_transform(({expression}), lambda __bq_array_path: __bq_array_path.{})",
-                googlesql::ident(field)
-            );
-            if next.id() == LogicalTypeId::List {
-                expression = format!("flatten({expression})");
-                element_type = next.child(0);
-            } else {
-                element_type = next;
-            }
-        }
-        return Ok(Some((end, expression)));
+        return Ok(project_fields(expression, element_type, &tail, cancel)?
+            .map(|expression| (end, expression)));
     }
     Ok(None)
 }
@@ -470,158 +454,106 @@ pub(super) fn rewrite(
             edits.push((func.start, tokens[end].end, expression));
             continue;
         }
-        if !tokens.get(i + 2).is_some_and(|t| t.text == "[") {
-            let mut depth = 0usize;
-            let mut dots = Vec::new();
-            let mut close = None;
-            for (j, token) in tokens.iter().enumerate().skip(i + 2) {
-                if token.quoted {
-                    continue;
-                }
-                match token.text.as_str() {
-                    "(" | "[" | "{" => depth += 1,
-                    ")" if depth == 0 => {
-                        close = Some(j);
-                        break;
-                    }
-                    ")" | "]" | "}" => depth = depth.saturating_sub(1),
-                    "." if depth == 0 => dots.push(j),
-                    _ => {}
-                }
-            }
-            let Some(close) = close else { continue };
-            for dot in dots {
-                attempts += 1;
-                if attempts > 16 {
-                    return Ok(None);
-                }
-                let mut fields = Vec::new();
-                let mut j = dot;
-                while j + 1 < close && tokens[j].text == "." {
-                    let field = &tokens[j + 1];
-                    if field.quoted
-                        || !field
-                            .text
-                            .chars()
-                            .next()
-                            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                        || !field
-                            .text
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                    {
-                        break;
-                    }
-                    fields.push(field.text.as_str());
-                    j += 2;
-                }
-                if fields.is_empty() || fields.len() > 16 || j != close {
-                    continue;
-                }
-                let root = &sql[tokens[i + 2].start..tokens[dot].start];
-                if root.contains('?') {
-                    continue;
-                }
-                let Some(root_type) = bind_root(db, sql, &tokens, i, root) else {
-                    continue;
-                };
-                if let Some(expression) = project_path(root, &root_type, &fields, cancel)? {
-                    let start = if func.text.eq_ignore_ascii_case("FLATTEN") {
-                        func.start
-                    } else {
-                        tokens[i + 2].start
-                    };
-                    let finish = if func.text.eq_ignore_ascii_case("FLATTEN") {
-                        tokens[close].end
-                    } else {
-                        tokens[close].start
-                    };
-                    if edits.iter().any(|(a, b, _)| start < *b && *a < finish) {
-                        return Ok(None);
-                    }
-                    edits.push((start, finish, expression));
-                    break;
-                }
-            }
-            continue;
-        }
         let mut depth = 0usize;
-        let mut end = None;
+        let mut dots = Vec::new();
+        let mut close = None;
         for (j, token) in tokens.iter().enumerate().skip(i + 2) {
             if token.quoted {
                 continue;
             }
-            if token.text == "[" {
-                depth += 1;
-            }
-            if token.text == "]" {
-                depth -= 1;
-                if depth == 0 {
-                    end = Some(j);
+            match token.text.as_str() {
+                "(" | "[" | "{" => depth += 1,
+                ")" if depth == 0 => {
+                    close = Some(j);
                     break;
                 }
+                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                "." if depth == 0 => dots.push(j),
+                _ => {}
             }
         }
-        let Some(end) = end else { continue };
-        let mut fields = Vec::new();
-        let mut j = end + 1;
-        while j + 1 < tokens.len() && tokens[j].text == "." {
-            let field = &tokens[j + 1];
-            if field.quoted
-                || !field
-                    .text
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                || !field
-                    .text
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        let Some(close) = close else { continue };
+        for dot in dots {
+            attempts += 1;
+            if attempts > 16 {
+                return Ok(None);
+            }
+            let mut fields = Vec::new();
+            let mut j = dot;
+            while j + 1 < close && tokens[j].text == "." {
+                let field = &tokens[j + 1];
+                if field.quoted
+                    || !field
+                        .text
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    || !field
+                        .text
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    break;
+                }
+                fields.push(field.text.as_str());
+                j += 2;
+            }
+            if fields.is_empty() || fields.len() > 16 || j != close {
+                continue;
+            }
+            let root = &sql[tokens[i + 2].start..tokens[dot].start];
+            if root.contains('?') {
+                continue;
+            }
+            let literal = tokens[i + 2].text == "[";
+            let root_type = if literal {
+                if let Some(cancel) = cancel {
+                    cancel.check()?;
+                }
+                let Ok(statement) = db.prepare(&format!("SELECT {root}")) else {
+                    continue;
+                };
+                statement.column_logical_type(0)
+            } else {
+                let Some(typ) = bind_root(db, sql, &tokens, i, root) else {
+                    continue;
+                };
+                typ
+            };
+            if literal
+                && (root_type.id() != LogicalTypeId::List
+                    || root_type.child(0).id() != LogicalTypeId::Struct
+                    || tokens[dot - 1].text != "]"
+                    || !compatible_literal(
+                        db,
+                        sql,
+                        &tokens,
+                        i + 2,
+                        dot - 1,
+                        &root_type.child(0),
+                        cancel,
+                    )?)
             {
+                continue;
+            }
+            if let Some(expression) = project_path(root, &root_type, &fields, cancel)? {
+                let start = if func.text.eq_ignore_ascii_case("FLATTEN") {
+                    func.start
+                } else {
+                    tokens[i + 2].start
+                };
+                let finish = if func.text.eq_ignore_ascii_case("FLATTEN") {
+                    tokens[close].end
+                } else {
+                    tokens[close].start
+                };
+                if edits.iter().any(|(a, b, _)| start < *b && *a < finish) {
+                    return Ok(None);
+                }
+                edits.push((start, finish, expression));
                 break;
             }
-            fields.push(field.text.as_str());
-            j += 2;
         }
-        if fields.is_empty() || fields.len() > 16 || !tokens.get(j).is_some_and(|t| t.text == ")") {
-            continue;
-        }
-        let root = &sql[tokens[i + 2].start..tokens[end].end];
-        if root.contains('?') {
-            continue;
-        }
-        if let Some(cancel) = cancel {
-            cancel.check()?;
-        }
-        let Ok(root_stmt) = db.prepare(&format!("SELECT {root}")) else {
-            continue;
-        };
-        let list_type = root_stmt.column_logical_type(0);
-        if list_type.id() != LogicalTypeId::List {
-            continue;
-        }
-        let root_type = list_type.child(0);
-        if root_type.id() != LogicalTypeId::Struct {
-            continue;
-        }
-        if !compatible_literal(db, sql, &tokens, i + 2, end, &root_type, cancel)? {
-            continue;
-        }
-        let Some(expression) = project_path(root, &list_type, &fields, cancel)? else {
-            continue;
-        };
-        let (start, finish) = if func.text.eq_ignore_ascii_case("FLATTEN") {
-            (func.start, tokens[j].end)
-        } else {
-            (tokens[i + 2].start, tokens[j].start)
-        };
-        if edits
-            .iter()
-            .any(|(other_start, other_end, _)| start < *other_end && *other_start < finish)
-        {
-            return Ok(None);
-        }
-        edits.push((start, finish, expression));
     }
     if edits.is_empty() {
         return Ok(None);

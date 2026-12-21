@@ -18,6 +18,25 @@ fn identifier(s: &str) -> Result<&str> {
     Ok(s)
 }
 
+fn table_options(options: &bigquerysql::ast::OptionsList) -> Result<Value> {
+    use bigquerysql::ast::{AssignmentOp, Expr};
+    let mut patch = json!({});
+    for entry in &options.entries {
+        if !entry.name.as_str().eq_ignore_ascii_case("description")
+            || entry.op != AssignmentOp::Assign
+            || patch.get("description").is_some()
+        {
+            return Err(invalid("unsupported table option"));
+        }
+        patch["description"] = match &entry.value {
+            Expr::StringLiteral { value, .. } => json!(value),
+            Expr::NullLiteral { .. } => Value::Null,
+            _ => return Err(invalid("invalid table description")),
+        };
+    }
+    Ok(patch)
+}
+
 fn partition_metadata<'a>(
     resource: &mut Value,
     partition: Option<&'a str>,
@@ -148,6 +167,9 @@ pub(super) fn execute(
     let first = googlesql::first_keyword(sql);
     let is_create = first.eq_ignore_ascii_case("CREATE");
     let is_drop = first.eq_ignore_ascii_case("DROP");
+    if first.eq_ignore_ascii_case("ALTER") {
+        return handle_alter(engine, project, default, sql);
+    }
     if !is_create && !is_drop {
         return Ok(false);
     }
@@ -188,57 +210,29 @@ pub(super) fn execute(
         }
     }
     if keyword(1, "SCHEMA") {
-        let mut index = 2;
-        let conditional = if is_create {
-            keyword(index, "IF") && keyword(index + 1, "NOT") && keyword(index + 2, "EXISTS")
-        } else {
-            keyword(index, "IF") && keyword(index + 1, "EXISTS")
-        };
-        if conditional {
-            index += if is_create { 3 } else { 2 };
-        }
-        let token = tokens
-            .get(index)
-            .ok_or_else(|| Error::InvalidQuery("Missing dataset name".into()))?;
-        let mut parts = Vec::new();
-        let mut token = token;
-        loop {
-            if token.quoted && sql.as_bytes()[token.start] != b'`' {
-                return Err(Error::InvalidQuery("Invalid dataset name".into()));
-            }
-            parts.push(token.text.as_str());
-            index += 1;
-            if !tokens
-                .get(index)
-                .is_some_and(|token| !token.quoted && token.text == ".")
+        use bigquerysql::ast::{DropMode, SchemaObjectKind, StatementKind};
+        let statement = frontend::on_parser_stack(|| bigquerysql::parse(sql))
+            .map_err(|_| Error::InvalidQuery("Invalid SCHEMA statement".into()))?;
+        let (name, conditional, cascade) = match &statement.kind {
+            StatementKind::CreateSchema(schema)
+                if !schema.is_or_replace
+                    && schema.collate.is_none()
+                    && schema.options.is_none() =>
             {
-                break;
+                (&schema.name, schema.is_if_not_exists, false)
             }
-            token = tokens
-                .get(index + 1)
-                .ok_or_else(|| Error::InvalidQuery("Invalid dataset name".into()))?;
-            index += 1;
-        }
-        let cascade = if is_drop && keyword(index, "CASCADE") {
-            index += 1;
-            true
-        } else {
-            if is_drop && keyword(index, "RESTRICT") {
-                index += 1;
-            }
-            false
+            StatementKind::Drop(drop) if drop.object_kind == SchemaObjectKind::Schema => (
+                &drop.name,
+                drop.is_if_exists,
+                drop.drop_mode == DropMode::Cascade,
+            ),
+            _ => return Err(Error::InvalidQuery("Invalid SCHEMA statement".into())),
         };
-        if tokens
-            .get(index)
-            .is_some_and(|t| !t.quoted && t.text == ";")
-        {
-            index += 1;
-        }
-        if index != tokens.len() {
-            return Err(Error::InvalidQuery("Invalid SCHEMA statement".into()));
-        }
-        let full = parts.join(".");
-        let parts: Vec<_> = full.split('.').collect();
+        let parts: Vec<_> = name
+            .names
+            .iter()
+            .flat_map(|name| name.name.split('.'))
+            .collect();
         let (project, dataset) = match parts.as_slice() {
             [dataset] => (project, *dataset),
             [project, dataset] if !project.is_empty() => (*project, *dataset),
@@ -263,153 +257,117 @@ pub(super) fn execute(
     if !is_create {
         return Ok(false);
     }
-    let mut words = Vec::new();
-    let mut depth = 0usize;
-    for (i, token) in tokens.iter().enumerate() {
-        if token.quoted {
-            continue;
-        }
-        match token.text.as_str() {
-            "(" => depth += 1,
-            ")" => depth = depth.saturating_sub(1),
-            _ if depth == 0 => {
-                let kind = if keyword(i, "PARTITION") && keyword(i + 1, "BY") {
-                    Some(("PARTITION BY", tokens[i + 1].end))
-                } else if keyword(i, "CLUSTER") && keyword(i + 1, "BY") {
-                    Some(("CLUSTER BY", tokens[i + 1].end))
-                } else if keyword(i, "AS") {
-                    Some(("AS", token.end))
-                } else {
-                    None
-                };
-                if let Some((kind, end)) = kind {
-                    words.push((token.start, end, kind));
-                }
-            }
-            _ => {}
-        }
-    }
-    let is_table =
-        keyword(1, "TABLE") || keyword(1, "OR") && keyword(2, "REPLACE") && keyword(3, "TABLE");
-    let typed_ctas = is_table
-        .then(|| {
-            words
-                .iter()
-                .position(|(_, _, kind)| *kind == "AS")
-                .filter(|&index| {
-                    let before = sql[..words[index].0].trim_end();
-                    before.ends_with(')')
-                        && tokens
-                            .iter()
-                            .take_while(|token| token.start < words[index].0)
-                            .any(|token| !token.quoted && token.text == "(")
-                })
-        })
-        .flatten();
-    let first = match words
-        .iter()
-        .position(|(_, _, kind)| *kind == "PARTITION BY" || *kind == "CLUSTER BY")
-    {
-        Some(index) => index,
-        None if typed_ctas.is_some() => typed_ctas.unwrap(),
-        None if tokens.windows(2).any(|pair| {
-            !pair[0].quoted && pair[0].text.eq_ignore_ascii_case("RANGE") && pair[1].text == "<"
-        }) && !words.iter().any(|(_, _, kind)| *kind == "AS") =>
-        {
-            words.push((sql.len(), sql.len(), "END"));
-            words.len() - 1
-        }
-        None if tokens.iter().any(|token| token.keyword("GEOGRAPHY"))
-            && !words.iter().any(|(_, _, kind)| *kind == "AS") =>
-        {
-            words.push((sql.len(), sql.len(), "END"));
-            words.len() - 1
-        }
-        None if tokens.iter().any(|token| token.keyword("VECTOR"))
-            && !words.iter().any(|(_, _, kind)| *kind == "AS") =>
-        {
-            words.push((sql.len(), sql.len(), "END"));
-            words.len() - 1
-        }
-        None if tokens.windows(2).any(|tokens| {
-            !tokens[0].quoted
-                && (tokens[0].text.eq_ignore_ascii_case("STRING")
-                    || tokens[0].text.eq_ignore_ascii_case("BYTES")
-                    || tokens[0].text.eq_ignore_ascii_case("NUMERIC")
-                    || tokens[0].text.eq_ignore_ascii_case("DECIMAL")
-                    || tokens[0].text.eq_ignore_ascii_case("BIGNUMERIC")
-                    || tokens[0].text.eq_ignore_ascii_case("BIGDECIMAL"))
-                && tokens[1].text == "("
-        }) && !words.iter().any(|(_, _, kind)| *kind == "AS") =>
-        {
-            words.push((sql.len(), sql.len(), "END"));
-            words.len() - 1
-        }
-        None => return Ok(false),
+    let Some(target) = lex::ddl_table_target(tokens, project, default) else {
+        return Ok(false);
     };
-    if words.iter().take(first).any(|(_, _, kind)| *kind == "AS") {
+    let depths = lex::depths(tokens);
+    let as_index = tokens
+        .iter()
+        .enumerate()
+        .skip(target.end)
+        .find(|(i, token)| depths[*i] == 0 && token.keyword("AS"))
+        .map(|(i, _)| i);
+    let header = as_index.map(|i| format!("{} SELECT 1", &sql[..tokens[i].end]));
+    let statement =
+        match frontend::on_parser_stack(|| bigquerysql::parse(header.as_deref().unwrap_or(sql))) {
+            Ok(statement) => statement,
+            Err(_) => {
+                if tokens
+                    .iter()
+                    .enumerate()
+                    .take(as_index.unwrap_or(tokens.len()))
+                    .any(|(i, token)| {
+                        depths[i] == 0 && (token.keyword("PARTITION") || token.keyword("CLUSTER"))
+                    })
+                {
+                    return Err(invalid("invalid partition or cluster clause"));
+                }
+                return Ok(false);
+            }
+        };
+    let bigquerysql::ast::StatementKind::CreateTable(table) = statement.kind else {
+        return Ok(false);
+    };
+    let typed_ctas = table.elements.is_some() && table.query.is_some();
+    let special_type = table.query.is_none()
+        && tokens.iter().enumerate().any(|(i, token)| {
+            token.keyword("GEOGRAPHY")
+                || token.keyword("VECTOR")
+                || (token.keyword("RANGE") && tokens.get(i + 1).is_some_and(|t| t.keyword("<")))
+                || ([
+                    "STRING",
+                    "BYTES",
+                    "NUMERIC",
+                    "DECIMAL",
+                    "BIGNUMERIC",
+                    "BIGDECIMAL",
+                ]
+                .iter()
+                .any(|name| token.keyword(name))
+                    && tokens.get(i + 1).is_some_and(|t| t.keyword("(")))
+        });
+    if table.partition_by.is_none()
+        && table.cluster_by.is_none()
+        && !typed_ctas
+        && !special_type
+        && table.options.is_none()
+    {
         return Ok(false);
     }
-    let mut i = 1;
-    let replace = keyword(i, "OR") && keyword(i + 1, "REPLACE");
-    if replace {
-        i += 2;
-    }
-    if !keyword(i, "TABLE") {
-        return Err(invalid("partitioning requires CREATE TABLE"));
-    }
-    i += 1;
-    let if_not_exists = keyword(i, "IF") && keyword(i + 1, "NOT") && keyword(i + 2, "EXISTS");
-    if if_not_exists {
-        i += 3;
-    }
-    let name_token = tokens.get(i).ok_or_else(|| invalid("invalid table name"))?;
-    let name_start = name_token.start;
-    let mut name_end = name_token.end;
-    if !name_token.quoted {
-        while tokens.get(i + 1).is_some_and(|t| t.text == ".") && tokens.get(i + 2).is_some() {
-            i += 2;
-            name_end = tokens[i].end;
-        }
-    }
-    let name = sql[name_start..name_end].trim_matches('`');
-    let parts: Vec<_> = name.split('.').collect();
-    let (p, d, t) = match parts.as_slice() {
-        [p, d, t] => (*p, *d, *t),
-        [d, t] => (project, *d, *t),
-        [t] => (
-            project,
-            default.ok_or_else(|| invalid("default dataset required"))?,
-            *t,
-        ),
-        _ => return Err(invalid("invalid table name")),
-    };
-    if p.is_empty() || d.is_empty() || t.is_empty() {
-        return Err(invalid("invalid table name"));
-    }
-    let mut partition = None;
-    let mut clustering = None;
-    let mut query_start = None;
-    for (idx, (_, end, kind)) in words.iter().enumerate().skip(first) {
-        if *kind == "AS" {
-            query_start = Some(*end);
-            break;
-        }
-        let next = words.get(idx + 1).map_or(sql.len(), |x| x.0);
-        let value = tokens
+    let (p, d, t) = target.table;
+    let replace = target.replace;
+    let if_not_exists = target.conditional;
+    let name_end = tokens[target.end - 1].end;
+    let normalized = |span: bigquerysql::Span| {
+        tokens
             .iter()
-            .filter(|t| t.start >= *end && t.end <= next && t.text != ";")
+            .filter(|t| t.start >= span.start && t.end <= span.end)
             .map(|t| &sql[t.start..t.end])
-            .collect::<String>();
-        match *kind {
-            "PARTITION BY" if partition.is_none() && clustering.is_none() => {
-                partition = Some(value)
+            .collect::<String>()
+    };
+    let partition = table
+        .partition_by
+        .as_ref()
+        .map(|partition| {
+            if partition.hint.is_some() || partition.exprs.len() != 1 {
+                return Err(invalid("invalid partition expression"));
             }
-            "CLUSTER BY" if clustering.is_none() => clustering = Some(value),
-            "END" => {}
-            _ => return Err(invalid("duplicate partition or cluster clause")),
-        }
-    }
+            Ok(normalized(partition.exprs[0].span()))
+        })
+        .transpose()?;
+    let clustering = table.cluster_by.as_ref().map(|cluster| {
+        cluster
+            .exprs
+            .iter()
+            .map(|expr| normalized(expr.span()))
+            .collect::<Vec<_>>()
+            .join(",")
+    });
+    let query_start = as_index
+        .map(|i| {
+            tokens
+                .get(i + 1)
+                .map(|t| t.start)
+                .ok_or_else(|| invalid("missing CTAS query"))
+        })
+        .transpose()?;
+    let as_start = as_index.map(|i| tokens[i].start);
+    let ddl_end = [
+        table.partition_by.as_ref().map(|p| p.span.start),
+        table.cluster_by.as_ref().map(|c| c.span.start),
+        table.options.as_ref().and_then(|o| {
+            tokens
+                .iter()
+                .rev()
+                .find(|t| t.end <= o.span.start && t.keyword("OPTIONS"))
+                .map(|t| t.start)
+        }),
+        as_start,
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .unwrap_or(sql.len());
     let fields = clustering
         .as_deref()
         .map(|s| s.split(',').map(identifier).collect::<Result<Vec<_>>>())
@@ -431,6 +389,10 @@ pub(super) fn execute(
         "type":"TABLE", "tableReference":{"projectId":p,"datasetId":d,"tableId":t},
         "location":dataset["location"], "creationTime":now, "lastModifiedTime":now
     });
+    if let Some(options) = &table.options {
+        let patch = table_options(options)?;
+        resource["description"] = patch["description"].clone();
+    }
     let mut keys = Vec::new();
     let partition_type = partition_metadata(&mut resource, partition.as_deref(), &mut keys)?;
     if query_start.is_some() && partition.is_some() && partition_type.is_none() {
@@ -439,7 +401,7 @@ pub(super) fn execute(
     if !fields.is_empty() {
         resource["clustering"] = json!({"fields":fields});
     }
-    let mut ddl_sql = sql[..words[first].0].to_owned();
+    let mut ddl_sql = sql[..ddl_end].to_owned();
     let mut geo_fields = Vec::new();
     let mut replacements = Vec::new();
     let mut range_types = Vec::new();
@@ -525,7 +487,7 @@ pub(super) fn execute(
             replacements.push((token.start, end, marker));
         }
         if !token.quoted
-            && ["NUMERIC", "DECIMAL"]
+            && ["NUMERIC", "DECIMAL", "BIGNUMERIC", "BIGDECIMAL"]
                 .iter()
                 .any(|name| token.text.eq_ignore_ascii_case(name))
             && tokens.get(index + 1).is_some_and(|t| t.text == "(")
@@ -537,7 +499,13 @@ pub(super) fn execute(
                     .get(index.wrapping_sub(2))
                     .is_some_and(|t| t.text == "<"))
         {
-            return Err(invalid("parameterized nested decimal DDL is unsupported"));
+            return Err(invalid(
+                if token.keyword("BIGNUMERIC") || token.keyword("BIGDECIMAL") {
+                    "parameterized BIGNUMERIC is unsupported"
+                } else {
+                    "parameterized nested decimal DDL is unsupported"
+                },
+            ));
         }
         if !token.quoted
             && (token.text.eq_ignore_ascii_case("STRING")
@@ -551,21 +519,6 @@ pub(super) fn execute(
             return Err(invalid(
                 "maximum length on nested or repeated fields is unsupported",
             ));
-        }
-        if !token.quoted
-            && ["BIGNUMERIC", "BIGDECIMAL"]
-                .iter()
-                .any(|name| token.text.eq_ignore_ascii_case(name))
-            && tokens.get(index + 1).is_some_and(|t| t.text == "(")
-            && (depth > 1
-                || tokens
-                    .get(index.wrapping_sub(1))
-                    .is_some_and(|t| t.text == "<")
-                || tokens
-                    .get(index.wrapping_sub(2))
-                    .is_some_and(|t| t.text == "<"))
-        {
-            return Err(invalid("parameterized BIGNUMERIC is unsupported"));
         }
         if depth == 1
             && token.keyword("RANGE")
@@ -710,7 +663,19 @@ pub(super) fn execute(
     if !geo_fields.is_empty() {
         resource["schema"]["fields"] = json!(geo_fields);
     }
-    let (mut native, mut values) = bind_sql(project, default, &ddl_sql, config)?;
+    let (mut native, mut values) = if query_start.is_some() && !typed_ctas {
+        (
+            format!(
+                "CREATE {}TABLE {}{}",
+                if replace { "OR REPLACE " } else { "" },
+                if if_not_exists { "IF NOT EXISTS " } else { "" },
+                tbl(p, d, t),
+            ),
+            Vec::new(),
+        )
+    } else {
+        bind_sql(project, default, &ddl_sql, config)?
+    };
     for (marker, typ) in range_types {
         native = native.replace(&marker, &typ);
     }
@@ -727,13 +692,24 @@ pub(super) fn execute(
             .last()
             .filter(|t| !t.quoted && t.text == ";")
             .map_or(sql.len(), |t| t.start);
-        let (query, params) = bind_sql(project, default, &sql[start..end], config)?;
-        if typed_ctas.is_some() && partition.is_none() && fields.is_empty() {
-            insert = Some((query, params));
+        let frontend::QueryPreparation {
+            sql: query,
+            values: params,
+            ..
+        } = (frontend::Binder {
+            engine,
+            db: None,
+            project,
+            dataset: default,
+            config,
+        })
+        .prepare(&sql[start..end], true)?;
+        // Sort after LIMIT so row-group pruning doesn't change which rows are materialized.
+        keys.extend(fields.iter().map(|name| googlesql::ident(name)));
+        let order = keys.join(", ");
+        if typed_ctas {
+            insert = Some((query, params, order));
         } else {
-            // Sort after LIMIT so row-group pruning doesn't change which rows are materialized.
-            keys.extend(fields.iter().map(|name| googlesql::ident(name)));
-            let order = keys.join(", ");
             deferred_query = Some((query, params, order));
         }
     }
@@ -742,16 +718,18 @@ pub(super) fn execute(
         let query =
             crate::union_struct::rewrite(&db, &query, &params, engine.cancellation.as_deref())?
                 .unwrap_or(query);
-        native.push_str(&format!("\nAS SELECT * FROM ({query}\n) ORDER BY {order}"));
+        native.push_str(&format!("\nAS SELECT * FROM ({query}\n)"));
+        if !order.is_empty() {
+            native.push_str(&format!(" ORDER BY {order}"));
+        }
         values.extend(params);
     }
-    if let Some((query, params)) = &mut insert {
+    if let Some((query, params, _)) = &mut insert {
         if let Some(rewritten) =
             crate::union_struct::rewrite(&db, query, params, engine.cancellation.as_deref())?
         {
             *query = rewritten;
         }
-        *query = format!("INSERT INTO {} {query}", tbl(p, d, t));
     }
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema=? AND table_name=?)", duckdb::params![ns(p,d),t], |r| r.get(0))?;
     if exists && if_not_exists {
@@ -763,29 +741,81 @@ pub(super) fn execute(
         )));
     }
     let native = crate::wildcard::expand(&db, native)?;
+    let query_error = |error| {
+        crate::diagnostics::query(
+            error,
+            Some(sql),
+            project,
+            default,
+            config["location"].as_str().unwrap_or("US"),
+        )
+    };
     transaction(&db, || {
-        db.execute(&native, duckdb::params_from_iter(values.iter()))
-            .map_err(|e| {
-                crate::diagnostics::query(
-                    e,
-                    Some(sql),
-                    project,
-                    default,
-                    config["location"].as_str().unwrap_or("US"),
-                )
-            })?;
-        if let Some((query, params)) = &insert {
-            let query = crate::wildcard::expand(&db, query.clone())?;
-            db.execute(&query, duckdb::params_from_iter(params.iter()))
-                .map_err(|e| {
-                    crate::diagnostics::query(
-                        e,
-                        Some(sql),
-                        project,
-                        default,
-                        config["location"].as_str().unwrap_or("US"),
-                    )
+        let staged = if exists
+            && replace
+            && let Some((query, params, _)) = &insert
+        {
+            let name: String =
+                db.query_row("SELECT '__bq_ctas_stage_' || uuid()::VARCHAR", [], |row| {
+                    row.get(0)
                 })?;
+            let query = crate::wildcard::expand(&db, query.clone())?;
+            db.execute(
+                &format!("CREATE TEMP TABLE {} AS {query}", googlesql::ident(&name)),
+                duckdb::params_from_iter(params.iter()),
+            )
+            .map_err(&query_error)?;
+            Some(name)
+        } else {
+            None
+        };
+        db.execute(&native, duckdb::params_from_iter(values.iter()))
+            .map_err(&query_error)?;
+        if let Some((query, params, order)) = &insert {
+            let query = if let Some(name) = &staged {
+                format!("SELECT * FROM temp.main.{}", googlesql::ident(name))
+            } else {
+                crate::wildcard::expand(&db, query.clone())?
+            };
+            let params = if staged.is_some() {
+                &[][..]
+            } else {
+                params.as_slice()
+            };
+            let schema = {
+                let mut statement =
+                    db.prepare(&format!("SELECT * FROM {} LIMIT 0", tbl(p, d, t)))?;
+                let stream = statement.stream_arrow([])?;
+                schema_from_arrow(&stream.get_schema())
+            };
+            let fields = schema["fields"]
+                .as_array()
+                .ok_or_else(|| invalid("invalid table schema"))?;
+            let query = coerce_insert_source(&db, &query, params, fields)?.unwrap_or(query);
+            let query = if order.is_empty() {
+                query
+            } else {
+                let names = fields
+                    .iter()
+                    .map(|field| {
+                        field["name"]
+                            .as_str()
+                            .map(googlesql::ident)
+                            .ok_or_else(|| invalid("invalid table schema"))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+                    .join(", ");
+                format!("SELECT * FROM ({query}\n) AS __bq_ctas({names}) ORDER BY {order}")
+            };
+            let query = format!("INSERT INTO {} {query}", tbl(p, d, t));
+            db.execute(&query, duckdb::params_from_iter(params.iter()))
+                .map_err(&query_error)?;
+        }
+        if let Some(name) = &staged {
+            db.execute(
+                &format!("DROP TABLE temp.main.{}", googlesql::ident(name)),
+                [],
+            )?;
         }
         let mut stmt = db.prepare("SELECT column_name, data_type FROM information_schema.columns WHERE table_schema=? AND table_name=?")?;
         let columns = stmt
@@ -831,4 +861,79 @@ pub(super) fn execute(
         catalog::set_resource(&db, p, d, t, false, &resource)
     })?;
     Ok(true)
+}
+
+fn handle_alter(engine: &Engine, project: &str, default: Option<&str>, sql: &str) -> Result<bool> {
+    use bigquerysql::ast::{AlterAction, AlterKind, StatementKind};
+
+    let Ok(statement) = frontend::on_parser_stack(|| bigquerysql::parse(sql)) else {
+        return Ok(false);
+    };
+    let StatementKind::Alter(alter) = &statement.kind else {
+        return Ok(false);
+    };
+    if alter.kind != AlterKind::Table {
+        return Ok(false);
+    }
+    let columns: Vec<_> = alter
+        .actions
+        .actions
+        .iter()
+        .filter_map(|action| match action {
+            AlterAction::DropColumn { name, .. } | AlterAction::RenameColumn { name, .. } => {
+                Some(name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let parts: Vec<_> = alter
+        .name
+        .names
+        .iter()
+        .flat_map(|name| name.name.split('.'))
+        .collect();
+    let (project, dataset, table) = match parts.as_slice() {
+        [p, d, t] => (*p, *d, *t),
+        [d, t] => (project, *d, *t),
+        [t] if default.is_some() => (project, default.unwrap(), *t),
+        _ => return Ok(false),
+    };
+    if let [AlterAction::SetOptions { options, .. }] = alter.actions.actions.as_slice() {
+        let patch = table_options(options)?;
+        return match engine.update_table(project, dataset, table, patch, false) {
+            Err(Error::NotFound(_)) if alter.is_if_exists => Ok(true),
+            Err(error) => Err(error),
+            Ok(_) => Ok(true),
+        };
+    }
+    if columns.is_empty() {
+        return Ok(false);
+    }
+    let resource = match engine.get_table(project, dataset, table) {
+        Ok(resource) => resource,
+        Err(Error::NotFound(_)) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for name in columns {
+        let partitioned = ["timePartitioning", "rangePartitioning"].iter().any(|key| {
+            resource[key]["field"]
+                .as_str()
+                .is_some_and(|field| field.eq_ignore_ascii_case(name))
+        });
+        let clustered = resource["clustering"]["fields"]
+            .as_array()
+            .is_some_and(|fields| {
+                fields.iter().any(|field| {
+                    field
+                        .as_str()
+                        .is_some_and(|field| field.eq_ignore_ascii_case(name))
+                })
+            });
+        if partitioned || clustered {
+            return Err(Error::InvalidQuery(
+                "Cannot rename or drop a partitioning or clustering column".into(),
+            ));
+        }
+    }
+    Ok(false)
 }

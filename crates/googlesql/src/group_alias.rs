@@ -53,6 +53,124 @@ fn output_names(
     }))
 }
 
+pub(super) fn temporal_aliases(sql: &str) -> Result<Cow<'_, str>, &'static str> {
+    if !sql.as_bytes().windows(3).any(|part| {
+        [b"YEA", b"QUA", b"MON", b"DAY", b"HOU", b"MIN", b"SEC"]
+            .iter()
+            .any(|word| part.eq_ignore_ascii_case(*word))
+    }) {
+        return Ok(Cow::Borrowed(sql));
+    }
+    let Some((_, select)) = super::clause(sql, "SELECT") else {
+        return Ok(Cow::Borrowed(sql));
+    };
+    let end = [
+        "FROM",
+        "WHERE",
+        "GROUP BY",
+        "HAVING",
+        "QUALIFY",
+        "ORDER BY",
+        "LIMIT",
+        "UNION",
+        "EXCEPT",
+        "INTERSECT",
+    ]
+    .iter()
+    .filter_map(|clause| super::clause(select, clause).map(|(head, _)| head.len()))
+    .min()
+    .unwrap_or(select.len());
+    let projection = &select[..end];
+    let chars: Vec<char> = projection.chars().collect();
+    let words = crate::recursive_sets::tokens(&chars)?;
+    let mut starts = alloc::vec![0];
+    let mut depth = 0usize;
+    let mut cursor = 0;
+    while cursor < chars.len() {
+        if matches!(chars[cursor], '\'' | '"' | '`') {
+            cursor = crate::lexer::skip_quoted(&chars, cursor).ok_or("unterminated quote")?;
+        } else if let Some(end) = crate::lexer::skip_comment(&chars, cursor)? {
+            cursor = end;
+        } else {
+            match chars[cursor] {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => starts.push(cursor + 1),
+                _ => {}
+            }
+            cursor += 1;
+        }
+    }
+    let mut edits = Vec::new();
+    for (i, start) in starts.iter().copied().enumerate() {
+        let end = starts.get(i + 1).map_or(chars.len(), |next| next - 1);
+        let Some(alias) = words
+            .iter()
+            .rev()
+            .find(|word| word.depth == 0 && word.start >= start && word.end <= end)
+        else {
+            continue;
+        };
+        if ![
+            "YEAR", "YEARS", "QUARTER", "QUARTERS", "MONTH", "MONTHS", "DAY", "DAYS", "HOUR",
+            "HOURS", "MINUTE", "MINUTES", "SECOND", "SECONDS",
+        ]
+        .contains(&alias.word.as_str())
+        {
+            continue;
+        }
+        let mut after = crate::recursive_sets::skip_trivia(&chars, alias.end)?;
+        if chars.get(after) == Some(&';') {
+            after += 1;
+            after = crate::recursive_sets::skip_trivia(&chars, after)?;
+        }
+        if after != end {
+            continue;
+        }
+        let expr: String = chars[start..alias.start].iter().collect();
+        let expr = expr.trim();
+        if expr.is_empty()
+            || !expr.chars().last().is_some_and(|c| {
+                c.is_alphanumeric() || matches!(c, '_' | ')' | ']' | '\'' | '"' | '`')
+            })
+        {
+            continue;
+        }
+        let expr_chars: Vec<char> = expr.chars().collect();
+        let expr_words = crate::recursive_sets::tokens(&expr_chars)?;
+        if expr_words
+            .iter()
+            .any(|word| word.depth == 0 && word.word == "INTERVAL")
+            || expr_words.last().is_some_and(|word| {
+                word.depth == 0
+                    && [
+                        "AS", "ALL", "DISTINCT", "AND", "OR", "NOT", "IS", "IN", "LIKE", "DIV",
+                        "MOD", "BETWEEN",
+                    ]
+                    .contains(&word.word.as_str())
+                    && crate::recursive_sets::skip_trivia(&expr_chars, word.end).ok()
+                        == Some(expr_chars.len())
+            })
+        {
+            continue;
+        }
+        let offset = select.as_ptr() as usize - sql.as_ptr() as usize
+            + chars[..alias.start]
+                .iter()
+                .map(|c| c.len_utf8())
+                .sum::<usize>();
+        edits.push(offset);
+    }
+    if edits.is_empty() {
+        return Ok(Cow::Borrowed(sql));
+    }
+    let mut out = sql.to_string();
+    for offset in edits.into_iter().rev() {
+        out.insert_str(offset, "AS ");
+    }
+    Ok(Cow::Owned(out))
+}
+
 pub(super) fn rewrite(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     let Some((prefix, select)) = super::clause(sql, "SELECT") else {
         return Ok(Cow::Borrowed(sql));
@@ -312,4 +430,35 @@ pub(super) fn having(sql: &str) -> Result<Cow<'_, str>, &'static str> {
     Ok(Cow::Owned(format!(
         "SELECT * FROM ({grouped}) AS __bq_having WHERE {predicate} {suffix}{semicolon}"
     )))
+}
+
+#[cfg(test)]
+mod temporal_alias_tests {
+    use super::temporal_aliases;
+
+    #[test]
+    fn implicit_temporal_aliases() {
+        for (sql, expected) in [
+            ("SELECT x year FROM t", "SELECT x AS year FROM t"),
+            (
+                "SELECT d, DATE_DIFF(d, DATE '2024-01-31', DAY) days;",
+                "SELECT d, DATE_DIFF(d, DATE '2024-01-31', DAY) AS days;",
+            ),
+            ("SELECT DISTINCT year FROM t", "SELECT DISTINCT year FROM t"),
+            ("SELECT ALL day FROM t", "SELECT ALL day FROM t"),
+            ("SELECT x AS year FROM t", "SELECT x AS year FROM t"),
+            ("SELECT x AND day FROM t", "SELECT x AND day FROM t"),
+            ("SELECT 1 + year FROM t", "SELECT 1 + year FROM t"),
+            (
+                "SELECT INTERVAL 1 DAY FROM t",
+                "SELECT INTERVAL 1 DAY FROM t",
+            ),
+            (
+                "SELECT x + INTERVAL 1 DAY FROM t",
+                "SELECT x + INTERVAL 1 DAY FROM t",
+            ),
+        ] {
+            assert_eq!(temporal_aliases(sql).unwrap(), expected, "{sql}");
+        }
+    }
 }

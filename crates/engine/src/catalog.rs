@@ -419,8 +419,14 @@ impl Engine {
             let query = v["view"]["query"]
                 .as_str()
                 .ok_or_else(|| Error::Invalid("missing view query".into()))?;
-            let (query, _) = googlesql::translate(p, Some(d), query)
-                .map_err(|e| Error::InvalidQuery(e.into()))?;
+            let (query, _) = crate::frontend::Binder {
+                engine: self,
+                db: None,
+                project: p,
+                dataset: Some(d),
+                config: &json!({}),
+            }
+            .bind(query)?;
             format!("CREATE VIEW {} AS {}", tbl(p, d, &t), query)
         } else if empty || external {
             if external {
@@ -842,8 +848,14 @@ impl Engine {
                         .as_str()
                         .ok_or_else(|| Error::Invalid("missing view query".into()))?;
                     let original_query = query;
-                    let (query, _) = googlesql::translate(p, Some(d), query)
-                        .map_err(|e| Error::InvalidQuery(e.into()))?;
+                    let (query, _) = crate::frontend::Binder {
+                        engine: self,
+                        db: Some(&db),
+                        project: p,
+                        dataset: Some(d),
+                        config: &json!({}),
+                    }
+                    .bind(query)?;
                     db.execute_batch(&format!(
                         "CREATE OR REPLACE VIEW {} AS {}",
                         tbl(p, d, t),

@@ -236,3 +236,35 @@ fn pivot_sum_union_input_and_explicit_expression_values_keep_types() {
     let sql = "SELECT * FROM (SELECT 'a' AS k, 9223372036854775807 AS v UNION ALL SELECT 'a', 1) PIVOT(SUM(v) FOR k IN ('a'))";
     assert!(e.query("p", sql, &json!({})).is_err());
 }
+
+#[test]
+fn pivot_cte_preserves_aggregate_types() {
+    let e = Engine::open(None).unwrap();
+    for (value, expected, typ) in [
+        ("42", json!(42), "INTEGER"),
+        ("NUMERIC '1.25'", json!("1.250000000"), "NUMERIC"),
+        ("CAST(1.5 AS FLOAT64)", json!(1.5), "FLOAT"),
+    ] {
+        let sql = format!(
+            "WITH sales AS (SELECT 'a' k, {value} v), p AS (SELECT * FROM sales PIVOT(SUM(v) FOR k IN ('a','b'))) SELECT * FROM p"
+        );
+        let result = e.query("p", &sql, &json!({})).unwrap();
+        assert_eq!(result.rows, vec![json!({"a":expected,"b":null})], "{sql}");
+        assert_eq!(result.schema["fields"][0]["type"], typ, "{sql}");
+        assert_eq!(result.schema["fields"][1]["type"], typ, "{sql}");
+    }
+}
+
+#[test]
+fn pivot_cte_temporal_alias_and_scope() {
+    let e = Engine::open(None).unwrap();
+    let sql = "WITH sales AS (SELECT 'q1' quarter, 10 amount UNION ALL SELECT 'q2',15), p AS (SELECT * FROM sales PIVOT(SUM(amount) FOR quarter IN ('q1','q2'))) SELECT q1, q2 FROM p";
+    let result = e.query("p", sql, &json!({})).unwrap();
+    assert_eq!(result.rows, vec![json!({"q1":10,"q2":15})]);
+    assert_eq!(result.schema["fields"][0]["type"], "INTEGER");
+    assert_eq!(result.schema["fields"][1]["type"], "INTEGER");
+    let shadowed = "WITH sales AS (SELECT 'a' k, 7 v) SELECT * FROM (WITH sales AS (SELECT 'a' k, NUMERIC '1.25' v) SELECT * FROM sales PIVOT(SUM(v) FOR k IN ('a')))";
+    let result = e.query("p", shadowed, &json!({})).unwrap();
+    assert_eq!(result.rows, vec![json!({"a":"1.250000000"})]);
+    assert_eq!(result.schema["fields"][0]["type"], "NUMERIC");
+}

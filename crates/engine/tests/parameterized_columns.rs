@@ -465,6 +465,28 @@ fn nested_and_repeated_parameterized_numeric_writes() {
         .unwrap();
     assert_eq!(r.schema["fields"][0]["type"], "NUMERIC");
     assert_eq!(r.rows[0]["x"], "2.260000000");
+    e.query(
+        "p",
+        "INSERT INTO `p.d.nested` VALUES (STRUCT(-1.125 AS renamed), [0])",
+        &json!({}),
+    )
+    .unwrap();
+    let r = e
+        .query(
+            "p",
+            "SELECT r.x AS x FROM `p.d.nested` WHERE r.x < 0",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(r.rows, vec![json!({"x":"-1.13"})]);
+    assert!(
+        e.query(
+            "p",
+            "INSERT INTO `p.d.nested` VALUES (STRUCT('1.125' AS x), [])",
+            &json!({})
+        )
+        .is_err()
+    );
     let mut changed = schema.clone();
     changed["fields"][0]["fields"][0]["scale"] = json!("1");
     assert!(

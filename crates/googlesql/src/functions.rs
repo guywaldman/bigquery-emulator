@@ -320,19 +320,10 @@ pub(crate) fn collated_affix(
         [left, right, replacement] => (left, right, Some(replacement)),
         _ => return None,
     };
-    let first = unwrap_collation(left);
-    let second = unwrap_collation(right);
-    if first.is_none() && second.is_none() {
-        return None;
-    }
-    if let (Some((_, a)), Some((_, b))) = (&first, &second)
-        && !a.eq_ignore_ascii_case(b)
-    {
-        return Some(Err("Conflicting collations"));
-    }
-    let spec = first.as_ref().or(second.as_ref()).unwrap().1.clone();
-    let a = first.map_or_else(|| left.clone(), |(value, _)| value);
-    let b = second.map_or_else(|| right.clone(), |(value, _)| value);
+    let (a, b, spec) = match collated_pair(left, right)? {
+        Ok(values) => values,
+        Err(error) => return Some(Err(error)),
+    };
     let extra = replacement.map_or_else(String::new, |value| format!(", {value}"));
     Some(Ok(format!(
         "bq_collated_{}({a}, {b}{extra}, {spec})",
@@ -341,12 +332,25 @@ pub(crate) fn collated_affix(
 }
 
 pub(crate) fn collated_instr(args: &[String]) -> Option<Result<String, &'static str>> {
-    let (left, right, position, occurrence) = match args {
-        [a, b] => (a, b, "1", "1"),
-        [a, b, p] => (a, b, p.as_str(), "1"),
-        [a, b, p, n] => (a, b, p.as_str(), n.as_str()),
-        _ => return None,
+    let Instr {
+        value: left,
+        pattern: right,
+        position,
+        occurrence,
+    } = Instr::parse(args)?;
+    let (value, pattern, spec) = match collated_pair(left, right)? {
+        Ok(values) => values,
+        Err(error) => return Some(Err(error)),
     };
+    Some(Ok(format!(
+        "bq_collated_instr({value}, {pattern}, {position}, {occurrence}, {spec})"
+    )))
+}
+
+fn collated_pair(
+    left: &str,
+    right: &str,
+) -> Option<Result<(String, String, String), &'static str>> {
     let first = unwrap_collation(left);
     let second = unwrap_collation(right);
     if first.is_none() && second.is_none() {
@@ -358,9 +362,7 @@ pub(crate) fn collated_instr(args: &[String]) -> Option<Result<String, &'static 
         return Some(Err("Conflicting collations"));
     }
     let spec = first.as_ref().or(second.as_ref()).unwrap().1.clone();
-    let value = first.map_or_else(|| left.clone(), |(value, _)| value);
-    let pattern = second.map_or_else(|| right.clone(), |(value, _)| value);
-    Some(Ok(format!(
-        "bq_collated_instr({value}, {pattern}, {position}, {occurrence}, {spec})"
-    )))
+    let left = first.map_or_else(|| left.into(), |(value, _)| value);
+    let right = second.map_or_else(|| right.into(), |(value, _)| value);
+    Some(Ok((left, right, spec)))
 }

@@ -275,52 +275,30 @@ fn operators(chars: &[char]) -> Result<Vec<Op>, &'static str> {
             .get(next_index)
             .filter(|w| w.depth == 0 && gap(chars, previous, w))
         {
-            if next.word == "CORRESPONDING" {
-                corresponding = true;
-                end = next.end;
-                if let Some(by) = words
-                    .get(next_index + 1)
-                    .filter(|w| w.depth == 0 && w.word == "BY" && gap(chars, next, w))
-                {
-                    let mut open = by.end;
-                    while chars.get(open).is_some_and(|c| c.is_whitespace()) {
-                        open += 1;
-                    }
-                    if chars.get(open) != Some(&'(') {
-                        return Ok(Vec::new());
-                    }
-                    let (fields, close) = function_args(chars, open)?;
-                    let mut parsed: Vec<String> = Vec::new();
-                    for f in fields {
-                        let Some(name) = identifier(&f) else {
-                            return Ok(Vec::new());
-                        };
-                        if parsed.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
-                            return Err("duplicate CORRESPONDING column");
-                        }
-                        parsed.push(name);
-                    }
-                    if parsed.is_empty() {
-                        return Err("empty CORRESPONDING column list");
-                    }
-                    names = Some(parsed);
-                    end = close;
-                }
-            } else if next.word == "BY"
-                && let Some(name) = words
+            let marker = if next.word == "CORRESPONDING" {
+                Some((next, "BY", "CORRESPONDING"))
+            } else if next.word == "BY" {
+                words
                     .get(next_index + 1)
                     .filter(|w| w.depth == 0 && w.word == "NAME" && gap(chars, next, w))
-            {
+                    .map(|name| {
+                        if mode.is_empty() {
+                            mode = "STRICT".into();
+                        }
+                        next_index += 1;
+                        (name, "ON", "BY NAME")
+                    })
+            } else {
+                None
+            };
+            if let Some((marker, list_keyword, syntax)) = marker {
                 corresponding = true;
-                end = name.end;
-                if mode.is_empty() {
-                    mode = "STRICT".into();
-                }
-                if let Some(on) = words
-                    .get(next_index + 2)
-                    .filter(|w| w.depth == 0 && w.word == "ON" && gap(chars, name, w))
+                end = marker.end;
+                if let Some(list) = words
+                    .get(next_index + 1)
+                    .filter(|w| w.depth == 0 && w.word == list_keyword && gap(chars, marker, w))
                 {
-                    let mut open = on.end;
+                    let mut open = list.end;
                     while chars.get(open).is_some_and(|c| c.is_whitespace()) {
                         open += 1;
                     }
@@ -329,17 +307,25 @@ fn operators(chars: &[char]) -> Result<Vec<Op>, &'static str> {
                     }
                     let (fields, close) = function_args(chars, open)?;
                     let mut parsed: Vec<String> = Vec::new();
-                    for f in fields {
-                        let Some(name) = identifier(&f) else {
+                    for field in fields {
+                        let Some(name) = identifier(&field) else {
                             return Ok(Vec::new());
                         };
                         if parsed.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
-                            return Err("duplicate BY NAME column");
+                            return Err(if syntax == "BY NAME" {
+                                "duplicate BY NAME column"
+                            } else {
+                                "duplicate CORRESPONDING column"
+                            });
                         }
                         parsed.push(name);
                     }
                     if parsed.is_empty() {
-                        return Err("empty BY NAME column list");
+                        return Err(if syntax == "BY NAME" {
+                            "empty BY NAME column list"
+                        } else {
+                            "empty CORRESPONDING column list"
+                        });
                     }
                     names = Some(parsed);
                     end = close;
@@ -656,135 +642,86 @@ fn rewrite_inner(sql: &str, depth: usize) -> Result<alloc::borrow::Cow<'_, str>,
 fn fallback(sql: &str) -> Result<Option<String>, &'static str> {
     let chars: Vec<char> = sql.chars().collect();
     let words = tokens(&chars)?;
-    let adjacent = |a: &Token, b: &Token| gap(&chars, a, b);
+    let ops = operators(&chars)?;
+    let full_union = |op: &&Op| op.corresponding && op.mode == "FULL" && op.kind == "UNION";
     if words
         .first()
         .is_some_and(|w| w.word == "SELECT" && w.depth == 0)
-        && words
-            .iter()
-            .filter(|w| w.depth == 0 && matches!(w.word.as_str(), "UNION" | "INTERSECT" | "EXCEPT"))
-            .count()
-            == 1
+        && ops.len() == 1
         && !words
             .iter()
             .any(|w| w.depth == 0 && matches!(w.word.as_str(), "ORDER" | "LIMIT" | "OFFSET"))
+        && let Some(op) = ops.iter().filter(full_union).find(|op| op.names.is_some())
     {
-        for index in 0..words.len().saturating_sub(4) {
-            let w = &words[index..];
-            if w[0].depth != 0
-                || w[0].word != "FULL"
-                || w[1].word != "UNION"
-                || !matches!(w[2].word.as_str(), "ALL" | "DISTINCT")
-                || !w[..5].windows(2).all(|pair| adjacent(&pair[0], &pair[1]))
-            {
-                continue;
-            }
-            let end_word = if w[3].word == "CORRESPONDING" && w[4].word == "BY" {
-                4
-            } else if w[3].word == "BY"
-                && w[4].word == "NAME"
-                && w.get(5)
-                    .is_some_and(|next| next.word == "ON" && adjacent(&w[4], next))
-            {
-                5
-            } else {
-                continue;
-            };
-            let mut open = w[end_word].end;
-            while chars.get(open).is_some_and(|c| c.is_whitespace()) {
-                open += 1;
-            }
-            if chars.get(open) != Some(&'(') {
-                continue;
-            }
-            let (fields, end) = function_args(&chars, open)?;
-            if fields.is_empty() {
-                return Err("empty CORRESPONDING column list");
-            }
-            let mut names = Vec::new();
-            for field in &fields {
-                let field = field.trim();
-                let name = field
-                    .strip_prefix('`')
-                    .and_then(|v| v.strip_suffix('`'))
-                    .unwrap_or(field);
-                if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                    return Err("invalid CORRESPONDING column name");
-                }
-                if names.iter().any(|v: &String| v.eq_ignore_ascii_case(name)) {
-                    return Err("duplicate CORRESPONDING column name");
-                }
-                names.push(name.to_string());
-            }
-            let prefix: String = chars[..w[0].start].iter().collect();
-            let suffix: String = chars[end..].iter().collect();
-            let suffix = suffix.trim().trim_end_matches(';').trim_end();
-            let projection = names
-                .iter()
-                .map(|n| alloc::format!("`{n}`"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let distinct = if w[2].word == "DISTINCT" {
-                "DISTINCT "
-            } else {
-                ""
-            };
-            return Ok(Some(alloc::format!(
-                "SELECT {distinct}{projection} FROM ({prefix} UNION ALL BY NAME {suffix}) AS __bq_corresponding"
-            )));
-        }
+        let names = op.names.as_ref().unwrap();
+        let prefix: String = chars[..op.start].iter().collect();
+        let suffix: String = chars[op.end..].iter().collect();
+        let suffix = suffix.trim().trim_end_matches(';').trim_end();
+        let projection = names
+            .iter()
+            .map(|name| quote(name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let distinct = if op.quantifier == "DISTINCT" {
+            "DISTINCT "
+        } else {
+            ""
+        };
+        return Ok(Some(format!(
+            "SELECT {distinct}{projection} FROM ({prefix} UNION ALL BY NAME {suffix}) AS __bq_corresponding"
+        )));
     }
     let mut output = String::new();
     let mut cursor = 0;
-    let mut index = 0;
-    while index + 3 < words.len() {
-        let w = &words[index..];
-        if w[0].word == "FULL"
-            && w[1].word == "UNION"
-            && matches!(w[2].word.as_str(), "ALL" | "DISTINCT")
-            && adjacent(&w[0], &w[1])
-            && adjacent(&w[1], &w[2])
-            && adjacent(&w[2], &w[3])
-        {
-            let modifier_end = if w[3].word == "CORRESPONDING" {
-                if w.get(4)
-                    .is_some_and(|next| next.word == "BY" && adjacent(&w[3], next))
-                {
-                    None
-                } else {
-                    Some(3)
-                }
-            } else if w[3].word == "BY"
-                && w.get(4)
-                    .is_some_and(|next| next.word == "NAME" && adjacent(&w[3], next))
-            {
-                if w.get(5)
-                    .is_some_and(|next| next.word == "ON" && adjacent(&w[4], next))
-                {
-                    None
-                } else {
-                    Some(4)
-                }
-            } else {
-                None
-            };
-            if let Some(last) = modifier_end {
-                output.extend(chars[cursor..w[0].start].iter());
-                output.push_str(if w[2].word == "ALL" {
-                    "UNION ALL BY NAME"
-                } else {
-                    "UNION BY NAME"
-                });
-                cursor = w[last].end;
-                index += last + 1;
-                continue;
-            }
-        }
-        index += 1;
+    for op in ops
+        .iter()
+        .filter(full_union)
+        .filter(|op| op.names.is_none())
+    {
+        output.extend(chars[cursor..op.start].iter());
+        output.push_str(if op.quantifier == "ALL" {
+            "UNION ALL BY NAME"
+        } else {
+            "UNION BY NAME"
+        });
+        cursor = op.end;
     }
     if cursor == 0 {
         return Ok(None);
     }
     output.extend(chars[cursor..].iter());
     Ok(Some(output))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fallback;
+
+    #[test]
+    fn unresolved_full_union_uses_native_name_matching() {
+        assert_eq!(
+            fallback("SELECT * FROM a FULL UNION ALL CORRESPONDING SELECT * FROM b")
+                .unwrap()
+                .as_deref(),
+            Some("SELECT * FROM a UNION ALL BY NAME SELECT * FROM b")
+        );
+        assert_eq!(
+            fallback("SELECT * FROM a FULL UNION DISTINCT CORRESPONDING BY (b,a) SELECT * FROM b")
+                .unwrap()
+                .as_deref(),
+            Some(
+                "SELECT DISTINCT `b`, `a` FROM (SELECT * FROM a  UNION ALL BY NAME SELECT * FROM b) AS __bq_corresponding"
+            )
+        );
+        assert_eq!(
+            fallback("SELECT * FROM a FULL /* mode */ UNION ALL BY NAME SELECT * FROM b FULL UNION DISTINCT CORRESPONDING SELECT * FROM c")
+                .unwrap().as_deref(),
+            Some("SELECT * FROM a UNION ALL BY NAME SELECT * FROM b UNION BY NAME SELECT * FROM c")
+        );
+        assert!(
+            fallback("SELECT * FROM a UNION ALL BY NAME SELECT * FROM b")
+                .unwrap()
+                .is_none()
+        );
+    }
 }

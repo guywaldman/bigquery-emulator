@@ -1,400 +1,67 @@
 use super::*;
 
-#[derive(Debug)]
-enum Statement {
-    Sql(String),
-    Declare {
-        names: Vec<String>,
-        typ: Option<String>,
-        default: Option<String>,
-    },
-    Set {
-        names: Vec<String>,
-        values: Vec<String>,
-    },
-    SetTimeZone(String),
-    If {
-        branches: Vec<(String, Vec<Statement>)>,
-        otherwise: Vec<Statement>,
-    },
-    Case {
-        value: Option<String>,
-        branches: Vec<(String, Vec<Statement>)>,
-        otherwise: Option<Vec<Statement>>,
-    },
-    While(String, Vec<Statement>),
-    Loop(Vec<Statement>),
-    Repeat(Vec<Statement>, String),
-    For(String, String, Vec<Statement>),
-    Block(Vec<Statement>, Vec<Statement>),
-    Break,
-    Continue,
-    Execute {
-        expression: String,
-        into: Vec<String>,
-        using: Vec<(String, Option<String>)>,
-    },
+use bigquerysql::ast::{Expr, StatementKind as K, StatementList};
+
+fn text(sql: &str, span: bigquerysql::Span) -> &str {
+    sql[span.start..span.end].trim()
 }
 
-struct Parser<'a> {
-    sql: &'a str,
-    tokens: Vec<lex::Token>,
-    pos: usize,
-    depth: usize,
+fn names(items: &bigquerysql::ast::IdentifierList) -> Vec<String> {
+    items.names.iter().map(|n| n.name.clone()).collect()
 }
-impl<'a> Parser<'a> {
-    fn new(sql: &'a str) -> Self {
-        Self {
-            sql,
-            tokens: lex::tokens(sql, true),
-            pos: 0,
-            depth: 0,
-        }
+
+fn validate_script(items: &StatementList, depth: usize) -> Result<()> {
+    if depth >= 50 {
+        return Err(Error::InvalidQuery("Script nesting limit exceeded".into()));
     }
-    fn is(&self, word: &str) -> bool {
-        self.tokens.get(self.pos).is_some_and(|t| t.keyword(word))
+    if items.len() > 10_000 {
+        return Err(Error::InvalidQuery("Script is too large".into()));
     }
-    fn eat(&mut self, word: &str) -> Result<()> {
-        if self.is(word) {
-            self.pos += 1;
-            Ok(())
-        } else {
-            Err(Error::InvalidQuery(format!("Expected {word}")))
-        }
-    }
-    fn text(&self, start: usize, end: usize) -> String {
-        if start == end {
-            String::new()
-        } else {
-            self.sql[self.tokens[start].start..self.tokens[end - 1].end]
-                .trim()
-                .to_owned()
-        }
-    }
-    fn name(&mut self) -> Result<String> {
-        let token = self
-            .tokens
-            .get(self.pos)
-            .ok_or_else(|| Error::InvalidQuery("Expected identifier".into()))?;
-        if token.text.is_empty()
-            || !token
-                .text
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            || !token
-                .text
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
-            return Err(Error::InvalidQuery("Invalid identifier".into()));
-        }
-        self.pos += 1;
-        Ok(token.text.clone())
-    }
-    fn until(&mut self, stop: &[&str]) -> Result<String> {
-        let start = self.pos;
-        let mut depth = 0usize;
-        while let Some(token) = self.tokens.get(self.pos) {
-            if !token.quoted {
-                if depth == 0
-                    && stop
-                        .iter()
-                        .any(|word| token.text.eq_ignore_ascii_case(word))
-                {
-                    break;
-                }
-                if token.text == "(" || token.text == "[" {
-                    depth += 1;
-                } else if token.text == ")" || token.text == "]" {
-                    depth = depth.saturating_sub(1);
-                }
-            }
-            self.pos += 1;
-        }
-        if self.pos == start {
-            return Err(Error::InvalidQuery("Expected expression".into()));
-        }
-        Ok(self.text(start, self.pos))
-    }
-    fn sequence(&mut self, stop: &[&str]) -> Result<Vec<Statement>> {
-        if self.depth >= 50 {
-            return Err(Error::InvalidQuery("Script nesting limit exceeded".into()));
-        }
-        self.depth += 1;
-        let parsed = (|| {
-            let mut result = Vec::new();
-            while self.pos < self.tokens.len() && !stop.iter().any(|word| self.is(word)) {
-                if self.is(";") {
-                    self.pos += 1;
-                    continue;
-                }
-                result.push(self.statement()?);
-                if result.len() > 10_000 {
-                    return Err(Error::InvalidQuery("Script is too large".into()));
-                }
-            }
-            Ok(result)
-        })();
-        self.depth -= 1;
-        parsed
-    }
-    fn statement(&mut self) -> Result<Statement> {
-        if self.is("DECLARE") {
-            self.pos += 1;
-            let mut names = vec![self.name()?];
-            while self.is(",") {
-                self.pos += 1;
-                names.push(self.name()?);
-            }
-            let start = self.pos;
-            while self.pos < self.tokens.len() && !self.is("DEFAULT") && !self.is(";") {
-                self.pos += 1;
-            }
-            let typ = (start != self.pos).then(|| self.text(start, self.pos));
-            let default = if self.is("DEFAULT") {
-                self.pos += 1;
-                Some(self.until(&[";"])?)
-            } else {
-                None
-            };
-            if typ.is_none() && default.is_none() {
-                return Err(Error::InvalidQuery(
-                    "DECLARE requires a type or default".into(),
-                ));
-            }
-            self.eat(";")?;
-            return Ok(Statement::Declare {
-                names,
-                typ,
-                default,
-            });
-        }
-        if self.is("SET") {
-            self.pos += 1;
-            if self.is("@") {
-                self.eat("@")?;
-                self.eat("@")?;
-                if !self.name()?.eq_ignore_ascii_case("time_zone") {
-                    return Err(Error::InvalidQuery("Unknown system variable".into()));
-                }
-                self.eat("=")?;
-                let value = self.until(&[";"])?;
-                if self.pos < self.tokens.len() {
-                    self.eat(";")?;
-                }
-                return Ok(Statement::SetTimeZone(value));
-            }
-            let tuple = self.is("(");
-            if tuple {
-                self.pos += 1;
-            }
-            let mut names = vec![self.name()?];
-            while self.is(",") {
-                self.pos += 1;
-                names.push(self.name()?);
-            }
-            if tuple {
-                self.eat(")")?;
-            }
-            self.eat("=")?;
-            let mut values = Vec::new();
-            if tuple {
-                self.eat("(")?;
-                loop {
-                    values.push(self.until(&[",", ")"])?);
-                    if self.is(",") {
-                        self.pos += 1;
-                    } else {
-                        break;
+    let nested = |items: &StatementList| validate_script(items, depth + 1);
+    for statement in items {
+        match &statement.kind {
+            K::If(s) => {
+                nested(&s.then_list)?;
+                if let Some(clauses) = &s.elseif_clauses {
+                    for c in &clauses.clauses {
+                        nested(&c.statements)?;
                     }
                 }
-                self.eat(")")?;
-            } else {
-                values.push(self.until(&[";"])?);
-            }
-            self.eat(";")?;
-            if names.len() != values.len() {
-                return Err(Error::InvalidQuery("Assignment arity mismatch".into()));
-            }
-            return Ok(Statement::Set { names, values });
-        }
-        if self.is("IF") {
-            self.pos += 1;
-            let mut branches = Vec::new();
-            loop {
-                let cond = self.until(&["THEN"])?;
-                self.eat("THEN")?;
-                let body = self.sequence(&["ELSEIF", "ELSE", "END"])?;
-                branches.push((cond, body));
-                if self.is("ELSEIF") {
-                    self.pos += 1;
-                } else {
-                    break;
+                if let Some(body) = &s.else_list {
+                    nested(body)?;
                 }
             }
-            let otherwise = if self.is("ELSE") {
-                self.pos += 1;
-                self.sequence(&["END"])?
-            } else {
-                Vec::new()
-            };
-            self.eat("END")?;
-            self.eat("IF")?;
-            self.eat(";")?;
-            return Ok(Statement::If {
-                branches,
-                otherwise,
-            });
-        }
-        if self.is("CASE") {
-            self.pos += 1;
-            let value = if self.is("WHEN") {
-                None
-            } else {
-                Some(self.until(&["WHEN"])?)
-            };
-            let mut branches = Vec::new();
-            while self.is("WHEN") {
-                self.pos += 1;
-                let expr = self.until(&["THEN"])?;
-                self.eat("THEN")?;
-                let body = self.sequence(&["WHEN", "ELSE", "END"])?;
-                branches.push((expr, body));
-            }
-            let otherwise = if self.is("ELSE") {
-                self.pos += 1;
-                Some(self.sequence(&["END"])?)
-            } else {
-                None
-            };
-            self.eat("END")?;
-            self.eat("CASE")?;
-            self.eat(";")?;
-            return Ok(Statement::Case {
-                value,
-                branches,
-                otherwise,
-            });
-        }
-        if self.is("WHILE") {
-            self.pos += 1;
-            let condition = self.until(&["DO"])?;
-            self.eat("DO")?;
-            let body = self.sequence(&["END"])?;
-            self.eat("END")?;
-            self.eat("WHILE")?;
-            self.eat(";")?;
-            return Ok(Statement::While(condition, body));
-        }
-        if self.is("LOOP") {
-            self.pos += 1;
-            let body = self.sequence(&["END"])?;
-            self.eat("END")?;
-            self.eat("LOOP")?;
-            self.eat(";")?;
-            return Ok(Statement::Loop(body));
-        }
-        if self.is("REPEAT") {
-            self.pos += 1;
-            let body = self.sequence(&["UNTIL"])?;
-            self.eat("UNTIL")?;
-            let condition = self.until(&["END"])?;
-            self.eat("END")?;
-            self.eat("REPEAT")?;
-            self.eat(";")?;
-            return Ok(Statement::Repeat(body, condition));
-        }
-        if self.is("FOR") {
-            self.pos += 1;
-            let name = self.name()?;
-            self.eat("IN")?;
-            self.eat("(")?;
-            let query = self.until(&[")"])?;
-            self.eat(")")?;
-            self.eat("DO")?;
-            let body = self.sequence(&["END"])?;
-            self.eat("END")?;
-            self.eat("FOR")?;
-            self.eat(";")?;
-            return Ok(Statement::For(name, query, body));
-        }
-        if self.is("BEGIN")
-            && !self
-                .tokens
-                .get(self.pos + 1)
-                .is_some_and(|t| t.text.eq_ignore_ascii_case("TRANSACTION"))
-        {
-            self.pos += 1;
-            let body = self.sequence(&["EXCEPTION", "END"])?;
-            let handler = if self.is("EXCEPTION") {
-                self.pos += 1;
-                self.eat("WHEN")?;
-                self.eat("ERROR")?;
-                self.eat("THEN")?;
-                self.sequence(&["END"])?
-            } else {
-                Vec::new()
-            };
-            self.eat("END")?;
-            self.eat(";")?;
-            return Ok(Statement::Block(body, handler));
-        }
-        if self.is("BREAK") || self.is("LEAVE") {
-            self.pos += 1;
-            self.eat(";")?;
-            return Ok(Statement::Break);
-        }
-        if self.is("CONTINUE") || self.is("ITERATE") {
-            self.pos += 1;
-            self.eat(";")?;
-            return Ok(Statement::Continue);
-        }
-        if self.is("EXECUTE") {
-            self.pos += 1;
-            self.eat("IMMEDIATE")?;
-            let expression = self.until(&["INTO", "USING", ";"])?;
-            let mut into = Vec::new();
-            if self.is("INTO") {
-                self.pos += 1;
-                into.push(self.name()?);
-                while self.is(",") {
-                    self.pos += 1;
-                    into.push(self.name()?);
+            K::Case(s) => {
+                for c in &s.when_then.clauses {
+                    nested(&c.statements)?;
+                }
+                if let Some(body) = &s.else_list {
+                    nested(body)?;
                 }
             }
-            let mut using = Vec::new();
-            if self.is("USING") {
-                self.pos += 1;
-                loop {
-                    let expr = self.until(&["AS", ",", ";"])?;
-                    let alias = if self.is("AS") {
-                        self.pos += 1;
-                        Some(self.name()?)
-                    } else {
-                        None
-                    };
-                    using.push((expr, alias));
-                    if self.is(",") {
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
+            K::While(s) if s.label.is_none() => nested(&s.statements)?,
+            K::Repeat(s) if s.label.is_none() => nested(&s.statements)?,
+            K::ForIn(s) if s.label.is_none() => nested(&s.statements)?,
+            K::BeginEndBlock(s) if s.label.is_none() => {
+                nested(&s.statements)?;
+                if let Some(h) = &s.handlers {
+                    nested(&h.handler.statements)?;
                 }
             }
-            self.eat(";")?;
-            return Ok(Statement::Execute {
-                expression,
-                into,
-                using,
-            });
+            K::Break(s) if s.label.is_none() => {}
+            K::Continue(s) if s.label.is_none() => {}
+            K::While(_)
+            | K::Repeat(_)
+            | K::ForIn(_)
+            | K::BeginEndBlock(_)
+            | K::Break(_)
+            | K::Continue(_) => {
+                return Err(Error::InvalidQuery("Script labels are unsupported".into()));
+            }
+            _ => {}
         }
-        let sql = self.until(&[";"])?;
-        if self.is(";") {
-            self.pos += 1;
-        }
-        Ok(Statement::Sql(sql))
     }
+    Ok(())
 }
 
 #[derive(PartialEq, Eq)]
@@ -405,6 +72,7 @@ enum Flow {
 }
 struct Runner<'a> {
     engine: &'a Engine,
+    source: &'a str,
     db: &'a Connection,
     project: &'a str,
     default: Option<&'a str>,
@@ -877,7 +545,18 @@ impl Runner<'_> {
         let project = config["defaultDataset"]["projectId"]
             .as_str()
             .unwrap_or(self.project);
-        let (mut native, values) = bind_sql(project, self.default, &source, config)?;
+        let frontend::QueryPreparation {
+            sql: mut native,
+            values,
+            ..
+        } = (frontend::Binder {
+            engine: self.engine,
+            db: Some(self.db),
+            project,
+            dataset: self.default,
+            config,
+        })
+        .prepare(&source, true)?;
         for (marker, name, session) in mapping {
             let name = if session {
                 format!("temp.main.{}", googlesql::ident(&name))
@@ -1020,16 +699,15 @@ impl Runner<'_> {
                     if candidate {
                         let end_byte = tokens.get(source_end).map_or(sql.len(), |t| t.start);
                         let source = &sql[tokens[from].end..end_byte];
-                        let prefix = if level == 0
-                            && sql[..token.start]
-                                .trim_start()
-                                .get(..4)
-                                .is_some_and(|w| w.eq_ignore_ascii_case("WITH"))
-                        {
-                            &sql[..token.start]
-                        } else {
-                            ""
-                        };
+                        let with = (0..start)
+                            .rev()
+                            .take_while(|&i| depths[i] >= level)
+                            .find(|&i| {
+                                depths[i] == level
+                                    && (tokens[i].keyword("WITH") || tokens[i].keyword("SELECT"))
+                            })
+                            .filter(|&i| tokens[i].keyword("WITH"));
+                        let prefix = with.map_or("", |i| &sql[tokens[i].start..token.start]);
                         columns = self.source_columns(prefix, source)?;
                     }
                 }
@@ -1195,13 +873,37 @@ impl Runner<'_> {
         let (sql, values) = if rewrite {
             self.bind(source, config)?
         } else {
-            let (sql, values) = bind_sql(self.project, self.default, source, config)?;
+            let frontend::QueryPreparation { sql, values, .. } = (frontend::Binder {
+                engine: self.engine,
+                db: Some(self.db),
+                project: self.project,
+                dataset: self.default,
+                config,
+            })
+            .prepare(source, true)?;
             (wildcard::expand(self.db, sql)?, values)
         };
-        let mut stmt = self
-            .db
-            .prepare(&sql)
-            .map_err(|e| diagnostics::query(e, Some(source), self.project, self.default, "US"))?;
+        let retry;
+        let mut stmt = match self.db.prepare(&sql) {
+            Ok(stmt) => stmt,
+            Err(error) if lex::correlated_binding_error(&error.to_string()) => {
+                retry = lex::retry_correlated_binding(&sql).ok_or_else(|| {
+                    diagnostics::query(error, Some(source), self.project, self.default, "US")
+                })?;
+                self.db.prepare(&retry).map_err(|error| {
+                    diagnostics::query(error, Some(source), self.project, self.default, "US")
+                })?
+            }
+            Err(error) => {
+                return Err(diagnostics::query(
+                    error,
+                    Some(source),
+                    self.project,
+                    self.default,
+                    "US",
+                ));
+            }
+        };
         let logical_types: Vec<_> = (0..stmt.column_count())
             .map(|index| stmt.column_logical_type(index))
             .collect();
@@ -1372,7 +1074,7 @@ impl Runner<'_> {
             })
             .map_err(Into::into)
     }
-    fn scoped(&mut self, statements: &[Statement]) -> Result<Flow> {
+    fn scoped(&mut self, statements: &StatementList) -> Result<Flow> {
         self.scopes.push(Vec::new());
         let result = self.run(statements);
         for name in self.scopes.pop().unwrap().into_iter().rev() {
@@ -1439,7 +1141,18 @@ impl Runner<'_> {
             self.output = Some(self.execute_query_inner(&sql, &config, false)?);
             return Ok(());
         }
-        let (native, values) = bind_sql(self.project, self.default, &sql, &config)?;
+        let frontend::QueryPreparation {
+            sql: native,
+            values,
+            ..
+        } = (frontend::Binder {
+            engine: self.engine,
+            db: Some(self.db),
+            project: self.project,
+            dataset: self.default,
+            config: &config,
+        })
+        .prepare(&sql, true)?;
         let native = wildcard::expand(self.db, native)?;
         let temp = self.unique();
         self.db.execute(
@@ -1487,54 +1200,40 @@ impl Runner<'_> {
     }
     fn create_temp_function(
         &self,
-        sql: &str,
-        tokens: &[lex::Token],
-        aggregate: bool,
+        function: &bigquerysql::ast::CreateFunctionStatement,
     ) -> Result<()> {
-        let is = |i: usize, word: &str| tokens.get(i).is_some_and(|t| t.keyword(word));
-        let offset = usize::from(aggregate);
-        let name = tokens
-            .get(3 + offset)
-            .ok_or_else(|| Error::InvalidQuery("Missing function name".into()))?;
-        if !is(4 + offset, "(") {
-            return Err(Error::InvalidQuery("Invalid function arguments".into()));
-        }
-        let mut index = 5 + offset;
+        use bigquerysql::ast::{
+            FunctionBody, FunctionParameterType, ProcedureParameterMode, TemplatedTypeKind,
+        };
+        let [name] = function.declaration.name.names.as_slice() else {
+            return Err(Error::InvalidQuery("Invalid function name".into()));
+        };
         let mut arguments: Vec<(String, Option<String>)> = Vec::new();
-        while !is(index, ")") {
-            let argument = tokens
-                .get(index)
+        for arg in &function.declaration.parameters.parameters {
+            let name = arg
+                .name
+                .as_ref()
                 .ok_or_else(|| Error::InvalidQuery("Invalid function argument".into()))?;
-            if argument.quoted {
+            if self.source.as_bytes().get(name.span.start) == Some(&b'`')
+                || arg.alias.is_some()
+                || arg.default_value.is_some()
+                || arg.mode != ProcedureParameterMode::NotSet
+            {
                 return Err(Error::InvalidQuery("Invalid function argument".into()));
             }
-            let name = googlesql::ident(&argument.text);
-            index += 1;
-            let start = index;
-            let mut depth = 0usize;
-            while let Some(token) = tokens.get(index) {
-                if !token.quoted && depth == 0 && (token.text == "," || token.text == ")") {
-                    break;
-                }
-                if !token.quoted && (token.text == "<" || token.text == "(") {
-                    depth += 1;
-                }
-                if !token.quoted && (token.text == ">" || token.text == ")") {
-                    depth = depth.checked_sub(1).ok_or_else(|| {
-                        Error::InvalidQuery("Invalid function argument type".into())
-                    })?;
-                }
-                index += 1;
+            if arg.is_not_aggregate {
+                return Err(Error::InvalidQuery(
+                    "NOT AGGREGATE arguments are unsupported".into(),
+                ));
             }
-            if depth != 0 || index == start {
-                return Err(Error::InvalidQuery("Missing function argument type".into()));
-            }
-            let typ = sql[tokens[start].start..tokens[index - 1].end].trim();
-            let typ = if typ.eq_ignore_ascii_case("ANY TYPE") {
-                None
-            } else {
-                Some(typ.to_owned())
+            let typ = match &arg.ty {
+                FunctionParameterType::Simple(typ) => Some(text(self.source, typ.span).to_owned()),
+                FunctionParameterType::Templated(typ) if typ.kind == TemplatedTypeKind::AnyType => {
+                    None
+                }
+                _ => return Err(Error::InvalidQuery("Invalid function argument type".into())),
             };
+            let name = googlesql::ident(&name.name);
             if arguments
                 .iter()
                 .any(|(existing, _)| existing.eq_ignore_ascii_case(&name))
@@ -1542,32 +1241,13 @@ impl Runner<'_> {
                 return Err(Error::InvalidQuery("Duplicate function argument".into()));
             }
             arguments.push((name, typ));
-            if is(index, ",") {
-                index += 1;
-            } else if !is(index, ")") {
-                return Err(Error::InvalidQuery("Invalid function arguments".into()));
-            }
         }
-        index += 1;
-        let return_type = if is(index, "RETURNS") {
-            index += 1;
-            let start = index;
-            while index < tokens.len() && !is(index, "AS") {
-                index += 1;
-            }
-            if start == index {
-                return Err(Error::InvalidQuery("Missing function return type".into()));
-            }
-            Some(sql[tokens[start].start..tokens[index - 1].end].trim())
-        } else {
-            None
-        };
-        if !is(index, "AS")
-            || !is(index + 1, "(")
-            || !tokens.last().is_some_and(|t| !t.quoted && t.text == ")")
-        {
+        let return_type = function.returns.as_ref().map(|t| text(self.source, t.span));
+        let Some(FunctionBody::Sql(body)) = &function.body else {
             return Err(Error::InvalidQuery("Invalid function body".into()));
-        }
+        };
+        let body = text(self.source, body.expression.span());
+        let aggregate = function.is_aggregate;
         if aggregate {
             if arguments.iter().any(|(_, typ)| {
                 typ.as_ref()
@@ -1577,7 +1257,7 @@ impl Runner<'_> {
                     "NOT AGGREGATE arguments are unsupported".into(),
                 ));
             }
-            let body = sql[tokens[index + 1].end..tokens.last().unwrap().start].to_owned();
+            let body = body.to_owned();
             let body_tokens = lex::tokens(&body, true);
             let allowed = ["SUM", "AVG", "MIN", "MAX", "COUNT"];
             if body_tokens.len() < 3
@@ -1688,7 +1368,7 @@ impl Runner<'_> {
             };
             let body = format!("{}({inner})", &body[..translated[open].start]);
             return self.finish_temp_function(
-                &name.text,
+                &name.name,
                 &arguments,
                 body,
                 return_type,
@@ -1696,7 +1376,7 @@ impl Runner<'_> {
                 false,
             );
         }
-        let mut body = sql[tokens[index + 1].end..tokens.last().unwrap().start].to_owned();
+        let mut body = body.to_owned();
         let body_tokens = lex::tokens(&body, true);
         let has_subquery = body_tokens.iter().any(|t| t.keyword("SELECT"));
         let mut ranges = Vec::new();
@@ -1803,7 +1483,7 @@ impl Runner<'_> {
             ));
         }
         self.finish_temp_function(
-            &name.text,
+            &name.name,
             &arguments,
             body,
             return_type,
@@ -1903,64 +1583,77 @@ impl Runner<'_> {
         }
         Ok(())
     }
-    fn run(&mut self, statements: &[Statement]) -> Result<Flow> {
+    fn run(&mut self, statements: &StatementList) -> Result<Flow> {
+        let source = self.source;
+        let expr = |e: &Expr| text(source, e.span()).to_owned();
         for statement in statements {
             self.tick()?;
-            match statement {
-                Statement::Declare {
-                    names,
-                    typ,
-                    default,
-                } => self.declare(names, typ, default)?,
-                Statement::Set { names, values } => self.assign(names, values)?,
-                Statement::SetTimeZone(value) => {
-                    let zone = self.string(value)?;
+            match &statement.kind {
+                K::VariableDeclaration(s) => self.declare(
+                    &names(&s.names),
+                    &s.ty.as_ref().map(|t| text(source, t.span).to_owned()),
+                    &s.default.as_ref().map(&expr),
+                )?,
+                K::SingleAssignment(s) => {
+                    self.assign(&[s.variable.name.clone()], &[expr(&s.value)])?
+                }
+                K::AssignmentFromStruct(s) => {
+                    let Expr::StructConstructorWithParens { fields, .. } = &s.value else {
+                        return Err(Error::InvalidQuery("Assignment arity mismatch".into()));
+                    };
+                    let names = names(&s.variables);
+                    if names.len() != fields.len() {
+                        return Err(Error::InvalidQuery("Assignment arity mismatch".into()));
+                    }
+                    self.assign(&names, &fields.iter().map(&expr).collect::<Vec<_>>())?;
+                }
+                K::SystemVariableAssignment(s) => {
+                    if !expr(&s.variable).eq_ignore_ascii_case("@@time_zone") {
+                        return Err(Error::InvalidQuery("Unknown system variable".into()));
+                    }
+                    let zone = self.string(&expr(&s.value))?;
                     if !temporal::valid_time_zone(&zone) {
                         return Err(Error::Invalid("Invalid time zone".into()));
                     }
                     self.db
                         .execute("SET VARIABLE __bq_time_zone = ?", [&zone])?;
                 }
-                Statement::If {
-                    branches,
-                    otherwise,
-                } => {
-                    let mut selected = otherwise.as_slice();
-                    for (condition, body) in branches {
-                        if self.boolean(condition)? {
-                            selected = body;
-                            break;
+                K::If(s) => {
+                    let mut selected = s.else_list.as_ref();
+                    if self.boolean(&expr(&s.condition))? {
+                        selected = Some(&s.then_list);
+                    } else if let Some(clauses) = &s.elseif_clauses {
+                        for c in &clauses.clauses {
+                            if self.boolean(&expr(&c.condition))? {
+                                selected = Some(&c.statements);
+                                break;
+                            }
                         }
                     }
-                    let flow = self.scoped(selected)?;
-                    if flow != Flow::Normal {
-                        return Ok(flow);
+                    if let Some(body) = selected {
+                        let flow = self.scoped(body)?;
+                        if flow != Flow::Normal {
+                            return Ok(flow);
+                        }
                     }
                 }
-                Statement::Case {
-                    value,
-                    branches,
-                    otherwise,
-                } => {
+                K::Case(s) => {
                     self.scopes.push(Vec::new());
                     let hidden = self.unique();
                     let result = (|| -> Result<Flow> {
-                        if let Some(value) = value {
-                            self.declare(
-                                std::slice::from_ref(&hidden),
-                                &None,
-                                &Some(value.clone()),
-                            )?;
+                        if let Some(value) = &s.expr {
+                            self.declare(std::slice::from_ref(&hidden), &None, &Some(expr(value)))?;
                         }
-                        let mut selected = otherwise.as_deref();
-                        for (condition, body) in branches {
-                            let condition = if value.is_some() {
+                        let mut selected = s.else_list.as_ref();
+                        for branch in &s.when_then.clauses {
+                            let condition = expr(&branch.condition);
+                            let condition = if s.expr.is_some() {
                                 format!("{hidden} = ({condition})")
                             } else {
-                                condition.clone()
+                                condition
                             };
                             if self.boolean(&condition)? {
-                                selected = Some(body);
+                                selected = Some(&branch.statements);
                                 break;
                             }
                         }
@@ -1981,30 +1674,30 @@ impl Runner<'_> {
                         return Ok(flow);
                     }
                 }
-                Statement::While(condition, body) => loop {
+                K::While(s) => loop {
                     self.tick()?;
-                    if !self.boolean(condition)? {
+                    if let Some(condition) = &s.condition
+                        && !self.boolean(&expr(condition))?
+                    {
                         break;
                     }
-                    match self.scoped(body)? {
+                    match self.scoped(&s.statements)? {
                         Flow::Break => break,
                         Flow::Normal | Flow::Continue => {}
                     }
                 },
-                Statement::Loop(body) => loop {
+                K::Repeat(s) => loop {
                     self.tick()?;
-                    match self.scoped(body)? {
-                        Flow::Break => break,
-                        Flow::Normal | Flow::Continue => {}
-                    }
-                },
-                Statement::Repeat(body, condition) => loop {
-                    self.tick()?;
-                    if self.scoped(body)? == Flow::Break || self.boolean(condition)? {
+                    if self.scoped(&s.statements)? == Flow::Break
+                        || self.boolean(&expr(&s.until.condition))?
+                    {
                         break;
                     }
                 },
-                Statement::For(name, query, body) => {
+                K::ForIn(s) => {
+                    let name = &s.variable.name;
+                    let query = text(source, s.query.span);
+                    let body = &s.statements;
                     if self.variables.contains_key(&name.to_ascii_lowercase()) {
                         return Err(Error::InvalidQuery("Variable already declared".into()));
                     }
@@ -2044,25 +1737,44 @@ impl Runner<'_> {
                         .execute_batch(&format!("DROP TABLE {}", googlesql::ident(&temp)))?;
                     result?;
                 }
-                Statement::Block(body, handler) => match self.scoped(body) {
+                K::BeginEndBlock(s) => match self.scoped(&s.statements) {
                     Ok(flow) if flow != Flow::Normal => return Ok(flow),
                     Ok(_) => {}
-                    Err(_) if !handler.is_empty() => {
-                        let flow = self.scoped(handler)?;
+                    Err(_)
+                        if s.handlers.is_some()
+                            && !s.handlers.as_ref().unwrap().handler.statements.is_empty() =>
+                    {
+                        let flow = self.scoped(&s.handlers.as_ref().unwrap().handler.statements)?;
                         if flow != Flow::Normal {
                             return Ok(flow);
                         }
                     }
                     Err(error) => return Err(error),
                 },
-                Statement::Break => return Ok(Flow::Break),
-                Statement::Continue => return Ok(Flow::Continue),
-                Statement::Execute {
-                    expression,
-                    into,
-                    using,
-                } => self.dynamic(expression, into, using)?,
-                Statement::Sql(sql) => {
+                K::Break(_) => return Ok(Flow::Break),
+                K::Continue(_) => return Ok(Flow::Continue),
+                K::ExecuteImmediate(s) => {
+                    let into = s
+                        .into_clause
+                        .as_ref()
+                        .map(|c| names(&c.identifiers))
+                        .unwrap_or_default();
+                    let using: Vec<_> = s
+                        .using_clause
+                        .as_ref()
+                        .map(|c| {
+                            c.args
+                                .iter()
+                                .map(|a| {
+                                    (expr(&a.expr), a.alias.as_ref().map(|a| a.name.name.clone()))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    self.dynamic(&expr(&s.sql), &into, &using)?;
+                }
+                _ => {
+                    let sql = text(source, statement.span);
                     let job_start = chrono::Utc::now().timestamp_millis();
                     let tokens = lex::tokens(sql, true);
                     let is = |i: usize, word: &str| tokens.get(i).is_some_and(|t| t.keyword(word));
@@ -2070,7 +1782,10 @@ impl Runner<'_> {
                         && (is(1, "TEMP") || is(1, "TEMPORARY"))
                         && (is(2, "FUNCTION") || (is(2, "AGGREGATE") && is(3, "FUNCTION")))
                     {
-                        self.create_temp_function(sql, &tokens, is(2, "AGGREGATE"))?;
+                        let K::CreateFunction(function) = &statement.kind else {
+                            return Err(Error::InvalidQuery("Invalid function".into()));
+                        };
+                        self.create_temp_function(function)?;
                     } else if matches!(
                         googlesql::first_keyword(sql).to_ascii_uppercase().as_str(),
                         "SELECT" | "WITH"
@@ -2185,7 +1900,60 @@ impl Runner<'_> {
                         if !temporary_table && !temporary_alter && !transaction && !dml {
                             return Err(Error::InvalidQuery("Unsupported script statement".into()));
                         }
-                        let (native, values) = self.bind(sql, self.config)?;
+                        let record_mark = if is(0, "UPDATE") || is(0, "MERGE") {
+                            let mut index = if is(0, "MERGE") && is(1, "INTO") {
+                                2
+                            } else {
+                                1
+                            };
+                            let session = is(index, "_SESSION")
+                                && tokens.get(index + 1).is_some_and(|t| t.keyword("."));
+                            if session {
+                                index += 2;
+                            }
+                            let table = tokens.get(index).map(|token| token.text.as_str());
+                            let temp = if let Some(table) = table {
+                                self.db.query_row("SELECT EXISTS(SELECT 1 FROM duckdb_tables() WHERE temporary AND lower(table_name)=lower(?))", [table], |row| row.get::<_, bool>(0))?
+                            } else {
+                                false
+                            };
+                            let target = if temp && (session || !is(index + 1, ".")) {
+                                Some(format!("temp.main.{}", googlesql::ident(table.unwrap())))
+                            } else {
+                                lex::table_reference(&tokens, index, self.project, self.default)
+                                    .map(|((p, d, t), _)| tbl(p, d, t))
+                            };
+                            if let Some(target) = target {
+                                let schema = if let Ok(mut stmt) =
+                                    self.db.prepare(&format!("SELECT * FROM {target} LIMIT 0"))
+                                {
+                                    let stream = stmt.stream_arrow([])?;
+                                    Some(schema_from_arrow(&stream.get_schema()))
+                                } else {
+                                    None
+                                };
+                                if let Some(fields) =
+                                    schema.as_ref().and_then(|s| s["fields"].as_array())
+                                {
+                                    record_dml::mark_fields(sql, fields)?
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let source = record_mark
+                            .as_ref()
+                            .map_or(sql, |(source, _, _)| source.as_str());
+                        let (native, values) = self.bind(source, self.config)?;
+                        let native = if let Some((_, prefix, fields)) = &record_mark {
+                            record_dml::lower(&native, prefix, fields)?
+                        } else {
+                            native
+                        };
                         let native = if temporary_table {
                             temp_array_types(&native)
                         } else {
@@ -2193,6 +1961,12 @@ impl Runner<'_> {
                         };
                         let native = if is(0, "UPDATE") {
                             temp_struct_update(self.db, &native)?.unwrap_or(native)
+                        } else {
+                            native
+                        };
+                        let native = if is(0, "INSERT") {
+                            crate::prepare_record_insert(self.db, &native, &values)?
+                                .unwrap_or(native)
                         } else {
                             native
                         };
@@ -2260,14 +2034,43 @@ pub(super) fn execute(
     sql: &str,
     config: &Value,
 ) -> Result<QueryResult> {
-    let mut parser = Parser::new(sql);
-    let mutating = parser.tokens.iter().any(|token| {
+    let mutating = lex::tokens(sql, true).iter().any(|token| {
         !token.quoted
             && ["INSERT", "UPDATE", "DELETE", "MERGE"]
                 .iter()
                 .any(|word| token.text.eq_ignore_ascii_case(word))
     });
-    let statements = parser.sequence(&[])?;
+    let mut source = std::borrow::Cow::Borrowed(sql);
+    let script = frontend::on_parser_stack(|| {
+        let mut next = 0;
+        for _ in 0..16 {
+            if let Some(control) = &engine.cancellation {
+                control.check()?;
+            }
+            match bigquerysql::parse_script(&source) {
+                Ok(script) => {
+                    validate_script(&script.statements, 0)?;
+                    return Ok(script);
+                }
+                Err(error) => {
+                    let Some(offset) = error.span().filter(|span| {
+                        span.start > next
+                            && source
+                                .get(span.start..span.end)
+                                .is_some_and(|s| s.eq_ignore_ascii_case("OFFSET"))
+                    }) else {
+                        return Err(Error::InvalidQuery(error.to_string()));
+                    };
+                    const LIMIT: &str = "LIMIT 9223372036854775807 ";
+                    source.to_mut().insert_str(offset.start, LIMIT);
+                    next = offset.start + LIMIT.len();
+                }
+            }
+        }
+        Err(Error::InvalidQuery(
+            "Too many standalone OFFSET clauses".into(),
+        ))
+    })?;
     let _history_mutation = if mutating {
         Some(engine.history_scope(history::Scope::All)?)
     } else {
@@ -2307,6 +2110,7 @@ pub(super) fn execute(
     static NEXT_SCRIPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let mut runner = Runner {
         engine,
+        source: &source,
         db,
         project,
         default,
@@ -2324,7 +2128,7 @@ pub(super) fn execute(
         cleanup_ids: Vec::new(),
         output: None,
     };
-    let result = runner.scoped(&statements);
+    let result = runner.scoped(&script.statements);
     if result.is_err() {
         let _ = runner.db.execute_batch("ROLLBACK");
     }
@@ -2345,4 +2149,63 @@ pub(super) fn execute(
     });
     output.script_jobs = runner.jobs.into();
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    #[test]
+    fn multiple_offset_clauses_preserve_identifiers_and_limits() {
+        let engine = crate::Engine::open(None).unwrap();
+        let sql = "DECLARE n INT64 DEFAULT 1; CREATE TEMP TABLE a AS SELECT offset AS v, 'OFFSET x' AS note FROM UNNEST([1,2]) WITH /* comment */ OFFSET ORDER BY offset LIMIT 1 OFFSET n; CREATE TEMP TABLE b AS SELECT offset AS v FROM UNNEST([3,4]) WITH OFFSET ORDER BY offset IN (0,1), offset + 1 OFFSET n; CREATE TEMP TABLE c AS SELECT offset AS v FROM UNNEST([5,6]) WITH OFFSET ORDER BY offset OFFSET n; SELECT a.v AS a, b.v AS b, c.v AS c, a.note AS note FROM a,b,c;";
+        let result = engine.query("p", sql, &json!({})).unwrap();
+        assert_eq!(
+            result.rows,
+            vec![json!({"a":1,"b":1,"c":1,"note":"OFFSET x"})]
+        );
+    }
+
+    #[test]
+    fn script_ast_spans_and_control_flow() {
+        let engine = crate::Engine::open(None).unwrap();
+        for (sql, expected) in [
+            (
+                "DECLARE x STRING DEFAULT 'é'; DECLARE n INT64 DEFAULT 0; IF TRUE THEN SET n = 2; END IF; SELECT CONCAT(x, CAST(n AS STRING)) AS v;",
+                json!({"v":"é2"}),
+            ),
+            (
+                "DECLARE n INT64 DEFAULT 1; SELECT x FROM UNNEST([1,2]) x ORDER BY x OFFSET n; SELECT 9 AS v;",
+                json!({"v":9}),
+            ),
+            (
+                "DECLARE n INT64 DEFAULT 1; SELECT x FROM UNNEST([1,2]) x ORDER BY x OFFSET n; SELECT x FROM UNNEST([3,4]) x ORDER BY x OFFSET n;",
+                json!({"x":4}),
+            ),
+            (
+                "DECLARE n INT64 DEFAULT 1; SELECT x FROM UNNEST([1,2]) x OFFSET (n); SELECT x FROM UNNEST([3,4]) x OFFSET (n);",
+                json!({"x":4}),
+            ),
+            (
+                "DECLARE n INT64 DEFAULT 1; SELECT x FROM UNNEST([1,2]) x OFFSET n; SELECT x FROM UNNEST([3,4]) x OFFSET n;",
+                json!({"x":4}),
+            ),
+        ] {
+            assert_eq!(
+                engine.query("p", sql, &json!({})).unwrap().rows[0],
+                expected,
+                "{sql}"
+            );
+        }
+        let deep = format!("{}SELECT 1;{}", "BEGIN ".repeat(50), " END;".repeat(50));
+        assert!(engine.query("p", &deep, &json!({})).is_err());
+        assert!(
+            engine
+                .query(
+                    "p",
+                    "label: LOOP BREAK label; END LOOP; SELECT 1",
+                    &json!({})
+                )
+                .is_err()
+        );
+    }
 }

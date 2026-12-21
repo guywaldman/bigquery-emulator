@@ -12,6 +12,14 @@ fn wildcard_tables() {
     let config = json!({"defaultDataset":{"datasetId":"d"}});
     for (sql, expected) in [
         (
+            "SELECT _TABLE_SUFFIX year, n FROM `d.events_*` WHERE _TABLE_SUFFIX = '2024'",
+            vec![json!({"year":"2024","n":2})],
+        ),
+        (
+            "SELECT _TABLE_SUFFIX quarter FROM `d.events_*` WHERE _TABLE_SUFFIX = '2023'",
+            vec![json!({"quarter":"2023"})],
+        ),
+        (
             "SELECT * FROM `p.d.events_*` ORDER BY n",
             vec![json!({"n":1}), json!({"n":2})],
         ),
@@ -135,4 +143,36 @@ fn empty_prefix_and_wildcard_text_in_literal() {
         .unwrap()
         .rows;
     assert_eq!(rows, vec![json!({"n":1,"text":"bq_d.\"*\""})]);
+}
+
+#[test]
+fn temporal_aliases_in_legacy_queries() {
+    let e = bq_engine::Engine::open(None).unwrap();
+    for (query, expected) in [
+        ("SELECT x year FROM UNNEST([1]) x", json!({"year":1})),
+        ("SELECT x AS year FROM UNNEST([1]) x", json!({"year":1})),
+        (
+            "SELECT x year -- alias\n FROM UNNEST([1]) x",
+            json!({"year":1}),
+        ),
+        (
+            "SELECT DISTINCT year FROM (SELECT 1 AS year)",
+            json!({"year":1}),
+        ),
+        ("SELECT ALL day FROM (SELECT 1 AS day)", json!({"day":1})),
+        (
+            "SELECT 1 + year AS total FROM (SELECT 1 AS year)",
+            json!({"total":2}),
+        ),
+        (
+            "SELECT DATE_DIFF(DATE '2024-03-29', DATE '2024-01-31', DAY) days",
+            json!({"days":58}),
+        ),
+    ] {
+        let sql = format!("{query} /*{}*/", "x".repeat(17_000));
+        let result = e
+            .query("p", &sql, &json!({}))
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+        assert_eq!(result.rows, vec![expected], "{query}");
+    }
 }

@@ -4,170 +4,6 @@ use alloc::{
     vec::Vec,
 };
 
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Int,
-    Big,
-}
-struct Expr {
-    sql: String,
-    kind: Kind,
-}
-struct Parser<'a> {
-    s: &'a str,
-    i: usize,
-    depth: usize,
-    ops: usize,
-}
-impl Parser<'_> {
-    fn whitespace(&mut self) {
-        while self
-            .s
-            .as_bytes()
-            .get(self.i)
-            .is_some_and(u8::is_ascii_whitespace)
-        {
-            self.i += 1;
-        }
-    }
-    fn expr(&mut self, min: u8) -> Option<Expr> {
-        self.depth += 1;
-        if self.depth > 64 {
-            return None;
-        }
-        let mut a = self.primary()?;
-        loop {
-            self.whitespace();
-            let Some(&op) = self.s.as_bytes().get(self.i) else {
-                break;
-            };
-            let op = op as char;
-            let prec = match op {
-                '+' | '-' => 1,
-                '*' | '/' => 2,
-                _ => break,
-            };
-            if prec < min {
-                break;
-            }
-            self.i += 1;
-            self.ops += 1;
-            if self.ops > 64 {
-                return None;
-            }
-            let b = self.expr(prec + 1)?;
-            let kind = if a.kind == Kind::Big || b.kind == Kind::Big {
-                Kind::Big
-            } else {
-                Kind::Int
-            };
-            let sql = if kind == Kind::Big {
-                let operand = |e: Expr| {
-                    if e.kind == Kind::Big {
-                        format!("({}).__bq_bignumeric", e.sql)
-                    } else {
-                        format!("CAST({} AS VARCHAR)", e.sql)
-                    }
-                };
-                let op = match op {
-                    '+' => "add",
-                    '-' => "subtract",
-                    '*' => "multiply",
-                    '/' => "divide",
-                    _ => unreachable!(),
-                };
-                format!("bq_big_arithmetic({}, {}, '{op}')", operand(a), operand(b))
-            } else if op == '/' {
-                return None;
-            } else {
-                format!("main.\"{op}\"({}, {})", a.sql, b.sql)
-            };
-            a = Expr { sql, kind };
-        }
-        self.depth -= 1;
-        Some(a)
-    }
-    fn primary(&mut self) -> Option<Expr> {
-        self.whitespace();
-        let start = self.i;
-        if self.s[start..].starts_with("CAST(? AS STRUCT(__bq_bignumeric VARCHAR))") {
-            self.i += "CAST(? AS STRUCT(__bq_bignumeric VARCHAR))".len();
-            return Some(Expr {
-                sql: self.s[start..self.i].to_string(),
-                kind: Kind::Big,
-            });
-        }
-        if let Some(rest) = self.s[start..].strip_prefix("CAST(")
-            && let Some((n, _)) = rest.split_once(" AS BIGINT)")
-            && (n == "?" || n.parse::<i64>().is_ok())
-        {
-            self.i += "CAST( AS BIGINT)".len() + n.len();
-            return Some(Expr {
-                sql: self.s[start..self.i].to_string(),
-                kind: Kind::Int,
-            });
-        }
-        if self.s[start..].starts_with("bq_internal.\"big_cast\"(") {
-            let mut depth = 0usize;
-            let mut quoted = false;
-            let mut end = None;
-            for (offset, c) in self.s[start..]
-                .char_indices()
-                .skip("bq_internal.\"big_cast\"".len())
-            {
-                if c == '\'' {
-                    quoted = !quoted;
-                }
-                if !quoted {
-                    if c == '(' {
-                        depth += 1;
-                    }
-                    if c == ')' {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = Some(start + offset + 1);
-                            break;
-                        }
-                    }
-                }
-            }
-            self.i = end?;
-            return Some(Expr {
-                sql: self.s[start..self.i].to_string(),
-                kind: Kind::Big,
-            });
-        }
-        if self.s.as_bytes().get(start) == Some(&b'(') {
-            self.i += 1;
-            let e = self.expr(0)?;
-            self.whitespace();
-            if self.s.as_bytes().get(self.i) != Some(&b')') {
-                return None;
-            }
-            self.i += 1;
-            return Some(e);
-        }
-        let bytes = self.s.as_bytes();
-        if matches!(bytes.get(self.i), Some(b'+' | b'-')) {
-            self.i += 1;
-        }
-        let before = self.i;
-        while bytes.get(self.i).is_some_and(u8::is_ascii_digit) {
-            self.i += 1;
-        }
-        if self.i == before {
-            return None;
-        }
-        if matches!(bytes.get(self.i), Some(b'.' | b'e' | b'E')) {
-            return None;
-        }
-        Some(Expr {
-            sql: self.s[start..self.i].to_string(),
-            kind: Kind::Int,
-        })
-    }
-}
-
 fn has_aggregate(value: &str) -> bool {
     let upper = value.to_ascii_uppercase();
     [
@@ -463,15 +299,53 @@ pub(super) fn aggregate_expression(expr: &str) -> Option<String> {
     Some(result)
 }
 
+fn without_comments(value: &str) -> Option<String> {
+    let chars: Vec<_> = value.chars().collect();
+    let mut result = String::new();
+    let mut i = 0;
+    let mut next_check = 0;
+    while i < chars.len() {
+        if i >= next_check {
+            crate::cancellation::check().ok()?;
+            next_check = i.saturating_add(1024);
+        }
+        if matches!(chars[i], '\'' | '"' | '`') {
+            let end = super::skip_quoted(&chars, i)?;
+            result.extend(&chars[i..end]);
+            i = end;
+        } else if let Some(end) = super::skip_comment(&chars, i).ok()? {
+            result.push(' ');
+            i = end;
+        } else {
+            result.push(chars[i]);
+            i += 1;
+        }
+    }
+    Some(result)
+}
+
 fn order_direction(order: &str) -> (&str, &str) {
     let order = order.trim();
-    if let Some((value, direction)) = order.rsplit_once(' ')
-        && (direction.eq_ignore_ascii_case("ASC") || direction.eq_ignore_ascii_case("DESC"))
+    let words: Vec<_> = order.split_whitespace().collect();
+    let mut end = words.len();
+    if end >= 2
+        && words[end - 2].eq_ignore_ascii_case("NULLS")
+        && (words[end - 1].eq_ignore_ascii_case("FIRST")
+            || words[end - 1].eq_ignore_ascii_case("LAST"))
     {
-        (value.trim_end(), direction)
-    } else {
-        (order, "")
+        end -= 2;
     }
+    if end > 0
+        && (words[end - 1].eq_ignore_ascii_case("ASC")
+            || words[end - 1].eq_ignore_ascii_case("DESC"))
+    {
+        end -= 1;
+    }
+    if end == words.len() {
+        return (order, "");
+    }
+    let start = order.rfind(words[end]).unwrap();
+    (order[..start].trim_end(), &order[start..])
 }
 
 fn rewrite_aggregate_arithmetic(sql: &str) -> Option<String> {
@@ -490,8 +364,10 @@ fn rewrite_aggregate_arithmetic(sql: &str) -> Option<String> {
                 .map(|(expr, alias)| (expr.trim().to_string(), alias.trim().to_string()))
         })
         .collect();
+    let sql_lower = sql.to_ascii_lowercase();
     let mut changed = false;
-    let items = items
+    let projected = items.clone();
+    let mut items = items
         .iter()
         .map(|item| {
             if let Some(rewritten) =
@@ -505,20 +381,58 @@ fn rewrite_aggregate_arithmetic(sql: &str) -> Option<String> {
         })
         .collect::<Vec<_>>();
     let mut from = from.to_string();
+    let mut order_projection: Vec<String> = Vec::new();
+    let mut outer_order = String::new();
     if let Some((before, order)) = super::clause(&from, "ORDER BY") {
         let (order, limit) = super::clause(order, "LIMIT")
             .map_or((order, String::new()), |(order, limit)| {
                 (order, format!(" LIMIT {limit}"))
             });
-        let (order, direction) = order_direction(order);
-        if let Some((_, alias)) = aliases
+        let order = if order.contains("/*") || order.contains("--") || order.contains('#') {
+            without_comments(order)?
+        } else {
+            order.to_string()
+        };
+        let terms = crate::lexer::split_list(&order).ok()?;
+        let wrap_order = terms
             .iter()
-            .find(|(expr, _)| expr.eq_ignore_ascii_case(order.trim()))
-        {
-            from = format!("{before} ORDER BY {alias} {direction}{limit}");
+            .any(|term| aggregate_expression(order_direction(term).0).is_some());
+        let mut rewritten_terms = Vec::new();
+        for term in terms {
+            let (value, direction) = order_direction(&term);
+            if let Some((_, alias)) = aliases
+                .iter()
+                .find(|(expr, _)| expr.eq_ignore_ascii_case(value))
+            {
+                rewritten_terms.push(format!("{alias} {direction}"));
+            } else if wrap_order
+                && !aliases
+                    .iter()
+                    .any(|(_, alias)| alias.eq_ignore_ascii_case(value))
+                && (value.contains('.')
+                    || !projected
+                        .iter()
+                        .any(|item| item.trim().eq_ignore_ascii_case(value)))
+                && !value.bytes().all(|c| c.is_ascii_digit())
+            {
+                let expr = aggregate_expression(value).unwrap_or_else(|| value.to_string());
+                let mut alias = format!("__bq_order_value{}", order_projection.len());
+                while sql_lower.contains(&alias) {
+                    alias.push('_');
+                }
+                items.push(format!("{expr} AS {alias}"));
+                rewritten_terms.push(format!("{alias} {direction}"));
+                order_projection.push(alias);
+            } else {
+                rewritten_terms.push(term.to_string());
+            }
+        }
+        if !order_projection.is_empty() {
+            outer_order = format!(" ORDER BY {}{limit}", rewritten_terms.join(", "));
+            from = before.to_string();
             changed = true;
-        } else if let Some(order) = aggregate_expression(order) {
-            from = format!("{before} ORDER BY {order} {direction}{limit}");
+        } else if rewritten_terms.join(", ") != order {
+            from = format!("{before} ORDER BY {}{limit}", rewritten_terms.join(", "));
             changed = true;
         }
     }
@@ -546,10 +460,18 @@ fn rewrite_aggregate_arithmetic(sql: &str) -> Option<String> {
                 .iter()
                 .find(|(expr, _)| expr.eq_ignore_ascii_case(left.trim()))
             {
-                if prefix.trim().is_empty() && !sql.to_ascii_uppercase().contains(" OVER") {
+                if !sql.to_ascii_uppercase().contains(" OVER") {
                     let order = suffix.map_or_else(String::new, |s| format!(" ORDER BY {s}"));
+                    let (projection, order) = if !order_projection.is_empty() {
+                        (
+                            format!("* EXCLUDE ({})", order_projection.join(", ")),
+                            outer_order.clone(),
+                        )
+                    } else {
+                        (String::from("*"), order)
+                    };
                     return Some(format!(
-                        "SELECT * FROM (SELECT {} FROM {before}) AS __bq_aggregate WHERE {alias} {right}{order}",
+                        "{prefix} SELECT {projection} FROM (SELECT {} FROM {before}) AS __bq_aggregate WHERE {alias} {right}{order}",
                         items.join(", ")
                     ));
                 }
@@ -558,13 +480,12 @@ fn rewrite_aggregate_arithmetic(sql: &str) -> Option<String> {
                     suffix.map_or_else(String::new, |s| format!(" ORDER BY {s}"))
                 );
                 changed = true;
-            } else if prefix.trim().is_empty()
-                && !sql.to_ascii_uppercase().contains(" OVER")
+            } else if !sql.to_ascii_uppercase().contains(" OVER")
                 && !has_aggregate(&right)
                 && let Some(left) = aggregate_expression(&left)
             {
                 let mut alias = String::from("__bq_having_value");
-                while sql.to_ascii_lowercase().contains(&alias) {
+                while sql_lower.contains(&alias) {
                     alias.push('_');
                 }
                 let order = if let Some(order) = suffix {
@@ -574,20 +495,33 @@ fn rewrite_aggregate_arithmetic(sql: &str) -> Option<String> {
                     } else if aliases
                         .iter()
                         .any(|(_, name)| name.eq_ignore_ascii_case(order))
+                        || items
+                            .iter()
+                            .any(|item| item.trim().eq_ignore_ascii_case(order))
                     {
                         format!(" ORDER BY {order} {direction}")
                     } else {
                         return None;
                     }
                 } else {
-                    String::new()
+                    outer_order.clone()
                 };
+                let mut excluded = Vec::from([alias.clone()]);
+                excluded.extend(order_projection.iter().cloned());
                 return Some(format!(
-                    "SELECT * EXCLUDE ({alias}) FROM (SELECT {}, {left} AS {alias} FROM {before}) AS __bq_having WHERE {alias} {right}{order}",
+                    "{prefix} SELECT * EXCLUDE ({}) FROM (SELECT {}, {left} AS {alias} FROM {before}) AS __bq_having WHERE {alias} {right}{order}",
+                    excluded.join(", "),
                     items.join(", ")
                 ));
             }
         }
+    }
+    if !order_projection.is_empty() {
+        return Some(format!(
+            "{prefix} SELECT * EXCLUDE ({}) FROM (SELECT {} FROM {from}) AS __bq_ordered{outer_order}",
+            order_projection.join(", "),
+            items.join(", ")
+        ));
     }
     changed.then(|| {
         let separator = if prefix.is_empty() { "" } else { "\n" };
@@ -608,50 +542,14 @@ fn rewrite_case_window(item: &str) -> Option<String> {
 }
 
 pub(crate) fn rewrite(sql: String) -> String {
+    let sql =
+        if has_aggregate(&sql) && (sql.contains("/*") || sql.contains("--") || sql.contains('#')) {
+            without_comments(&sql).unwrap_or(sql)
+        } else {
+            sql
+        };
     let sql = rewrite_window_groups(&sql, 0).unwrap_or(sql);
-    if let Some(rewritten) = rewrite_aggregate_arithmetic(&sql) {
-        return rewritten;
-    }
-    if !sql.contains("__bq_bignumeric") && !sql.contains("big_cast") {
-        return sql;
-    }
-    if !sql
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("SELECT "))
-    {
-        return sql;
-    }
-    let rest = &sql[7..];
-    if rest.len() > 8192 {
-        return sql;
-    }
-    let mut p = Parser {
-        s: rest,
-        i: 0,
-        depth: 0,
-        ops: 0,
-    };
-    let Some(expr) = p.expr(0) else {
-        return sql;
-    };
-    if expr.kind != Kind::Big {
-        return sql;
-    }
-    p.whitespace();
-    let tail = &rest[p.i..];
-    if !tail.is_empty()
-        && !tail
-            .get(..3)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("AS "))
-        && tail != ";"
-    {
-        return sql;
-    }
-    if tail.is_empty() {
-        format!("SELECT {}", expr.sql)
-    } else {
-        format!("SELECT {} {tail}", expr.sql)
-    }
+    rewrite_aggregate_arithmetic(&sql).unwrap_or(sql)
 }
 
 fn wrap_window_value(value: &str, function: &str) -> Option<String> {
@@ -777,39 +675,4 @@ fn rewrite_window_groups(sql: &str, depth: usize) -> Option<String> {
         }
     }
     changed.then_some(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::rewrite;
-    #[test]
-    fn leaves_expressions_beyond_limits_unchanged() {
-        let value = "CAST(? AS STRUCT(__bq_bignumeric VARCHAR))";
-        let many_ops = alloc::format!("SELECT {value}{}", " + 1".repeat(65));
-        let deep = alloc::format!("SELECT {}{value}{}", "(".repeat(65), ")".repeat(65));
-        let long = alloc::format!("SELECT {value}{}", " ".repeat(8193));
-        for sql in [many_ops, deep, long] {
-            assert_eq!(rewrite(sql.clone()), sql);
-        }
-        assert!(rewrite(alloc::format!("select ({value} + 1) as x")).contains("bq_big_arithmetic"));
-    }
-
-    #[test]
-    fn rewrites_known_decimal_and_leaves_other_queries_alone() {
-        let (translated, _) = crate::translate_typed("p", None, "SELECT (@n * 2 + 1) / 3", &|_| {
-            Ok(Some("STRUCT(__bq_bignumeric VARCHAR)".into()))
-        })
-        .unwrap();
-        assert_eq!(translated.matches("bq_big_arithmetic").count(), 3);
-        let literal =
-            "SELECT (bq_internal.\"big_cast\"('1.25', false, false, false) * 2 + 1) / 3 AS value";
-        assert!(rewrite(literal.into()).contains("bq_big_arithmetic"));
-        for sql in [
-            "SELECT (a + 1) / 2",
-            "SELECT 1 + 2",
-            "SELECT (CAST(? AS STRUCT(__bq_bignumeric VARCHAR)) + 1e2)",
-        ] {
-            assert_eq!(rewrite(sql.into()), sql);
-        }
-    }
 }

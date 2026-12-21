@@ -8,6 +8,10 @@ from google.api_core.exceptions import BadRequest
 from google.auth.credentials import AnonymousCredentials
 from google.cloud import bigquery
 
+import analytical_workloads
+import script_workloads
+import warehouse_workloads
+
 project = "e2e"
 dataset_id = "analytics_" + uuid.uuid4().hex
 client = bigquery.Client(
@@ -108,6 +112,28 @@ try:
         job_config=bigquery.QueryJobConfig(query_parameters=[suffix]),
     ).result()
     assert [tuple(r.values()) for r in rows] == [(datetime.date(2025, 3, 1), 2025, "2025")]
+    rollup = f"{project}.{dataset_id}.rollup"
+    definition = "(dt DATE, id INT64, measure STRUCT<revenue INT64, cost INT64>, rolling INT64) PARTITION BY dt CLUSTER BY id"
+    client.query(f"""CREATE TABLE `{rollup}` {definition} AS
+        WITH raw AS (
+          SELECT DATE '2024-01-01' AS dt, 1 AS id, 10 AS revenue, 1 AS cost UNION ALL
+          SELECT DATE '2024-01-02', 2, 20, 2
+        )
+        SELECT dt, id, STRUCT(revenue AS cost, cost AS revenue),
+          SUM(revenue) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+        FROM raw""").result()
+    client.query(f"""CREATE OR REPLACE TABLE `{rollup}` {definition} AS
+        WITH previous AS (SELECT * FROM `{rollup}`)
+        SELECT dt, id, STRUCT(measure.revenue + 1 AS cost, measure.cost AS revenue), rolling + 1
+        FROM previous""").result()
+    table = client.get_table(rollup)
+    assert [(f.name, f.field_type) for f in table.schema] == [("dt", "DATE"), ("id", "INTEGER"), ("measure", "RECORD"), ("rolling", "INTEGER")]
+    assert [(f.name, f.field_type) for f in table.schema[2].fields] == [("revenue", "INTEGER"), ("cost", "INTEGER")]
+    assert table.time_partitioning.field == "dt" and table.clustering_fields == ["id"]
+    rows = client.query(f"SELECT * FROM `{rollup}` ORDER BY id").result()
+    assert [(r.dt, r.id, r.measure["revenue"], r.measure["cost"], r.rolling) for r in rows] == [
+        (datetime.date(2024, 1, 1), 1, 11, 1, 11), (datetime.date(2024, 1, 2), 2, 21, 2, 31)
+    ]
     row = next(iter(client.query(
         "SELECT STRUCT(1 AS i, NULL AS j) = STRUCT(1 AS a, 2 AS b) AS unknown, "
         "STRUCT(1 AS i, NULL AS j) != STRUCT(0 AS a, NULL AS b) AS different"
@@ -140,6 +166,8 @@ try:
     job = client.query(f"DELETE FROM `{target}` WHERE id = 2")
     job.result()
     assert job.num_dml_affected_rows == 1
+    for module in (analytical_workloads, warehouse_workloads, script_workloads):
+        module.run(client, f"{project}.{dataset_id}")
     print("Python analytics E2E passed")
 finally:
     client.delete_dataset(dataset.reference, delete_contents=True, not_found_ok=True)

@@ -246,3 +246,5 @@ fn read_only_engine() -> bq_engine::Engine {
 }
 
 mod graph_query;
+
+mod script_workloads;

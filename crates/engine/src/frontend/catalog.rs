@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 pub(super) struct EngineCatalog<'a> {
     pub engine: &'a Engine,
+    pub db: Option<&'a duckdb::Connection>,
     pub project: &'a str,
     pub dataset: Option<&'a str>,
     pub session: bool,
@@ -32,7 +33,15 @@ impl Catalog for EngineCatalog<'_> {
         if let Some(table) = self.tables.borrow().get(&key) {
             return Ok(table.clone());
         }
-        let db = self.engine.lock().map_err(|_| CatalogError::NotFound)?;
+        let guard = if self.db.is_none() {
+            Some(self.engine.lock().map_err(|_| CatalogError::NotFound)?)
+        } else {
+            None
+        };
+        let db = self
+            .db
+            .or_else(|| guard.as_deref().map(|db| &**db))
+            .ok_or(CatalogError::NotFound)?;
         let mut statement = db.prepare_cached(
             "SELECT CASE WHEN c.column_index=1 THEN t.comment END, c.column_name, c.data_type FROM duckdb_tables() t JOIN duckdb_columns() c ON t.database_oid=c.database_oid AND t.table_oid=c.table_oid WHERE t.database_name=current_database() AND t.schema_name=? AND t.table_name=? AND NOT t.temporary ORDER BY c.column_index"
         ).map_err(|_| CatalogError::NotFound)?;
@@ -192,7 +201,7 @@ pub(super) fn parameter_type(value: &serde_json::Value, depth: usize) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use super::super::try_prepare;
+    use super::super::resolved_query;
     use crate::Engine;
     use serde_json::json;
 
@@ -206,11 +215,63 @@ mod tests {
         for (ty, value) in [("INTEGER", json!(7)), ("STRING", json!("seven"))] {
             engine.create_table("p", "d", json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"v","type":ty}]}})).unwrap();
             engine.insert("p", "d", "t", &[json!({"v":value})]).unwrap();
-            assert!(try_prepare(&engine, "p", Some("d"), "SELECT v FROM t", &config).is_some());
-            let result = engine.query("p", "SELECT v FROM t", &config).unwrap();
+            let result = resolved_query(&engine, Some("d"), "SELECT v FROM t", &config);
             assert_eq!(result.schema["fields"][0]["type"], ty);
             assert_eq!(result.rows[0]["v"], value);
             engine.delete_table("p", "d", "t").unwrap();
         }
+    }
+    #[test]
+    fn borrowed_connection_sees_uncommitted_catalog() {
+        let engine = Engine::open(None).unwrap();
+        engine
+            .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+            .unwrap();
+        let db = engine.lock().unwrap().try_clone().unwrap();
+        db.execute_batch(&format!(
+            "BEGIN; CREATE TABLE {} (v BIGINT); INSERT INTO {} VALUES (7)",
+            googlesql::tbl("p", "d", "t"),
+            googlesql::tbl("p", "d", "t")
+        ))
+        .unwrap();
+        let config = json!({});
+        let prepared = super::super::Binder {
+            engine: &engine,
+            db: Some(&db),
+            project: "p",
+            dataset: Some("d"),
+            config: &config,
+        }
+        .prepare("SELECT v FROM t", true)
+        .unwrap();
+        assert!(prepared.route == super::super::Route::Resolved);
+        let value: i64 = db.query_row(&prepared.sql, [], |row| row.get(0)).unwrap();
+        assert_eq!(value, 7);
+        db.execute_batch("ROLLBACK").unwrap();
+    }
+    #[test]
+    fn view_create_and_update_prepare_catalog_queries() {
+        let engine = Engine::open(None).unwrap();
+        engine
+            .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+            .unwrap();
+        engine.create_table("p", "d", json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"v","type":"INTEGER"}]}})).unwrap();
+        engine.insert("p", "d", "t", &[json!({"v":7})]).unwrap();
+        engine.create_table("p", "d", json!({"tableReference":{"tableId":"v"},"view":{"query":"SELECT v + 1 AS n FROM t"}})).unwrap();
+        let result = engine.query("p", "SELECT n FROM d.v", &json!({})).unwrap();
+        assert_eq!(result.rows, vec![json!({"n":8})]);
+        assert_eq!(result.schema["fields"][0]["type"], "INTEGER");
+        engine
+            .update_table(
+                "p",
+                "d",
+                "v",
+                json!({"view":{"query":"SELECT CAST(v AS STRING) AS n FROM t"}}),
+                false,
+            )
+            .unwrap();
+        let result = engine.query("p", "SELECT n FROM d.v", &json!({})).unwrap();
+        assert_eq!(result.rows, vec![json!({"n":"7"})]);
+        assert_eq!(result.schema["fields"][0]["type"], "STRING");
     }
 }

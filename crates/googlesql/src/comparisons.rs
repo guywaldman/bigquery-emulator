@@ -1049,29 +1049,7 @@ fn operand_end(chars: &[char], start: usize) -> Option<usize> {
         }
     }
     if c == '(' {
-        let mut depth = 1;
-        let mut i = start + 1;
-        while i < chars.len() {
-            if let Some(end) = skip_comment(chars, i).ok()? {
-                i = end;
-                continue;
-            }
-            if matches!(chars[i], '\'' | '"' | '`') {
-                i = skip_quoted(chars, i)?;
-                continue;
-            }
-            if chars[i] == '(' {
-                depth += 1;
-            }
-            if chars[i] == ')' {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i + 1);
-                }
-            }
-            i += 1;
-        }
-        return None;
+        return crate::lexer::parenthesis_end(chars, start).ok();
     }
     let mut i = if c == '`' {
         skip_quoted(chars, start)?
@@ -1092,25 +1070,7 @@ fn operand_end(chars: &[char], start: usize) -> Option<usize> {
         return None;
     }
     if chars.get(i) == Some(&'(') {
-        let mut depth = 1;
-        i += 1;
-        while i < chars.len() {
-            if matches!(chars[i], '\'' | '"' | '`') {
-                i = skip_quoted(chars, i)?;
-                continue;
-            }
-            if chars[i] == '(' {
-                depth += 1;
-            }
-            if chars[i] == ')' {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i + 1);
-                }
-            }
-            i += 1;
-        }
-        return None;
+        return crate::lexer::parenthesis_end(chars, i).ok();
     }
     Some(i)
 }
@@ -1825,4 +1785,17 @@ fn projection_aliases(
         }
     }
     Ok(aliases)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::operand_end;
+
+    #[test]
+    fn operand_parentheses_skip_comments_and_quotes() {
+        for value in ["(1 /* ) */ + (2))", "f(')', /* ) */ (2))"] {
+            let chars: alloc::vec::Vec<_> = value.chars().collect();
+            assert_eq!(operand_end(&chars, 0), Some(chars.len()));
+        }
+    }
 }

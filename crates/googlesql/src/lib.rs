@@ -102,13 +102,15 @@ fn rewrite_aliases(sql: &str) -> Result<alloc::borrow::Cow<'_, str>, &'static st
     let qualified = group_alias::qualify(sql)?;
     let having = group_alias::having(&qualified)?;
     let rewritten = group_alias::rewrite(&having)?;
+    let temporal = group_alias::temporal_aliases(&rewritten)?;
     if matches!(qualified, alloc::borrow::Cow::Borrowed(_))
         && matches!(having, alloc::borrow::Cow::Borrowed(_))
         && matches!(rewritten, alloc::borrow::Cow::Borrowed(_))
+        && matches!(temporal, alloc::borrow::Cow::Borrowed(_))
     {
         Ok(alloc::borrow::Cow::Borrowed(sql))
     } else {
-        Ok(alloc::borrow::Cow::Owned(rewritten.into_owned()))
+        Ok(alloc::borrow::Cow::Owned(temporal.into_owned()))
     }
 }
 /// Translates SQL and records parameter order, using the supplied parameter types.
@@ -1254,6 +1256,24 @@ fn rewrite_collated_aggregate(
         }
     }
     Ok(None)
+}
+
+fn window_clause_end(chars: &[char], next: usize) -> Result<usize, &'static str> {
+    let mut start = next + 4;
+    while chars.get(start).is_some_and(|c| c.is_whitespace()) {
+        start += 1;
+    }
+    if chars.get(start) == Some(&'(') {
+        return Ok(function_args(chars, start)?.1);
+    }
+    if matches!(chars.get(start), Some('`' | '"')) {
+        return skip_quoted(chars, start).ok_or("unterminated window name");
+    }
+    let end = lexer::word_end(chars, start);
+    if end == start {
+        return Err("invalid window clause");
+    }
+    Ok(end)
 }
 
 fn rewrite_functions_mode(
@@ -2878,6 +2898,101 @@ fn rewrite_functions_mode(
     Ok(out)
 }
 
+/// Emits context-independent scalar builtins shared by both SQL frontends.
+pub fn scalar_builtin(name: &str, args: &[String], ident_quote: char) -> Option<String> {
+    let name = name.to_ascii_lowercase();
+    match (name.as_str(), args) {
+        ("json_array", values) => {
+            let values = values
+                .iter()
+                .map(|value| {
+                    format!("bq_internal.{ident_quote}to_json_value{ident_quote}({value})")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Some(format!("json_array({values})"));
+        }
+        ("left", [value, length]) => return Some(format!("bq_substr({value}, 1, {length})")),
+        ("right", [value, length]) => {
+            return Some(format!("bq_substr({value}, -({length}), {length})"));
+        }
+        ("chr", [value]) => {
+            return Some(format!(
+                "list_extract(list_transform([{value}], lambda v: CASE WHEN v = 0 THEN '' ELSE chr(CAST(v AS INTEGER)) END), 1)"
+            ));
+        }
+        ("to_hex", [value]) => return Some(format!("lower(hex({value}))")),
+        ("to_json", [value]) => {
+            return Some(format!(
+                "bq_internal.{ident_quote}to_json_value{ident_quote}({value})"
+            ));
+        }
+        ("json_type", [value]) => {
+            return Some(format!(
+                "bq_internal.{ident_quote}json_kind{ident_quote}({value})"
+            ));
+        }
+        ("lax_int64" | "lax_float64", [value]) => {
+            return Some(format!(
+                "bq_internal.{ident_quote}{name}{ident_quote}({value})"
+            ));
+        }
+        ("json_value" | "json_extract_scalar", [value]) => {
+            return Some(format!(
+                "bq_internal.{ident_quote}json_value{ident_quote}({value}, '$')"
+            ));
+        }
+        ("json_value", [value, path]) => {
+            return Some(format!(
+                "bq_internal.{ident_quote}json_value{ident_quote}({value}, {path})"
+            ));
+        }
+        ("json_extract_scalar", [value, path]) => {
+            return Some(format!(
+                "bq_internal.{ident_quote}json_value{ident_quote}({value}, bq_json_legacy_path({path}))"
+            ));
+        }
+        _ => {}
+    }
+    if name == "regexp_instr" && (2..=5).contains(&args.len()) {
+        let mut values = args.join(", ");
+        for default in &["1", "1", "0"][args.len() - 2..] {
+            values.push_str(", ");
+            values.push_str(default);
+        }
+        return Some(format!("bq_regexp_instr({values})"));
+    }
+    if let [value] = args {
+        match name.as_str() {
+            "normalize" => return Some(format!("bq_normalize({value}, 'NFC')")),
+            "normalize_and_casefold" => {
+                return Some(format!("bq_normalize_casefold({value}, 'NFC')"));
+            }
+            "to_base32" => return Some(format!("bq_bytes_to_string({value}, 'base32')")),
+            "from_base32" => return Some(format!("bq_string_to_bytes({value}, 'base32')")),
+            _ => {}
+        }
+    }
+    let function = match (name.as_str(), args.len()) {
+        ("ascii" | "unicode" | "reverse", 1) => format!("bq_scalar_{name}"),
+        ("translate", 3) => "bq_scalar_translate".into(),
+        (
+            "bit_count"
+            | "soundex"
+            | "to_code_points"
+            | "code_points_to_string"
+            | "code_points_to_bytes",
+            1,
+        )
+        | ("trim" | "ltrim" | "rtrim", 1 | 2)
+        | ("edit_distance" | "regexp_contains" | "regexp_match", 2)
+        | ("regexp_replace", 3) => format!("bq_{name}"),
+        ("safe_convert_bytes_to_string", 1) => "bq_safe_utf8".into(),
+        _ => return None,
+    };
+    Some(format!("{function}({})", args.join(", ")))
+}
+
 struct FunctionDispatch<'a, 'b> {
     upper: &'a str,
     args: &'a [String],
@@ -2917,6 +3032,20 @@ fn rewrite_function_dispatch(
         names,
         i,
     } = context;
+    let alias = (kll
+        && matches!(
+            upper,
+            "INIT_DOUBLE"
+                | "EXTRACT_DOUBLE"
+                | "EXTRACT_POINT_DOUBLE"
+                | "MERGE_DOUBLE"
+                | "MERGE_POINT_DOUBLE"
+        ))
+    .then(|| upper.replace("DOUBLE", "FLOAT64"));
+    let upper = alias.as_deref().unwrap_or(upper);
+    if let Some(value) = scalar_builtin(upper, args, '`') {
+        return Ok((value, safe));
+    }
     let value = match (upper, args) {
         (function @ ("LAG" | "LEAD"), [value]) if window => format!("{function}({value})"),
         (function @ ("LAG" | "LEAD"), [value, offset, rest @ ..]) if window && rest.len() <= 1 => {
@@ -2975,34 +3104,6 @@ fn rewrite_function_dispatch(
                 sketch.clone()
             };
             format!("bq_kll_extract_relative_rank_{typ}({sketch}, {value}, {rank})")
-        }
-        (
-            name @ ("INIT_DOUBLE"
-            | "EXTRACT_DOUBLE"
-            | "EXTRACT_POINT_DOUBLE"
-            | "MERGE_DOUBLE"
-            | "MERGE_POINT_DOUBLE"),
-            _,
-        ) if kll => {
-            let alias = name.replace("DOUBLE", "FLOAT64");
-            let nested = FunctionDispatch {
-                upper: &alias,
-                args,
-                hll,
-                kll,
-                safe,
-                sql,
-                chars,
-                out,
-                next,
-                end,
-                window,
-                safe_stat_operand,
-                depth,
-                names,
-                i,
-            };
-            return rewrite_function_dispatch(nested);
         }
         ("EXTRACT", [arg]) if hll => {
             if safe {
@@ -3245,27 +3346,7 @@ fn rewrite_function_dispatch(
                         .iter()
                         .any(|name| value.contains(name))) =>
         {
-            let mut start = next + 4;
-            while chars.get(start).is_some_and(|c| c.is_whitespace()) {
-                start += 1;
-            }
-            let finish = if chars.get(start) == Some(&'(') {
-                function_args(chars, start)?.1
-            } else if chars.get(start).is_some_and(|c| *c == '`' || *c == '"') {
-                skip_quoted(chars, start).ok_or("unterminated window name")?
-            } else {
-                let mut finish = start;
-                while chars
-                    .get(finish)
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-                {
-                    finish += 1;
-                }
-                if finish == start {
-                    return Err("invalid window clause");
-                }
-                finish
-            };
+            let finish = window_clause_end(chars, next)?;
             let clause: String = chars[next..finish].iter().collect();
             let clause = rewrite_functions_nested(&clause, depth + 1, names)?;
             *i = finish;
@@ -3349,7 +3430,6 @@ fn rewrite_function_dispatch(
         ("LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH", [value]) => {
             format!("bq_scalar_length({value})")
         }
-        ("ASCII", [value]) => format!("bq_scalar_ascii({value})"),
         ("FROM_PROTO", [value]) => format!("bq_from_proto_primitive({value})"),
         ("STRING_TO_BYTES", [value, encoding]) => {
             format!("bq_string_to_bytes({value}, {encoding})")
@@ -3364,11 +3444,6 @@ fn rewrite_function_dispatch(
             "bq_scalar_{}(CAST({value} AS DOUBLE))",
             name.to_ascii_lowercase()
         ),
-        ("UNICODE", [value]) => format!("bq_scalar_unicode({value})"),
-        ("REVERSE", [value]) => format!("bq_scalar_reverse({value})"),
-        ("TRANSLATE", [value, source, target]) => {
-            format!("bq_scalar_translate({value}, {source}, {target})")
-        }
         ("BIT_LENGTH", [value]) => format!("(bq_internal.`byte_length`({value}) * 8)"),
         ("TYPEOF", [value]) => format!("bq_type_name(typeof({value}))"),
         ("RANGE", [start, end]) => format!("bq_internal.`make_range`({start}, {end})"),
@@ -3442,7 +3517,6 @@ fn rewrite_function_dispatch(
                 upper.to_ascii_lowercase()
             )
         }
-        ("BIT_COUNT", [value]) => format!("bq_bit_count({value})"),
         (function @ ("LPAD" | "RPAD"), [value, length]) => {
             let value = if value.trim().eq_ignore_ascii_case("NULL") {
                 "CAST(NULL AS VARCHAR)".into()
@@ -3476,7 +3550,6 @@ fn rewrite_function_dispatch(
         }
         ("LOWER" | "LCASE", [value]) => format!("bq_internal.`lower_case`({value})"),
         ("UPPER" | "UCASE", [value]) => format!("bq_internal.`upper_case`({value})"),
-        ("TO_HEX", [value]) => format!("lower(hex({value}))"),
         ("SAFE_DIVIDE", [a, b])
             if [a, b].iter().any(|v| {
                 let upper = v.to_ascii_uppercase();
@@ -3530,9 +3603,6 @@ fn rewrite_function_dispatch(
         }
         ("ORDINAL" | "SAFE_ORDINAL", [n]) => {
             format!("greatest({n}, 0)")
-        }
-        ("REGEXP_REPLACE", [value, pattern, replacement]) => {
-            format!("bq_regexp_replace({value}, {pattern}, {replacement})")
         }
         ("SUBSTR" | "SUBSTRING", [value, position]) => {
             format!("bq_substr({value}, {position}, 9223372036854775807)")
@@ -3608,7 +3678,6 @@ fn rewrite_function_dispatch(
                 "list_extract(list_transform([struct_pack(v := {value}, p := {pretty})], lambda {binding}: list_extract(list_transform([bq_json_stringify(COALESCE(CAST(to_json({binding}.v) AS VARCHAR), 'null'), typeof({binding}.v))], lambda {encoded}: CASE WHEN {binding}.p IS NULL THEN NULL WHEN {encoded} IN ('0.0', '-0.0') THEN '0' WHEN {binding}.p THEN bq_json_pretty({encoded}) ELSE {encoded} END), 1)), 1)"
             )
         }
-        ("TO_JSON", [value]) => format!("bq_internal.`to_json_value`({value})"),
         ("JSON_OBJECT", values) => {
             if values.len() % 2 != 0 {
                 return Err("JSON_OBJECT requires key-value pairs");
@@ -3675,15 +3744,6 @@ fn rewrite_function_dispatch(
                 format!("(SELECT {query} FROM (SELECT {}))", bindings.join(", "))
             }
         }
-        ("JSON_ARRAY", values) => {
-            let values = values
-                .iter()
-                .map(|value| format!("bq_internal.`to_json_value`({value})"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("json_array({values})")
-        }
-
         ("FLOAT", [value]) | ("FLOAT", [value, _]) => {
             let mode = if let Some(option) = args.get(1) {
                 let (label, mode) = option.split_once("=>").ok_or("invalid FLOAT option")?;
@@ -3729,16 +3789,6 @@ fn rewrite_function_dispatch(
             format!(
                 "list_extract(list_transform([{value}], lambda {binding}: CASE WHEN NOT main.`=`(typeof({binding}), 'JSON') THEN error('FLOAT64 requires JSON') WHEN {binding} IS NULL THEN NULL ELSE bq_json_float64(CAST({binding} AS VARCHAR), {mode}, {safe}) END), 1)"
             )
-        }
-        ("LAX_FLOAT64", [value]) => format!("bq_internal.`lax_float64`({value})"),
-        ("CHR", [value]) => format!(
-            "list_extract(list_transform([{value}], lambda v: CASE WHEN v = 0 THEN '' ELSE chr(CAST(v AS INTEGER)) END), 1)"
-        ),
-        ("TO_BASE32", [value]) => format!("bq_bytes_to_string({value}, 'base32')"),
-        ("FROM_BASE32", [value]) => format!("bq_string_to_bytes({value}, 'base32')"),
-        ("NORMALIZE", [value]) => format!("bq_normalize({value}, 'NFC')"),
-        ("NORMALIZE_AND_CASEFOLD", [value]) => {
-            format!("bq_normalize_casefold({value}, 'NFC')")
         }
         ("COVAR_POP" | "COVAR_SAMP" | "CORR", [a, b])
             if window
@@ -3898,9 +3948,6 @@ fn rewrite_function_dispatch(
         ("VAR_SAMP" | "VARIANCE" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP", [value]) => {
             format!("{upper}({value})")
         }
-        ("TO_CODE_POINTS" | "CODE_POINTS_TO_STRING" | "CODE_POINTS_TO_BYTES", [value]) => {
-            format!("bq_{}({value})", upper.to_ascii_lowercase())
-        }
         ("NORMALIZE", [value, mode]) => {
             let mode = mode.trim();
             if !["NFC", "NFD", "NFKC", "NFKD"]
@@ -3924,19 +3971,12 @@ fn rewrite_function_dispatch(
                 mode.to_ascii_uppercase()
             )
         }
-        ("SAFE_CONVERT_BYTES_TO_STRING", [value]) => format!("bq_safe_utf8({value})"),
         ("REPLACE", [value, pattern, replacement]) => {
             if let Some(collated) = functions::collated_affix("REPLACE", args) {
                 collated?
             } else {
                 format!("bq_replace({value}, {pattern}, {replacement})")
             }
-        }
-        ("TRIM", [value, characters]) => format!("bq_trim({value}, {characters})"),
-        ("LTRIM", [value, characters]) => format!("bq_ltrim({value}, {characters})"),
-        ("RTRIM", [value, characters]) => format!("bq_rtrim({value}, {characters})"),
-        ("TRIM" | "LTRIM" | "RTRIM", [value]) => {
-            format!("bq_{}({value})", upper.to_ascii_lowercase())
         }
         (function @ ("STARTS_WITH" | "ENDS_WITH"), [value, pattern]) => {
             if let Some(collated) = functions::collated_affix(function, args) {
@@ -3952,18 +3992,12 @@ fn rewrite_function_dispatch(
                 format!("bq_instr({value}, {pattern}, 1, 1)")
             }
         }
-        ("LEFT", [value, length]) => format!("bq_substr({value}, 1, {length})"),
-        ("RIGHT", [value, length]) => {
-            format!("bq_substr({value}, -({length}), {length})")
-        }
-        ("SOUNDEX", [value]) => format!("bq_soundex({value})"),
         ("INITCAP", [value]) => {
             format!("bq_initcap({value}, ' \t\n\r[](){{}} /|\\\\<>!?@\"^#$&~_,.:;*%+-')")
         }
         ("INITCAP", [value, delimiters]) => {
             format!("bq_initcap({value}, {delimiters})")
         }
-        ("EDIT_DISTANCE", [a, b]) => format!("bq_edit_distance({a}, {b})"),
         ("EDIT_DISTANCE", [a, b, option]) => {
             let limit = if let Some((name, limit)) = option.split_once("=>") {
                 if !name.trim().eq_ignore_ascii_case("max_distance") {
@@ -3984,20 +4018,6 @@ fn rewrite_function_dispatch(
                     .render()
             }
         }
-        ("REGEXP_INSTR", [value, pattern]) => {
-            format!("bq_regexp_instr({value}, {pattern}, 1, 1, 0)")
-        }
-        ("REGEXP_INSTR", [value, pattern, position]) => {
-            format!("bq_regexp_instr({value}, {pattern}, {position}, 1, 0)")
-        }
-        ("REGEXP_INSTR", [value, pattern, position, occurrence]) => {
-            format!("bq_regexp_instr({value}, {pattern}, {position}, {occurrence}, 0)")
-        }
-        ("REGEXP_INSTR", [value, pattern, position, occurrence, end]) => {
-            format!("bq_regexp_instr({value}, {pattern}, {position}, {occurrence}, {end})")
-        }
-        ("REGEXP_CONTAINS", [a, b]) => format!("bq_regexp_contains({a}, {b})"),
-        ("REGEXP_MATCH", [a, b]) => format!("bq_regexp_match({a}, {b})"),
         ("REGEXP_EXTRACT_ALL", [value, pattern]) => {
             format!("bq_internal.`regexp_extract_all`({value}, {pattern})")
         }
@@ -4902,9 +4922,6 @@ fn rewrite_function_dispatch(
         ("APPROX_TOP_COUNT", [value, n]) => format!(
             "(CASE WHEN {n} IS NULL THEN error('The second argument to APPROX_TOP_COUNT function must not be NULL') WHEN {n} <= 0 THEN error('The second argument to APPROX_TOP_COUNT function must be positive') WHEN {n} > 100000 THEN error('The second argument to APPROX_TOP_COUNT function cannot be greater than 100000') ELSE list_transform(list_slice(list_reverse_sort(list_transform(map_entries(histogram(struct_pack(v := {value}))), lambda e: struct_pack(n := e.value, v := e.key.v))), 1, {n}), lambda e: struct_pack(value := e.v, count := CAST(e.n AS BIGINT))) END)"
         ),
-        ("JSON_VALUE" | "JSON_EXTRACT_SCALAR", [value]) => {
-            format!("bq_internal.`json_value`({value}, '$')")
-        }
         ("JSON_QUERY" | "JSON_EXTRACT", [value]) => {
             format!("bq_internal.`json_query`({value}, '$')")
         }
@@ -5218,14 +5235,6 @@ fn rewrite_function_dispatch(
                 mode.trim()
             )
         }
-        ("JSON_VALUE" | "JSON_EXTRACT_SCALAR", [value, path]) => {
-            let path = if upper == "JSON_EXTRACT_SCALAR" {
-                format!("bq_json_legacy_path({path})")
-            } else {
-                path.clone()
-            };
-            format!("bq_internal.`json_value`({value}, {path})")
-        }
         ("JSON_QUERY", [value, path]) => {
             let value = if value.trim_start().starts_with('\'') {
                 format!("CAST({value} AS VARCHAR)")
@@ -5237,9 +5246,7 @@ fn rewrite_function_dispatch(
         ("JSON_EXTRACT", [value, path]) => {
             format!("bq_internal.`json_query`({value}, bq_json_legacy_path({path}))")
         }
-        ("LAX_INT64", [value]) => format!("bq_internal.`lax_int64`({value})"),
         ("JSON_FLATTEN", [value]) => format!("bq_internal.`json_flatten`({value})"),
-        ("JSON_TYPE", [value]) => format!("bq_internal.`json_kind`({value})"),
         ("JSON_QUERY_ARRAY" | "JSON_EXTRACT_ARRAY", [value]) => {
             format!("bq_internal.`json_query_array`({value}, '$')")
         }
@@ -5381,27 +5388,7 @@ fn rewrite_function_dispatch(
                     "quantile_disc"
                 };
                 if window && stat_aggregation::safe_operand(value) && !q.contains('?') {
-                    let mut open = next + 4;
-                    while chars.get(open).is_some_and(|c| c.is_whitespace()) {
-                        open += 1;
-                    }
-                    let finish = if chars.get(open) == Some(&'(') {
-                        function_args(chars, open)?.1
-                    } else if chars.get(open).is_some_and(|c| *c == '`' || *c == '"') {
-                        skip_quoted(chars, open).ok_or("unterminated window name")?
-                    } else {
-                        let mut end = open;
-                        while chars
-                            .get(end)
-                            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-                        {
-                            end += 1;
-                        }
-                        if end == open {
-                            return Err("invalid window clause");
-                        }
-                        end
-                    };
+                    let finish = window_clause_end(chars, next)?;
                     let over: String = chars[next..finish].iter().collect();
                     let over = rewrite_functions_nested(&over, depth + 1, names)?;
                     *i = finish;

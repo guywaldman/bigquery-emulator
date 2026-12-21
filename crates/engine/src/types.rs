@@ -35,9 +35,20 @@ pub(crate) fn decimal_parameters(field: &Value) -> Result<Option<(bool, u32, u32
 }
 
 pub(crate) fn sql_type(field: &Value) -> Result<String> {
-    sql_type_inner(field, 0)
+    sql_type_inner(field, 0, false, false)
 }
-fn sql_type_inner(field: &Value, depth: usize) -> Result<String> {
+pub(crate) fn positional_sql_type(field: &Value) -> Result<String> {
+    sql_type_inner(field, 0, true, false)
+}
+pub(crate) fn positional_compatible_sql_type(field: &Value) -> Result<String> {
+    sql_type_inner(field, 0, true, true)
+}
+fn sql_type_inner(
+    field: &Value,
+    depth: usize,
+    positional: bool,
+    numeric_as_float: bool,
+) -> Result<String> {
     if depth > 32 {
         return Err(Error::Invalid("schema nesting limit exceeded".into()));
     }
@@ -96,7 +107,9 @@ fn sql_type_inner(field: &Value, depth: usize) -> Result<String> {
             return Err(Error::Invalid("invalid timestamp precision".into()));
         }
     }
-    let typ = if let Some(decimal) = decimal {
+    let typ = if numeric_as_float && matches!(name.as_str(), "NUMERIC" | "DECIMAL") {
+        "DOUBLE".into()
+    } else if let Some(decimal) = decimal {
         decimal
     } else {
         match name.as_str() {
@@ -117,13 +130,18 @@ fn sql_type_inner(field: &Value, depth: usize) -> Result<String> {
                     let name = child["name"]
                         .as_str()
                         .ok_or_else(|| Error::Invalid("missing field name".into()))?;
-                    children.push(format!(
-                        "{} {}",
-                        googlesql::ident(name),
-                        sql_type_inner(child, depth + 1)?
-                    ));
+                    let typ = sql_type_inner(child, depth + 1, positional, numeric_as_float)?;
+                    children.push(if positional {
+                        typ
+                    } else {
+                        format!("{} {}", googlesql::ident(name), typ)
+                    });
                 }
-                format!("STRUCT({})", children.join(", "))
+                format!(
+                    "{}({})",
+                    if positional { "TUPLE" } else { "STRUCT" },
+                    children.join(", ")
+                )
             }
             _ => scalar_sql_type(&name)
                 .ok_or_else(|| Error::Invalid(format!("unsupported field type {name}")))?

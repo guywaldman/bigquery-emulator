@@ -52,6 +52,22 @@ fn nested_bignumeric_insert() {
 }
 
 #[test]
+fn nested_bignumeric_sql_insert_is_positional() {
+    let engine = Engine::open(None).unwrap();
+    let sql = "CREATE TEMP TABLE t (s STRUCT<n BIGNUMERIC,v INT64>); INSERT INTO t VALUES (STRUCT(BIGNUMERIC '1.25' AS v,3 AS n)), (STRUCT(2,4)); SELECT CAST(s.n AS STRING) AS n,s.v FROM t ORDER BY s.v;";
+    let result = engine.query("p", sql, &json!({})).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![json!({"n":"1.25","v":3}), json!({"n":"2","v":4})]
+    );
+    let sql = "CREATE TEMP TABLE t (s STRUCT<n BIGNUMERIC,v INT64>); INSERT INTO t VALUES (STRUCT(BIGNUMERIC '1' AS n,2 AS v)); BEGIN INSERT INTO t VALUES (STRUCT(BIGNUMERIC '3',4,5)); EXCEPTION WHEN ERROR THEN SELECT 1; END; SELECT COUNT(*) AS n FROM t;";
+    assert_eq!(
+        engine.query("p", sql, &json!({})).unwrap().rows,
+        vec![json!({"n":1})]
+    );
+}
+
+#[test]
 fn bignumeric_schema_survives_restart() {
     let path = std::env::temp_dir().join(format!("bq-bignumeric-{}.duckdb", std::process::id()));
     {
