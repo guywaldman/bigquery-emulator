@@ -49,7 +49,7 @@ type Sessions = Arc<Mutex<HashMap<String, ReadStream>>>;
 struct Storage {
     engine: Engine,
     sessions: Sessions,
-    writes: write::Writes,
+    writes: Arc<write::WriteStore>,
     next: Arc<AtomicU64>,
     snapshot_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -1009,7 +1009,7 @@ fn append(
         }
         None => return Err(Status::invalid_argument("missing rows")),
     };
-    let target = write::get(&storage.writes, &storage.engine, stream)?;
+    let target = storage.writes.get(&storage.engine, stream)?;
     let fields = &target
         .table_schema
         .ok_or_else(|| Status::internal("Internal error"))?
@@ -1026,7 +1026,7 @@ fn append(
     if !row_errors.is_empty() {
         return Err(Status::invalid_argument("invalid rows"));
     }
-    write::append(&storage.writes, &storage.engine, stream, offset, rows)
+    storage.writes.append(&storage.engine, stream, offset, rows)
 }
 fn validate_record(
     row: &serde_json::Value,
@@ -1091,7 +1091,7 @@ impl Storage {
         let storage = self.clone();
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let result = tokio::task::spawn_blocking(move || {
-            write::create(&storage.writes, &storage.engine, req.parent, info, id)
+            storage.writes.create(&storage.engine, req.parent, info, id)
         })
         .await
         .map_err(|_| Status::internal("Internal error"))??;
@@ -1207,21 +1207,19 @@ impl Storage {
     ) -> Result<api::WriteStream> {
         let storage = self.clone();
         let name = request.into_inner().name;
-        let stream = tokio::task::spawn_blocking(move || {
-            write::get(&storage.writes, &storage.engine, &name)
-        })
-        .await
-        .map_err(|_| Status::internal("Internal error"))??;
+        let stream =
+            tokio::task::spawn_blocking(move || storage.writes.get(&storage.engine, &name))
+                .await
+                .map_err(|_| Status::internal("Internal error"))??;
         Ok(Response::new(stream))
     }
     async fn finalize_write_stream(
         &self,
         request: Request<api::FinalizeWriteStreamRequest>,
     ) -> Result<api::FinalizeWriteStreamResponse> {
-        Ok(Response::new(write::finalize(
-            &self.writes,
-            &request.into_inner().name,
-        )?))
+        Ok(Response::new(
+            self.writes.finalize(&request.into_inner().name)?,
+        ))
     }
     async fn batch_commit_write_streams(
         &self,
@@ -1230,12 +1228,9 @@ impl Storage {
         let req = request.into_inner();
         let storage = self.clone();
         let result = tokio::task::spawn_blocking(move || {
-            write::commit(
-                &storage.writes,
-                &storage.engine,
-                &req.parent,
-                &req.write_streams,
-            )
+            storage
+                .writes
+                .commit(&storage.engine, &req.parent, &req.write_streams)
         })
         .await
         .map_err(|_| Status::internal("Internal error"))??;
@@ -1251,7 +1246,9 @@ impl Storage {
             .ok_or_else(|| Status::invalid_argument("missing offset"))?;
         let storage = self.clone();
         let result = tokio::task::spawn_blocking(move || {
-            write::flush(&storage.writes, &storage.engine, &req.write_stream, offset)
+            storage
+                .writes
+                .flush(&storage.engine, &req.write_stream, offset)
         })
         .await
         .map_err(|_| Status::internal("Internal error"))??;

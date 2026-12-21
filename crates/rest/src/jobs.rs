@@ -51,36 +51,34 @@ fn cache_key(project: &str, query: &Value, dry_run: bool) -> Option<[u8; 32]> {
     Some(hash.finalize().into())
 }
 
-fn cached_query(
-    cache: &Mutex<HashMap<[u8; 32], std::sync::Weak<Job>>>,
-    key: &[u8; 32],
-) -> Option<(Value, Value, Vec<arrow_array::RecordBatch>)> {
-    let job = cache.lock().ok()?.get(key)?.upgrade()?;
-    let snapshot = job.anonymous.as_ref()?;
-    let mut statistics = job.resource["statistics"].clone();
-    statistics["query"]["cacheHit"] = json!(true);
-    Some((job.result.clone(), statistics, snapshot.batches.clone()))
-}
+impl JobStore {
+    fn cached_query(
+        &self,
+        key: &[u8; 32],
+    ) -> Option<(Value, Value, Vec<arrow_array::RecordBatch>)> {
+        let job = self.cache.lock().ok()?.get(key)?.upgrade()?;
+        let snapshot = job.anonymous.as_ref()?;
+        let mut statistics = job.resource["statistics"].clone();
+        statistics["query"]["cacheHit"] = json!(true);
+        Some((job.result.clone(), statistics, snapshot.batches.clone()))
+    }
 
-fn remember_query(
-    cache: &Mutex<HashMap<[u8; 32], std::sync::Weak<Job>>>,
-    key: [u8; 32],
-    job: &Arc<Job>,
-) {
-    if job.anonymous.is_none() {
-        return;
-    }
-    let mut cache = cache.lock().unwrap();
-    if cache.len() >= 1024 {
-        cache.retain(|_, job| job.strong_count() > 0);
-    }
-    if cache.len() < 1024 {
-        cache.insert(key, Arc::downgrade(job));
+    fn remember_query(&self, key: [u8; 32], job: &Arc<Job>) {
+        if job.anonymous.is_none() {
+            return;
+        }
+        let mut cache = self.cache.lock().unwrap();
+        if cache.len() >= 1024 {
+            cache.retain(|_, job| job.strong_count() > 0);
+        }
+        if cache.len() < 1024 {
+            cache.insert(key, Arc::downgrade(job));
+        }
     }
 }
 
 fn register_script_jobs(
-    jobs: &mut HashMap<String, Arc<Job>>,
+    jobs: &mut JobState,
     project: &str,
     parent: &str,
     location: &str,
@@ -95,14 +93,9 @@ fn register_script_jobs(
         if let Some(sql) = event["query"].as_str() {
             resource["configuration"]["query"]["query"] = json!(sql);
         }
-        if put_job(
-            jobs,
-            format!("{project}:{id}"),
-            resource,
-            Value::Null,
-            vec![],
-        )
-        .is_err()
+        if jobs
+            .put(format!("{project}:{id}"), resource, Value::Null, vec![])
+            .is_err()
         {
             tracing::warn!(
                 operation = "script_child_job",
@@ -149,17 +142,14 @@ pub(super) async fn query(
     let reference = json!({"projectId":p,"jobId":id,"location":location});
     let control = Arc::new(bq_engine::QueryCancellation::default());
     {
-        let mut jobs = a.jobs.lock().unwrap();
-        put_job(
-            &mut jobs,
+        let mut jobs = a.jobs.state.lock().unwrap();
+        jobs.put(
             key.clone(),
             json!({"jobReference":reference,"status":{"state":"RUNNING"},"statistics":{"creationTime":timestamp_millis()}}),
             Value::Null,
             vec![],
         )?;
-        Arc::get_mut(jobs.get_mut(&key).unwrap())
-            .unwrap()
-            .cancellation = Some(control.clone());
+        jobs.set_cancellation(&key, control.clone());
     }
     let timer = timeout.map(|duration| {
         let control = control.clone();
@@ -186,11 +176,11 @@ pub(super) async fn query(
         };
         if let Err(error) = &result {
             let detail = json!({"reason":error.reason,"message":error.message});
-            let mut jobs = a.jobs.lock().unwrap();
-            if let Some(existing) = jobs.get(&key) {
+            let mut jobs = a.jobs.state.lock().unwrap();
+            if let Some(existing) = jobs.entries.get(&key) {
                 let mut resource = existing.resource.clone();
                 resource["status"] = json!({"state":"DONE","errorResult":detail,"errors":[detail]});
-                let _ = put_job(&mut jobs, key, resource, Value::Null, vec![]);
+                let _ = jobs.put(key, resource, Value::Null, vec![]);
             }
         }
         result
@@ -224,25 +214,23 @@ async fn query_complete(
     let jobs = a.jobs.clone();
     let engine = a.engine.clone();
     let dry_run = v["dryRun"].as_bool().unwrap_or(false);
-    let query_cache = a.query_cache.clone();
+    let query_cache = a.jobs.clone();
     let cache_id = cache_key(&p, &v, dry_run);
     let (out, batches, query_config, project, mut stats, location) = run(move || {
-        let (out, mut stats, batches) = if let Some(cached) = cache_id
-            .as_ref()
-            .and_then(|key| cached_query(&a.query_cache, key))
-        {
-            cached
-        } else {
-            execute_session_query(
-                &a.engine,
-                &a.exports,
-                &p,
-                &v,
-                dry_run,
-                false,
-                a.googlesql_results,
-            )?
-        };
+        let (out, mut stats, batches) =
+            if let Some(cached) = cache_id.as_ref().and_then(|key| a.jobs.cached_query(key)) {
+                cached
+            } else {
+                execute_session_query(
+                    &a.engine,
+                    &a.exports,
+                    &p,
+                    &v,
+                    dry_run,
+                    false,
+                    a.googlesql_results,
+                )?
+            };
         if cache_id.is_some() && stats["query"]["cacheHit"].is_null() {
             stats["query"]["cacheHit"] = json!(false);
         }
@@ -294,24 +282,24 @@ async fn query_complete(
         .flatten();
     let key = format!("{project}:{id}");
     let job = {
-        let mut jobs = jobs.lock().unwrap();
+        let mut jobs = jobs.state.lock().unwrap();
         register_script_jobs(&mut jobs, &project, &id, &location, children);
-        if let Err(error) = put_job(&mut jobs, key.clone(), resource, out, batches) {
+        if let Err(error) = jobs.put(key.clone(), resource, out, batches) {
             if let Some(id) = &created_session {
                 engine.delete_session(&project, id)?;
             }
             return Err(error);
         }
-        if let Err(error) = register_anonymous(&engine, &jobs[&key]) {
+        if let Err(error) = register_anonymous(&engine, &jobs.entries[&key]) {
             if let Some(id) = &created_session {
                 engine.delete_session(&project, id)?;
             }
             return Err(error);
         }
-        jobs[&key].clone()
+        jobs.entries[&key].clone()
     };
     if let Some(cache_id) = cache_id {
-        remember_query(&query_cache, cache_id, &job);
+        query_cache.remember_query(cache_id, &job);
     }
     let arrow = job.resource["configuration"]["query"]["queryResultsFormat"] == "ARROW";
     let mut out = if arrow {
@@ -402,12 +390,13 @@ fn register_anonymous(engine: &bq_engine::Engine, job: &Job) -> Result<(), ApiEr
     Ok(())
 }
 fn find_job<'a>(
-    jobs: &'a HashMap<String, Arc<Job>>,
+    jobs: &'a JobState,
     project: &str,
     id: &str,
     q: &Params,
 ) -> Result<&'a Arc<Job>, ApiError> {
-    jobs.get(&format!("{project}:{id}"))
+    jobs.entries
+        .get(&format!("{project}:{id}"))
         .filter(|job| {
             q.location.as_deref().is_none_or(|location| {
                 job.resource["jobReference"]["location"]
@@ -428,7 +417,7 @@ pub(super) async fn get_job(
     Path((p, id)): Path<(String, String)>,
     Query(q): Query<Params>,
 ) -> Result<Json<Value>, ApiError> {
-    let jobs = a.jobs.lock().unwrap();
+    let jobs = a.jobs.state.lock().unwrap();
     Ok(Json(find_job(&jobs, &p, &id, &q)?.resource.clone()))
 }
 pub(super) fn paged_result(
@@ -547,12 +536,13 @@ pub(super) fn snapshot_page(
                     "Internal error",
                 )
             })?;
-            rows.extend(encode_rows(
-                &batch_rows,
-                &schema,
-                q.timestamp_output_format.as_deref() == Some("ISO8601_STRING"),
-                googlesql_results,
-            ));
+            rows.extend(
+                ResultEncoder {
+                    picoseconds: q.timestamp_output_format.as_deref() == Some("ISO8601_STRING"),
+                    googlesql_results,
+                }
+                .encode_rows(&batch_rows, &schema),
+            );
         }
         offset = batch_end;
         if offset >= end {
@@ -571,7 +561,7 @@ pub(super) async fn query_results(
     Path((p, id)): Path<(String, String)>,
     Query(q): Query<Params>,
 ) -> Result<Json<Value>, ApiError> {
-    let v = find_job(&a.jobs.lock().unwrap(), &p, &id, &q)?.clone();
+    let v = find_job(&a.jobs.state.lock().unwrap(), &p, &id, &q)?.clone();
     if v.result.is_null() {
         let mut result = json!({"jobComplete":v.resource["status"]["state"] == "DONE", "jobReference":v.resource["jobReference"]});
         if let Some(errors) = v.resource["status"].get("errors") {
@@ -801,7 +791,7 @@ fn execute_query(
                 .as_millis();
             (start, std::time::Instant::now())
         });
-        engine.stream(project, sql, q, |batch| {
+        let mut consume = |batch| {
             if !googlesql_results {
                 crate::result_arrays::validate(&batch)?;
             }
@@ -811,16 +801,20 @@ fn execute_query(
             }
             batches.push(batch);
             Ok(())
-        })?;
+        };
+        let plan = if let Some((start, elapsed)) = timing {
+            engine.stream_with_plan(project, sql, q, start, elapsed, &mut consume)?
+        } else {
+            engine.stream(project, sql, q, &mut consume)?;
+            None
+        };
         let schema = batches
             .first()
             .map(|b| bq_engine::schema_from_arrow(&b.schema()))
             .unwrap_or_else(|| json!({"fields":[]}));
         let total: usize = batches.iter().map(|b| b.num_rows()).sum();
         let mut stats = json!({"query":{"totalBytesProcessed":"0","statementType":statement_type}});
-        if let Some((start, elapsed)) = timing
-            && let Ok(plan) = engine.estimate_query_plan(project, sql, q, start, elapsed)
-        {
+        if let Some(plan) = plan {
             stats["query"]["totalBytesProcessed"] = plan["bytes"].clone();
             stats["query"]["totalBytesBilled"] = plan["bytes"].clone();
             stats["query"]["totalSlotMs"] = plan["elapsedMs"].clone();
@@ -861,7 +855,15 @@ fn execute_query(
             });
         }
     }
-    Ok((result_json(result, false, googlesql_results), stats, vec![]))
+    Ok((
+        ResultEncoder {
+            picoseconds: false,
+            googlesql_results,
+        }
+        .result_json(result),
+        stats,
+        vec![],
+    ))
 }
 
 pub(super) async fn execute_job(
@@ -956,25 +958,22 @@ pub(super) async fn execute_job(
     let start_time = timestamp_millis();
     let control = Arc::new(bq_engine::QueryCancellation::default());
     if !dry_run {
-        let mut jobs = a.jobs.lock().unwrap();
-        if jobs.contains_key(&key) {
+        let mut jobs = a.jobs.state.lock().unwrap();
+        if jobs.entries.contains_key(&key) {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "duplicate",
                 "Job already exists",
             ));
         }
-        put_job(
-            &mut jobs,
+        jobs.put(
             key.clone(),
             json!({"jobReference":reference,"status":{"state":"RUNNING"},"statistics":{"creationTime":start_time}}),
             Value::Null,
             vec![],
         )?;
         if kinds[0] == "query" {
-            Arc::get_mut(jobs.get_mut(&key).unwrap())
-                .unwrap()
-                .cancellation = Some(control.clone());
+            jobs.set_cancellation(&key, control.clone());
         }
     }
     let timer = timeout.filter(|_| kinds[0] == "query").map(|duration| {
@@ -986,7 +985,7 @@ pub(super) async fn execute_job(
     });
     let mut config = v["configuration"].clone();
     let cache_id = cache_key(&p, &config["query"], dry_run);
-    let query_cache = a.query_cache.clone();
+    let query_cache = a.jobs.clone();
     let cache_lookup = query_cache.clone();
     if let Some(query) = config.get_mut("query") {
         query["location"] = reference["location"].clone();
@@ -1058,7 +1057,7 @@ pub(super) async fn execute_job(
         } else {
             if let Some(cached) = cache_id
                 .as_ref()
-                .and_then(|key| cached_query(&cache_lookup, key))
+                .and_then(|key| cache_lookup.cached_query(key))
             {
                 Ok(cached)
             } else {
@@ -1129,7 +1128,7 @@ pub(super) async fn execute_job(
     if dry_run {
         return Ok(Json(job));
     }
-    let mut jobs = a.jobs.lock().unwrap();
+    let mut jobs = a.jobs.state.lock().unwrap();
     register_script_jobs(&mut jobs, &p, &id, &location, children);
     let created_session = (job["configuration"]["query"]["createSession"] == true)
         .then(|| {
@@ -1138,22 +1137,22 @@ pub(super) async fn execute_job(
                 .map(str::to_owned)
         })
         .flatten();
-    if let Err(error) = put_job(&mut jobs, key.clone(), job.clone(), result, batches) {
+    if let Err(error) = jobs.put(key.clone(), job.clone(), result, batches) {
         if let Some(id) = &created_session {
             registry_engine.delete_session(&p, id)?;
         }
         job["status"]["errorResult"] = json!({"reason":error.reason,"message":error.message});
         job["status"]["errors"] = json!([job["status"]["errorResult"].clone()]);
-        put_job(&mut jobs, key, job.clone(), Value::Null, vec![])?;
+        jobs.put(key, job.clone(), Value::Null, vec![])?;
     } else {
-        if let Err(error) = register_anonymous(&registry_engine, &jobs[&key]) {
+        if let Err(error) = register_anonymous(&registry_engine, &jobs.entries[&key]) {
             if let Some(id) = &created_session {
                 registry_engine.delete_session(&p, id)?;
             }
             return Err(error);
         }
         if let Some(cache_id) = cache_id {
-            remember_query(&query_cache, cache_id, &jobs[&key]);
+            query_cache.remember_query(cache_id, &jobs.entries[&key]);
         }
     }
     Ok(Json(job))
@@ -1195,8 +1194,9 @@ pub(super) async fn list_jobs(
             _ => {}
         }
     }
-    let jobs = a.jobs.lock().unwrap();
+    let jobs = a.jobs.state.lock().unwrap();
     let mut values = jobs
+        .entries
         .values()
         .filter_map(|job| {
             let resource = &job.resource;
@@ -1246,7 +1246,7 @@ pub(super) async fn cancel_job(
     Path((p, id)): Path<(String, String)>,
     Query(q): Query<Params>,
 ) -> Result<Json<Value>, ApiError> {
-    let jobs = a.jobs.lock().unwrap();
+    let jobs = a.jobs.state.lock().unwrap();
     let job = find_job(&jobs, &p, &id, &q)?;
     if job.resource["status"]["state"] != "DONE" {
         if let Some(control) = &job.cancellation {
@@ -1268,7 +1268,7 @@ pub(super) async fn delete_job(
     Path((p, id)): Path<(String, String)>,
     Query(q): Query<Params>,
 ) -> Result<StatusCode, ApiError> {
-    let mut jobs = a.jobs.lock().unwrap();
+    let mut jobs = a.jobs.state.lock().unwrap();
     if find_job(&jobs, &p, &id, &q)?.resource["status"]["state"] != "DONE" {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,

@@ -34,8 +34,16 @@ struct Args {
 
 type Result = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(4 * 1024 * 1024)
+        .build()
+        .expect("unable to start runtime")
+        .block_on(run_main());
+}
+
+async fn run_main() {
     let args = Args::parse();
     if init_logging(args.log_level.as_deref()).is_err() {
         eprintln!("invalid logging configuration");

@@ -65,95 +65,121 @@ struct App {
     engine: bq_engine::Engine,
     exports: bq_export::Destinations,
     googlesql_results: bool,
-    jobs: Arc<Mutex<HashMap<String, Arc<Job>>>>,
-    query_cache: Arc<Mutex<HashMap<[u8; 32], std::sync::Weak<Job>>>>,
+    jobs: Arc<JobStore>,
     uploads: Arc<Mutex<HashMap<String, jobs::Upload>>>,
 }
 
-fn value_size(value: &Value) -> usize {
-    match value {
-        Value::Null => 4,
-        Value::Bool(_) => 5,
-        Value::Number(_) => 32,
-        Value::String(s) => s.len().saturating_add(16),
-        Value::Array(a) => a
-            .iter()
-            .fold(24usize, |n, v| n.saturating_add(value_size(v))),
-        Value::Object(o) => o.iter().fold(24usize, |n, (k, v)| {
-            n.saturating_add(k.len()).saturating_add(value_size(v))
-        }),
-    }
+#[derive(Default)]
+struct JobStore {
+    state: Mutex<JobState>,
+    cache: Mutex<HashMap<[u8; 32], std::sync::Weak<Job>>>,
 }
-fn put_job(
-    jobs: &mut HashMap<String, Arc<Job>>,
-    key: String,
-    resource: Value,
-    result: Value,
-    batches: Vec<arrow_array::RecordBatch>,
-) -> Result<(), ApiError> {
-    const MAX_BYTES: usize = 64 * 1024 * 1024;
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let size = batches.iter().fold(
-        value_size(&resource).saturating_add(value_size(&result)),
-        |n, b| n.saturating_add(b.get_array_memory_size()),
-    );
-    if size > MAX_BYTES {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "responseTooLarge",
-            "Response too large",
-        ));
-    }
-    let previous = jobs.remove(&key);
-    let sequence = previous
-        .as_ref()
-        .map(|j| j.sequence)
-        .unwrap_or_else(|| NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    while jobs.len() >= 1024
-        || jobs
-            .values()
-            .map(|j| j.size)
-            .sum::<usize>()
-            .saturating_add(size)
-            > MAX_BYTES
-    {
-        let oldest = jobs
-            .iter()
-            .filter(|(_, j)| j.resource["status"]["state"] == "DONE")
-            .min_by_key(|(_, j)| j.sequence)
-            .map(|(k, _)| k.clone());
-        if let Some(oldest) = oldest {
-            jobs.remove(&oldest);
-        } else {
-            if let Some(previous) = previous {
-                jobs.insert(key, previous);
-            }
-            return Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "rateLimitExceeded",
-                "job cache is full",
-            ));
+
+#[derive(Default)]
+struct JobState {
+    entries: HashMap<String, Arc<Job>>,
+    next_sequence: u64,
+}
+
+impl JobState {
+    fn value_size(value: &Value) -> usize {
+        match value {
+            Value::Null => 4,
+            Value::Bool(_) => 5,
+            Value::Number(_) => 32,
+            Value::String(s) => s.len().saturating_add(16),
+            Value::Array(a) => a
+                .iter()
+                .fold(24usize, |n, v| n.saturating_add(Self::value_size(v))),
+            Value::Object(o) => o.iter().fold(24usize, |n, (k, v)| {
+                n.saturating_add(k.len())
+                    .saturating_add(Self::value_size(v))
+            }),
         }
     }
-    let anonymous = (!batches.is_empty()).then(|| {
-        Arc::new(bq_engine::AnonymousResult {
-            schema: result["schema"].clone(),
-            total_rows: batches.iter().map(|b| b.num_rows()).sum(),
-            batches,
-        })
-    });
-    jobs.insert(
-        key,
-        Arc::new(Job {
-            resource,
-            result,
-            anonymous,
-            size,
-            sequence,
-            cancellation: None,
-        }),
-    );
-    Ok(())
+    fn set_cancellation(&mut self, key: &str, control: Arc<bq_engine::QueryCancellation>) {
+        Arc::get_mut(self.entries.get_mut(key).unwrap())
+            .unwrap()
+            .cancellation = Some(control);
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
+
+    fn put(
+        &mut self,
+        key: String,
+        resource: Value,
+        result: Value,
+        batches: Vec<arrow_array::RecordBatch>,
+    ) -> Result<(), ApiError> {
+        const MAX_BYTES: usize = 64 * 1024 * 1024;
+        let size = batches.iter().fold(
+            Self::value_size(&resource).saturating_add(Self::value_size(&result)),
+            |n, b| n.saturating_add(b.get_array_memory_size()),
+        );
+        if size > MAX_BYTES {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "responseTooLarge",
+                "Response too large",
+            ));
+        }
+        let previous = self.entries.remove(&key);
+        let sequence = previous.as_ref().map(|j| j.sequence).unwrap_or_else(|| {
+            let sequence = self.next_sequence;
+            self.next_sequence = self.next_sequence.wrapping_add(1);
+            sequence
+        });
+        while self.entries.len() >= 1024
+            || self
+                .entries
+                .values()
+                .map(|j| j.size)
+                .sum::<usize>()
+                .saturating_add(size)
+                > MAX_BYTES
+        {
+            let oldest = self
+                .entries
+                .iter()
+                .filter(|(_, j)| j.resource["status"]["state"] == "DONE")
+                .min_by_key(|(_, j)| j.sequence)
+                .map(|(k, _)| k.clone());
+            if let Some(oldest) = oldest {
+                self.entries.remove(&oldest);
+            } else {
+                if let Some(previous) = previous {
+                    self.entries.insert(key, previous);
+                }
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "rateLimitExceeded",
+                    "job cache is full",
+                ));
+            }
+        }
+        let anonymous = (!batches.is_empty()).then(|| {
+            Arc::new(bq_engine::AnonymousResult {
+                schema: result["schema"].clone(),
+                total_rows: batches.iter().map(|b| b.num_rows()).sum(),
+                batches,
+            })
+        });
+        self.entries.insert(
+            key,
+            Arc::new(Job {
+                resource,
+                result,
+                anonymous,
+                size,
+                sequence,
+                cancellation: None,
+            }),
+        );
+        Ok(())
+    }
 }
 
 /// Builds the BigQuery REST API router.
@@ -176,7 +202,6 @@ fn router_with_results(
         exports,
         googlesql_results,
         jobs: Default::default(),
-        query_cache: Default::default(),
         uploads: Default::default(),
     };
     Router::new()
@@ -617,110 +642,110 @@ async fn insert(
     }
     Ok(Json(response))
 }
-fn cell(v: &Value, field: &Value, picoseconds: bool, googlesql_results: bool) -> Value {
-    if field["mode"] == "REPEATED" {
-        if googlesql_results && v.is_null() {
-            return Value::Null;
-        }
-        return Value::Array(
-            v.as_array()
-                .into_iter()
-                .flatten()
-                .map(|x| json!({"v":cell_scalar(x,field,picoseconds,googlesql_results)}))
-                .collect(),
-        );
-    }
-    if v.is_null() {
-        return Value::Null;
-    }
-    cell_scalar(v, field, picoseconds, googlesql_results)
-}
-fn cell_scalar(v: &Value, field: &Value, picoseconds: bool, googlesql_results: bool) -> Value {
-    if v.is_null() {
-        return Value::Null;
-    }
-    if field["type"] == "BIGNUMERIC" && v.is_object() {
-        return v["__bq_bignumeric"].clone();
-    }
-    if field["type"] == "TIMESTAMP"
-        && let Some(value) = v["__bq_timestamp_picos"]
-            .as_str()
-            .and_then(|s| s.parse::<i128>().ok())
-    {
-        if picoseconds {
-            return bq_engine::format_pico_timestamp(value)
-                .map(Value::String)
-                .unwrap_or(Value::Null);
-        }
-        let micros = value.div_euclid(1_000_000);
-        let negative = micros < 0;
-        let absolute = micros.unsigned_abs();
-        return json!(format!(
-            "{}{}.{:06}",
-            if negative { "-" } else { "" },
-            absolute / 1_000_000,
-            absolute % 1_000_000
-        ));
-    }
-    if field["type"] == "RANGE" {
-        let bound = |key: &str, external: &str| {
-            let value = cell_scalar(
-                v.get(key)
-                    .or_else(|| v.get(external))
-                    .unwrap_or(&Value::Null),
-                &field["rangeElementType"],
-                picoseconds,
-                googlesql_results,
-            );
-            value.as_str().unwrap_or("UNBOUNDED").to_owned()
-        };
-        return Value::String(format!(
-            "[{}, {})",
-            bound("__bq_range_start", "start"),
-            bound("__bq_range_end", "end")
-        ));
-    }
-    if let Some(fields) = field["fields"].as_array() {
-        return json!({"f": fields.iter().map(|f| json!({"v":cell(&v[f["name"].as_str().unwrap_or("")],f,picoseconds,googlesql_results)})).collect::<Vec<_>>()});
-    }
-    if field["type"] == "TIMESTAMP"
-        && let Some(value) = v.as_str()
-        && value.contains('T')
-        && let Some(micros) = timestamp_micros(value).and_then(|v| v.parse::<i128>().ok())
-    {
-        let absolute = micros.abs();
-        return json!(format!(
-            "{}{}.{:06}",
-            if micros < 0 { "-" } else { "" },
-            absolute / 1_000_000,
-            absolute % 1_000_000
-        ));
-    }
-    match v {
-        Value::String(_) => v.clone(),
-        Value::Bool(_) | Value::Number(_) => Value::String(v.to_string()),
-        _ => v.clone(),
-    }
-}
-fn result_json(r: bq_engine::QueryResult, picoseconds: bool, googlesql_results: bool) -> Value {
-    let rows = encode_rows(&r.rows, &r.schema, picoseconds, googlesql_results);
-    let mut value = json!({"schema":r.schema,"rows":rows,"totalRows":r.total_rows.to_string(),"jobComplete":true});
-    if let Some(count) = r.dml_affected_rows {
-        value["numDmlAffectedRows"] = json!(count.to_string());
-    }
-    value
-}
-fn encode_rows(
-    rows: &[Value],
-    schema: &Value,
+struct ResultEncoder {
     picoseconds: bool,
     googlesql_results: bool,
-) -> Vec<Value> {
-    let fields = schema["fields"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    rows.iter().map(|row| json!({"f":fields.iter().map(|f|json!({"v":cell(&row[f["name"].as_str().unwrap_or("")],f,picoseconds,googlesql_results)})).collect::<Vec<_>>()})).collect()
+}
+
+impl ResultEncoder {
+    fn cell(&self, v: &Value, field: &Value) -> Value {
+        if field["mode"] == "REPEATED" {
+            if self.googlesql_results && v.is_null() {
+                return Value::Null;
+            }
+            return Value::Array(
+                v.as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|x| json!({"v":self.cell_scalar(x,field)}))
+                    .collect(),
+            );
+        }
+        if v.is_null() {
+            return Value::Null;
+        }
+        self.cell_scalar(v, field)
+    }
+    fn cell_scalar(&self, v: &Value, field: &Value) -> Value {
+        if v.is_null() {
+            return Value::Null;
+        }
+        if field["type"] == "BIGNUMERIC" && v.is_object() {
+            return v["__bq_bignumeric"].clone();
+        }
+        if field["type"] == "TIMESTAMP"
+            && let Some(value) = v["__bq_timestamp_picos"]
+                .as_str()
+                .and_then(|s| s.parse::<i128>().ok())
+        {
+            if self.picoseconds {
+                return bq_engine::format_pico_timestamp(value)
+                    .map(Value::String)
+                    .unwrap_or(Value::Null);
+            }
+            let micros = value.div_euclid(1_000_000);
+            let negative = micros < 0;
+            let absolute = micros.unsigned_abs();
+            return json!(format!(
+                "{}{}.{:06}",
+                if negative { "-" } else { "" },
+                absolute / 1_000_000,
+                absolute % 1_000_000
+            ));
+        }
+        if field["type"] == "RANGE" {
+            let bound = |key: &str, external: &str| {
+                let value = self.cell_scalar(
+                    v.get(key)
+                        .or_else(|| v.get(external))
+                        .unwrap_or(&Value::Null),
+                    &field["rangeElementType"],
+                );
+                value.as_str().unwrap_or("UNBOUNDED").to_owned()
+            };
+            return Value::String(format!(
+                "[{}, {})",
+                bound("__bq_range_start", "start"),
+                bound("__bq_range_end", "end")
+            ));
+        }
+        if let Some(fields) = field["fields"].as_array() {
+            return json!({"f": fields.iter().map(|f| json!({"v":self.cell(&v[f["name"].as_str().unwrap_or("")],f)})).collect::<Vec<_>>()});
+        }
+        if field["type"] == "TIMESTAMP"
+            && let Some(value) = v.as_str()
+            && value.contains('T')
+            && let Some(micros) = timestamp_micros(value).and_then(|v| v.parse::<i128>().ok())
+        {
+            let absolute = micros.abs();
+            return json!(format!(
+                "{}{}.{:06}",
+                if micros < 0 { "-" } else { "" },
+                absolute / 1_000_000,
+                absolute % 1_000_000
+            ));
+        }
+        match v {
+            Value::String(_) => v.clone(),
+            Value::Bool(_) | Value::Number(_) => Value::String(v.to_string()),
+            _ => v.clone(),
+        }
+    }
+    fn result_json(&self, r: bq_engine::QueryResult) -> Value {
+        let rows = self.encode_rows(&r.rows, &r.schema);
+        let mut value = json!({"schema":r.schema,"rows":rows,"totalRows":r.total_rows.to_string(),"jobComplete":true});
+        if let Some(count) = r.dml_affected_rows {
+            value["numDmlAffectedRows"] = json!(count.to_string());
+        }
+        value
+    }
+    fn encode_rows(&self, rows: &[Value], schema: &Value) -> Vec<Value> {
+        let fields = schema["fields"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        rows.iter().map(|row| json!({"f":fields.iter().map(|f|json!({"v":self.cell(&row[f["name"].as_str().unwrap_or("")],f)})).collect::<Vec<_>>()})).collect()
+    }
 }
 fn timestamp_micros(value: &str) -> Option<String> {
     if value.contains('T') {
@@ -839,11 +864,11 @@ async fn table_data(
     }
     let next = offset + r.rows.len() as u64;
     let more = next < r.total_rows;
-    let mut v = result_json(
-        r,
-        q.timestamp_output_format.as_deref() == Some("ISO8601_STRING"),
+    let mut v = ResultEncoder {
+        picoseconds: q.timestamp_output_format.as_deref() == Some("ISO8601_STRING"),
         googlesql_results,
-    );
+    }
+    .result_json(r);
     if q.use_int64_timestamp {
         use_int64_timestamps(&mut v);
     }
@@ -866,10 +891,9 @@ mod tests {
     }
     #[test]
     fn job_cache_evicts_completed_jobs_and_preserves_running_jobs() {
-        let mut jobs = HashMap::new();
+        let mut jobs = JobState::default();
         for i in 0..1024 {
-            put_job(
-                &mut jobs,
+            jobs.put(
                 i.to_string(),
                 json!({"status":{"state":"RUNNING"}}),
                 Value::Null,
@@ -878,26 +902,25 @@ mod tests {
             .unwrap();
         }
         assert_eq!(
-            put_job(&mut jobs, "new".into(), json!({}), Value::Null, vec![])
+            jobs.put("new".into(), json!({}), Value::Null, vec![])
                 .unwrap_err()
                 .status,
             StatusCode::SERVICE_UNAVAILABLE
         );
-        assert_eq!(jobs.len(), 1024);
-        put_job(
-            &mut jobs,
+        assert_eq!(jobs.entries.len(), 1024);
+        jobs.put(
             "0".into(),
             json!({"status":{"state":"DONE"}}),
             Value::Null,
             vec![],
         )
         .unwrap();
-        put_job(&mut jobs, "new".into(), json!({}), Value::Null, vec![]).unwrap();
-        assert!(!jobs.contains_key("0"));
-        assert!(jobs.contains_key("new"));
+        jobs.put("new".into(), json!({}), Value::Null, vec![])
+            .unwrap();
+        assert!(!jobs.entries.contains_key("0"));
+        assert!(jobs.entries.contains_key("new"));
         assert_eq!(
-            put_job(
-                &mut jobs,
+            jobs.put(
                 "large".into(),
                 json!("x".repeat(64 * 1024 * 1024)),
                 Value::Null,

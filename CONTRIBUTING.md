@@ -1,6 +1,6 @@
 # Contributing
 
-Install stable Rust with Cargo, a C++ compiler and [uv](https://docs.astral.sh/uv/). uv sets up Python and the project environment automatically.
+Install Rust with [rustup](https://rustup.rs/) (the repository pins Rust 1.100.1), a C++ compiler and [uv](https://docs.astral.sh/uv/). uv sets up Python and the project environment automatically.
 
 ## Tests
 

@@ -5,6 +5,7 @@ mod bignumeric;
 mod bit_cast;
 mod connection;
 mod external_arrow;
+mod frontend;
 mod nested_dml;
 pub use external_arrow::{external_arrow_batch, external_arrow_batch_with_precision};
 pub use temporal::{format_pico_timestamp, parse_pico_timestamp};
@@ -192,6 +193,12 @@ impl Drop for InterruptRegistration<'_> {
 struct Session {
     connection: Arc<Mutex<connection::EngineConnection>>,
     last_used: std::time::Instant,
+}
+struct PlanCapture {
+    start_ms: u128,
+    started: std::time::Instant,
+    result: Option<Value>,
+    attempted: bool,
 }
 /// Immutable result batches shared by REST pages and Storage Read sessions.
 pub struct AnonymousResult {
@@ -770,6 +777,16 @@ impl Engine {
         config: &Value,
         consume: impl FnMut(arrow_array::RecordBatch) -> Result<()> + Send,
     ) -> Result<()> {
+        self.stream_query(p, sql, config, None, consume)
+    }
+    fn stream_query(
+        &self,
+        p: &str,
+        sql: &str,
+        config: &Value,
+        plan: Option<&mut PlanCapture>,
+        consume: impl FnMut(arrow_array::RecordBatch) -> Result<()> + Send,
+    ) -> Result<()> {
         self.with_translation_cancellation(|| {
             let returning = dml_returning::parse(sql);
             self.stream_mode(
@@ -778,9 +795,34 @@ impl Engine {
                 config,
                 QueryMode::GoogleSql,
                 returning.as_ref(),
+                plan,
                 consume,
             )
         })
+    }
+    pub fn stream_with_plan(
+        &self,
+        p: &str,
+        sql: &str,
+        config: &Value,
+        start_ms: u128,
+        started: std::time::Instant,
+        consume: impl FnMut(arrow_array::RecordBatch) -> Result<()> + Send,
+    ) -> Result<Option<Value>> {
+        let mut capture = PlanCapture {
+            start_ms,
+            started,
+            result: None,
+            attempted: false,
+        };
+        self.stream_query(p, sql, config, Some(&mut capture), consume)?;
+        if capture.attempted {
+            Ok(capture.result)
+        } else {
+            Ok(self
+                .estimate_query_plan(p, sql, config, start_ms, started)
+                .ok())
+        }
     }
     pub fn stream_native(
         &self,
@@ -789,7 +831,7 @@ impl Engine {
         config: &Value,
         consume: impl FnMut(arrow_array::RecordBatch) -> Result<()> + Send,
     ) -> Result<()> {
-        self.stream_mode(p, sql, config, QueryMode::Native, None, consume)
+        self.stream_mode(p, sql, config, QueryMode::Native, None, None, consume)
     }
     /// Binds one query or DML statement without executing it.
     pub fn validate_query(&self, p: &str, sql: &str, config: &Value) -> Result<()> {
@@ -809,6 +851,7 @@ impl Engine {
             config,
             QueryMode::DryRun,
             returning.as_ref(),
+            None,
             |_| Ok(()),
         )
     }
@@ -825,19 +868,36 @@ impl Engine {
         let default = config["defaultDataset"]["datasetId"].as_str();
         let project = config["defaultDataset"]["projectId"].as_str().unwrap_or(p);
         let graph_sql = self.rewrite_graph(project, default, sql)?;
-        let (sql, values) = bind_sql(
+        let source = graph_sql.as_deref().unwrap_or(sql);
+        let frontend::QueryPreparation { sql, values, route } = frontend::QueryPreparation::new(
+            self,
             project,
             default,
-            graph_sql.as_deref().unwrap_or(sql),
+            source,
             config,
+            graph_sql.is_none(),
         )?;
+        self.describe_prepared(&sql, &values, route)
+    }
+    fn describe_prepared(
+        &self,
+        sql: &str,
+        values: &[duckdb::types::Value],
+        route: frontend::Route,
+    ) -> Result<(Value, Value, u64)> {
         let db = self.lock()?.try_clone()?;
         #[cfg(feature = "geo")]
         geo::configure(&db)?;
         #[cfg(not(feature = "geo"))]
         db.execute_batch("SET search_path='bq_internal,main'")?;
-        let sql = wildcard::expand(&db, sql)?;
-        let sql = self.prepare_query_sql(&db, sql, &values, false)?;
+        let legacy_sql;
+        let sql = if route == frontend::Route::Resolved {
+            sql
+        } else {
+            let expanded = wildcard::expand(&db, sql.to_owned())?;
+            legacy_sql = self.prepare_query_sql(&db, expanded, values, false)?;
+            &legacy_sql
+        };
         let sql = sql.trim().trim_end_matches(';');
         let mut stmt = db.prepare(&format!("DESCRIBE {sql}"))?;
         let columns = stmt
@@ -882,12 +942,19 @@ impl Engine {
         start_ms: u128,
         started: std::time::Instant,
     ) -> Result<Value> {
-        let (_, plan, width) = self.describe_with_plan(p, sql, config)?;
+        let description = self.describe_with_plan(p, sql, config)?;
+        Ok(Self::estimate_description(description, start_ms, started))
+    }
+    fn estimate_description(
+        (_, plan, width): (Value, Value, u64),
+        start_ms: u128,
+        started: std::time::Instant,
+    ) -> Value {
         let duration = started.elapsed().as_micros().div_ceil(1000);
         let mut estimate =
             plan_stats::estimate(&plan, width, start_ms, start_ms.saturating_add(duration));
         estimate["elapsedMs"] = json!(duration.to_string());
-        Ok(estimate)
+        estimate
     }
     fn query_locations(&self, p: &str, sql: &str, config: &Value) -> Vec<String> {
         let default = config["defaultDataset"]["datasetId"].as_str();
@@ -1221,6 +1288,7 @@ impl Engine {
         config: &Value,
         mode: QueryMode,
         returning: Option<&dml_returning::Clause>,
+        plan: Option<&mut PlanCapture>,
         mut consume: impl FnMut(arrow_array::RecordBatch) -> Result<()> + Send,
     ) -> Result<()> {
         if let Some(control) = &self.cancellation {
@@ -1493,8 +1561,8 @@ impl Engine {
         } else {
             None
         };
-        let (sql, values) = if internal {
-            (sql.to_owned(), Vec::new())
+        let frontend::QueryPreparation { sql, values, route } = if internal {
+            frontend::QueryPreparation::native(sql)
         } else {
             let nested = if keyword == "UPDATE" && returning.is_none() {
                 nested_dml::rewrite(self, default_project, default, sql)?
@@ -1503,13 +1571,23 @@ impl Engine {
             };
             let source = nested.as_deref().unwrap_or(sql);
             let rewritten_returning = returning.map(|clause| clause.rewrite(source, &keyword));
-            let (translated, values) = bind_sql(
+            let source = rewritten_returning.as_deref().unwrap_or(source);
+            let frontend::QueryPreparation {
+                sql: translated,
+                values,
+                route,
+            } = frontend::QueryPreparation::new(
+                self,
                 default_project,
                 default,
-                rewritten_returning.as_deref().unwrap_or(source),
+                source,
                 config,
+                assertion.is_none()
+                    && graph_sql.is_none()
+                    && returning.is_none()
+                    && big_target.is_none(),
             )?;
-            let rewritten = if keyword == "UPDATE" {
+            let rewritten = if keyword == "UPDATE" && route == frontend::Route::Legacy {
                 let numbered = if translated.contains('?') {
                     let mut numbered = translated.clone();
                     let placeholders: Vec<_> = lex::tokens(&translated, false)
@@ -1535,12 +1613,12 @@ impl Engine {
                 None
             };
             let sql = rewritten.unwrap_or(translated);
-            let sql = if keyword == "UPDATE" {
+            let sql = if keyword == "UPDATE" && route == frontend::Route::Legacy {
                 update_from::rewrite(&sql)?.unwrap_or(sql)
             } else {
                 sql
             };
-            (sql, values)
+            frontend::QueryPreparation { sql, values, route }
         };
         if let Some(control) = &self.cancellation {
             control.check()?;
@@ -1618,11 +1696,15 @@ impl Engine {
                 result?;
                 return Ok(());
             }
-            let mut prepared_sql = wildcard::expand(db, sql)?;
+            let mut prepared_sql = if route == frontend::Route::Resolved {
+                sql
+            } else {
+                wildcard::expand(db, sql)?
+            };
             if let Some(target) = big_target {
                 prepared_sql = prepare_big_insert(db, prepared_sql, &values, target)?;
             }
-            if !internal {
+            if route == frontend::Route::Legacy {
                 prepared_sql =
                     self.prepare_query_sql(db, prepared_sql, &values, session.is_some())?;
             }
@@ -1635,103 +1717,16 @@ impl Engine {
                     &location,
                 )
             };
-            let candidate_stmt = if !internal
-                && prepared_sql.contains("STRUCT(")
-                && let Some(candidate) = lex::retry_unnest_struct_fields(&prepared_sql)
-            {
-                match db.prepare(&candidate) {
-                    Ok(stmt) => {
-                        prepared_sql = candidate;
-                        Some(stmt)
-                    }
-                    Err(error)
-                        if error.to_string().contains(
-                            "UNNEST() can only be applied to lists, structs and NULL",
-                        ) =>
-                    {
-                        None
-                    }
-                    Err(error) => {
-                        return Err(query_error(error));
-                    }
-                }
+            let mut stmt = if route == frontend::Route::Legacy {
+                prepare_legacy_statement(
+                    db,
+                    &mut prepared_sql,
+                    self.cancellation.as_deref(),
+                    &query_error,
+                )?
             } else {
-                None
+                db.prepare(&prepared_sql).map_err(&query_error)?
             };
-            let mut stmt = if let Some(stmt) = candidate_stmt {
-                stmt
-            } else {
-                let mut initial = db.prepare(&prepared_sql);
-                if !internal
-                    && initial.is_err()
-                    && let Some(rewritten) = array_path::rewrite_implicit(
-                        db,
-                        &prepared_sql,
-                        self.cancellation.as_deref(),
-                    )?
-                    && let Ok(stmt) = db.prepare(&rewritten)
-                {
-                    prepared_sql = rewritten;
-                    initial = Ok(stmt);
-                }
-                match initial {
-                    Err(error)
-                        if !internal
-                            && (error
-                                .to_string()
-                                .contains("has multiple overloads that match")
-                                || error
-                                    .to_string()
-                                    .starts_with("Binder Error: Referenced column ")) =>
-                    {
-                        let referenced_column = error
-                            .to_string()
-                            .starts_with("Binder Error: Referenced column ");
-                        if let Some(candidate) = lex::retry_unnest_struct_fields(&prepared_sql) {
-                            match db.prepare(&candidate) {
-                                Ok(stmt) => {
-                                    prepared_sql = candidate;
-                                    stmt
-                                }
-                                Err(retry_error) => {
-                                    return Err(query_error(if referenced_column {
-                                        retry_error
-                                    } else {
-                                        error
-                                    }));
-                                }
-                            }
-                        } else {
-                            return Err(query_error(error));
-                        }
-                    }
-                    Err(error)
-                        if !internal && lex::correlated_binding_error(&error.to_string()) =>
-                    {
-                        prepared_sql = lex::retry_correlated_generated_array(&prepared_sql)
-                            .or_else(|| lex::retry_correlated_equality(&prepared_sql))
-                            .or_else(|| lex::retry_scalar_projection(&prepared_sql))
-                            .ok_or(error)?;
-                        db.prepare(&prepared_sql).map_err(&query_error)?
-                    }
-                    Err(error)
-                        if !internal
-                            && error.to_string().contains("(STRUCT(")
-                            && !error.to_string().contains("__bq_map") =>
-                    {
-                        prepared_sql = lex::struct_subscripts(db, &prepared_sql).ok_or(error)?;
-                        db.prepare(&prepared_sql).map_err(&query_error)?
-                    }
-                    result => result.map_err(&query_error)?,
-                }
-            };
-            if !internal
-                && let Some(ordered) = grouping_order::rewrite(&prepared_sql, &stmt)
-                    .or_else(|| lex::bignumeric_order(&prepared_sql, &stmt))
-            {
-                drop(stmt);
-                stmt = db.prepare(&ordered).map_err(&query_error)?;
-            }
             if mode == QueryMode::DryRun {
                 return Ok(());
             }
@@ -1900,6 +1895,17 @@ impl Engine {
                 }
                 transaction.commit()?;
             }
+            if route == frontend::Route::Resolved
+                && let Some(plan) = plan
+            {
+                plan.attempted = true;
+                plan.result = self
+                    .describe_prepared(&prepared_sql, &values, route)
+                    .ok()
+                    .map(|description| {
+                        Self::estimate_description(description, plan.start_ms, plan.started)
+                    });
+            }
             Ok(())
         };
         let result = if large_with || deep {
@@ -1971,7 +1977,7 @@ impl Engine {
         } else {
             dml_returning::parse(sql)
         };
-        self.stream_mode(p, sql, config, mode, returning.as_ref(), |batch| {
+        self.stream_mode(p, sql, config, mode, returning.as_ref(), None, |batch| {
             if schema.is_none() {
                 schema = Some(schema_from_arrow(&batch.schema()));
             }
@@ -2207,6 +2213,101 @@ fn prepare_big_insert(
         source_columns.join(", ")
     );
     Ok(prepared_sql)
+}
+
+fn prepare_legacy_statement<'a>(
+    db: &'a Connection,
+    prepared_sql: &mut String,
+    cancellation: Option<&QueryCancellation>,
+    query_error: &impl Fn(duckdb::Error) -> Error,
+) -> Result<duckdb::Statement<'a>> {
+    let candidate_stmt = if prepared_sql.contains("STRUCT(")
+        && let Some(candidate) = lex::retry_unnest_struct_fields(&prepared_sql)
+    {
+        match db.prepare(&candidate) {
+            Ok(stmt) => {
+                *prepared_sql = candidate;
+                Some(stmt)
+            }
+            Err(error)
+                if error
+                    .to_string()
+                    .contains("UNNEST() can only be applied to lists, structs and NULL") =>
+            {
+                None
+            }
+            Err(error) => {
+                return Err(query_error(error));
+            }
+        }
+    } else {
+        None
+    };
+    let mut stmt = if let Some(stmt) = candidate_stmt {
+        stmt
+    } else {
+        let mut initial = db.prepare(&prepared_sql);
+        if initial.is_err()
+            && let Some(rewritten) = array_path::rewrite_implicit(db, &prepared_sql, cancellation)?
+            && let Ok(stmt) = db.prepare(&rewritten)
+        {
+            *prepared_sql = rewritten;
+            initial = Ok(stmt);
+        }
+        match initial {
+            Err(error)
+                if (error
+                    .to_string()
+                    .contains("has multiple overloads that match")
+                    || error
+                        .to_string()
+                        .starts_with("Binder Error: Referenced column ")) =>
+            {
+                let referenced_column = error
+                    .to_string()
+                    .starts_with("Binder Error: Referenced column ");
+                if let Some(candidate) = lex::retry_unnest_struct_fields(&prepared_sql) {
+                    match db.prepare(&candidate) {
+                        Ok(stmt) => {
+                            *prepared_sql = candidate;
+                            stmt
+                        }
+                        Err(retry_error) => {
+                            return Err(query_error(if referenced_column {
+                                retry_error
+                            } else {
+                                error
+                            }));
+                        }
+                    }
+                } else {
+                    return Err(query_error(error));
+                }
+            }
+            Err(error) if lex::correlated_binding_error(&error.to_string()) => {
+                *prepared_sql = lex::retry_correlated_generated_array(&prepared_sql)
+                    .or_else(|| lex::retry_correlated_equality(&prepared_sql))
+                    .or_else(|| lex::retry_scalar_projection(&prepared_sql))
+                    .ok_or(error)?;
+                db.prepare(&prepared_sql).map_err(query_error)?
+            }
+            Err(error)
+                if error.to_string().contains("(STRUCT(")
+                    && !error.to_string().contains("__bq_map") =>
+            {
+                *prepared_sql = lex::struct_subscripts(db, &prepared_sql).ok_or(error)?;
+                db.prepare(&prepared_sql).map_err(query_error)?
+            }
+            result => result.map_err(query_error)?,
+        }
+    };
+    if let Some(ordered) = grouping_order::rewrite(&prepared_sql, &stmt)
+        .or_else(|| lex::bignumeric_order(&prepared_sql, &stmt))
+    {
+        drop(stmt);
+        stmt = db.prepare(&ordered).map_err(query_error)?;
+    }
+    Ok(stmt)
 }
 
 fn bind_sql(

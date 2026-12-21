@@ -64,4 +64,4 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md).
 
 ## Architecture
 
-REST and Storage gRPC share a query engine. The `googlesql` crate translates queries for DuckDB, which executes them and stores tables in memory or on disk.
+REST and Storage gRPC share a query engine. `bigquerysql` analyzes supported queries into typed operations. Unsupported forms use the compatibility translator. DuckDB executes queries and stores tables in memory or on disk.

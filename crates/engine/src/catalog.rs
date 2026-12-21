@@ -1165,7 +1165,7 @@ pub(super) fn set_resource(
     ))?;
     Ok(())
 }
-fn normalize_type(typ: &str) -> String {
+pub(super) fn normalize_type(typ: &str) -> String {
     typ.chars()
         .filter(|c| !c.is_whitespace() && *c != '"')
         .flat_map(char::to_uppercase)

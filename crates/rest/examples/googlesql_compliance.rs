@@ -1,7 +1,21 @@
 use std::{net::SocketAddr, path::PathBuf};
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(4 * 1024 * 1024)
+        .build()
+        .expect("unable to start runtime")
+        .block_on(run_main());
+}
+
+async fn run_main() {
+    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .init();
+    }
     let mut port = 0;
     let mut export_dir = PathBuf::from(".");
     let mut args = std::env::args().skip(1);
