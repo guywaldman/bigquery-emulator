@@ -139,6 +139,7 @@ mod nested_insert_expressions;
 mod nested_json_schema;
 mod nested_projection_alias;
 mod nested_struct_dml;
+mod net;
 mod nonfinite_windows;
 mod null_arithmetic;
 mod null_set_types;

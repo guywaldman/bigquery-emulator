@@ -91,6 +91,7 @@ mod nested_insert_expressions;
 mod nested_json_schema;
 mod nested_projection_alias;
 mod nested_struct_dml;
+mod net;
 mod nonfinite_pipeline;
 mod null_array_probe;
 mod numeric_nan_collation;
