@@ -1,0 +1,49 @@
+[package]
+name = "bq-rest"
+version = "0.1.0"
+edition = "2024"
+autotests = false
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[features]
+js = ["bq-engine/js"]
+collation = ["bq-engine/collation"]
+geo = ["bq-engine/geo"]
+default = ["csv", "json", "avro", "parquet", "gzip", "gcs"]
+csv = ["bq-export/csv", "dep:csv"]
+json = ["bq-export/json"]
+avro = ["bq-export/avro", "dep:apache-avro", "dep:num-bigint"]
+parquet = ["bq-export/parquet", "dep:parquet"]
+gzip = ["bq-export/gzip", "dep:flate2"]
+gcs = ["bq-export/gcs"]
+
+[dependencies]
+axum = "0.8"
+tracing = "0.1"
+futures-util = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+bq-api = { path = "../api", default-features = false, features = ["rest"] }
+bq-engine = { path = "../engine" }
+googlesql = { path = "../googlesql" }
+bq-export = { path = "../export", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+arrow-array = "60"
+arrow-schema = "60"
+base64 = "0.23"
+sha2 = "0.11"
+csv = { version = "1", optional = true }
+flate2 = { version = "1", optional = true }
+apache-avro = { version = "0.21", features = ["snappy"], optional = true }
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "flate2-zlib-rs", "zstd"], optional = true }
+num-bigint = { version = "0.4", optional = true }
+tokio = { version = "1", features = ["rt", "time"] }
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

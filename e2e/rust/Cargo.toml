@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "bigquery-sdk-e2e"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+google-cloud-bigquery-v2 = "1"
+google-cloud-bigquery = "0.21"
+google-cloud-auth = "1"
+arrow-array = "60"
+arrow-ipc = "60"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[profile.dev]
+debug = 0

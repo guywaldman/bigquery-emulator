@@ -1,0 +1,50 @@
+[workspace]
+members = ["crates/api", "crates/engine", "crates/export", "crates/rest", "crates/googlesql", "crates/storage"]
+resolver = "3"
+
+[package]
+name = "bigquery-emulator"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[features]
+default = ["full"]
+full = ["slim", "grpc", "storage-compression", "avro", "parquet", "gcs", "geo", "collation", "js"]
+slim = ["bundled", "rest", "csv", "json", "gzip"]
+js = ["bq-engine/js", "bq-rest?/js"]
+geo = ["bq-engine/geo", "bq-rest?/geo", "bq-storage?/geo"]
+collation = ["bq-engine/collation", "bq-rest?/collation"]
+rest = ["dep:bq-api", "dep:bq-rest", "dep:bq-export", "dep:axum"]
+csv = ["rest", "bq-rest/csv"]
+json = ["rest", "bq-rest/json"]
+avro = ["rest", "bq-rest/avro", "bq-storage?/avro"]
+parquet = ["rest", "bq-rest/parquet"]
+gzip = ["rest", "bq-rest/gzip"]
+gcs = ["rest", "bq-rest/gcs"]
+grpc = ["dep:bq-storage"]
+storage-compression = ["grpc", "bq-storage/compression"]
+bundled = ["bq-engine/bundled"]
+
+[dependencies]
+bq-api = { path = "crates/api", optional = true, default-features = false }
+axum = { version = "0.8", optional = true }
+bq-engine = { path = "crates/engine" }
+bq-storage = { path = "crates/storage", optional = true }
+bq-rest = { path = "crates/rest", optional = true, default-features = false }
+bq-export = { path = "crates/export", optional = true, default-features = false }
+clap = { version = "4", features = ["derive", "env"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package.libduckdb-sys]
+opt-level = 1
+
+[profile.dist]
+inherits = "release"
+strip = "symbols"
+lto = "thin"

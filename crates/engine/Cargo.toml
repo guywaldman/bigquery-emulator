@@ -1,0 +1,51 @@
+[package]
+name = "bq-engine"
+version = "0.1.0"
+edition = "2024"
+autotests = false
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[[test]]
+name = "compatibility"
+path = "tests/compatibility/main.rs"
+
+[features]
+js = ["dep:rquickjs"]
+geo = ["googlesql/geo"]
+collation = ["dep:libloading", "googlesql/collation"]
+bundled = ["duckdb/bundled", "duckdb/json"]
+
+[dependencies]
+bigquerysql = "=0.2.0"
+stacker = "=0.1.24"
+rquickjs = { version = "=0.15.0", optional = true }
+googlesql = { path = "../googlesql", features = ["std"] }
+tracing = "0.1"
+duckdb = { version = "=1.20000.1", features = ["vscalar", "vscalar-arrow"] }
+num-bigint = "0.4"
+serde_json = { version = "1", features = ["raw_value"] }
+arrow-array = { version = "60", features = ["chrono-tz"] }
+arrow-json = "60"
+arrow-ipc = "60"
+arrow-schema = "60"
+base64 = "0.23"
+data-encoding = "=2.11.1"
+rapidfuzz = "=0.5.0"
+chrono = "0.4"
+chrono-tz = "0.10"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.11"
+farmhash = "1.1.5"
+zetasketch = "=0.2.6"
+datasketches = { version = "=0.7.1", features = ["kll"] }
+regex = "1"
+unicode-normalization = "0.1"
+unicase = "2.10"
+libloading = { version = "0.8", optional = true }
+
+[dev-dependencies]
+proptest = "1"
