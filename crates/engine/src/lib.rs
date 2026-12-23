@@ -53,6 +53,7 @@ mod kll_local;
 mod lex;
 mod materialized;
 mod nested_order;
+mod net;
 mod numeric_functions;
 mod partition;
 mod plan_stats;
@@ -538,6 +539,7 @@ impl Engine {
         regex_extract::install(&db)?;
         text_search::install(&db)?;
         hashes::install(&db)?;
+        net::install(&db)?;
         bit_cast::install(&db)?;
         temporal::install(&db)?;
         interval_functions::install(&db)?;

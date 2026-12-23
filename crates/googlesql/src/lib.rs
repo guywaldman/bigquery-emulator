@@ -2323,13 +2323,20 @@ fn rewrite_functions_mode(
                 i = end;
                 continue;
             }
+            let dispatch_name = if out.trim_end().ends_with('.') && net_signature(&upper).is_some()
+            {
+                "$NET_FUNCTION"
+            } else {
+                upper.as_str()
+            };
             if chars.get(open) == Some(&'(')
                 && !(upper == "REPLACE"
                     && (out.trim_end().ends_with('*') || star_except_before(&out)))
                 && !(upper == "RANGE" && range_table_position(&chars, start))
                 && matches!(
-                    upper.as_str(),
-                    "CURRENT_DATE"
+                    dispatch_name,
+                    "$NET_FUNCTION"
+                        | "CURRENT_DATE"
                         | "CURRENT_TIME"
                         | "CURRENT_DATETIME"
                         | "CURRENT_TIMESTAMP"
@@ -2749,6 +2756,9 @@ fn rewrite_functions_mode(
                 if safe {
                     out.truncate(out.len() - 5);
                 }
+                if rewrite_net_call(&upper, &args, &mut out, safe)? {
+                    continue;
+                }
                 let hll = matches!(
                     upper.as_str(),
                     "EXTRACT" | "INIT" | "MERGE" | "MERGE_PARTIAL"
@@ -2908,9 +2918,87 @@ fn rewrite_functions_mode(
     Ok(out)
 }
 
+#[inline(never)]
+fn rewrite_net_call(
+    name: &str,
+    args: &[String],
+    out: &mut String,
+    safe: bool,
+) -> Result<bool, &'static str> {
+    if net_signature(name).is_none() || !take_function_namespace(out, "NET") {
+        return Ok(false);
+    }
+    let safe = take_function_namespace(out, "SAFE") || safe;
+    out.push_str(&net_builtin(name, args, safe).ok_or("invalid NET function arguments")?);
+    Ok(true)
+}
+
+fn net_signature(name: &str) -> Option<&'static [&'static str]> {
+    const STRING: &str = "'VARCHAR'";
+    const BYTES: &str = "'BLOB'";
+    const INTEGER: &str = "'TINYINT','SMALLINT','INTEGER','BIGINT'";
+    match name {
+        "IP_FROM_STRING" | "SAFE_IP_FROM_STRING" | "HOST" | "PUBLIC_SUFFIX" | "REG_DOMAIN" => {
+            Some(&[STRING])
+        }
+        "IP_TO_STRING" | "IPV4_TO_INT64" => Some(&[BYTES]),
+        "IPV4_FROM_INT64" => Some(&[INTEGER]),
+        "IP_NET_MASK" => Some(&[INTEGER, INTEGER]),
+        "IP_TRUNC" => Some(&[BYTES, INTEGER]),
+        _ => None,
+    }
+}
+
+fn net_builtin(name: &str, args: &[String], safe: bool) -> Option<String> {
+    let types = net_signature(name)?;
+    if args.len() != types.len() {
+        return None;
+    }
+    let safe = safe
+        && !matches!(
+            name,
+            "SAFE_IP_FROM_STRING" | "HOST" | "PUBLIC_SUFFIX" | "REG_DOMAIN"
+        );
+    let mut values = Vec::new();
+    let mut fields = Vec::new();
+    let mut checks = Vec::new();
+    for (index, (arg, ty)) in args.iter().zip(types).enumerate() {
+        let field = format!("__bq_net_args.v{index}");
+        let arg = if arg.trim().eq_ignore_ascii_case("NULL") {
+            let cast = if *ty == "'BLOB'" {
+                "BLOB"
+            } else if *ty == "'VARCHAR'" {
+                "VARCHAR"
+            } else {
+                "BIGINT"
+            };
+            format!("CAST(NULL AS {cast})")
+        } else {
+            arg.clone()
+        };
+        values.push(format!("v{index} := ({arg})"));
+        checks.push(format!("typeof({field}) IN ({ty})"));
+        fields.push(field);
+    }
+    let call = format!(
+        "bq_net_{}{}({})",
+        if safe { "safe_" } else { "" },
+        name.to_ascii_lowercase(),
+        fields.join(", ")
+    );
+    Some(format!(
+        "list_transform([struct_pack({})], lambda __bq_net_args: CASE WHEN {} THEN {call} ELSE error('Invalid NET function argument type') END)[1]",
+        values.join(", "),
+        checks.join(" AND ")
+    ))
+}
+
 /// Emits context-independent scalar builtins shared by both SQL frontends.
 pub fn scalar_builtin(name: &str, args: &[String], ident_quote: char) -> Option<String> {
     let name = name.to_ascii_lowercase();
+    if let Some(function) = name.strip_prefix("net.") {
+        return net_builtin(&function.to_ascii_uppercase(), args, false);
+    }
     match (name.as_str(), args) {
         ("json_array", values) => {
             let values = values

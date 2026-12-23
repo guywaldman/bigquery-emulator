@@ -714,10 +714,12 @@ dependencies = [
  "duckdb",
  "farmhash",
  "googlesql",
+ "idna",
  "libloading",
  "md-5",
  "num-bigint 0.4.8",
  "proptest",
+ "psl",
  "rapidfuzz",
  "regex",
  "rquickjs",
@@ -2402,6 +2404,21 @@ name = "protoc-bin-vendored-win32"
 version = "3.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "263a3f48f01e7309e857138bd47f785585b4a005e8e56c6d2824ce91195999c3"
+
+[[package]]
+name = "psl"
+version = "2.1.237"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97a8699e51bcfad706abba8e8b9d674ace2093b55d3af48f8bcfa6e425e00e5c"
+dependencies = [
+ "psl-types",
+]
+
+[[package]]
+name = "psl-types"
+version = "2.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
 
 [[package]]
 name = "psm"
