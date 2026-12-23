@@ -574,7 +574,7 @@ dependencies = [
 
 [[package]]
 name = "bigquery-emulator"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum 0.8.9",
  "bq-api",
@@ -686,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "bq-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "prost",
  "prost-types",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "bq-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "bq-export"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "apache-avro",
  "arrow-array",
@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "bq-rest"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "apache-avro",
  "arrow-array",
@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "bq-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -1384,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "googlesql"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "h2"
