@@ -30,10 +30,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Free runner disk space
-        run: sudo rm -rf /usr/local/lib/android
       - run: rustup update stable && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Free runner disk space if needed
+        run: |
+          df -h .
+          if (( $(df -Pk . | awk 'NR == 2 {print $4}') < 10485760 )); then
+            sudo rm -rf /usr/local/lib/android
+            df -h .
+          fi
       - name: Remove incomplete cached DuckDB sources
         shell: bash
         run: |
@@ -48,10 +53,6 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           cache-dependency-glob: uv.lock
-      - run: cargo test --locked --workspace
-      - run: cargo check --locked --no-default-features --features rest
-      - run: cargo check --locked --no-default-features --features grpc
-      - run: cargo clean -p bq-engine -p bq-rest -p bq-storage -p bq-export
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: e2e/go/go.mod
@@ -60,4 +61,16 @@ jobs:
         with:
           terraform_version: 1.10.5
           terraform_wrapper: false
-      - run: uv run --locked e2e/run.py --terraform ${{ inputs.heavy && '--heavy' || '' }}
+      - run: cargo test --locked --workspace --no-run
+      - name: Run workspace and E2E tests
+        run: |
+          cargo test --locked --workspace &
+          test_pid=$!
+          uv run --locked e2e/run.py --skip-build --terraform ${{ inputs.heavy && '--heavy' || '' }} &
+          e2e_pid=$!
+          status=0
+          wait "$test_pid" || status=1
+          wait "$e2e_pid" || status=1
+          exit "$status"
+      - run: cargo check --locked --no-default-features --features rest
+      - run: cargo check --locked --no-default-features --features grpc

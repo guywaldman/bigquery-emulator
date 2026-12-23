@@ -48,7 +48,7 @@ jobs:
           : "${RELEASE_TAG:?Missing release tag}"
           : "${RELEASE_SHA:?Missing release commit}"
 
-  build:
+  build-linux:
     needs: release-please
     if: always() && (github.event_name == 'workflow_dispatch' || (needs.release-please.result == 'success' && needs.release-please.outputs.created == 'true'))
     strategy:
@@ -57,9 +57,6 @@ jobs:
         platform:
           - { runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu, arch: amd64 }
           - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, arch: arm64 }
-          - { runner: macos-15-intel, target: x86_64-apple-darwin }
-          - { runner: macos-15, target: aarch64-apple-darwin }
-          - { runner: windows-2025, target: x86_64-pc-windows-msvc }
         flavor: [full, slim]
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 180
@@ -72,7 +69,6 @@ jobs:
         with:
           cache-dependency-glob: uv.lock
       - name: Build and package Linux image and binary
-        if: runner.os == 'Linux'
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.release-please.outputs.tag }}
@@ -83,8 +79,39 @@ jobs:
           image="localhost/bq-release:$FLAVOR-$ARCH"
           docker buildx build --load --provenance=false --build-arg "FEATURES=$FLAVOR" --build-arg CARGO_BUILD_JOBS=2 --tag "$image" .
           uv run --locked --no-dev scripts/release.py --version "$RELEASE_TAG" --flavor "$FLAVOR" --target "$TARGET" --output dist --image "$image"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.platform.target }}-${{ matrix.flavor }}
+          path: dist/*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  build-native:
+    needs: release-please
+    if: always() && (github.event_name == 'workflow_dispatch' || (needs.release-please.result == 'success' && needs.release-please.outputs.created == 'true'))
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - { runner: macos-15-intel, target: x86_64-apple-darwin }
+          - { runner: macos-15, target: aarch64-apple-darwin }
+          - { runner: windows-2025, target: x86_64-pc-windows-msvc }
+        flavor: [full, slim]
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.sha || github.sha }}
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: dist-${{ matrix.platform.target }}-${{ matrix.flavor }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          cache-dependency-glob: uv.lock
       - name: Build and package native binary
-        if: runner.os != 'Linux'
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.release-please.outputs.tag }}
@@ -103,9 +130,59 @@ jobs:
           overwrite: true
           retention-days: 7
 
+  images:
+    needs: [release-please, build-linux]
+    if: ${{ !cancelled() && needs.build-linux.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*-unknown-linux-gnu-*
+          path: dist
+          merge-multiple: true
+      - name: Verify image manifests
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.release-please.outputs.tag }}
+        run: |
+          version=${RELEASE_TAG#v}
+          if [ -z "$version" ]; then
+            version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          fi
+          scripts/publish-images.sh assemble "$version" dist
+      - name: Publish images
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.release-please.outputs.created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release-please.outputs.tag }}
+          RELEASE_IMAGE: ${{ vars.RELEASE_IMAGE }}
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+        run: |
+          if [ -z "$RELEASE_IMAGE" ]; then
+            RELEASE_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+            registry=ghcr.io
+            REGISTRY_USERNAME="$GITHUB_ACTOR"
+            REGISTRY_PASSWORD="$GH_TOKEN"
+          else
+            : "${REGISTRY_USERNAME:?Set REGISTRY_USERNAME}"
+            : "${REGISTRY_PASSWORD:?Set REGISTRY_PASSWORD}"
+            registry=${RELEASE_IMAGE%%/*}
+            case "$registry" in *.*|*:*|localhost) ;; *) registry=docker.io ;; esac
+          fi
+          printf '%s' "$REGISTRY_PASSWORD" | podman login "$registry" --username "$REGISTRY_USERNAME" --password-stdin
+          scripts/publish-images.sh publish "${RELEASE_TAG#v}" "$RELEASE_IMAGE"
+
   verify:
-    needs: [release-please, build]
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    needs: [release-please, build-linux, build-native]
+    if: ${{ !cancelled() && needs.build-linux.result == 'success' && needs.build-native.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -120,11 +197,10 @@ jobs:
           pattern: release-*-*-*
           path: dist
           merge-multiple: true
-      - name: Verify assets and image manifests
+      - name: Verify assets
         run: |
-          version=$(uv run --locked --no-dev scripts/release-assets.py dist)
+          uv run --locked --no-dev scripts/release-assets.py dist
           (cd dist && sha256sum --check SHA256SUMS)
-          scripts/publish-images.sh assemble "$version" dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-generated
@@ -137,17 +213,12 @@ jobs:
           retention-days: 7
 
   publish:
-    needs: [release-please, verify]
+    needs: [release-please, verify, images]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.release-please.outputs.created == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-      packages: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.release-please.outputs.sha }}
-          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-*-*-*
@@ -165,29 +236,6 @@ jobs:
         run: |
           (cd dist && sha256sum --check SHA256SUMS)
           gh release upload "$RELEASE_TAG" dist/*.tar.gz dist/*.zip dist/install.sh dist/SHA256SUMS --clobber
-      - name: Assemble and publish images
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.release-please.outputs.tag }}
-          RELEASE_IMAGE: ${{ vars.RELEASE_IMAGE }}
-          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
-          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
-        run: |
-          scripts/publish-images.sh assemble "${RELEASE_TAG#v}" dist
-          if [ -z "$RELEASE_IMAGE" ]; then
-            RELEASE_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
-            registry=ghcr.io
-            REGISTRY_USERNAME="$GITHUB_ACTOR"
-            REGISTRY_PASSWORD="$GH_TOKEN"
-          else
-            : "${REGISTRY_USERNAME:?Set REGISTRY_USERNAME}"
-            : "${REGISTRY_PASSWORD:?Set REGISTRY_PASSWORD}"
-            registry=${RELEASE_IMAGE%%/*}
-            case "$registry" in *.*|*:*|localhost) ;; *) registry=docker.io ;; esac
-          fi
-          printf '%s' "$REGISTRY_PASSWORD" | podman login "$registry" --username "$REGISTRY_USERNAME" --password-stdin
-          scripts/publish-images.sh publish "${RELEASE_TAG#v}" "$RELEASE_IMAGE"
-
       - name: Publish draft release
         env:
           GH_TOKEN: ${{ github.token }}
