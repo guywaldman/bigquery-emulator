@@ -12,6 +12,9 @@ pub(super) struct Element {
     pub alias: String,
     pub keys: Vec<String>,
     pub labels: Vec<Label>,
+    pub dynamic_label: Option<String>,
+    pub dynamic_label_array: bool,
+    pub dynamic_properties: Option<String>,
     pub source: Option<Endpoint>,
     pub destination: Option<Endpoint>,
 }
@@ -202,6 +205,8 @@ impl<'a> Parser<'a> {
             let mut source = None;
             let mut destination = None;
             let mut labels = Vec::new();
+            let mut dynamic_label = None;
+            let mut dynamic_properties = None;
             loop {
                 if self.eat("SOURCE") {
                     if source.is_some() {
@@ -250,6 +255,19 @@ impl<'a> Parser<'a> {
                         name: alias.clone(),
                         properties: Vec::new(),
                     });
+                } else if self.eat("DYNAMIC") {
+                    let target = if self.eat("LABEL") {
+                        &mut dynamic_label
+                    } else if self.eat("PROPERTIES") {
+                        &mut dynamic_properties
+                    } else {
+                        return Err(invalid());
+                    };
+                    let values = self.names()?;
+                    if target.is_some() || values.len() != 1 {
+                        return Err(invalid());
+                    }
+                    *target = values.into_iter().next();
                 } else {
                     break;
                 }
@@ -270,6 +288,9 @@ impl<'a> Parser<'a> {
                 alias,
                 keys,
                 labels,
+                dynamic_label,
+                dynamic_label_array: false,
+                dynamic_properties,
                 source,
                 destination,
             });
@@ -330,6 +351,44 @@ fn resolve(engine: &Engine, project: &str, dataset: &str, mut graph: Graph) -> R
                 .any(|k| !has(k))
         {
             return Err(invalid());
+        }
+        if let Some(name) = &e.dynamic_label {
+            let field = fields
+                .iter()
+                .find(|field| {
+                    field["name"]
+                        .as_str()
+                        .is_some_and(|v| v.eq_ignore_ascii_case(name))
+                })
+                .ok_or_else(invalid)?;
+            if field["type"]
+                .as_str()
+                .is_none_or(|t| !t.eq_ignore_ascii_case("STRING"))
+            {
+                return Err(invalid());
+            }
+            e.dynamic_label_array = field["mode"]
+                .as_str()
+                .is_some_and(|m| m.eq_ignore_ascii_case("REPEATED"));
+        }
+        if let Some(name) = &e.dynamic_properties {
+            let field = fields
+                .iter()
+                .find(|field| {
+                    field["name"]
+                        .as_str()
+                        .is_some_and(|v| v.eq_ignore_ascii_case(name))
+                })
+                .ok_or_else(invalid)?;
+            if field["type"]
+                .as_str()
+                .is_none_or(|t| !t.eq_ignore_ascii_case("JSON"))
+                || field["mode"]
+                    .as_str()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("REPEATED"))
+            {
+                return Err(invalid());
+            }
         }
         let all_properties = || {
             fields

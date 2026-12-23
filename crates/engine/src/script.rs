@@ -10,7 +10,7 @@ fn names(items: &bigquerysql::ast::IdentifierList) -> Vec<String> {
     items.names.iter().map(|n| n.name.clone()).collect()
 }
 
-fn validate_script(items: &StatementList, depth: usize) -> Result<()> {
+pub(super) fn validate_script(items: &StatementList, depth: usize) -> Result<()> {
     if depth >= 50 {
         return Err(Error::InvalidQuery("Script nesting limit exceeded".into()));
     }
@@ -69,6 +69,7 @@ enum Flow {
     Normal,
     Break,
     Continue,
+    Return,
 }
 struct Runner<'a> {
     engine: &'a Engine,
@@ -89,10 +90,11 @@ struct Runner<'a> {
     script_id: u64,
     cleanup_ids: Vec<String>,
     output: Option<QueryResult>,
+    call_depth: usize,
 }
 type TempTableMapping = Vec<(String, String, bool)>;
 
-fn cte_scopes(tokens: &[lex::Token], depths: &[usize]) -> Vec<(String, usize, usize)> {
+pub(super) fn cte_scopes(tokens: &[lex::Token], depths: &[usize]) -> Vec<(String, usize, usize)> {
     let mut ctes = Vec::new();
     for (start, token) in tokens.iter().enumerate() {
         if token.quoted || !token.text.eq_ignore_ascii_case("WITH") {
@@ -489,6 +491,15 @@ impl Runner<'_> {
             {
                 index += 3;
             }
+            if keyword.keyword("TABLE")
+                && tokens
+                    .first()
+                    .is_some_and(|t| t.keyword("ALTER") || t.keyword("DROP"))
+                && tokens.get(index).is_some_and(|t| t.keyword("IF"))
+                && tokens.get(index + 1).is_some_and(|t| t.keyword("EXISTS"))
+            {
+                index += 2;
+            }
             if keyword.text.eq_ignore_ascii_case("MERGE")
                 && tokens.get(index).is_some_and(|t| t.keyword("INTO"))
             {
@@ -845,10 +856,20 @@ impl Runner<'_> {
                             .any(|(_, _, _, alias, owner)| alias == &key && *owner == Some(*start))
                 });
             if !column && let Some(name) = self.variables.get(&token.text.to_ascii_lowercase()) {
+                let alias = previous.is_some_and(|p| p.keyword("SELECT"))
+                    && next.is_none_or(|n| n.keyword("FROM") || n.keyword(";"));
                 replacements.push((
                     token.start,
                     token.end,
-                    format!("getvariable('{}')", name.replace('\'', "''")),
+                    format!(
+                        "getvariable('{}'){}",
+                        name.replace('\'', "''"),
+                        if alias {
+                            format!(" AS `{}`", token.text)
+                        } else {
+                            String::new()
+                        }
+                    ),
                 ));
             }
         }
@@ -1073,6 +1094,264 @@ impl Runner<'_> {
                 row.get(0)
             })
             .map_err(Into::into)
+    }
+    fn routine_name(
+        &self,
+        name: &bigquerysql::ast::PathExpression,
+    ) -> Result<(String, String, String)> {
+        let sql = name.to_sql();
+        let tokens = lex::tokens(&sql, true);
+        let ((p, d, n), end) = lex::table_reference(&tokens, 0, self.project, self.default)
+            .ok_or_else(|| Error::InvalidQuery("Expected a qualified routine name".into()))?;
+        if end != tokens.len() {
+            return Err(Error::InvalidQuery("Invalid routine name".into()));
+        }
+        Ok((p.into(), d.into(), n.into()))
+    }
+    fn create_procedure(
+        &self,
+        procedure: &bigquerysql::ast::CreateProcedureStatement,
+    ) -> Result<()> {
+        use bigquerysql::ast::{CreateScope, FunctionParameterType, ProcedureParameterMode};
+        if self.transaction {
+            return Err(Error::InvalidQuery(
+                "Persistent DDL in transactions is unsupported".into(),
+            ));
+        }
+        if procedure.scope != CreateScope::Default
+            || procedure.options.is_some()
+            || procedure.connection.is_some()
+            || procedure.language.is_some()
+        {
+            return Err(Error::InvalidQuery(
+                "Unsupported procedure definition".into(),
+            ));
+        }
+        let body = procedure
+            .body
+            .as_ref()
+            .ok_or_else(|| Error::InvalidQuery("Missing procedure body".into()))?;
+        let (p, d, name) = self.routine_name(&procedure.name)?;
+        let arguments = procedure.parameters.parameters.iter().map(|arg| {
+            let name = arg.name.as_ref().ok_or_else(|| Error::InvalidQuery("Missing parameter name".into()))?;
+            if arg.default_value.is_some() || arg.alias.is_some() || arg.is_not_aggregate { return Err(Error::InvalidQuery("Unsupported procedure parameter".into())); }
+            let FunctionParameterType::Simple(typ) = &arg.ty else { return Err(Error::InvalidQuery("Unsupported parameter type".into())); };
+            let mode = match arg.mode { ProcedureParameterMode::NotSet | ProcedureParameterMode::In => "IN", ProcedureParameterMode::Out => "OUT", ProcedureParameterMode::InOut => "INOUT" };
+            Ok(json!({"name":name.name,"mode":mode,"dataType":crate::procedure::data_type(typ)?}))
+        }).collect::<Result<Vec<_>>>()?;
+        let value = json!({"routineReference":{"routineId":name},"routineType":"PROCEDURE","language":"SQL","arguments":arguments,"definitionBody":text(self.source, body.span)});
+        match self.engine.create_routine(&p, &d, value.clone()) {
+            Err(Error::Conflict(_)) if procedure.is_or_replace => {
+                self.engine.update_routine(&p, &d, &name, value)?;
+            }
+            Err(Error::Conflict(_)) if procedure.is_if_not_exists => {}
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        Ok(())
+    }
+    fn call_procedure(&mut self, call: &bigquerysql::ast::CallStatement) -> Result<()> {
+        use bigquerysql::ast::TvfArgumentValue;
+        if self.call_depth >= 50 {
+            return Err(Error::InvalidQuery("Procedure call depth exceeded".into()));
+        }
+        let (p, d, name) = self.routine_name(&call.name)?;
+        let resource = self.engine.get_routine(&p, &d, &name)?;
+        if resource["routineType"] != "PROCEDURE" {
+            return Err(Error::InvalidQuery("Routine is not a procedure".into()));
+        }
+        let args = resource["arguments"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if args.len() != call.args.len() {
+            return Err(Error::InvalidQuery(
+                "Procedure argument count mismatch".into(),
+            ));
+        }
+        let mut expressions = Vec::new();
+        let mut casts = Vec::new();
+        let mut outputs = Vec::new();
+        for (index, (parameter, argument)) in args.iter().zip(&call.args).enumerate() {
+            let TvfArgumentValue::Expr(expression) = &argument.value else {
+                return Err(Error::InvalidQuery("Invalid procedure argument".into()));
+            };
+            let value = text(self.source, expression.span());
+            let mode = parameter["mode"].as_str().unwrap_or("IN");
+            let parameter_type = crate::procedure::type_sql(&parameter["dataType"])?;
+            if mode != "IN" {
+                let tokens = lex::tokens(value, true);
+                if tokens.len() != 1 || (tokens[0].quoted && !value.starts_with('`')) {
+                    return Err(Error::InvalidQuery(
+                        "OUT argument must be a variable".into(),
+                    ));
+                }
+                let id = self
+                    .variables
+                    .get(&tokens[0].text.to_ascii_lowercase())
+                    .ok_or_else(|| Error::InvalidQuery("OUT argument must be a variable".into()))?;
+                if outputs.iter().any(|(_, other, _)| other == id) {
+                    return Err(Error::InvalidQuery("Duplicate OUT argument".into()));
+                }
+                let typ: String = self.db.query_row(
+                    &format!("SELECT typeof(getvariable('{}'))", id.replace('\'', "''")),
+                    [],
+                    |row| row.get(0),
+                )?;
+                outputs.push((index, id.clone(), typ));
+            }
+            let (type_query, type_values) = self.bind(
+                &format!("SELECT TYPEOF(({value})), TYPEOF(CAST(NULL AS {parameter_type}))"),
+                self.config,
+            )?;
+            let (actual, expected): (String, String) = self.db.query_row(
+                &type_query,
+                duckdb::params_from_iter(type_values.iter()),
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let widening = mode == "IN"
+                && matches!(
+                    (actual.as_str(), expected.as_str()),
+                    ("INT64", "NUMERIC" | "BIGNUMERIC" | "FLOAT64")
+                        | ("NUMERIC", "BIGNUMERIC" | "FLOAT64")
+                        | ("BIGNUMERIC", "FLOAT64")
+                );
+            let untyped_null = mode == "IN"
+                && matches!(lex::tokens(value, true).as_slice(), [t] if t.keyword("NULL"));
+            if actual != expected && !widening && !untyped_null {
+                return Err(Error::InvalidQuery(
+                    "Procedure argument type mismatch".into(),
+                ));
+            }
+            expressions.push(if mode == "OUT" {
+                "NULL".into()
+            } else {
+                value.into()
+            });
+            casts.push(Some(parameter_type));
+        }
+        let values = if expressions.is_empty() {
+            self.temporary_query(&["1".into()], &[None])?
+        } else {
+            self.temporary_query(&expressions, &casts)?
+        };
+        for (index, _, typ) in &outputs {
+            let actual: String = self.db.query_row(
+                &format!("SELECT typeof(v{index}) FROM {}", googlesql::ident(&values)),
+                [],
+                |row| row.get(0),
+            )?;
+            if actual != *typ {
+                let _ = self
+                    .db
+                    .execute_batch(&format!("DROP TABLE {}", googlesql::ident(&values)));
+                return Err(Error::InvalidQuery("OUT argument type mismatch".into()));
+            }
+        }
+        let body = resource["definitionBody"]
+            .as_str()
+            .ok_or_else(|| Error::InvalidQuery("Missing procedure body".into()))?;
+        let script = frontend::on_parser_stack(|| bigquerysql::parse_script(body))
+            .map_err(|e| Error::InvalidQuery(e.to_string()))?;
+        let mut procedure_config = self.config.clone();
+        if procedure_config["defaultDataset"].is_object() {
+            procedure_config["defaultDataset"]["projectId"] = json!(p);
+        }
+        let mut child = Runner {
+            engine: self.engine,
+            source: body,
+            db: self.db,
+            project: &p,
+            default: self.default,
+            config: &procedure_config,
+            variables: Default::default(),
+            scopes: Vec::new(),
+            steps: self.steps,
+            cancellation: self.cancellation,
+            transaction: self.transaction,
+            transaction_id: self.transaction_id.clone(),
+            jobs: std::mem::take(&mut self.jobs),
+            jobs_bytes: self.jobs_bytes,
+            next_id: self.next_id,
+            script_id: self.script_id,
+            cleanup_ids: Vec::new(),
+            output: None,
+            call_depth: self.call_depth + 1,
+        };
+        let result = (|| -> Result<()> {
+            for (index, arg) in args.iter().enumerate() {
+                let id = child.unique();
+                child.db.execute_batch(&format!(
+                    "SET VARIABLE {} = (SELECT v{index} FROM {})",
+                    googlesql::ident(&id),
+                    googlesql::ident(&values)
+                ))?;
+                child.cleanup_ids.push(id.clone());
+                child
+                    .variables
+                    .insert(arg["name"].as_str().unwrap().to_ascii_lowercase(), id);
+            }
+            if !matches!(
+                frontend::on_parser_stack(|| child.scoped(&script.statements))?,
+                Flow::Normal | Flow::Return
+            ) {
+                return Err(Error::InvalidQuery("Invalid procedure control flow".into()));
+            }
+            if !outputs.is_empty() {
+                let fields = outputs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (index, _, typ))| {
+                        let id = &child.variables
+                            [&args[*index]["name"].as_str().unwrap().to_ascii_lowercase()];
+                        format!(
+                            "CAST(getvariable('{}') AS {typ}) AS v{i}",
+                            id.replace('\'', "''")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let stage = child.unique();
+                child.db.execute_batch(&format!(
+                    "CREATE TEMP TABLE {} AS SELECT {fields}",
+                    googlesql::ident(&stage)
+                ))?;
+                let assigned = (|| -> Result<()> {
+                    for (i, (_, id, _)) in outputs.iter().enumerate() {
+                        child.db.execute_batch(&format!(
+                            "SET VARIABLE {} = (SELECT v{i} FROM {})",
+                            googlesql::ident(id),
+                            googlesql::ident(&stage)
+                        ))?;
+                    }
+                    Ok(())
+                })();
+                let cleanup = child
+                    .db
+                    .execute_batch(&format!("DROP TABLE {}", googlesql::ident(&stage)));
+                assigned?;
+                cleanup?;
+            }
+            Ok(())
+        })();
+        for id in &child.cleanup_ids {
+            let _ = child
+                .db
+                .execute_batch(&format!("RESET VARIABLE {}", googlesql::ident(id)));
+        }
+        let _ = self
+            .db
+            .execute_batch(&format!("DROP TABLE {}", googlesql::ident(&values)));
+        self.steps = child.steps;
+        self.transaction = child.transaction;
+        self.transaction_id = child.transaction_id;
+        self.jobs = child.jobs;
+        self.jobs_bytes = child.jobs_bytes;
+        self.next_id = child.next_id;
+        if child.output.is_some() {
+            self.output = child.output;
+        }
+        result
     }
     fn scoped(&mut self, statements: &StatementList) -> Result<Flow> {
         self.scopes.push(Vec::new());
@@ -1589,6 +1868,78 @@ impl Runner<'_> {
         for statement in statements {
             self.tick()?;
             match &statement.kind {
+                K::CreateProcedure(procedure) => self.create_procedure(procedure)?,
+                K::Call(call) => {
+                    let names = &call.name.names;
+                    if names.len() == 2
+                        && names[0].name.eq_ignore_ascii_case("BQ")
+                        && names[1]
+                            .name
+                            .eq_ignore_ascii_case("REFRESH_MATERIALIZED_VIEW")
+                    {
+                        if self.transaction {
+                            return Err(Error::InvalidQuery(
+                                "materialized view refresh in a transaction is unsupported".into(),
+                            ));
+                        }
+                        let [argument] = call.args.as_slice() else {
+                            return Err(Error::InvalidQuery(
+                                "materialized view refresh requires one argument".into(),
+                            ));
+                        };
+                        let bigquerysql::ast::TvfArgumentValue::Expr(expression) = &argument.value
+                        else {
+                            return Err(Error::InvalidQuery(
+                                "invalid materialized view name".into(),
+                            ));
+                        };
+                        let value = text(self.source, expression.span());
+                        let (query, values) =
+                            self.bind(&format!("SELECT CAST(({value}) AS VARCHAR)"), self.config)?;
+                        let name: Option<String> = self.db.query_row(
+                            &query,
+                            duckdb::params_from_iter(values.iter()),
+                            |row| row.get(0),
+                        )?;
+                        let name = name.ok_or_else(|| {
+                            Error::InvalidQuery("materialized view name must not be NULL".into())
+                        })?;
+                        let parts: Vec<_> = name.split('.').collect();
+                        let [p, d, t] = parts.as_slice() else {
+                            return Err(Error::InvalidQuery(
+                                "materialized view name must be project.dataset.table".into(),
+                            ));
+                        };
+                        if parts.iter().any(|v| v.is_empty()) {
+                            return Err(Error::InvalidQuery(
+                                "invalid materialized view name".into(),
+                            ));
+                        }
+                        crate::materialized::refresh(self.engine, self.db, p, d, t)?;
+                    } else {
+                        self.call_procedure(call)?;
+                    }
+                }
+                K::Drop(drop)
+                    if drop.object_kind == bigquerysql::ast::SchemaObjectKind::Procedure =>
+                {
+                    if self.transaction {
+                        return Err(Error::InvalidQuery(
+                            "Persistent DDL in transactions is unsupported".into(),
+                        ));
+                    }
+                    let (p, d, name) = self.routine_name(&drop.name)?;
+                    match self.engine.get_routine(&p, &d, &name) {
+                        Ok(routine) if routine["routineType"] == "PROCEDURE" => {
+                            self.engine.delete_routine(&p, &d, &name)?
+                        }
+                        Err(Error::NotFound(_)) if drop.is_if_exists => {}
+                        Ok(_) => {
+                            return Err(Error::InvalidQuery("Routine is not a procedure".into()));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
                 K::VariableDeclaration(s) => self.declare(
                     &names(&s.names),
                     &s.ty.as_ref().map(|t| text(source, t.span).to_owned()),
@@ -1683,14 +2034,18 @@ impl Runner<'_> {
                     }
                     match self.scoped(&s.statements)? {
                         Flow::Break => break,
+                        Flow::Return => return Ok(Flow::Return),
                         Flow::Normal | Flow::Continue => {}
                     }
                 },
                 K::Repeat(s) => loop {
                     self.tick()?;
-                    if self.scoped(&s.statements)? == Flow::Break
-                        || self.boolean(&expr(&s.until.condition))?
-                    {
+                    match self.scoped(&s.statements)? {
+                        Flow::Break => break,
+                        Flow::Return => return Ok(Flow::Return),
+                        Flow::Normal | Flow::Continue => {}
+                    }
+                    if self.boolean(&expr(&s.until.condition))? {
                         break;
                     }
                 },
@@ -1707,7 +2062,7 @@ impl Runner<'_> {
                         &format!("CREATE TEMP TABLE {} AS {query}", googlesql::ident(&temp)),
                         duckdb::params_from_iter(values.iter()),
                     )?;
-                    let result = (|| -> Result<()> {
+                    let result = (|| -> Result<Flow> {
                         let count: u64 = self.db.query_row(
                             &format!("SELECT count(*) FROM {}", googlesql::ident(&temp)),
                             [],
@@ -1716,16 +2071,17 @@ impl Runner<'_> {
                         let id = self.unique();
                         self.cleanup_ids.push(id.clone());
                         self.variables.insert(name.to_ascii_lowercase(), id.clone());
-                        let result = (|| -> Result<()> {
+                        let result = (|| -> Result<Flow> {
                             for index in 0..count {
                                 self.tick()?;
                                 self.db.execute_batch(&format!("SET VARIABLE {} = (SELECT item FROM {} item LIMIT 1 OFFSET {index})", googlesql::ident(&id), googlesql::ident(&temp)))?;
                                 match self.scoped(body)? {
                                     Flow::Break => break,
+                                    Flow::Return => return Ok(Flow::Return),
                                     Flow::Normal | Flow::Continue => {}
                                 }
                             }
-                            Ok(())
+                            Ok(Flow::Normal)
                         })();
                         self.variables.remove(&name.to_ascii_lowercase());
                         let _ = self
@@ -1735,7 +2091,9 @@ impl Runner<'_> {
                     })();
                     self.db
                         .execute_batch(&format!("DROP TABLE {}", googlesql::ident(&temp)))?;
-                    result?;
+                    if result? == Flow::Return {
+                        return Ok(Flow::Return);
+                    }
                 }
                 K::BeginEndBlock(s) => match self.scoped(&s.statements) {
                     Ok(flow) if flow != Flow::Normal => return Ok(flow),
@@ -1753,6 +2111,7 @@ impl Runner<'_> {
                 },
                 K::Break(_) => return Ok(Flow::Break),
                 K::Continue(_) => return Ok(Flow::Continue),
+                K::Return(_) => return Ok(Flow::Return),
                 K::ExecuteImmediate(s) => {
                     let into = s
                         .into_clause
@@ -1795,37 +2154,106 @@ impl Runner<'_> {
                         let temporary_table = is(0, "CREATE")
                             && (is(1, "TEMP") || is(1, "TEMPORARY"))
                             && is(2, "TABLE");
-                        let temporary_alter = if is(0, "ALTER") && is(1, "TABLE") {
-                            let index = if is(2, "_SESSION")
-                                && tokens.get(3).is_some_and(|t| t.text == ".")
-                            {
-                                4
-                            } else {
-                                2
-                            };
-                            if let Some(target) = tokens.get(index)
-                                && tokens.get(index + 1).is_some_and(|t| {
-                                    !t.quoted
-                                        && ["ADD", "DROP", "RENAME"]
-                                            .iter()
-                                            .any(|word| t.text.eq_ignore_ascii_case(word))
-                                })
-                                && is(index + 2, "COLUMN")
-                            {
-                                self.db.query_row(
-                                    "SELECT EXISTS(SELECT 1 FROM duckdb_tables() WHERE temporary AND lower(table_name) = lower(?))",
-                                    [&target.text], |row| row.get::<_, bool>(0),
-                                )?
-                            } else {
-                                false
-                            }
+                        let table_ddl = (is(0, "ALTER") || is(0, "DROP")) && is(1, "TABLE");
+                        let mut table_index = if table_ddl && is(2, "IF") && is(3, "EXISTS") {
+                            4
+                        } else {
+                            2
+                        };
+                        let session_table =
+                            table_ddl && is(table_index, "_SESSION") && is(table_index + 1, ".");
+                        if session_table {
+                            table_index += 2;
+                        }
+                        let temporary_target = if table_ddl
+                            && let Some(target) = tokens.get(table_index)
+                            && !target.text.contains('.')
+                            && !is(table_index + 1, ".")
+                        {
+                            session_table || self.db.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM duckdb_tables() WHERE temporary AND lower(table_name) = lower(?))",
+                                [&target.text], |row| row.get::<_, bool>(0),
+                            )?
                         } else {
                             false
                         };
+                        let temporary_alter = temporary_target && is(0, "ALTER");
+                        if temporary_target && is(0, "DROP") {
+                            if tokens.len() != table_index + 1 {
+                                return Err(Error::InvalidQuery(
+                                    "Invalid DROP TABLE statement".into(),
+                                ));
+                            }
+                            self.db.execute_batch(&format!(
+                                "DROP TABLE {}temp.main.{}",
+                                if is(2, "IF") { "IF EXISTS " } else { "" },
+                                googlesql::ident(&tokens[table_index].text)
+                            ))?;
+                            self.record_sql_job(sql, job_start);
+                            continue;
+                        }
                         let transaction = (is(0, "BEGIN") || is(0, "COMMIT") || is(0, "ROLLBACK"))
                             && (tokens.len() == 1 || is(1, "TRANSACTION"));
                         let dml =
                             is(0, "INSERT") || is(0, "UPDATE") || is(0, "DELETE") || is(0, "MERGE");
+                        if table_ddl && !temporary_target {
+                            if self.transaction {
+                                return Err(Error::InvalidQuery(
+                                    "Persistent DDL in transactions is unsupported".into(),
+                                ));
+                            }
+                            let project = self.config["defaultDataset"]["projectId"]
+                                .as_str()
+                                .unwrap_or(self.project);
+                            let ((p, d, t), end) =
+                                lex::table_reference(&tokens, table_index, project, self.default)
+                                    .ok_or_else(|| {
+                                    Error::InvalidQuery("Expected a qualified table name".into())
+                                })?;
+                            let _history = self.engine.history_scope(history::Scope::Table((
+                                p.into(),
+                                d.into(),
+                                t.into(),
+                            )))?;
+                            if is(0, "DROP") {
+                                if end != tokens.len() {
+                                    return Err(Error::InvalidQuery(
+                                        "Invalid DROP TABLE statement".into(),
+                                    ));
+                                }
+                                match self.engine.get_table(p, d, t) {
+                                    Ok(table)
+                                        if table["type"] == "VIEW"
+                                            || table["type"] == "MATERIALIZED_VIEW" =>
+                                    {
+                                        return Err(Error::InvalidQuery("Not a table".into()));
+                                    }
+                                    Ok(_) => self.engine.delete_table(p, d, t)?,
+                                    Err(Error::NotFound(_)) if is(2, "IF") => {}
+                                    Err(error) => return Err(error),
+                                }
+                            } else if !ddl::execute(
+                                self.engine,
+                                project,
+                                self.default,
+                                sql,
+                                self.config,
+                                &tokens,
+                                None,
+                            )? {
+                                let (native, values) = self.bind(sql, self.config)?;
+                                if values.is_empty() {
+                                    self.db.execute_batch(&native)?;
+                                } else {
+                                    self.db.execute(
+                                        &native,
+                                        duckdb::params_from_iter(values.iter()),
+                                    )?;
+                                }
+                            }
+                            self.record_sql_job(sql, job_start);
+                            continue;
+                        }
                         if (is(0, "INSERT") || is(0, "UPDATE") || is(0, "MERGE"))
                             && self
                                 .engine
@@ -1839,8 +2267,10 @@ impl Runner<'_> {
                         }
                         let persistent_ddl = !temporary_table && is(0, "CREATE");
                         if persistent_ddl {
-                            if self.transaction || !self.variables.is_empty() {
-                                return Err(Error::InvalidQuery("Persistent DDL with script variables or transactions is unsupported".into()));
+                            if self.transaction {
+                                return Err(Error::InvalidQuery(
+                                    "Persistent DDL in transactions is unsupported".into(),
+                                ));
                             }
                             let project = self.config["defaultDataset"]["projectId"]
                                 .as_str()
@@ -1853,6 +2283,7 @@ impl Runner<'_> {
                                     sql,
                                     self.config,
                                     &tokens,
+                                    None,
                                 )? {
                                     return Err(Error::InvalidQuery(
                                         "Unsupported schema statement".into(),
@@ -1866,6 +2297,20 @@ impl Runner<'_> {
                                     Error::InvalidQuery("Expected a qualified table name".into())
                                 })?;
                             let (p, d, t) = target.table;
+                            let depths = lex::depths(&tokens);
+                            let query_start = tokens
+                                .iter()
+                                .enumerate()
+                                .skip(target.end)
+                                .find(|(i, token)| depths[*i] == 0 && token.keyword("AS"))
+                                .and_then(|(i, _)| tokens.get(i + 1))
+                                .map(|token| token.start);
+                            let script_query = query_start
+                                .map(|start| {
+                                    self.bind(sql[start..].trim_end_matches(';'), self.config)
+                                        .map(|(query, values)| (self.db, query, values))
+                                })
+                                .transpose()?;
                             let _creation = if is(0, "CREATE") {
                                 Some(self.engine.table_creation_lock(p, d, t)?)
                             } else {
@@ -1883,6 +2328,7 @@ impl Runner<'_> {
                                 sql,
                                 self.config,
                                 &tokens,
+                                script_query,
                             )? {
                                 let (native, values) = self.bind(sql, self.config)?;
                                 if values.is_empty() {
@@ -1998,14 +2444,17 @@ impl Runner<'_> {
 pub(super) fn statement_type(sql: &str) -> Option<&'static str> {
     let first = googlesql::first_keyword(sql);
     if [
-        "DECLARE", "EXECUTE", "IF", "WHILE", "LOOP", "REPEAT", "FOR", "SET",
+        "DECLARE", "EXECUTE", "IF", "WHILE", "LOOP", "REPEAT", "FOR", "SET", "CALL",
     ]
     .iter()
     .any(|word| first.eq_ignore_ascii_case(word))
     {
         return Some("SCRIPT");
     }
-    if !first.eq_ignore_ascii_case("CREATE") && !sql.contains(';') {
+    if !first.eq_ignore_ascii_case("CREATE")
+        && !first.eq_ignore_ascii_case("DROP")
+        && !sql.contains(';')
+    {
         return None;
     }
     let tokens = lex::tokens(sql, true);
@@ -2020,6 +2469,20 @@ pub(super) fn statement_type(sql: &str) -> Option<&'static str> {
         if temporary_function && !multiple {
             return Some("CREATE_FUNCTION");
         }
+        if tokens.iter().take(4).any(|t| t.keyword("PROCEDURE")) {
+            return Some(
+                if frontend::on_parser_stack(|| bigquerysql::parse_script(sql))
+                    .is_ok_and(|s| s.statements.len() > 1)
+                {
+                    "SCRIPT"
+                } else {
+                    "CREATE_PROCEDURE"
+                },
+            );
+        }
+    }
+    if first.eq_ignore_ascii_case("DROP") && tokens.get(1).is_some_and(|t| t.keyword("PROCEDURE")) {
+        return Some(if multiple { "SCRIPT" } else { "DROP_PROCEDURE" });
     }
     multiple.then_some("SCRIPT")
 }
@@ -2127,6 +2590,7 @@ pub(super) fn execute(
         script_id: NEXT_SCRIPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         cleanup_ids: Vec::new(),
         output: None,
+        call_depth: 0,
     };
     let result = runner.scoped(&script.statements);
     if result.is_err() {
@@ -2137,7 +2601,7 @@ pub(super) fn execute(
             .db
             .execute_batch(&format!("RESET VARIABLE {}", googlesql::ident(id)));
     }
-    if result? != Flow::Normal {
+    if !matches!(result?, Flow::Normal | Flow::Return) {
         return Err(Error::InvalidQuery("Loop control outside loop".into()));
     }
     let mut output = runner.output.unwrap_or(QueryResult {

@@ -80,6 +80,186 @@ async fn call(app: &axum::Router, method: &str, path: &str, body: Value) -> (Sta
 }
 
 #[tokio::test]
+async fn ingestion_partition_truncate_load_and_query() {
+    let root = tempfile::tempdir().unwrap();
+    let app = super::common::router(root.path());
+    let base = "/bigquery/v2/projects/p";
+    call(
+        &app,
+        "POST",
+        &format!("{base}/datasets"),
+        json!({"datasetReference":{"datasetId":"d"}}),
+    )
+    .await;
+    let (status, response) = call(&app, "POST", &format!("{base}/datasets/d/tables"), json!({"tableReference":{"tableId":"t"},"schema":{"fields":[{"name":"n","type":"INTEGER"}]},"timePartitioning":{"type":"DAY"}})).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    std::fs::create_dir(root.path().join("bucket")).unwrap();
+    for (day, n) in [("20190809", 1), ("20190810", 2)] {
+        std::fs::write(
+            root.path().join("bucket/data.json"),
+            format!("{{\"n\":{n}}}\n"),
+        )
+        .unwrap();
+        let (_, job) = call(&app, "POST", &format!("{base}/jobs"), json!({"configuration":{"load":{"sourceUris":["gs://bucket/data.json"],"sourceFormat":"NEWLINE_DELIMITED_JSON","destinationTable":{"datasetId":"d","tableId":format!("t${day}")},"writeDisposition":"WRITE_APPEND"}}})).await;
+        assert!(job["status"]["errorResult"].is_null(), "{job}");
+    }
+    let (_, job) = call(&app, "POST", &format!("{base}/jobs"), json!({"configuration":{"query":{"query":"SELECT 3 AS n","destinationTable":{"datasetId":"d","tableId":"t$20190809"},"writeDisposition":"WRITE_TRUNCATE"}}})).await;
+    assert!(job["status"]["errorResult"].is_null(), "{job}");
+    let (_, data) = call(
+        &app,
+        "GET",
+        &format!("{base}/datasets/d/tables/t/data"),
+        Value::Null,
+    )
+    .await;
+    let mut values: Vec<_> = data["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["f"][0]["v"].as_str().unwrap())
+        .collect();
+    values.sort();
+    assert_eq!(values, ["2", "3"]);
+}
+
+#[tokio::test]
+async fn external_table_reads_current_source() {
+    let root = tempfile::tempdir().unwrap();
+    let app = super::common::router(root.path());
+    let base = "/bigquery/v2/projects/p";
+    call(
+        &app,
+        "POST",
+        &format!("{base}/datasets"),
+        json!({"datasetReference":{"datasetId":"d"}}),
+    )
+    .await;
+    std::fs::create_dir(root.path().join("bucket")).unwrap();
+    std::fs::write(root.path().join("bucket/data.json"), "{\"n\":1}\n").unwrap();
+    let (status, response) = call(&app, "POST", &format!("{base}/datasets/d/tables"), json!({"tableReference":{"tableId":"ext"},"schema":{"fields":[{"name":"n","type":"INTEGER"}]},"externalDataConfiguration":{"sourceFormat":"NEWLINE_DELIMITED_JSON","sourceUris":["gs://bucket/data.json"]}})).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    for n in [1, 2] {
+        std::fs::write(
+            root.path().join("bucket/data.json"),
+            format!("{{\"n\":{n}}}\n"),
+        )
+        .unwrap();
+        let (status, result) = call(
+            &app,
+            "POST",
+            &format!("{base}/queries"),
+            json!({"query":"SELECT n FROM `p.d.ext`"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["rows"][0]["f"][0]["v"], n.to_string(), "{result}");
+        assert_eq!(result["schema"]["fields"][0]["type"], "INTEGER");
+    }
+    for query in [
+        "SELECT e.n FROM `p.d.ext` AS e",
+        "SELECT ext.n FROM `p.d.ext`",
+        "WITH x AS (SELECT n FROM `p.d.ext`) SELECT n FROM x",
+        "SELECT e.n FROM `p.d.ext` e JOIN `p.d.ext` f ON e.n=f.n",
+        "SELECT e.n FROM `p.d.ext` e, `p.d.ext` f WHERE e.n=f.n",
+        "SELECT * FROM `p.d.ext` WHERE EXISTS (WITH ext AS (SELECT 1) SELECT * FROM ext)",
+    ] {
+        let (status, result) = call(
+            &app,
+            "POST",
+            &format!("{base}/queries"),
+            json!({"query":query}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{query}: {result}");
+        assert_eq!(result["rows"][0]["f"][0]["v"], "2", "{query}: {result}");
+    }
+    let (status, result) = call(
+        &app,
+        "POST",
+        &format!("{base}/queries"),
+        json!({"query":"SELECT * FROM ext WHERE EXISTS (WITH ext AS (SELECT 1) SELECT * FROM ext)","defaultDataset":{"projectId":"p","datasetId":"d"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["rows"][0]["f"][0]["v"], "2", "{result}");
+    for query in [
+        "DELETE FROM `p.d.ext` WHERE TRUE",
+        "UPDATE `p.d.ext` SET n = 99 WHERE TRUE",
+        "INSERT INTO `p.d.ext` SELECT 99",
+    ] {
+        let (status, result) = call(
+            &app,
+            "POST",
+            &format!("{base}/queries"),
+            json!({"query":query}),
+        )
+        .await;
+        assert_ne!(status, StatusCode::OK, "{query}: {result}");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("bucket/data.json")).unwrap(),
+            "{\"n\":2}\n"
+        );
+    }
+    std::fs::remove_file(root.path().join("bucket/data.json")).unwrap();
+    let (status, result) = call(
+        &app,
+        "POST",
+        &format!("{base}/queries"),
+        json!({"query":"WITH ext AS (SELECT 7 AS n) SELECT n FROM ext","defaultDataset":{"projectId":"p","datasetId":"d"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["rows"][0]["f"][0]["v"], "7", "{result}");
+    let (status, _) = call(
+        &app,
+        "POST",
+        &format!("{base}/queries"),
+        json!({"query":"SELECT n FROM `p.d.ext`"}),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn field_partition_copy_and_query_are_scoped() {
+    let root = tempfile::tempdir().unwrap();
+    let app = super::common::router(root.path());
+    let base = "/bigquery/v2/projects/p";
+    call(
+        &app,
+        "POST",
+        &format!("{base}/datasets"),
+        json!({"datasetReference":{"datasetId":"d"}}),
+    )
+    .await;
+    for table in ["src", "dst"] {
+        let (status, result) = call(&app, "POST", &format!("{base}/datasets/d/tables"), json!({"tableReference":{"tableId":table},"schema":{"fields":[{"name":"day","type":"DATE"},{"name":"n","type":"INTEGER"}]},"timePartitioning":{"type":"DAY","field":"day"}})).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        for (day, n) in [("2024-01-01", 1), ("2024-01-02", 2)] {
+            let n = if table == "src" { n + 10 } else { n };
+            let (_, job) = call(&app, "POST", &format!("{base}/jobs"), json!({"configuration":{"query":{"query":format!("SELECT DATE '{day}' AS day, {n} AS n"),"destinationTable":{"datasetId":"d","tableId":table},"writeDisposition":"WRITE_APPEND"}}})).await;
+            assert!(job["status"]["errorResult"].is_null(), "{job}");
+        }
+    }
+    let (_, bad) = call(&app, "POST", &format!("{base}/jobs"), json!({"configuration":{"query":{"query":"SELECT DATE '2024-01-02' AS day, 9 AS n","destinationTable":{"datasetId":"d","tableId":"dst$20240101"},"writeDisposition":"WRITE_TRUNCATE"}}})).await;
+    assert!(bad["status"]["errorResult"].is_object(), "{bad}");
+    let (_, job) = call(&app, "POST", &format!("{base}/jobs"), json!({"configuration":{"copy":{"sourceTable":{"datasetId":"d","tableId":"src$20240101"},"destinationTable":{"datasetId":"d","tableId":"dst$20240101"},"writeDisposition":"WRITE_TRUNCATE"}}})).await;
+    assert!(job["status"]["errorResult"].is_null(), "{job}");
+    let (status, result) = call(
+        &app,
+        "POST",
+        &format!("{base}/queries"),
+        json!({"query":"SELECT n FROM `p.d.dst` ORDER BY n"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["rows"],
+        json!([{"f":[{"v":"2"}]},{"f":[{"v":"11"}]}])
+    );
+}
+
+#[tokio::test]
 async fn query_job_priority_defaults_to_interactive() {
     let root = tempfile::tempdir().unwrap();
     let app = super::common::router(root.path());

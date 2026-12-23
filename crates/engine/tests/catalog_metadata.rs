@@ -332,10 +332,21 @@ fn empty_schema_table_materializes_on_first_load_and_cannot_be_shadowed() {
             .is_err()
     );
     assert!(
-        e.query("p", "DROP TABLE `p.d.empty`; SELECT 1", &json!({}))
+        e.query("p", "DROP TABLE `p.d.empty`; SELECT FROM", &json!({}))
             .is_err()
     );
     assert!(e.get_table("p", "d", "empty").is_ok());
+    e.create_table("p", "d", json!({"tableReference":{"tableId":"drop_empty"}}))
+        .unwrap();
+    let result = e
+        .query(
+            "p",
+            "DROP TABLE `p.d.drop_empty`; SELECT 1 AS n",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(result.rows, vec![json!({"n":1})]);
+    assert!(e.get_table("p", "d", "drop_empty").is_err());
     assert!(
         e.query("p", "CREATE TABLE `p.d.empty` AS SELECT 1 AS n", &json!({}))
             .is_err()

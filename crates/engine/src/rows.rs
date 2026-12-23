@@ -80,6 +80,9 @@ pub(crate) fn timestamp_micros(value: &Value) -> Result<i64> {
             if let Some(micros) = crate::temporal::parse_timestamp(text) {
                 return Ok(micros);
             }
+            if let Some(micros) = decimal_seconds_micros(text) {
+                return Ok(micros);
+            }
             text.parse::<f64>().ok()
         }
         Value::Number(number) => number.as_f64(),
@@ -90,6 +93,31 @@ pub(crate) fn timestamp_micros(value: &Value) -> Result<i64> {
         return Err(Error::Invalid("Invalid timestamp value".into()));
     }
     Ok(micros.round() as i64)
+}
+
+fn decimal_seconds_micros(text: &str) -> Option<i64> {
+    let (negative, value) = if let Some(value) = text.strip_prefix('-') {
+        (true, value)
+    } else {
+        (false, text.strip_prefix('+').unwrap_or(text))
+    };
+    let (seconds, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if seconds.is_empty()
+        || !seconds.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let seconds: i128 = seconds.parse().ok()?;
+    let mut micros = 0i128;
+    for index in 0..6 {
+        micros = micros * 10 + i128::from(fraction.as_bytes().get(index).map_or(0, |b| b - b'0'));
+    }
+    if fraction.as_bytes().get(6).is_some_and(|b| *b >= b'5') {
+        micros += 1;
+    }
+    let result = seconds.checked_mul(1_000_000)?.checked_add(micros)?;
+    i64::try_from(if negative { -result } else { result }).ok()
 }
 
 pub(crate) fn normalize_record(row: &mut Value, fields: &[Value]) -> Result<()> {
@@ -220,4 +248,29 @@ pub(crate) fn validate_record(row: &Value, fields: &[Value], prefix: &str) -> Re
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn timestamp_decimal_seconds_preserve_microseconds() {
+        for (value, expected) in [
+            ("253402300799.999999000", 253402300799999999),
+            ("-62135596799.999999000", -62135596799999999),
+            ("-0.000001000", -1),
+            ("0.000000500", 1),
+            ("-0.000000500", -1),
+            ("123.000001", 123000001),
+        ] {
+            assert_eq!(
+                timestamp_micros(&json!(value)).unwrap(),
+                expected,
+                "{value}"
+            );
+        }
+        assert!(timestamp_micros(&json!("not a timestamp")).is_err());
+    }
 }

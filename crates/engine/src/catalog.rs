@@ -3,6 +3,13 @@ use duckdb::{OptionalExt, params};
 use googlesql::{ident, ns, tbl};
 use serde_json::{Value, json};
 
+pub(super) fn is_view(resource: &Value) -> bool {
+    matches!(
+        resource["type"].as_str(),
+        Some("VIEW" | "MATERIALIZED_VIEW")
+    )
+}
+
 fn new_etag() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     format!(
@@ -151,6 +158,14 @@ impl Engine {
         check_etag(&current, expected)?;
         let mut updated = if replace { json!({}) } else { current.clone() };
         merge(&mut updated, patch)?;
+        if current["type"] == "MATERIALIZED_VIEW" {
+            super::materialized::validate_options(&mut updated["materializedView"], false)?;
+            if let Some(last) = current["materializedView"].get("lastRefreshTime") {
+                updated["materializedView"]["lastRefreshTime"] = last.clone();
+            } else if let Some(object) = updated["materializedView"].as_object_mut() {
+                object.remove("lastRefreshTime");
+            }
+        }
         updated["datasetReference"] = current["datasetReference"].clone();
         updated["id"] = current["id"].clone();
         updated["kind"] = current["kind"].clone();
@@ -229,6 +244,10 @@ impl Engine {
             ))?;
             super::partition::remove_dataset(&db, p, d)?;
             db.execute(
+                "DELETE FROM bq_search_index_options WHERE project=? AND dataset=?",
+                params![p, d],
+            )?;
+            db.execute(
                 "DELETE FROM bq_property_graphs WHERE project=? AND dataset=?",
                 params![p, d],
             )?;
@@ -245,7 +264,13 @@ impl Engine {
                 params![p, d],
             )?;
             Ok(())
-        })
+        })?;
+        drop(db);
+        self.history
+            .lock()
+            .map_err(|_| Error::Internal("history unavailable".into()))?
+            .materialized_forget_dataset(p, d);
+        Ok(())
     }
     pub fn create_routine(&self, p: &str, d: &str, v: Value) -> Result<Value> {
         if v["importedLibraries"]
@@ -288,7 +313,9 @@ impl Engine {
             )));
         }
         transaction(&db, || {
-            db.execute_batch(&sql)?;
+            if !sql.is_empty() {
+                db.execute_batch(&sql)?;
+            }
             db.execute(
                 "INSERT INTO bq_routines VALUES (?,?,?,?)",
                 params![p, d, name, v.to_string()],
@@ -345,6 +372,9 @@ impl Engine {
         libraries: &str,
     ) -> Result<Value> {
         let current = self.get_routine(p, d, name)?;
+        if (current["routineType"] == "PROCEDURE") != (value["routineType"] == "PROCEDURE") {
+            return Err(Error::Invalid("cannot change routine type".into()));
+        }
         if !value.is_object() {
             return Err(Error::Invalid("resource must be an object".into()));
         }
@@ -355,7 +385,9 @@ impl Engine {
         let sql = routine_sql(p, d, name, &value, libraries, true)?;
         let db = self.lock()?;
         transaction(&db, || {
-            db.execute_batch(&sql)?;
+            if !sql.is_empty() {
+                db.execute_batch(&sql)?;
+            }
             let raw: String = db.query_row(
                 "SELECT resource FROM bq_routines WHERE project=? AND dataset=? AND name=?",
                 params![p, d, name],
@@ -376,10 +408,12 @@ impl Engine {
         Ok(value)
     }
     pub fn delete_routine(&self, p: &str, d: &str, name: &str) -> Result<()> {
-        self.get_routine(p, d, name)?;
+        let routine = self.get_routine(p, d, name)?;
         let db = self.lock()?;
         transaction(&db, || {
-            db.execute_batch(&format!("DROP MACRO {}", tbl(p, d, name)))?;
+            if routine["routineType"] != "PROCEDURE" {
+                db.execute_batch(&format!("DROP MACRO {}", tbl(p, d, name)))?;
+            }
             db.execute(
                 "DELETE FROM bq_routines WHERE project=? AND dataset=? AND name=?",
                 params![p, d, name],
@@ -398,7 +432,15 @@ impl Engine {
             return Err(Error::Invalid("Partition summaries are read-only".into()));
         }
         let _creation_guard = self.table_creation_lock(p, d, &t)?;
-        let view = v.get("view").filter(|v| !v.is_null()).is_some();
+        let materialized = !v["materializedView"].is_null();
+        if materialized {
+            super::materialized::validate_options(&mut v["materializedView"], true)?;
+        }
+        let logical_view = !v["view"].is_null();
+        if materialized && logical_view {
+            return Err(Error::Invalid("multiple view definitions".into()));
+        }
+        let view = logical_view || materialized;
         let external = !v["externalDataConfiguration"].is_null();
         if external {
             validate_external_config(&v["externalDataConfiguration"])?;
@@ -416,7 +458,11 @@ impl Engine {
             v["schema"] = json!({"fields":[]});
         }
         let sql = if view {
-            let query = v["view"]["query"]
+            let query = v[if materialized {
+                "materializedView"
+            } else {
+                "view"
+            }]["query"]
                 .as_str()
                 .ok_or_else(|| Error::Invalid("missing view query".into()))?;
             let (query, _) = crate::frontend::Binder {
@@ -458,7 +504,9 @@ impl Engine {
         v["selfLink"] = json!(format!(
             "https://www.googleapis.com/bigquery/v2/projects/{p}/datasets/{d}/tables/{t}"
         ));
-        v["type"] = json!(if view {
+        v["type"] = json!(if materialized {
+            "MATERIALIZED_VIEW"
+        } else if view {
             "VIEW"
         } else if external {
             "EXTERNAL"
@@ -483,6 +531,10 @@ impl Engine {
                 "Already Exists: Table {p}:{d}.{t}"
             )));
         }
+        if external {
+            self.external_present
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         transaction(&db, || {
             if empty || external {
                 db.execute(
@@ -494,7 +546,12 @@ impl Engine {
             db.execute_batch(&sql).map_err(|e| {
                 crate::diagnostics::query(
                     e,
-                    v.pointer("/view/query").and_then(Value::as_str),
+                    v.pointer(if materialized {
+                        "/materializedView/query"
+                    } else {
+                        "/view/query"
+                    })
+                    .and_then(Value::as_str),
                     p,
                     Some(d),
                     "US",
@@ -504,6 +561,15 @@ impl Engine {
             set_resource(&db, p, d, &t, view, &v)?;
             Ok(())
         })?;
+        if materialized {
+            drop(db);
+            self.history
+                .lock()
+                .map_err(|_| Error::Internal("history unavailable".into()))?
+                .materialized_register((p.to_owned(), d.to_owned(), t.clone()));
+            self.materialized_present
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         Ok(v)
     }
     pub fn get_table(&self, p: &str, d: &str, t: &str) -> Result<Value> {
@@ -796,7 +862,7 @@ impl Engine {
                             .map_err(|e| Error::Internal(e.to_string()))?,
                     )
                 } else {
-                    table_resource(&db, p, d, t, current["type"] == "VIEW")?
+                    table_resource(&db, p, d, t, is_view(&current))?
                 }
                 .ok_or_else(|| Error::NotFound("Table not found".into()))?;
                 check_etag(&actual, current["etag"].as_str())?;
@@ -835,12 +901,20 @@ impl Engine {
                 }
                 return Ok(());
             }
-            if let Some(raw) = table_resource(&db, p, d, t, current["type"] == "VIEW")? {
+            let view = is_view(&current);
+            if let Some(raw) = table_resource(&db, p, d, t, view)? {
                 for key in ["__iam", "__row_policies"] {
                     if let Some(value) = raw.get(key) {
                         updated[key] = value.clone();
                     }
                 }
+            }
+            if current["type"] == "MATERIALIZED_VIEW"
+                && updated["materializedView"]["query"] != current["materializedView"]["query"]
+            {
+                return Err(Error::Invalid(
+                    "materialized view query cannot be updated".into(),
+                ));
             }
             if current["type"] == "VIEW" {
                 if updated["view"]["query"] != current["view"]["query"] {
@@ -865,7 +939,7 @@ impl Engine {
                         crate::diagnostics::query(e, Some(original_query), p, Some(d), "US")
                     })?;
                 }
-            } else if updated["schema"] != current["schema"] {
+            } else if !view && updated["schema"] != current["schema"] {
                 let old = current["schema"]["fields"]
                     .as_array()
                     .ok_or_else(|| Error::Invalid("missing schema".into()))?;
@@ -908,7 +982,7 @@ impl Engine {
                     ))?;
                 }
             }
-            set_resource(&db, p, d, t, current["type"] == "VIEW", &updated)?;
+            set_resource(&db, p, d, t, view, &updated)?;
             Ok(())
         })?;
         drop(db);
@@ -921,7 +995,7 @@ impl Engine {
         let rows = stmt.query_map(params![ns(p, d)], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
-        let mut tables = rows.map(|row| { let (t,kind)=row?; Ok(json!({"kind":"bigquery#table","id":format!("{p}:{d}.{t}"),"type":if kind == "VIEW" {"VIEW"} else {"TABLE"},"tableReference":{"projectId":p,"datasetId":d,"tableId":t}})) }).collect::<Result<Vec<_>>>()?;
+        let mut tables = rows.map(|row| { let (t,kind)=row?; let view = kind == "VIEW"; let kind = table_resource(&db, p, d, &t, view)?.and_then(|v| v["type"].as_str().map(str::to_owned)).unwrap_or_else(|| if view {"VIEW"} else {"TABLE"}.into()); Ok(json!({"kind":"bigquery#table","id":format!("{p}:{d}.{t}"),"type":kind,"tableReference":{"projectId":p,"datasetId":d,"tableId":t}})) }).collect::<Result<Vec<_>>>()?;
         let mut empty =
             db.prepare("SELECT name, resource FROM bq_empty_tables WHERE project=? AND dataset=?")?;
         for row in empty.query_map(params![p, d], |row| {
@@ -949,6 +1023,7 @@ impl Engine {
         transaction(&db, || {
             super::partition::remove(&db, p, d, t)?;
             let actual = table["tableReference"]["tableId"].as_str().unwrap_or(t);
+            db.execute("DELETE FROM bq_search_index_options WHERE project=? AND dataset=? AND table_name=?", params![p, d, actual])?;
             if db.execute(
                 "DELETE FROM bq_empty_tables WHERE project=? AND dataset=? AND name=?",
                 params![p, d, actual],
@@ -958,15 +1033,20 @@ impl Engine {
             }
             db.execute_batch(&format!(
                 "DROP {} {}",
-                if table["type"] == "VIEW" {
-                    "VIEW"
-                } else {
-                    "TABLE"
-                },
+                if is_view(&table) { "VIEW" } else { "TABLE" },
                 tbl(p, d, t)
             ))?;
             Ok(())
-        })
+        })?;
+        drop(db);
+        if table["type"] == "MATERIALIZED_VIEW" {
+            let actual = table["tableReference"]["tableId"].as_str().unwrap_or(t);
+            self.history
+                .lock()
+                .map_err(|_| Error::Internal("history unavailable".into()))?
+                .materialized_forget(&(p.to_owned(), d.to_owned(), actual.to_owned()));
+        }
+        Ok(())
     }
 }
 
@@ -1106,6 +1186,10 @@ fn routine_sql(
     libraries: &str,
     replace: bool,
 ) -> Result<String> {
+    if value["routineType"] == "PROCEDURE" {
+        crate::procedure::validate(value)?;
+        return Ok(String::new());
+    }
     #[cfg(feature = "js")]
     if value["language"].as_str() == Some("JAVASCRIPT") {
         return crate::javascript::routine(p, d, name, value, libraries, replace);
@@ -1201,7 +1285,7 @@ pub(super) fn may_have_parameterized_big(
     }))
 }
 
-fn table_resource(
+pub(super) fn table_resource(
     db: &duckdb::Connection,
     p: &str,
     d: &str,
@@ -1276,7 +1360,7 @@ impl Engine {
             )?;
             serde_json::from_str::<Value>(&s).map_err(|e| Error::Internal(e.to_string()))?
         } else {
-            table_resource(&db, p, d, name, resource["type"] == "VIEW")?.unwrap_or(resource.clone())
+            table_resource(&db, p, d, name, is_view(&resource))?.unwrap_or(resource.clone())
         };
         let current = raw
             .get("__iam")
@@ -1318,7 +1402,7 @@ impl Engine {
                 params![raw.to_string(), p, d, name],
             )?;
         } else {
-            set_resource(&db, p, d, name, resource["type"] == "VIEW", &raw)?;
+            set_resource(&db, p, d, name, is_view(&resource), &raw)?;
         }
         Ok(policy)
     }
@@ -1416,7 +1500,7 @@ impl Engine {
         f: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<(T, bool)>,
     ) -> Result<T> {
         let resource = self.get_table(p, d, t)?;
-        let view = resource["type"] == "VIEW";
+        let view = is_view(&resource);
         let db = self.lock()?;
         let mut raw = table_resource(&db, p, d, t, view)?.unwrap_or(resource);
         if !raw["__row_policies"].is_object() {

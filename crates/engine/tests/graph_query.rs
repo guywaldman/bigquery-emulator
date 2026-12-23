@@ -2,6 +2,90 @@ use bq_engine::Engine;
 use serde_json::json;
 
 #[test]
+fn graph_linear_filter_let_with_and_aggregation() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    let c = json!({"defaultDataset":{"datasetId":"d"}});
+    e.query("p", "CREATE TABLE nodes AS SELECT 1 AS id, 'A' AS name UNION ALL SELECT 2, 'B' UNION ALL SELECT 3, 'B'", &c).unwrap();
+    e.query(
+        "p",
+        "CREATE PROPERTY GRAPH g NODE TABLES (nodes KEY(id) LABEL N PROPERTIES(id, name))",
+        &c,
+    )
+    .unwrap();
+    for (sql, expected) in [
+        (
+            "GRAPH g MATCH (n:N) FILTER n.id > 1 RETURN n.id ORDER BY id",
+            vec![json!({"id":2}), json!({"id":3})],
+        ),
+        (
+            "GRAPH g MATCH (n:N) FILTER n.id = 1 RETURN n.id, n.name",
+            vec![json!({"id":1,"name":"A"})],
+        ),
+        (
+            "GRAPH g MATCH (n:N) LET x = n.id * 2 FILTER x > 2 RETURN x ORDER BY x",
+            vec![json!({"x":4}), json!({"x":6})],
+        ),
+        (
+            "GRAPH g MATCH (n:N) WITH n.name AS name, COUNT(*) AS c FILTER c > 1 RETURN name, c",
+            vec![json!({"name":"B","c":2})],
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE(g MATCH (n:N) LET x = n.id + 1 WITH x AS value RETURN value) ORDER BY value",
+            vec![json!({"value":2}), json!({"value":3}), json!({"value":4})],
+        ),
+    ] {
+        let result = e
+            .query("p", sql, &c)
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        assert_eq!(result.rows, expected, "{sql}");
+    }
+    assert!(
+        e.query("p", "GRAPH g MATCH (n:N) LET x = 1, y = x RETURN y", &c)
+            .is_err()
+    );
+    assert!(
+        e.query("p", "GRAPH g MATCH (n:N) WITH n.id AS id RETURN n.name", &c)
+            .is_err()
+    );
+}
+
+#[test]
+fn dynamic_node_labels_and_properties() {
+    let e = Engine::open(None).unwrap();
+    e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    let c = json!({"defaultDataset":{"datasetId":"d"}});
+    e.query("p", "CREATE TABLE nodes AS SELECT 1 AS id, 'Person' AS kind, JSON '{\"color\":\"blue\"}' AS props UNION ALL SELECT 2, 'account', JSON '{\"shade\":null}'", &c).unwrap();
+    e.query("p", "CREATE PROPERTY GRAPH g NODE TABLES (nodes KEY(id) LABEL Entity PROPERTIES(id) DYNAMIC LABEL (kind) DYNAMIC PROPERTIES (props))", &c).unwrap();
+    let sql = "SELECT * FROM GRAPH_TABLE(g MATCH (n) RETURN n.id AS id, n IS LABELED person AS person, LABELS(n) AS labels, PROPERTY_EXISTS(n, color) AS color, PROPERTY_NAMES(n) AS properties) ORDER BY id";
+    let rows = e
+        .query("p", sql, &c)
+        .unwrap_or_else(|err| panic!("{err}"))
+        .rows;
+    assert_eq!(
+        rows,
+        vec![
+            json!({"id":1,"person":true,"labels":["Entity","Person"],"color":true,"properties":["color","id"]}),
+            json!({"id":2,"person":false,"labels":["account","Entity"],"color":false,"properties":["id","shade"]})
+        ]
+    );
+    let rows = e
+        .query("p", "GRAPH g MATCH (n:Person) RETURN n.id AS id", &c)
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![json!({"id":1})]);
+    e.query("p", "CREATE TABLE edges AS SELECT 1 AS id, 1 AS src, 2 AS dst, 'Knows' AS kind, JSON '{\"weight\":2}' AS props", &c).unwrap();
+    e.query("p", "CREATE PROPERTY GRAPH g2 NODE TABLES (nodes KEY(id) LABEL Entity PROPERTIES(id) DYNAMIC LABEL (kind) DYNAMIC PROPERTIES (props)) EDGE TABLES (edges KEY(id) SOURCE KEY(src) REFERENCES nodes(id) DESTINATION KEY(dst) REFERENCES nodes(id) LABEL Link PROPERTIES(id) DYNAMIC LABEL (kind) DYNAMIC PROPERTIES (props))", &c).unwrap();
+    let rows = e.query("p", "SELECT * FROM GRAPH_TABLE(g2 MATCH (n:Person)-[e:Knows]->() RETURN n.id AS id, LABELS(e) AS labels, PROPERTY_EXISTS(e, weight) AS present)", &c).unwrap().rows;
+    assert_eq!(
+        rows,
+        vec![json!({"id":1,"labels":["Knows","Link"],"present":true})]
+    );
+}
+
+#[test]
 fn labeled_node_projection_and_filter() {
     let e = Engine::open(None).unwrap();
     e.create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
@@ -77,6 +161,14 @@ fn composite_edge_keys() {
         mixed.rows,
         vec![json!({"a":"A","c":"A"}), json!({"a":"B","c":"B"})]
     );
+    let repeated = e.query("p", "SELECT * FROM GRAPH_TABLE(g MATCH (a:N)-[e:E]->(b:N)<-[e:E]-(c:N) RETURN a.name AS src, c.name AS other, e.weight AS w) ORDER BY w", &c).unwrap();
+    assert_eq!(
+        repeated.rows,
+        vec![
+            json!({"src":"A","other":"A","w":7}),
+            json!({"src":"B","other":"B","w":8})
+        ]
+    );
     let cycle = e.query("p", "SELECT * FROM GRAPH_TABLE(g MATCH (a:N)-[e:E]->(b:N)<-[f:E]-(a:N) COLUMNS(a.name AS origin, b.name AS target, e.weight AS w)) ORDER BY w", &c).unwrap();
     assert_eq!(
         cycle.rows,
@@ -96,6 +188,15 @@ fn composite_edge_keys() {
             json!({"src":"A","dst":"B","w":7}),
             json!({"src":"B","dst":"C","w":8}),
             json!({"src":"C","dst":null,"w":null})
+        ]
+    );
+    let chained = e.query("p", "SELECT * FROM GRAPH_TABLE(g MATCH (a:N) OPTIONAL MATCH (a)-[e:E]->(b:N) OPTIONAL MATCH (b)-[f:E]->(c:N) RETURN a.name AS src, b.name AS middle, c.name AS dst) ORDER BY src", &c).unwrap();
+    assert_eq!(
+        chained.rows,
+        vec![
+            json!({"src":"A","middle":"B","dst":"C"}),
+            json!({"src":"B","middle":"C","dst":null}),
+            json!({"src":"C","middle":null,"dst":null})
         ]
     );
     let anchored = e.query("p", "SELECT * FROM GRAPH_TABLE(g MATCH (a:N WHERE a.a = 1002) OPTIONAL MATCH (a)-[e IS E]->(b) RETURN a.name AS src, b.name AS dst) ORDER BY src", &c).unwrap();

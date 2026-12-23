@@ -11,6 +11,32 @@ pub(super) fn load(
     config: &Value,
     upload: Option<Vec<u8>>,
 ) -> Result<Value> {
+    let (schema, rows, total, input_files) = read(engine, sources, project, config, upload)?;
+    let reference = &config["destinationTable"];
+    let p = reference["projectId"].as_str().unwrap_or(project);
+    let d = reference["datasetId"]
+        .as_str()
+        .ok_or_else(|| Error::Invalid("destination dataset required".into()))?;
+    let t = reference["tableId"]
+        .as_str()
+        .ok_or_else(|| Error::Invalid("destination table required".into()))?;
+    let mut write_config = config.clone();
+    if write_config.get("writeDisposition").is_none() {
+        write_config["writeDisposition"] = json!("WRITE_APPEND");
+    }
+    engine.write_job_rows(p, d, t, &schema, &rows, &write_config)?;
+    Ok(
+        json!({"inputFiles":input_files,"inputFileBytes":total.to_string(),"outputRows":rows.len().to_string()}),
+    )
+}
+
+pub(super) fn read(
+    engine: &Engine,
+    sources: &bq_export::Destinations,
+    project: &str,
+    config: &Value,
+    upload: Option<Vec<u8>>,
+) -> Result<(Value, Vec<Value>, u64, usize)> {
     let has_upload = upload.is_some();
     let mut upload = upload;
     let uris = if has_upload {
@@ -507,14 +533,16 @@ pub(super) fn load(
             });
         }
     }
-    let mut write_config = config.clone();
-    if write_config.get("writeDisposition").is_none() {
-        write_config["writeDisposition"] = json!("WRITE_APPEND");
-    }
-    engine.write_job_rows(p, d, t, &schema, &rows, &write_config)?;
-    Ok(
-        json!({"inputFiles": if has_upload{1}else{config["sourceUris"].as_array().map_or(0,Vec::len)}, "inputFileBytes":total.to_string(), "outputRows":rows.len().to_string()}),
-    )
+    Ok((
+        schema,
+        rows,
+        total,
+        if has_upload {
+            1
+        } else {
+            config["sourceUris"].as_array().map_or(0, Vec::len)
+        },
+    ))
 }
 fn csv_type(s: &str) -> &'static str {
     if s.parse::<i64>().is_ok() {

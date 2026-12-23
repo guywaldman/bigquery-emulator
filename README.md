@@ -1,10 +1,8 @@
 # bigquery-emulator
 
-A local BigQuery emulator for development and testing. The goal is fast queries and full BigQuery compatibility.
+A local BigQuery emulator for development and testing, focused on performance and BigQuery compatibility.
 
-Binaries and Docker images will be available with the first stable release. Until then, [build from source](#build-from-source).
-
-The slim build includes REST, scripts, CSV and NDJSON with gzip. The default full build includes everything in slim plus Storage gRPC, Avro, Parquet, GCS, geography, collation and JavaScript support. See the [support overview](./docs/support.md) for details.
+[Why use it?](#motivation)
 
 ## Binary
 
@@ -44,6 +42,15 @@ cargo run --locked --release
 
 Build the Docker image with `docker build -t bigquery-emulator .` and substitute `bigquery-emulator` for the image name in the `docker run` command above.
 
+## Builds
+
+| Capability | Full (default) | Slim |
+| --- | --- | --- |
+| REST, scripting, CSV and newline-delimited JSON with GZIP | Yes | Yes |
+| Storage gRPC, Avro and Parquet | Yes | No |
+| Local GCS endpoint integration | Yes | No |
+| Geography, nonbinary collation and JavaScript routines | Yes | No |
+
 ## Run a query
 
 After installing a binary, start it with `bigquery-emulator`. The `docker run` and `cargo run` commands above already start the server. State is in memory by default. Use `bigquery-emulator --database local.db` to persist it. The source command accepts the same options after `--`.
@@ -56,7 +63,17 @@ curl -sS http://127.0.0.1:9050/bigquery/v2/projects/demo/queries \
   -d '{"query":"SELECT 42 AS answer","useLegacySql":false}'
 ```
 
+Exports to `gs://bucket/key` default to `./exports/bucket/key`, creating local directories as needed. Change the root with `--export-dir`, or use `--storage-emulator-host http://127.0.0.1:4443` or `STORAGE_EMULATOR_HOST` for a local GCS endpoint. The bucket must already exist on that endpoint.
+
 Use trusted clients and SQL. Listeners are plaintext and anonymous by default. `BQ_EMULATOR_TOKEN` enables a shared bearer token. IAM is not enforced. Read the [security policy](SECURITY.md) before exposing a listener.
+
+## Motivation
+
+BigQuery integration tests should be fast enough to run on every change. You can point your existing client at a fresh in-memory database and run your GoogleSQL locally, without cloud credentials or query charges.
+
+The full build lets you test an entire pipeline on one local server, including resources provisioned with [Terraform](./e2e/terraform/main.tf).
+
+See [Known BigQuery gaps](./docs/support.md).
 
 ## Development
 

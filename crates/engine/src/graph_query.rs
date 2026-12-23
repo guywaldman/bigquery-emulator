@@ -4,6 +4,179 @@ fn invalid() -> Error {
     Error::InvalidQuery("unsupported graph query pattern".into())
 }
 
+fn uses_metadata(tokens: &[lex::Token]) -> bool {
+    tokens.iter().any(|t| {
+        [
+            "LABELED",
+            "LABELS",
+            "PROPERTY_NAMES",
+            "PROPERTY_EXISTS",
+            "ELEMENT_DEFINITION_NAME",
+            "ELEMENT_ID",
+        ]
+        .iter()
+        .any(|w| t.keyword(w))
+    })
+}
+
+fn metadata(element: &graph::Element) -> Vec<String> {
+    let string = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let ident = |s: &str| format!("`{}`", s.replace('`', "\\`"));
+    let labels = element
+        .labels
+        .iter()
+        .map(|l| string(&l.name))
+        .collect::<Vec<_>>()
+        .join(",");
+    let dynamic = element
+        .dynamic_label
+        .as_ref()
+        .map(|name| {
+            let name = ident(name);
+            if element.dynamic_label_array {
+                format!("IFNULL({name}, [])")
+            } else {
+                format!("IF({name} IS NULL OR {name} = '', [], [{name}])")
+            }
+        })
+        .unwrap_or_else(|| "[]".into());
+    let mut properties = Vec::<String>::new();
+    for property in element.labels.iter().flat_map(|l| &l.properties) {
+        if !properties
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&property.name))
+        {
+            properties.push(property.name.clone());
+        }
+    }
+    let properties = properties
+        .iter()
+        .map(|p| string(p))
+        .collect::<Vec<_>>()
+        .join(",");
+    let dynamic_properties = element
+        .dynamic_properties
+        .as_ref()
+        .map(|name| format!("IFNULL(JSON_KEYS({}), [])", ident(name)))
+        .unwrap_or_else(|| "[]".into());
+    let mut fields = vec![
+        format!(
+            "ARRAY(SELECT x FROM (SELECT DISTINCT x FROM UNNEST(ARRAY_CONCAT([{labels}], {dynamic})) AS x WHERE x IS NOT NULL AND x != '') ORDER BY LOWER(x), x) AS __bq_graph_labels"
+        ),
+        format!(
+            "ARRAY(SELECT DISTINCT x FROM UNNEST(ARRAY_CONCAT([{properties}], {dynamic_properties})) AS x ORDER BY x) AS __bq_graph_properties"
+        ),
+        format!("{} AS __bq_graph_definition", string(&element.alias)),
+    ];
+    if !element.keys.is_empty() {
+        let keys = element
+            .keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| format!("{} AS k{i}", ident(key)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        fields.push(format!(
+            "CONCAT({}, TO_JSON_STRING(STRUCT({keys}))) AS __bq_graph_identity",
+            string(&format!("{}:", element.alias))
+        ));
+    }
+    fields
+}
+
+fn element_expressions(expression: &str, variables: &[&str]) -> String {
+    let tokens = lex::tokens(expression, true);
+    let is_variable = |t: &lex::Token| variables.iter().any(|v| t.text.eq_ignore_ascii_case(v));
+    let ident = |s: &str| format!("`{}`", s.replace('`', "\\`"));
+    let mut changes = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if is_variable(t) && tokens.get(i + 1).is_some_and(|t| t.keyword("IS")) {
+            let negated = tokens.get(i + 2).is_some_and(|t| t.keyword("NOT"));
+            let label = i + if negated { 4 } else { 3 };
+            if tokens
+                .get(label.wrapping_sub(1))
+                .is_some_and(|t| t.keyword("LABELED"))
+                && let Some(name) = tokens.get(label)
+            {
+                let field = format!("{}.__bq_graph_labels", ident(&t.text));
+                let name = name.text.replace('\'', "''");
+                changes.push((t.start, name_end(&tokens, label), format!("CASE WHEN {field} IS NULL THEN NULL ELSE {}EXISTS(SELECT 1 FROM UNNEST({field}) AS __bq_label WHERE LOWER(__bq_label) = LOWER('{name}')) END", if negated { "NOT " } else { "" })));
+                i = label + 1;
+                continue;
+            }
+        }
+        if [
+            "LABELS",
+            "PROPERTY_NAMES",
+            "ELEMENT_DEFINITION_NAME",
+            "PROPERTY_EXISTS",
+            "ELEMENT_ID",
+        ]
+        .iter()
+        .any(|name| t.keyword(name))
+            && tokens.get(i + 1).is_some_and(|t| t.keyword("("))
+            && tokens.get(i + 2).is_some_and(is_variable)
+        {
+            let variable = ident(&tokens[i + 2].text);
+            let (end, value) = if t.keyword("PROPERTY_EXISTS") {
+                let Some(name) = tokens.get(i + 4) else {
+                    i += 1;
+                    continue;
+                };
+                if !tokens.get(i + 3).is_some_and(|t| t.keyword(","))
+                    || !tokens.get(i + 5).is_some_and(|t| t.keyword(")"))
+                {
+                    i += 1;
+                    continue;
+                }
+                let field = format!("{variable}.__bq_graph_properties");
+                let name = name.text.replace('\'', "''");
+                (
+                    i + 5,
+                    format!(
+                        "CASE WHEN {field} IS NULL THEN NULL ELSE EXISTS(SELECT 1 FROM UNNEST({field}) AS __bq_property WHERE LOWER(__bq_property) = LOWER('{name}')) END"
+                    ),
+                )
+            } else {
+                if !tokens.get(i + 3).is_some_and(|t| t.keyword(")")) {
+                    i += 1;
+                    continue;
+                }
+                (
+                    i + 3,
+                    format!(
+                        "{variable}.{}",
+                        if t.keyword("LABELS") {
+                            "__bq_graph_labels"
+                        } else if t.keyword("PROPERTY_NAMES") {
+                            "__bq_graph_properties"
+                        } else if t.keyword("ELEMENT_ID") {
+                            "__bq_graph_identity"
+                        } else {
+                            "__bq_graph_definition"
+                        }
+                    ),
+                )
+            };
+            changes.push((t.start, tokens[end].end, value));
+            i = end + 1;
+            continue;
+        }
+        i += 1;
+    }
+    let mut result = expression.to_owned();
+    for (start, end, value) in changes.into_iter().rev() {
+        result.replace_range(start..end, &value);
+    }
+    result
+}
+
+fn name_end(tokens: &[lex::Token], index: usize) -> usize {
+    tokens[index].end
+}
+
 fn has_element_value(expression: &str, variables: &[&str]) -> bool {
     let tokens = lex::tokens(expression, true);
     tokens.iter().enumerate().any(|(i, token)| {
@@ -184,6 +357,7 @@ pub(super) fn rewrite(
         graph: &graph,
     };
     let i = match_i + 1;
+    let metadata_required = uses_metadata(&tokens[start..close]);
     if tokens.get(i).is_some_and(|t| !t.quoted && t.text == "-") {
         return rewriter.rewrite_standalone_edge(i);
     }
@@ -203,9 +377,15 @@ pub(super) fn rewrite(
                 .enumerate()
                 .filter(|(index, label)| {
                     if has_label {
-                        tokens
-                            .get(i + 3)
-                            .is_some_and(|t| label.name.eq_ignore_ascii_case(&t.text))
+                        tokens.get(i + 3).is_some_and(|t| {
+                            label.name.eq_ignore_ascii_case(&t.text)
+                                || (*index == 0
+                                    && node.dynamic_label.is_some()
+                                    && !node
+                                        .labels
+                                        .iter()
+                                        .any(|l| l.name.eq_ignore_ascii_case(&t.text)))
+                        })
                     } else {
                         *index == 0
                     }
@@ -314,9 +494,16 @@ pub(super) fn rewrite(
         }
         conditions.push(&sql[tokens[begin].start..tokens[columns].start]);
     }
-    let (raw_projection, suffix) = selection(sql, &tokens, columns, close)?;
-    if has_element_value(raw_projection, &[variable])
-        || has_element_value(suffix, &[variable])
+    let (raw_projection, raw_suffix) = selection(sql, &tokens, columns, close)?;
+    let raw_projection = element_expressions(raw_projection, &[variable]);
+    let suffix = element_expressions(raw_suffix, &[variable]);
+    let conditions = conditions
+        .into_iter()
+        .map(|c| element_expressions(c, &[variable]))
+        .collect::<Vec<_>>();
+    if raw_projection.trim() == "*"
+        || has_element_value(&raw_projection, &[variable])
+        || has_element_value(&suffix, &[variable])
         || conditions.iter().any(|c| has_element_value(c, &[variable]))
     {
         return Err(invalid());
@@ -349,7 +536,7 @@ pub(super) fn rewrite(
     {
         return Err(invalid());
     }
-    let projection_tokens = lex::tokens(raw_projection, true);
+    let projection_tokens = lex::tokens(&raw_projection, true);
     let projection = if projection_tokens.len() == 3
         && projection_tokens[0].text.eq_ignore_ascii_case(variable)
         && projection_tokens[1].text == "."
@@ -384,7 +571,7 @@ pub(super) fn rewrite(
         {
             return Err(invalid());
         }
-        raw_projection.to_owned()
+        raw_projection
     };
     let node_relations = rows
         .iter()
@@ -406,7 +593,12 @@ pub(super) fn rewrite(
             } else {
                 String::new()
             };
-            format!("(SELECT {properties}{tag} FROM {})", node.table)
+            let metadata = if metadata_required || has_label && node.dynamic_label.is_some() {
+                format!(", {}", metadata(node).join(", "))
+            } else {
+                String::new()
+            };
+            format!("(SELECT {properties}{metadata}{tag} FROM {})", node.table)
         })
         .collect::<Vec<_>>()
         .join(" FULL OUTER UNION ALL BY NAME ");
@@ -414,6 +606,15 @@ pub(super) fn rewrite(
         .iter()
         .map(|c| format!("({c})"))
         .collect::<Vec<_>>();
+    if has_label
+        && !node
+            .labels
+            .iter()
+            .any(|label| label.name.eq_ignore_ascii_case(&tokens[i + 3].text))
+    {
+        let name = tokens[i + 3].text.replace('\'', "''");
+        filters.push(format!("EXISTS(SELECT 1 FROM UNNEST(`{}`.__bq_graph_labels) AS __bq_label WHERE LOWER(__bq_label) = LOWER('{name}'))", variable.replace('`', "\\`")));
+    }
     if pad_labeled {
         let index = rows
             .iter()
@@ -472,12 +673,17 @@ impl GraphRewriter<'_> {
             close,
             graph,
         } = *self;
+        let anonymous_names = (0..128)
+            .map(|i| format!("__bq_graph_anon_{i}"))
+            .collect::<Vec<_>>();
         struct Hop<'a> {
             edge: &'a graph::Element,
             label: &'a graph::Label,
             variable: &'a str,
             source: &'a graph::Endpoint,
             dest: &'a graph::Endpoint,
+            dynamic_edge_label: Option<&'a str>,
+            dynamic_target_label: Option<&'a str>,
         }
         let mut parser = PatternReader {
             tokens,
@@ -487,6 +693,8 @@ impl GraphRewriter<'_> {
         let mut hops: Vec<Hop<'_>> = Vec::new();
         let mut aliases = Vec::<String>::new();
         let mut repeated = Vec::<Option<usize>>::new();
+        let mut edge_aliases = Vec::<String>::new();
+        let mut repeated_edges = Vec::<Option<usize>>::new();
         loop {
             let reverse = parser.eat("<");
             parser.expect("-")?;
@@ -499,7 +707,18 @@ impl GraphRewriter<'_> {
                 parser.expect(">")?;
             }
             parser.expect("(")?;
-            let target_var = parser.name()?;
+            let target_var = if parser
+                .tokens
+                .get(parser.pos)
+                .is_some_and(|t| t.keyword(")"))
+            {
+                anonymous_names
+                    .get(hops.len())
+                    .ok_or_else(invalid)?
+                    .as_str()
+            } else {
+                parser.name()?
+            };
             let target_label = parser.label()?;
             parser.expect(")")?;
             let edges: Vec<_> = graph
@@ -509,6 +728,11 @@ impl GraphRewriter<'_> {
                     e.labels
                         .iter()
                         .find(|l| edge_name.is_none_or(|name| l.name.eq_ignore_ascii_case(name)))
+                        .or_else(|| {
+                            edge_name.and_then(|_| {
+                                e.dynamic_label.as_ref().and_then(|_| e.labels.first())
+                            })
+                        })
                         .map(|l| (e, l))
                 })
                 .collect();
@@ -545,14 +769,28 @@ impl GraphRewriter<'_> {
             if nodes
                 .iter()
                 .any(|(_, _, v)| v.eq_ignore_ascii_case(variable))
-                || hops.iter().any(|h| {
-                    h.variable.eq_ignore_ascii_case(variable)
-                        || h.variable.eq_ignore_ascii_case(target_var)
-                })
+                || hops
+                    .iter()
+                    .any(|h| h.variable.eq_ignore_ascii_case(target_var))
                 || variable.eq_ignore_ascii_case(target_var)
             {
                 return Err(invalid());
             }
+            let previous_edge = hops
+                .iter()
+                .position(|h| h.variable.eq_ignore_ascii_case(variable));
+            if let Some(previous) = previous_edge
+                && (!hops[previous].edge.alias.eq_ignore_ascii_case(&edge.alias)
+                    || edge.keys.is_empty())
+            {
+                return Err(invalid());
+            }
+            edge_aliases.push(if previous_edge.is_some() {
+                format!("__bq_graph_repeat_edge_{}", hops.len())
+            } else {
+                variable.to_owned()
+            });
+            repeated_edges.push(previous_edge);
             let previous = nodes
                 .iter()
                 .position(|(_, _, v)| v.eq_ignore_ascii_case(target_var));
@@ -565,6 +803,13 @@ impl GraphRewriter<'_> {
                 .labels
                 .iter()
                 .find(|l| target_label.is_none_or(|name| l.name.eq_ignore_ascii_case(name)))
+                .or_else(|| {
+                    target_label.and_then(|_| {
+                        node.dynamic_label
+                            .as_ref()
+                            .and_then(|_| node.labels.first())
+                    })
+                })
                 .ok_or_else(invalid)?;
             if let Some(previous) = previous
                 && (!nodes[previous].0.alias.eq_ignore_ascii_case(&node.alias)
@@ -586,6 +831,18 @@ impl GraphRewriter<'_> {
                 variable,
                 source,
                 dest,
+                dynamic_edge_label: edge_name.filter(|name| {
+                    !edge
+                        .labels
+                        .iter()
+                        .any(|l| l.name.eq_ignore_ascii_case(name))
+                }),
+                dynamic_target_label: target_label.filter(|name| {
+                    !node
+                        .labels
+                        .iter()
+                        .any(|l| l.name.eq_ignore_ascii_case(name))
+                }),
             });
             if !parser
                 .tokens
@@ -595,6 +852,9 @@ impl GraphRewriter<'_> {
                 break;
             }
         }
+        let metadata_required = uses_metadata(&tokens[start..close])
+            || nodes.iter().any(|(n, _, _)| n.dynamic_label.is_some())
+            || hops.iter().any(|h| h.edge.dynamic_label.is_some());
         let mut columns = parser.pos;
         let mut filter = "";
         if tokens.get(columns).is_some_and(|t| t.keyword("WHERE")) {
@@ -625,10 +885,49 @@ impl GraphRewriter<'_> {
             .map(|(_, _, v)| *v)
             .chain(hops.iter().map(|h| h.variable))
             .collect();
-        if has_element_value(projection, &variables)
-            || has_element_value(suffix, &variables)
-            || has_element_value(filter, &variables)
-            || lex::tokens(projection, true)
+        let projection = element_expressions(projection, &variables);
+        let suffix = element_expressions(suffix, &variables);
+        let mut filter = element_expressions(filter, &variables);
+        let mut dynamic_filters = Vec::new();
+        let match_index = (start + 2..close)
+            .find(|&i| tokens[i].keyword("MATCH"))
+            .ok_or_else(invalid)?;
+        if tokens
+            .get(match_index + 3)
+            .is_some_and(|t| t.keyword(":") || t.keyword("IS"))
+            && let Some(label) = tokens.get(match_index + 4)
+            && !nodes[0]
+                .0
+                .labels
+                .iter()
+                .any(|l| l.name.eq_ignore_ascii_case(&label.text))
+        {
+            dynamic_filters.push((aliases[0].as_str(), label.text.as_str()));
+        }
+        for (index, hop) in hops.iter().enumerate() {
+            if let Some(label) = hop.dynamic_edge_label {
+                dynamic_filters.push((&edge_aliases[index], label));
+            }
+            if let Some(label) = hop.dynamic_target_label {
+                dynamic_filters.push((&aliases[index + 1], label));
+            }
+        }
+        if anchored.is_some() && !dynamic_filters.is_empty() {
+            return Err(invalid());
+        }
+        if !dynamic_filters.is_empty() {
+            let conditions = dynamic_filters.iter().map(|(alias, label)| format!("EXISTS(SELECT 1 FROM UNNEST(`{}`.__bq_graph_labels) AS __bq_label WHERE LOWER(__bq_label) = LOWER('{}'))", alias.replace('`', "\\`"), label.replace('\'', "''"))).collect::<Vec<_>>().join(" AND ");
+            if filter.trim().is_empty() {
+                filter = format!("WHERE {conditions}");
+            } else {
+                filter.push_str(&format!(" AND {conditions}"));
+            }
+        }
+        if projection.trim() == "*"
+            || has_element_value(&projection, &variables)
+            || has_element_value(&suffix, &variables)
+            || has_element_value(&filter, &variables)
+            || lex::tokens(&projection, true)
                 .windows(3)
                 .any(|w| w[1].text == "." && w[2].text == "*")
             || tokens[start..close]
@@ -655,6 +954,9 @@ impl GraphRewriter<'_> {
                 .iter()
                 .map(|p| format!("{} AS {}", p.expression, quote(&p.name)))
                 .collect::<Vec<_>>();
+            if metadata_required {
+                fields.extend(metadata(element));
+            }
             fields.extend(
                 keys.iter()
                     .map(|(source, target)| format!("{} AS {}", quote(source), quote(target))),
@@ -703,7 +1005,7 @@ impl GraphRewriter<'_> {
             return Err(invalid());
         }
         if anchored.is_some()
-            && lex::tokens(filter, true)
+            && lex::tokens(&filter, true)
                 .iter()
                 .any(|t| t.text.eq_ignore_ascii_case(source_var))
         {
@@ -727,14 +1029,23 @@ impl GraphRewriter<'_> {
                     .enumerate()
                     .map(|(i, k)| (k.clone(), format!("__bq_graph_d_{i}"))),
             );
-            let edge = relation(hop.edge, hop.label, keys, hop.variable)?;
+            if repeated_edges.iter().any(Option::is_some) {
+                keys.extend(
+                    hop.edge
+                        .keys
+                        .iter()
+                        .enumerate()
+                        .map(|(i, k)| (k.clone(), format!("__bq_graph_edge_id_{i}"))),
+                );
+            }
+            let edge = relation(hop.edge, hop.label, keys, &edge_aliases[index])?;
             let src = (0..hop.source.keys.len())
                 .map(|i| {
                     format!(
                         "{}.{} = {}.{}",
                         quote(&aliases[index]),
                         quote(&format!("__bq_graph_out_{i}")),
-                        quote(hop.variable),
+                        quote(&edge_aliases[index]),
                         quote(&format!("__bq_graph_s_{i}"))
                     )
                 })
@@ -746,7 +1057,7 @@ impl GraphRewriter<'_> {
                         "{}.{} = {}.{}",
                         quote(&aliases[index + 1]),
                         quote(&format!("__bq_graph_in_{i}")),
-                        quote(hop.variable),
+                        quote(&edge_aliases[index]),
                         quote(&format!("__bq_graph_d_{i}"))
                     )
                 })
@@ -765,6 +1076,22 @@ impl GraphRewriter<'_> {
                             quote(&format!("__bq_graph_id_{i}")),
                             quote(&aliases[index + 1]),
                             quote(&format!("__bq_graph_id_{i}"))
+                        )
+                    })
+                    .collect::<String>()
+            });
+            let edge_identity = repeated_edges[index].map_or(String::new(), |previous| {
+                hop.edge
+                    .keys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| {
+                        format!(
+                            " AND {}.{} = {}.{}",
+                            quote(&edge_aliases[previous]),
+                            quote(&format!("__bq_graph_edge_id_{i}")),
+                            quote(&edge_aliases[index]),
+                            quote(&format!("__bq_graph_edge_id_{i}"))
                         )
                     })
                     .collect::<String>()
@@ -788,13 +1115,13 @@ impl GraphRewriter<'_> {
                         .join(" AND ");
                 } else {
                     optional_from.push_str(&format!(
-                        " JOIN {edge} ON {src} JOIN {} ON {dst}{identity}",
+                        " JOIN {edge} ON {src}{edge_identity} JOIN {} ON {dst}{identity}",
                         node_relation(index + 1)?
                     ));
                 }
             }
             from.push_str(&format!(
-                " JOIN {edge} ON {src} JOIN {} ON {dst}{identity}",
+                " JOIN {edge} ON {src}{edge_identity} JOIN {} ON {dst}{identity}",
                 node_relation(index + 1)?
             ));
         }
@@ -829,14 +1156,43 @@ impl GraphRewriter<'_> {
                     if label.properties.is_empty() {
                         return Err(invalid());
                     }
-                    let fields = label
+                    let mut fields = label
                         .properties
                         .iter()
                         .map(|p| {
                             format!("{}.{} AS {}", quote(name), quote(&p.name), quote(&p.name))
                         })
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                        .collect::<Vec<_>>();
+                    if metadata_required {
+                        fields.extend(
+                            [
+                                "__bq_graph_labels",
+                                "__bq_graph_properties",
+                                "__bq_graph_definition",
+                            ]
+                            .iter()
+                            .map(|field| {
+                                format!("{}.{} AS {}", quote(name), quote(field), quote(field))
+                            }),
+                        );
+                        let element = nodes
+                            .iter()
+                            .find(|(_, _, v)| v.eq_ignore_ascii_case(name))
+                            .map(|(e, _, _)| *e)
+                            .or_else(|| {
+                                hops.iter()
+                                    .find(|h| h.variable.eq_ignore_ascii_case(name))
+                                    .map(|h| h.edge)
+                            })
+                            .ok_or_else(invalid)?;
+                        if !element.keys.is_empty() {
+                            fields.push(format!(
+                                "{}.__bq_graph_identity AS __bq_graph_identity",
+                                quote(name)
+                            ));
+                        }
+                    }
+                    let fields = fields.join(", ");
                     Ok(format!("STRUCT({fields}) AS {}", quote(name)))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -888,14 +1244,43 @@ impl GraphRewriter<'_> {
                     if label.properties.is_empty() {
                         return Err(invalid());
                     }
-                    let fields = label
+                    let mut fields = label
                         .properties
                         .iter()
                         .map(|p| {
                             format!("{}.{} AS {}", quote(name), quote(&p.name), quote(&p.name))
                         })
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                        .collect::<Vec<_>>();
+                    if metadata_required {
+                        fields.extend(
+                            [
+                                "__bq_graph_labels",
+                                "__bq_graph_properties",
+                                "__bq_graph_definition",
+                            ]
+                            .iter()
+                            .map(|field| {
+                                format!("{}.{} AS {}", quote(name), quote(field), quote(field))
+                            }),
+                        );
+                        let element = nodes
+                            .iter()
+                            .find(|(_, _, v)| v.eq_ignore_ascii_case(name))
+                            .map(|(e, _, _)| *e)
+                            .or_else(|| {
+                                hops.iter()
+                                    .find(|h| h.variable.eq_ignore_ascii_case(name))
+                                    .map(|h| h.edge)
+                            })
+                            .ok_or_else(invalid)?;
+                        if !element.keys.is_empty() {
+                            fields.push(format!(
+                                "{}.__bq_graph_identity AS __bq_graph_identity",
+                                quote(name)
+                            ));
+                        }
+                    }
+                    let fields = fields.join(", ");
                     Ok(format!("STRUCT({fields}) AS {}", quote(name)))
                 })
                 .collect::<Result<Vec<_>>>()?

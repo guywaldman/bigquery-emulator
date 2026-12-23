@@ -151,6 +151,67 @@ fn partition_metadata<'a>(
     Ok(partition_type)
 }
 
+fn materialized_options(
+    sql: &str,
+    tokens: &[crate::lex::Token],
+    start: usize,
+) -> Result<(Value, usize)> {
+    let is = |i: usize, word: &str| tokens.get(i).is_some_and(|t| t.keyword(word));
+    if !is(start, "OPTIONS") || !is(start + 1, "(") {
+        return Err(invalid("expected materialized view options"));
+    }
+    let close = crate::lex::closing_parenthesis(tokens, start + 1)
+        .ok_or_else(|| invalid("invalid materialized view options"))?;
+    let mut result = json!({});
+    let mut i = start + 2;
+    while i < close {
+        let key = tokens[i].text.to_ascii_lowercase();
+        i += 1;
+        if !is(i, "=") {
+            return Err(invalid("invalid materialized view options"));
+        }
+        i += 1;
+        let begin = i;
+        while i < close && !is(i, ",") {
+            i += 1;
+        }
+        if begin == i {
+            return Err(invalid("invalid materialized view options"));
+        }
+        let value = sql[tokens[begin].start..tokens[i - 1].end].trim();
+        match key.as_str() {
+            "enable_refresh" if result["enableRefresh"].is_null() => {
+                let enabled = if value.eq_ignore_ascii_case("TRUE") {
+                    true
+                } else if value.eq_ignore_ascii_case("FALSE") {
+                    false
+                } else {
+                    return Err(invalid("invalid refresh setting"));
+                };
+                result["enableRefresh"] = json!(enabled);
+            }
+            "refresh_interval_minutes" if result["refreshIntervalMs"].is_null() => {
+                let minutes = value
+                    .parse::<f64>()
+                    .map_err(|_| invalid("invalid refresh interval"))?;
+                if !minutes.is_finite() || !(1.0..=10080.0).contains(&minutes) {
+                    return Err(invalid("invalid refresh interval"));
+                }
+                result["refreshIntervalMs"] =
+                    json!(((minutes * 60_000.0).round() as u64).to_string());
+            }
+            _ => return Err(invalid("invalid materialized view option")),
+        }
+        if i < close {
+            i += 1;
+            if i == close {
+                return Err(invalid("invalid materialized view options"));
+            }
+        }
+    }
+    Ok((result, close + 1))
+}
+
 pub(super) fn execute(
     engine: &Engine,
     project: &str,
@@ -158,7 +219,11 @@ pub(super) fn execute(
     sql: &str,
     config: &Value,
     tokens: &[crate::lex::Token],
+    script_query: Option<(&Connection, String, Vec<duckdb::types::Value>)>,
 ) -> Result<bool> {
+    if super::external_ddl::execute(engine, project, default, sql, tokens)? {
+        return Ok(true);
+    }
     if tokens.iter().take(4).any(|t| t.keyword("PROPERTY"))
         && graph::execute(engine, project, default, sql)?
     {
@@ -168,12 +233,98 @@ pub(super) fn execute(
     let is_create = first.eq_ignore_ascii_case("CREATE");
     let is_drop = first.eq_ignore_ascii_case("DROP");
     if first.eq_ignore_ascii_case("ALTER") {
+        if tokens.get(1).is_some_and(|t| t.keyword("MATERIALIZED"))
+            && tokens.get(2).is_some_and(|t| t.keyword("VIEW"))
+        {
+            let ((p, d, t), end) = crate::lex::table_reference(tokens, 3, project, default)
+                .ok_or_else(|| invalid("invalid materialized view name"))?;
+            if !tokens.get(end).is_some_and(|t| t.keyword("SET")) {
+                return Err(invalid("expected SET OPTIONS"));
+            }
+            let (options, next) = materialized_options(sql, tokens, end + 1)?;
+            if next < tokens.len() && !(next + 1 == tokens.len() && tokens[next].keyword(";")) {
+                return Err(invalid("invalid materialized view options"));
+            }
+            let table = engine.get_table(p, d, t)?;
+            if table["type"] != "MATERIALIZED_VIEW" {
+                return Err(invalid("not a materialized view"));
+            }
+            engine.update_table(p, d, t, json!({"materializedView":options}), false)?;
+            return Ok(true);
+        }
         return handle_alter(engine, project, default, sql);
     }
     if !is_create && !is_drop {
         return Ok(false);
     }
     let keyword = |i: usize, word: &str| tokens.get(i).is_some_and(|t| t.keyword(word));
+    let mut index = 1;
+    let replace = is_create && keyword(index, "OR") && keyword(index + 1, "REPLACE");
+    if replace {
+        index += 2;
+    }
+    if keyword(index, "MATERIALIZED") && keyword(index + 1, "VIEW") {
+        index += 2;
+        let conditional = if keyword(index, "IF") {
+            if is_create && keyword(index + 1, "NOT") && keyword(index + 2, "EXISTS") {
+                index += 3;
+                true
+            } else if is_drop && keyword(index + 1, "EXISTS") {
+                index += 2;
+                true
+            } else {
+                return Err(invalid("invalid materialized view statement"));
+            }
+        } else {
+            false
+        };
+        if replace {
+            return Err(invalid("materialized view replacement is unsupported"));
+        }
+        let ((p, d, t), end) = crate::lex::table_reference(tokens, index, project, default)
+            .ok_or_else(|| invalid("invalid materialized view name"))?;
+        if is_drop {
+            if tokens[end..].iter().any(|token| token.text != ";") {
+                return Err(invalid("invalid DROP MATERIALIZED VIEW statement"));
+            }
+            match engine.get_table(p, d, t) {
+                Ok(table) if table["type"] == "MATERIALIZED_VIEW" => {
+                    engine.delete_table(p, d, t)?
+                }
+                Err(Error::NotFound(_)) if conditional => {}
+                Err(error) => return Err(error),
+                _ => return Err(invalid("not a materialized view")),
+            }
+        } else {
+            let (options, as_index) = if keyword(end, "OPTIONS") {
+                materialized_options(sql, tokens, end)?
+            } else {
+                (json!({}), end)
+            };
+            if !keyword(as_index, "AS") {
+                return Err(invalid("expected AS in CREATE MATERIALIZED VIEW"));
+            }
+            if conditional {
+                match engine.get_table(p, d, t) {
+                    Ok(_) => return Ok(true),
+                    Err(Error::NotFound(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let query = sql[tokens[as_index].end..]
+                .trim()
+                .trim_end_matches(';')
+                .trim();
+            let mut definition = options;
+            definition["query"] = json!(query);
+            engine.create_table(
+                p,
+                d,
+                json!({"tableReference":{"tableId":t},"materializedView":definition}),
+            )?;
+        }
+        return Ok(true);
+    }
     if let Some(target) = crate::lex::ddl_table_target(tokens, project, default) {
         let (p, d, t) = target.table;
         let end = target.end;
@@ -186,6 +337,15 @@ pub(super) fn execute(
         };
         if empty {
             if is_drop {
+                if engine
+                    .get_table(p, d, t)?
+                    .get("type")
+                    .is_some_and(|kind| kind == "EXTERNAL")
+                {
+                    return Err(Error::InvalidQuery(
+                        "table is external; use DROP EXTERNAL TABLE".into(),
+                    ));
+                }
                 let tail = &tokens[end..];
                 if !tail.is_empty() && !(tail.len() == 1 && !tail[0].quoted && tail[0].text == ";")
                 {
@@ -692,18 +852,19 @@ pub(super) fn execute(
             .last()
             .filter(|t| !t.quoted && t.text == ";")
             .map_or(sql.len(), |t| t.start);
-        let frontend::QueryPreparation {
-            sql: query,
-            values: params,
-            ..
-        } = (frontend::Binder {
-            engine,
-            db: None,
-            project,
-            dataset: default,
-            config,
-        })
-        .prepare(&sql[start..end], true)?;
+        let (query, params) = if let Some((_, query, params)) = &script_query {
+            (query.clone(), params.clone())
+        } else {
+            let prepared = (frontend::Binder {
+                engine,
+                db: None,
+                project,
+                dataset: default,
+                config,
+            })
+            .prepare(&sql[start..end], true)?;
+            (prepared.sql, prepared.values)
+        };
         // Sort after LIMIT so row-group pruning doesn't change which rows are materialized.
         keys.extend(fields.iter().map(|name| googlesql::ident(name)));
         let order = keys.join(", ");
@@ -713,10 +874,19 @@ pub(super) fn execute(
             deferred_query = Some((query, params, order));
         }
     }
-    let db = engine.lock()?;
+    let owned_db = if script_query.is_none() {
+        Some(engine.lock()?)
+    } else {
+        None
+    };
+    let db = script_query
+        .as_ref()
+        .map(|(db, _, _)| *db)
+        .or_else(|| owned_db.as_deref().map(|db| &**db))
+        .unwrap();
     if let Some((query, params, order)) = deferred_query {
         let query =
-            crate::union_struct::rewrite(&db, &query, &params, engine.cancellation.as_deref())?
+            crate::union_struct::rewrite(db, &query, &params, engine.cancellation.as_deref())?
                 .unwrap_or(query);
         native.push_str(&format!("\nAS SELECT * FROM ({query}\n)"));
         if !order.is_empty() {
@@ -726,7 +896,7 @@ pub(super) fn execute(
     }
     if let Some((query, params, _)) = &mut insert
         && let Some(rewritten) =
-            crate::union_struct::rewrite(&db, query, params, engine.cancellation.as_deref())?
+            crate::union_struct::rewrite(db, query, params, engine.cancellation.as_deref())?
     {
         *query = rewritten;
     }
@@ -739,7 +909,7 @@ pub(super) fn execute(
             "Already Exists: Table {p}:{d}.{t}"
         )));
     }
-    let native = crate::wildcard::expand(&db, native)?;
+    let native = crate::wildcard::expand(db, native)?;
     let query_error = |error| {
         crate::diagnostics::query(
             error,
@@ -749,7 +919,7 @@ pub(super) fn execute(
             config["location"].as_str().unwrap_or("US"),
         )
     };
-    transaction(&db, || {
+    transaction(db, || {
         let staged = if exists
             && replace
             && let Some((query, params, _)) = &insert
@@ -758,7 +928,7 @@ pub(super) fn execute(
                 db.query_row("SELECT '__bq_ctas_stage_' || uuid()::VARCHAR", [], |row| {
                     row.get(0)
                 })?;
-            let query = crate::wildcard::expand(&db, query.clone())?;
+            let query = crate::wildcard::expand(db, query.clone())?;
             db.execute(
                 &format!("CREATE TEMP TABLE {} AS {query}", googlesql::ident(&name)),
                 duckdb::params_from_iter(params.iter()),
@@ -774,7 +944,7 @@ pub(super) fn execute(
             let query = if let Some(name) = &staged {
                 format!("SELECT * FROM temp.main.{}", googlesql::ident(name))
             } else {
-                crate::wildcard::expand(&db, query.clone())?
+                crate::wildcard::expand(db, query.clone())?
             };
             let params = if staged.is_some() {
                 &[][..]
@@ -790,7 +960,7 @@ pub(super) fn execute(
             let fields = schema["fields"]
                 .as_array()
                 .ok_or_else(|| invalid("invalid table schema"))?;
-            let query = coerce_insert_source(&db, &query, params, fields)?.unwrap_or(query);
+            let query = coerce_insert_source(db, &query, params, fields)?.unwrap_or(query);
             let query = if order.is_empty() {
                 query
             } else {
@@ -857,7 +1027,7 @@ pub(super) fn execute(
                 return Err(invalid("invalid clustering field type"));
             }
         }
-        catalog::set_resource(&db, p, d, t, false, &resource)
+        catalog::set_resource(db, p, d, t, false, &resource)
     })?;
     Ok(true)
 }

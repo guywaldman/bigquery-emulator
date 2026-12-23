@@ -197,6 +197,23 @@ fn router_with_results(
     exports: bq_export::Destinations,
     googlesql_results: bool,
 ) -> Router {
+    let source_engine = engine.clone();
+    let sources = exports.clone();
+    let engine = engine.with_external_loader(move |resource| {
+        let mut config = resource["externalDataConfiguration"].clone();
+        if let Some(csv) = config["csvOptions"].as_object().cloned() {
+            for (key, value) in csv {
+                config[key] = value;
+            }
+        }
+        config["schema"] = resource["schema"].clone();
+        config["destinationTable"] = resource["tableReference"].clone();
+        let project = resource["tableReference"]["projectId"]
+            .as_str()
+            .ok_or_else(|| bq_engine::Error::Invalid("external table project required".into()))?;
+        let (_, rows, _, _) = load::read(&source_engine, &sources, project, &config, None)?;
+        Ok(rows)
+    });
     let app = App {
         engine,
         exports,

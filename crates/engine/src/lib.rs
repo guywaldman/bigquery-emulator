@@ -4,7 +4,9 @@ mod array_path;
 mod bignumeric;
 mod bit_cast;
 mod connection;
+mod external;
 mod external_arrow;
+mod external_ddl;
 mod frontend;
 mod nested_dml;
 mod record_dml;
@@ -27,7 +29,9 @@ mod geo;
 #[cfg(feature = "geo")]
 mod geo_info;
 mod graph;
+mod graph_chain;
 mod graph_pipeline;
+mod graph_quantifier;
 mod graph_query;
 mod grouping_order;
 mod hashes;
@@ -47,19 +51,23 @@ mod json_schema;
 mod kll;
 mod kll_local;
 mod lex;
+mod materialized;
 mod nested_order;
 mod numeric_functions;
 mod partition;
 mod plan_stats;
+mod procedure;
 mod regex_extract;
 mod result_names;
 mod rows;
 mod script;
+mod search_index;
 mod stddev;
 mod string_agg_bytes;
 mod string_functions;
 mod struct_eq;
 mod temporal;
+mod text_search;
 mod type_names;
 mod union_struct;
 mod update_fields;
@@ -127,6 +135,7 @@ enum QueryMode {
     DryRun,
 }
 
+type ExternalLoader = dyn Fn(&Value) -> Result<Vec<Value>> + Send + Sync;
 /// Shared DuckDB-backed catalog and query engine.
 #[derive(Clone)]
 pub struct Engine {
@@ -137,6 +146,9 @@ pub struct Engine {
     sessions: Arc<Mutex<std::collections::HashMap<(String, String), Session>>>,
     partitions_present: Arc<std::sync::atomic::AtomicBool>,
     cancellation: Option<Arc<QueryCancellation>>,
+    external_loader: Option<Arc<ExternalLoader>>,
+    external_present: Arc<std::sync::atomic::AtomicBool>,
+    materialized_present: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Default)]
@@ -497,11 +509,34 @@ impl Engine {
         }
         db.execute_batch("SET enable_external_access=false; SET GLOBAL default_null_order='NULLS_FIRST_ON_ASC_LAST_ON_DESC'; SET lock_configuration=true; CREATE TABLE IF NOT EXISTS bq_datasets (project VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,name)); CREATE TABLE IF NOT EXISTS bq_routines (project VARCHAR, dataset VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,dataset,name)); CREATE TABLE IF NOT EXISTS bq_empty_tables (project VARCHAR, dataset VARCHAR, name VARCHAR, resource VARCHAR, PRIMARY KEY(project,dataset,name))")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS bq_property_graphs (project VARCHAR, dataset VARCHAR, name VARCHAR, definition VARCHAR, PRIMARY KEY(project,dataset,name))")?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS bq_search_index_options (project VARCHAR, dataset VARCHAR, table_name VARCHAR, index_name VARCHAR, resource VARCHAR, PRIMARY KEY(project,dataset,table_name,index_name))")?;
         let partitions_present = partition::initialize(&db)?;
+        let materialized_tables = {
+            let mut statement = db
+                .prepare("SELECT comment FROM duckdb_views() WHERE comment LIKE 'bq-emulator:%'")?;
+            let comments = statement.query_map([], |row| row.get::<_, String>(0))?;
+            let mut tables = std::collections::HashSet::new();
+            for comment in comments {
+                if let Ok(value) =
+                    serde_json::from_str::<Value>(comment?.trim_start_matches("bq-emulator:"))
+                    && value["type"] == "MATERIALIZED_VIEW"
+                    && let (Some(p), Some(d), Some(t)) = (
+                        value["tableReference"]["projectId"].as_str(),
+                        value["tableReference"]["datasetId"].as_str(),
+                        value["tableReference"]["tableId"].as_str(),
+                    )
+                {
+                    tables.insert((p.to_owned(), d.to_owned(), t.to_owned()));
+                }
+            }
+            tables
+        };
+        let external_present: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM bq_empty_tables WHERE json_extract_string(resource, '$.type') = 'EXTERNAL')", [], |row| row.get(0))?;
         bignumeric::install(&db)?;
         numeric_functions::install(&db)?;
         distance::install(&db)?;
         regex_extract::install(&db)?;
+        text_search::install(&db)?;
         hashes::install(&db)?;
         bit_cast::install(&db)?;
         temporal::install(&db)?;
@@ -535,15 +570,31 @@ impl Engine {
         geo::install(&db)?;
         #[cfg(not(feature = "geo"))]
         db.execute_batch("SET search_path='bq_internal,main'")?;
+        let mut initial_history = history::History::default();
+        for key in &materialized_tables {
+            initial_history.materialized_register(key.clone());
+        }
         Ok(Self {
             db: Arc::new(Mutex::new(db)),
             anonymous_results: Arc::default(),
-            history: Arc::default(),
+            history: Arc::new(Mutex::new(initial_history)),
             partitions_present: Arc::new(std::sync::atomic::AtomicBool::new(partitions_present)),
             cancellation: None,
+            external_loader: None,
+            external_present: Arc::new(std::sync::atomic::AtomicBool::new(external_present)),
+            materialized_present: Arc::new(std::sync::atomic::AtomicBool::new(
+                !materialized_tables.is_empty(),
+            )),
             table_creations: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
             sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
         })
+    }
+    pub fn with_external_loader(
+        mut self,
+        loader: impl Fn(&Value) -> Result<Vec<Value>> + Send + Sync + 'static,
+    ) -> Self {
+        self.external_loader = Some(Arc::new(loader));
+        self
     }
     /// The job owns its snapshot. Eviction releases it without a second cache policy.
     pub fn register_anonymous(
@@ -595,10 +646,32 @@ impl Engine {
             return Err(Error::Invalid("Partition summaries are read-only".into()));
         }
         let meta = self.get_table(p, d, t)?;
+        if catalog::is_view(&meta) {
+            return Err(Error::Invalid("Views are read-only".into()));
+        }
         let fields = meta["schema"]["fields"].as_array().unwrap();
-        let _history_mutation = self.history_table_mutation(p, d, t)?;
+        let t = meta["tableReference"]["tableId"].as_str().unwrap_or(t);
+        let key = (p.into(), d.into(), t.into());
+        let _history_mutation =
+            self.history_scope_inner(history::Scope::Table(key.clone()), true)?;
         let db = self.lock()?;
-        transaction(&db, || Self::append_rows(&db, &ns(p, d), t, fields, rows))
+        let before_start = history::now();
+        let before = history::capture(&db, &key, &meta["schema"]);
+        let before_end = history::now();
+        let result = transaction(&db, || Self::append_rows(&db, &ns(p, d), t, fields, rows));
+        let after = result
+            .as_ref()
+            .ok()
+            .and_then(|_| history::capture(&db, &key, &meta["schema"]));
+        if let Ok(mut history) = self.history.lock() {
+            if let (Some(before), Some(after)) = (before, after) {
+                history.record(key.clone(), before_start, before_start, before, false);
+                history.record(key, before_end, history::now(), after, false);
+            } else {
+                history.invalidate(p, d, t);
+            }
+        }
+        result
     }
     pub fn validate_insert_rows(
         &self,
@@ -654,7 +727,11 @@ impl Engine {
         let geography = fields.iter().any(geo::contains_geography);
         #[cfg(not(feature = "geo"))]
         let geography = false;
-        let mut appender = db.appender_to_db(t, schema)?;
+        let mut appender = if schema.is_empty() {
+            db.appender_to_catalog_and_db(t, "temp", "main")?
+        } else {
+            db.appender_to_db(t, schema)?
+        };
         let mut rows = rows.into_iter();
         loop {
             let batch: Vec<&Value> = rows.by_ref().take(256).collect();
@@ -1065,6 +1142,13 @@ impl Engine {
         Ok(())
     }
     fn history_scope(&self, scope: history::Scope) -> Result<history::MutationGuard> {
+        self.history_scope_inner(scope, false)
+    }
+    fn history_scope_inner(
+        &self,
+        scope: history::Scope,
+        track_sql: bool,
+    ) -> Result<history::MutationGuard> {
         if self
             .partitions_present
             .load(std::sync::atomic::Ordering::Acquire)
@@ -1078,10 +1162,24 @@ impl Engine {
                 history::Scope::Dataset(p, d) => partition::invalidate_dataset(&db, p, d)?,
             }
         }
-        self.history
+        let scope = if track_sql {
+            if let history::Scope::Table(key) = &scope {
+                history::Scope::Track(key.clone())
+            } else {
+                scope
+            }
+        } else {
+            scope
+        };
+        let mut history = self
+            .history
             .lock()
-            .map_err(|_| Error::Internal("history unavailable".into()))?
-            .begin(&scope);
+            .map_err(|_| Error::Internal("history unavailable".into()))?;
+        history.begin(&scope);
+        if track_sql && let history::Scope::Track(key) = &scope {
+            history.invalidate_storage(key);
+        }
+        drop(history);
         Ok(history::MutationGuard {
             history: self.history.clone(),
             scope,
@@ -1283,9 +1381,30 @@ impl Engine {
             return Ok(None);
         }
         let pipeline = graph_pipeline::rewrite(sql);
-        let graph =
-            graph_query::rewrite(self, project, default, pipeline.as_deref().unwrap_or(sql))?;
-        Ok(graph.or(pipeline))
+        let quantified = graph_quantifier::rewrite(pipeline.as_deref().unwrap_or(sql))?;
+        let mut rewritten = quantified.or(pipeline);
+        for _ in 0..16 {
+            let Some(chain) = graph_chain::rewrite(rewritten.as_deref().unwrap_or(sql)) else {
+                break;
+            };
+            rewritten = Some(chain);
+        }
+        for _ in 0..16 {
+            let Some(graph) =
+                graph_query::rewrite(self, project, default, rewritten.as_deref().unwrap_or(sql))?
+            else {
+                return Ok(rewritten);
+            };
+            rewritten = Some(graph);
+        }
+        if graph_query::rewrite(self, project, default, rewritten.as_deref().unwrap_or(sql))?
+            .is_some()
+        {
+            return Err(Error::InvalidQuery(
+                "Too many graph table expressions".into(),
+            ));
+        }
+        Ok(rewritten)
     }
 
     fn prepare_query_sql(
@@ -1372,6 +1491,39 @@ impl Engine {
             .pointer("/defaultDataset/projectId")
             .and_then(Value::as_str)
             .unwrap_or(p);
+        let time_travel = if mode == QueryMode::GoogleSql
+            && sql
+                .as_bytes()
+                .windows(11)
+                .any(|word| word.eq_ignore_ascii_case(b"SYSTEM_TIME"))
+            && lex::tokens(sql, true)
+                .windows(2)
+                .any(|t| t[0].keyword("FOR") && t[1].keyword("SYSTEM_TIME"))
+        {
+            if !matches!(
+                googlesql::first_keyword(sql).to_ascii_uppercase().as_str(),
+                "SELECT" | "WITH" | "FROM"
+            ) {
+                return Err(Error::InvalidQuery(
+                    "time travel is only supported in queries".into(),
+                ));
+            }
+            Some(history::prepare(
+                self,
+                sql,
+                default_project,
+                default,
+                config,
+            )?)
+        } else {
+            None
+        };
+        let (history_sql, snapshots, history_config) = time_travel
+            .map_or((None, Vec::new(), None), |(sql, sources, config)| {
+                (Some(sql), sources, Some(config))
+            });
+        let config = history_config.as_ref().unwrap_or(config);
+        let sql = history_sql.as_deref().unwrap_or(sql);
         let graph_sql = if mode != QueryMode::Native {
             self.rewrite_graph(default_project, default, sql)?
         } else {
@@ -1409,6 +1561,26 @@ impl Engine {
             ));
         }
         let keyword = googlesql::first_keyword(sql).to_ascii_uppercase();
+        let mut external_sources = if mode == QueryMode::GoogleSql
+            && self
+                .external_present
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            external::fetch(self, default_project, default, sql)?
+        } else {
+            Vec::new()
+        };
+        let allow_materialized = snapshots.is_empty();
+        external_sources.extend(snapshots);
+        let required_sources = external_sources.len();
+        if mode == QueryMode::GoogleSql
+            && allow_materialized
+            && self
+                .materialized_present
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            external_sources.extend(materialized::sources(self, default_project, default, sql)?);
+        }
         let big_target = if mode == QueryMode::GoogleSql
             && matches!(keyword.as_str(), "INSERT" | "UPDATE" | "MERGE")
         {
@@ -1428,6 +1600,16 @@ impl Engine {
         } else {
             Vec::new()
         };
+        let search_index_cleanup = if keyword == "DROP" || keyword == "CREATE" {
+            lex::ddl_table_target(&ddl_tokens, default_project, default)
+                .filter(|target| keyword == "DROP" || target.replace)
+                .map(|target| {
+                    let (p, d, t) = target.table;
+                    (p.to_owned(), d.to_owned(), t.to_owned())
+                })
+        } else {
+            None
+        };
         let _creation_guard = if keyword == "CREATE" {
             lex::ddl_table_target(&ddl_tokens, default_project, default)
                 .map(|target| {
@@ -1438,6 +1620,8 @@ impl Engine {
         } else {
             None
         };
+        let mut history_target = None;
+        let mut history_ctas = None;
         let _history_mutation = if mode == QueryMode::GoogleSql
             && (googlesql::is_dml(sql)
                 || matches!(
@@ -1450,6 +1634,12 @@ impl Engine {
                 "UPDATE" => Some(1),
                 "INSERT" | "MERGE" if is(1, "INTO") => Some(2),
                 "DELETE" if is(1, "FROM") => Some(2),
+                "CREATE"
+                    if is(1, "OR") && is(2, "REPLACE") && is(3, "EXTERNAL") && is(4, "TABLE") =>
+                {
+                    Some(5)
+                }
+                "CREATE" | "DROP" if is(1, "EXTERNAL") && is(2, "TABLE") => Some(3),
                 "CREATE" if is(1, "OR") && is(2, "REPLACE") && is(3, "TABLE") => Some(4),
                 "CREATE" | "DROP" | "ALTER" | "TRUNCATE" if is(1, "TABLE") => Some(2),
                 _ => None,
@@ -1463,7 +1653,36 @@ impl Engine {
                 .and_then(|index| lex::table_reference(&tokens, index, default_project, default))
                 .map(|((p, d, t), _)| history::Scope::Table((p.into(), d.into(), t.into())))
                 .unwrap_or(history::Scope::All);
-            Some(self.history_scope(scope)?)
+            if googlesql::is_dml(sql)
+                && config["__sessionId"].is_null()
+                && let history::Scope::Table(key) = &scope
+                && let Ok(table) = self.get_table(&key.0, &key.1, &key.2)
+                && table["type"] == "TABLE"
+            {
+                history_target = Some((key.clone(), table["schema"].clone()));
+            }
+            if keyword == "CREATE"
+                && config["__sessionId"].is_null()
+                && let Some(target) = lex::ddl_table_target(&tokens, default_project, default)
+                && tokens
+                    .get(target.end)
+                    .is_some_and(|token| token.keyword("AS"))
+                && let history::Scope::Table(key) = &scope
+            {
+                history_ctas = Some(key.clone());
+                if target.replace
+                    && let Ok(table) = self.get_table(&key.0, &key.1, &key.2)
+                    && table["type"] == "TABLE"
+                {
+                    history_target = Some((key.clone(), table["schema"].clone()));
+                }
+            }
+            Some(
+                self.history_scope_inner(
+                    scope,
+                    history_target.is_some() || history_ctas.is_some(),
+                )?,
+            )
         } else {
             None
         };
@@ -1509,10 +1728,28 @@ impl Engine {
             ));
         }
         let internal = mode == QueryMode::Native;
+        if !ddl_tokens.is_empty()
+            && search_index::execute(self, default_project, default, sql, &ddl_tokens)?
+        {
+            return Ok(());
+        }
         if mode == QueryMode::GoogleSql
             && !ddl_tokens.is_empty()
-            && ddl::execute(self, default_project, default, sql, config, &ddl_tokens)?
+            && ddl::execute(
+                self,
+                default_project,
+                default,
+                sql,
+                config,
+                &ddl_tokens,
+                None,
+            )?
         {
+            if let Some(key) = &history_ctas
+                && let Ok(mut history) = self.history.lock()
+            {
+                history.invalidate(&key.0, &key.1, &key.2);
+            }
             return Ok(());
         }
         let location = config["location"].as_str().unwrap_or("US").to_owned();
@@ -1649,6 +1886,7 @@ impl Engine {
                     && graph_sql.is_none()
                     && returning.is_none()
                     && big_target.is_none()
+                    && history_sql.is_none()
                     && marked.is_none(),
             )?;
             if let Some((_, prefix, fields)) = &marked {
@@ -1686,6 +1924,22 @@ impl Engine {
                 sql
             };
             frontend::QueryPreparation { sql, values, route }
+        };
+        let sql = if external_sources.is_empty() {
+            sql
+        } else {
+            match external::rewrite(&sql, &external_sources) {
+                Ok(rewritten) => rewritten,
+                Err(_) if external_sources.len() > required_sources => {
+                    external_sources.truncate(required_sources);
+                    if external_sources.is_empty() {
+                        sql
+                    } else {
+                        external::rewrite(&sql, &external_sources)?
+                    }
+                }
+                Err(error) => return Err(error),
+            }
         };
         if let Some(control) = &self.cancellation {
             control.check()?;
@@ -1726,6 +1980,10 @@ impl Engine {
             }
             depth > 64
         });
+        let history_target_after = history_target
+            .as_ref()
+            .map(|(key, _)| key.clone())
+            .or_else(|| history_ctas.clone());
         let execute = move || -> Result<()> {
             tracing::trace!(stage = "execution", "query stage");
             let guard = session
@@ -1749,6 +2007,13 @@ impl Engine {
             geo::configure(db)?;
             #[cfg(not(feature = "geo"))]
             db.execute_batch("SET search_path='bq_internal,main'")?;
+            let _external = external::Temporary::create(db, &external_sources)?;
+            let before = history_target.as_ref().map(|(key, schema)| {
+                let start = history::now();
+                let snapshot = history::capture(db, key, schema);
+                (start, history::now(), snapshot)
+            });
+            let ctas_start = history_ctas.as_ref().map(|_| history::now());
             if let Some((create, create_values, insert, insert_values)) = temp_ctas {
                 db.execute_batch("BEGIN TRANSACTION")?;
                 let result = (|| -> Result<()> {
@@ -1970,6 +2235,44 @@ impl Engine {
                 }
                 transaction.commit()?;
             }
+            if let Some((p, d, t)) = &search_index_cleanup {
+                db.execute("DELETE FROM bq_search_index_options WHERE project=? AND dataset=? AND table_name=?", duckdb::params![p,d,t])?;
+            }
+            if let (Some((key, schema)), Some((before_start, before_end, prior))) =
+                (&history_target, before)
+            {
+                let post = if history_ctas.is_some() {
+                    self.get_table(&key.0, &key.1, &key.2)
+                        .ok()
+                        .and_then(|table| history::capture(db, key, &table["schema"]))
+                } else {
+                    history::capture(db, key, schema)
+                };
+                let end = history::now();
+                if let Ok(mut history) = self.history.lock() {
+                    if let (Some(prior), Some(post)) = (prior, post) {
+                        history.record(key.clone(), before_start, before_start, prior, false);
+                        history.record(key.clone(), before_end, end, post, false);
+                    } else {
+                        history.invalidate(&key.0, &key.1, &key.2);
+                    }
+                }
+            }
+            if history_target.is_none()
+                && let (Some(key), Some(start)) = (&history_ctas, ctas_start)
+            {
+                let snapshot = self
+                    .get_table(&key.0, &key.1, &key.2)
+                    .ok()
+                    .and_then(|table| history::capture(db, key, &table["schema"]));
+                if let Ok(mut history) = self.history.lock() {
+                    if let Some(snapshot) = snapshot {
+                        history.record(key.clone(), start, history::now(), snapshot, false);
+                    } else {
+                        history.invalidate(&key.0, &key.1, &key.2);
+                    }
+                }
+            }
             if route == frontend::Route::Resolved
                 && let Some(plan) = plan
             {
@@ -2007,6 +2310,12 @@ impl Engine {
         } else {
             execute()
         };
+        if result.is_err()
+            && let Some(key) = &history_target_after
+            && let Ok(mut history) = self.history.lock()
+        {
+            history.invalidate(&key.0, &key.1, &key.2);
+        }
         if let Some(id) = session_id
             && let Ok(mut sessions) = self.sessions.lock()
             && let Some(session) = sessions.get_mut(&(p.to_owned(), id.to_owned()))

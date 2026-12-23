@@ -129,6 +129,7 @@ mod map_diagnostic;
 mod map_error_reasons;
 mod match_recognize;
 mod match_recognize_properties;
+mod materialized_view;
 mod math_specials;
 mod multi_level_aggregate;
 mod multiway_unnest;
@@ -149,6 +150,7 @@ mod numeric_window_range;
 mod parameter_types;
 mod parameterized_columns;
 mod partition_summary;
+mod partition_writes;
 mod picosecond_timestamp;
 mod pipe;
 mod pipe_aggregate;
@@ -212,6 +214,7 @@ mod temporal_constructors;
 mod temporal_short_circuit;
 mod temporal_text_statistics;
 mod temporal_without_icu;
+mod text_search;
 mod timestamp_arrays_timezone;
 mod triple_literals;
 mod tvf_comparison_binding;
@@ -245,6 +248,7 @@ fn read_only_engine() -> bq_engine::Engine {
     ENGINE.with(Clone::clone)
 }
 
+mod graph_quantifier;
 mod graph_query;
 
 mod script_workloads;

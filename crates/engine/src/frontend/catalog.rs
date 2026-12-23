@@ -61,6 +61,30 @@ impl Catalog for EngineCatalog<'_> {
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|_| CatalogError::NotFound)?;
         if rows.is_empty() {
+            let resource: Option<String> = db
+                .query_row(
+                    "SELECT resource FROM bq_empty_tables WHERE project=? AND dataset=? AND name=?",
+                    duckdb::params![project, dataset, name],
+                    |row| row.get(0),
+                )
+                .ok();
+            if let Some(resource) =
+                resource.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                && resource["type"] == "EXTERNAL"
+                && let Some(fields) = resource["schema"]["fields"].as_array()
+            {
+                let columns = fields
+                    .iter()
+                    .map(|field| Some(Column::new(field["name"].as_str()?, field_type(field, 0)?)))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(CatalogError::NotFound)?;
+                let table: Arc<dyn Table> = Arc::new(SimpleTable::new(
+                    googlesql::tbl(project, dataset, name),
+                    columns,
+                ));
+                self.tables.borrow_mut().insert(key, table.clone());
+                return Ok(table);
+            }
             return Err(CatalogError::NotFound);
         }
         let resource = rows[0]

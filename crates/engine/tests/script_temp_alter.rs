@@ -17,14 +17,17 @@ fn script_alters_temporary_table_columns() {
         .unwrap();
     e.query("p", "CREATE TABLE p.d.persist (a INT64)", &json!({}))
         .unwrap();
-    assert!(
-        e.query(
+    let result = e
+        .query(
             "p",
             "DECLARE x INT64 DEFAULT 1; ALTER TABLE p.d.persist ADD COLUMN b INT64; SELECT x;",
-            &json!({})
+            &json!({}),
         )
-        .is_err()
-    );
+        .unwrap();
+    assert_eq!(result.rows, vec![json!({"x":1})]);
+    let table = e.get_table("p", "d", "persist").unwrap();
+    assert_eq!(table["schema"]["fields"][1]["name"], "b");
+    assert_eq!(table["schema"]["fields"][1]["type"], "INTEGER");
     e.query("p", "CREATE TABLE p.d.shadow (a INT64)", &json!({}))
         .unwrap();
     e.query("p", "INSERT INTO p.d.shadow VALUES(99)", &json!({}))

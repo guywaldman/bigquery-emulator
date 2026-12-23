@@ -24,6 +24,9 @@ impl Engine {
             Err(Error::NotFound(_)) => None,
             Err(e) => return Err(e),
         };
+        if existing.as_ref().is_some_and(super::catalog::is_view) {
+            return Err(Error::Invalid("Views are read-only".into()));
+        }
         let t = existing
             .as_ref()
             .and_then(|table| table["tableReference"]["tableId"].as_str())
@@ -69,14 +72,23 @@ impl Engine {
         let ingestion = existing.as_ref().is_some_and(|table| {
             table["timePartitioning"].is_object() && table["timePartitioning"]["field"].is_null()
         });
-        if decorator.is_some() && !ingestion {
+        let field_partition = match (decorator, &existing) {
+            (Some(id), Some(table)) if !ingestion => super::partition::field_predicate(table, id)?,
+            _ => None,
+        };
+        if decorator.is_some() && !ingestion && field_partition.is_none() {
             return Err(Error::Invalid(
                 "partition decorator requires an ingestion-time partitioned table".into(),
             ));
         }
-        if decorator.is_some() && disposition == "WRITE_TRUNCATE" {
+        if decorator.is_some()
+            && ingestion
+            && existing.as_ref().is_some_and(|table| {
+                table["timePartitioning"]["type"].as_str().unwrap_or("DAY") != "DAY"
+            })
+        {
             return Err(Error::Invalid(
-                "partition-scoped truncation is unsupported".into(),
+                "unsupported ingestion partition granularity".into(),
             ));
         }
         if ingestion
@@ -92,6 +104,9 @@ impl Engine {
         }
         let partition_day = if ingestion {
             let date = if let Some(day) = decorator {
+                if day.len() != 8 || !day.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(Error::Invalid("invalid partition decorator".into()));
+                }
                 chrono::NaiveDate::parse_from_str(day, "%Y%m%d")
                     .map_err(|_| Error::Invalid("invalid partition decorator".into()))?
             } else {
@@ -124,8 +139,44 @@ impl Engine {
             };
         let mut partition_start = None;
         transaction(&db, || {
+            let stage = if let Some(predicate) = &field_partition {
+                let id: String = db.query_row(
+                    "SELECT replace(CAST(uuid() AS VARCHAR), '-', '')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let name = format!("__bq_partition_{id}");
+                db.execute_batch(&format!(
+                    "CREATE TEMP TABLE {} ({})",
+                    googlesql::ident(&name),
+                    columns.join(",")
+                ))?;
+                Self::append_rows(&db, "", &name, fields, rows.iter())?;
+                let invalid: i64 = db.query_row(
+                    &format!(
+                        "SELECT count(*) FROM temp.main.{} WHERE NOT coalesce(({predicate}),false)",
+                        googlesql::ident(&name)
+                    ),
+                    [],
+                    |row| row.get(0),
+                )?;
+                if invalid != 0 {
+                    return Err(Error::Invalid(
+                        "rows do not match destination partition".into(),
+                    ));
+                }
+                Some(name)
+            } else {
+                None
+            };
             if existing.is_some() && !empty_existing {
-                prepare_existing(&db, &tbl(p, d, t), disposition)?;
+                if let (Some(_), Some(day)) = (decorator, &partition_day) {
+                    super::partition::prepare_partition(&db, p, d, t, day, disposition)?;
+                } else if let Some(predicate) = &field_partition {
+                    prepare_field_partition(&db, &tbl(p, d, t), predicate, disposition)?;
+                } else {
+                    prepare_existing(&db, &tbl(p, d, t), disposition)?;
+                }
             } else {
                 db.execute_batch(&format!(
                     "CREATE TABLE {} ({})",
@@ -149,10 +200,19 @@ impl Engine {
                     p,
                     d,
                     t,
-                    disposition == "WRITE_TRUNCATE",
+                    disposition == "WRITE_TRUNCATE" && decorator.is_none(),
                 )?);
             }
-            Self::append_rows(&db, &ns(p, d), t, fields, rows.iter())?;
+            if let Some(stage) = stage {
+                db.execute_batch(&format!(
+                    "INSERT INTO {} SELECT * FROM temp.main.{}; DROP TABLE temp.main.{}",
+                    tbl(p, d, t),
+                    googlesql::ident(&stage),
+                    googlesql::ident(&stage)
+                ))?;
+            } else {
+                Self::append_rows(&db, &ns(p, d), t, fields, rows.iter())?;
+            }
             Ok(())
         })?;
         if let (Some(start), Some(day)) = (partition_start, &partition_day)
@@ -176,39 +236,15 @@ impl Engine {
             }
             return Ok(());
         }
-        let capture = (|| -> Result<super::AnonymousResult> {
-            let mut stmt = db.prepare(&format!("SELECT * FROM {}", tbl(p, d, t)))?;
-            let stream = stmt.stream_arrow([])?;
-            let mut batches = Vec::new();
-            let mut total_rows = 0;
-            let mut bytes = 0usize;
-            for batch in stream {
-                let batch = batch?;
-                total_rows += batch.num_rows();
-                bytes = bytes.saturating_add(batch.get_array_memory_size());
-                if total_rows > super::history::MAX_ROWS || bytes > super::history::MAX_BYTES {
-                    return Err(Error::Invalid("history limit exceeded".into()));
-                }
-                batches.push(batch);
+        let key = (p.into(), d.into(), t.into());
+        let capture = super::history::capture(&db, &key, schema);
+        let ended = super::history::now();
+        if let Ok(mut history) = self.history.lock() {
+            if let Some(snapshot) = capture {
+                history.record(key, started, ended, snapshot, true);
+            } else {
+                history.invalidate(p, d, t);
             }
-            Ok(super::AnonymousResult {
-                schema: schema.clone(),
-                batches,
-                total_rows,
-            })
-        })();
-        let Ok(mut history) = self.history.lock() else {
-            return Ok(());
-        };
-        if let Ok(snapshot) = capture {
-            history.record(
-                (p.into(), d.into(), t.into()),
-                started,
-                super::history::now(),
-                std::sync::Arc::new(snapshot),
-            );
-        } else {
-            history.invalidate(p, d, t);
         }
         Ok(())
     }
@@ -229,7 +265,10 @@ impl Engine {
         if sources.is_empty() || sources.len() > 128 {
             return Err(Error::Invalid("one to 128 source tables required".into()));
         }
-        let (p, d, t) = destination;
+        let (p, d, target) = destination;
+        let (t, decorator) = target
+            .split_once('$')
+            .map_or((target, None), |(t, id)| (t, Some(id)));
         let _creation_guard = self.table_creation_lock(p, d, t)?;
         self.get_dataset(p, d)?;
         let existing = match self.get_table(p, d, t) {
@@ -240,14 +279,70 @@ impl Engine {
         if existing.is_none() && config["createDisposition"] == "CREATE_NEVER" {
             return Err(Error::NotFound("destination table not found".into()));
         }
+        if decorator.is_some() && existing.is_none() {
+            return Err(Error::NotFound("destination table not found".into()));
+        }
+        let ingestion = existing.as_ref().is_some_and(|table| {
+            table["timePartitioning"].is_object() && table["timePartitioning"]["field"].is_null()
+        });
+        let destination_day = if ingestion {
+            decorator
+                .map(|day| parse_day(day).map(|date| date.format("%Y-%m-%d").to_string()))
+                .transpose()?
+        } else {
+            None
+        };
+        let field_partition = match (decorator, &existing) {
+            (Some(id), Some(table)) if !ingestion => super::partition::field_predicate(table, id)?,
+            _ => None,
+        };
+        if decorator.is_some() && destination_day.is_none() && field_partition.is_none() {
+            return Err(Error::Invalid("destination is not partitioned".into()));
+        }
         let mut first_schema = None;
+        let mut selects = Vec::new();
         for &(sp, sd, st) in sources {
-            if (sp, sd, st) == destination {
+            let (st, source_id) = st
+                .split_once('$')
+                .map_or((st, None), |(t, id)| (t, Some(id)));
+            if (sp, sd, st) == (p, d, t) {
                 return Err(Error::Invalid(
                     "source and destination tables must differ".into(),
                 ));
             }
             let source = self.get_table(sp, sd, st)?;
+            let source_sql = if let Some(id) = source_id {
+                if let Some(predicate) = super::partition::field_predicate(&source, id)? {
+                    if field_partition.is_some()
+                        && (Some(id) != decorator
+                            || existing.as_ref().is_some_and(|dest| {
+                                dest["timePartitioning"] != source["timePartitioning"]
+                                    || dest["rangePartitioning"] != source["rangePartitioning"]
+                            }))
+                    {
+                        return Err(Error::Invalid(
+                            "source and destination partitions differ".into(),
+                        ));
+                    }
+                    format!("SELECT * FROM {} WHERE {predicate}", tbl(sp, sd, st))
+                } else if source["timePartitioning"].is_object()
+                    && source["timePartitioning"]["field"].is_null()
+                {
+                    let day = parse_day(id)?.format("%Y-%m-%d");
+                    format!(
+                        "{} WHERE _PARTITIONDATE=DATE '{day}'",
+                        self.ingestion_partition_source(sp, sd, st)?
+                    )
+                } else {
+                    return Err(Error::Invalid("source is not partitioned".into()));
+                }
+            } else {
+                if field_partition.is_some() {
+                    return Err(Error::Invalid("source partition required".into()));
+                }
+                format!("SELECT * FROM {}", tbl(sp, sd, st))
+            };
+            selects.push(source_sql);
             let fields = &source["schema"]["fields"];
             if let Some(first) = &first_schema
                 && !same_fields(first, fields)
@@ -265,24 +360,63 @@ impl Engine {
                 first_schema = Some(fields.clone());
             }
         }
-        let select = sources
-            .iter()
-            .map(|(sp, sd, st)| format!("SELECT * FROM {}", tbl(sp, sd, st)))
-            .collect::<Vec<_>>()
-            .join(" UNION ALL ");
+        let select = selects.join(" UNION ALL ");
         let disposition = write_disposition(config)?;
-        let _history_mutation = self.history_table_mutation(p, d, t)?;
+        let _history_mutation = if destination_day.is_some() {
+            self.history_scope(super::history::Scope::Track((p.into(), d.into(), t.into())))?
+        } else {
+            self.history_table_mutation(p, d, t)?
+        };
         let db = self.lock()?;
+        let mut partition_start = None;
+        let mut copied = 0usize;
         transaction(&db, || {
             if existing.is_some() {
-                prepare_existing(&db, &tbl(p, d, t), disposition)?;
+                if let Some(predicate) = &field_partition {
+                    let invalid: i64 = db.query_row(&format!("SELECT count(*) FROM ({select}) AS source WHERE NOT coalesce(({predicate}),false)"), [], |row| row.get(0))?;
+                    if invalid != 0 {
+                        return Err(Error::Invalid(
+                            "rows do not match destination partition".into(),
+                        ));
+                    }
+                    prepare_field_partition(&db, &tbl(p, d, t), predicate, disposition)?;
+                } else if let Some(day) = &destination_day {
+                    super::partition::prepare_partition(&db, p, d, t, day, disposition)?;
+                    copied =
+                        db.query_row(&format!("SELECT count(*) FROM ({select})"), [], |row| {
+                            row.get(0)
+                        })?;
+                    partition_start = Some(super::partition::append_start(&db, p, d, t, false)?);
+                } else {
+                    prepare_existing(&db, &tbl(p, d, t), disposition)?;
+                }
                 db.execute_batch(&format!("INSERT INTO {} {}", tbl(p, d, t), select))?;
             } else {
                 db.execute_batch(&format!("CREATE TABLE {} AS {}", tbl(p, d, t), select))?;
             }
             Ok(())
-        })
+        })?;
+        if let (Some(start), Some(day)) = (partition_start, destination_day)
+            && transaction(&db, || {
+                super::partition::append_finish(&db, p, d, t, start, copied, &day)
+            })
+            .is_err()
+        {
+            tracing::warn!(
+                operation = "partition_metadata",
+                "Partition metadata unavailable after committed copy"
+            );
+        }
+        Ok(())
     }
+}
+
+fn parse_day(day: &str) -> Result<chrono::NaiveDate> {
+    if day.len() != 8 || !day.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(Error::Invalid("invalid partition decorator".into()));
+    }
+    chrono::NaiveDate::parse_from_str(day, "%Y%m%d")
+        .map_err(|_| Error::Invalid("invalid partition decorator".into()))
 }
 
 fn write_disposition(config: &Value) -> Result<&str> {
@@ -305,6 +439,27 @@ fn prepare_existing(db: &duckdb::Connection, table: &str, disposition: &str) -> 
         }
     } else if disposition == "WRITE_TRUNCATE" {
         db.execute_batch(&format!("DELETE FROM {table}"))?;
+    }
+    Ok(())
+}
+
+fn prepare_field_partition(
+    db: &duckdb::Connection,
+    table: &str,
+    predicate: &str,
+    disposition: &str,
+) -> Result<()> {
+    if disposition == "WRITE_EMPTY" {
+        let exists: bool = db.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {predicate})"),
+            [],
+            |row| row.get(0),
+        )?;
+        if exists {
+            return Err(Error::Conflict("destination partition is not empty".into()));
+        }
+    } else if disposition == "WRITE_TRUNCATE" {
+        db.execute_batch(&format!("DELETE FROM {table} WHERE {predicate}"))?;
     }
     Ok(())
 }

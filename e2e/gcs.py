@@ -68,5 +68,16 @@ with TCPServer(("127.0.0.1", 0), Bucket) as bucket:
         assert "errorResult" in post("jobs", {"configuration": {"load": load}})["status"]
         result = post("queries", {"query": "SELECT id FROM `e2e.d.restored`", "useLegacySql": False})
         assert result["rows"] == [{"f": [{"v": "9007199254740993"}]}]
+        Bucket.objects["external.csv"] = b"id\n1\n"
+        post("datasets/d/tables", {
+            "tableReference": {"tableId": "external"},
+            "schema": {"fields": [{"name": "id", "type": "INTEGER"}]},
+            "externalDataConfiguration": {"sourceFormat": "CSV", "sourceUris": ["gs://test/external.csv"], "csvOptions": {"skipLeadingRows": 1}},
+        })
+        for value in (1, 2):
+            Bucket.objects["external.csv"] = f"id\n{value}\n".encode()
+            result = post("queries", {"query": "SELECT external.id FROM `e2e.d.external`"})
+            assert result["rows"] == [{"f": [{"v": str(value)}]}]
+            assert result["schema"]["fields"][0]["type"] == "INTEGER"
     bucket.shutdown()
 print("GCS upload, download and recovery passed")

@@ -4,6 +4,70 @@ use googlesql::tbl;
 
 const MAX_SPANS: i64 = 10_000;
 
+pub(crate) fn field_predicate(
+    table: &serde_json::Value,
+    decorator: &str,
+) -> Result<Option<String>> {
+    let time = &table["timePartitioning"];
+    let range = &table["rangePartitioning"];
+    if let Some(field) = time["field"].as_str() {
+        let (len, parse, format) = match time["type"].as_str().unwrap_or("DAY") {
+            "HOUR" => (10, "%Y%m%d%H", "%Y%m%d%H"),
+            "DAY" => (8, "%Y%m%d", "%Y%m%d"),
+            "MONTH" => (6, "%Y%m", "%Y%m"),
+            "YEAR" => (4, "%Y", "%Y"),
+            _ => return Err(Error::Invalid("invalid partition granularity".into())),
+        };
+        if decorator.len() != len || !decorator.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::Invalid("invalid partition decorator".into()));
+        }
+        let valid = match len {
+            10 => chrono::NaiveDateTime::parse_from_str(
+                &format!("{decorator}0000"),
+                &format!("{parse}%M%S"),
+            )
+            .is_ok(),
+            8 => chrono::NaiveDate::parse_from_str(decorator, parse).is_ok(),
+            6 => chrono::NaiveDate::parse_from_str(&format!("{decorator}01"), "%Y%m%d").is_ok(),
+            _ => chrono::NaiveDate::parse_from_str(&format!("{decorator}0101"), "%Y%m%d").is_ok(),
+        };
+        if !valid {
+            return Err(Error::Invalid("invalid partition decorator".into()));
+        }
+        return Ok(Some(format!(
+            "strftime(CAST({} AS TIMESTAMP), '{format}') = '{decorator}'",
+            googlesql::ident(field)
+        )));
+    }
+    if let Some(field) = range["field"].as_str() {
+        let number = |value: &serde_json::Value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_str().and_then(|v| v.parse().ok()))
+        };
+        let start = number(&range["range"]["start"])
+            .ok_or_else(|| Error::Invalid("invalid partition range".into()))?;
+        let end = number(&range["range"]["end"])
+            .ok_or_else(|| Error::Invalid("invalid partition range".into()))?;
+        let interval = number(&range["range"]["interval"])
+            .filter(|n| *n > 0)
+            .ok_or_else(|| Error::Invalid("invalid partition range".into()))?;
+        let value = decorator
+            .parse::<i64>()
+            .map_err(|_| Error::Invalid("invalid partition decorator".into()))?;
+        if value < start
+            || value >= end
+            || (i128::from(value) - i128::from(start)) % i128::from(interval) != 0
+        {
+            return Err(Error::Invalid("invalid partition decorator".into()));
+        }
+        let upper = (i128::from(value) + i128::from(interval)).min(i128::from(end));
+        let field = googlesql::ident(field);
+        return Ok(Some(format!("{field} >= {value} AND {field} < {upper}")));
+    }
+    Ok(None)
+}
+
 pub(crate) fn initialize(db: &Connection) -> Result<bool> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS bq_partition_state (project VARCHAR, dataset VARCHAR, table_name VARCHAR, valid BOOLEAN, generation BIGINT, epoch UUID, PRIMARY KEY(project,dataset,table_name)); CREATE TABLE IF NOT EXISTS bq_partition_spans (project VARCHAR, dataset VARCHAR, table_name VARCHAR, first_row BIGINT, last_row BIGINT, day DATE)")?;
     Ok(db.query_row(
@@ -50,6 +114,42 @@ pub(crate) fn remove(db: &Connection, p: &str, d: &str, t: &str) -> Result<()> {
         "DELETE FROM bq_partition_spans WHERE project=? AND dataset=? AND table_name=?",
         params![p, d, t],
     )?;
+    Ok(())
+}
+
+pub(crate) fn prepare_partition(
+    db: &Connection,
+    p: &str,
+    d: &str,
+    t: &str,
+    day: &str,
+    disposition: &str,
+) -> Result<()> {
+    let count: i64 = db.query_row(
+        &format!("SELECT count(*) FROM {}", tbl(p, d, t)),
+        [],
+        |row| row.get(0),
+    )?;
+    if count != 0 {
+        spans(db, p, d, t)?;
+    }
+    let predicate = "project=? AND dataset=? AND table_name=? AND day=CAST(? AS DATE)";
+    if disposition == "WRITE_EMPTY" {
+        let exists: bool = db.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM bq_partition_spans WHERE {predicate})"),
+            params![p, d, t, day],
+            |row| row.get(0),
+        )?;
+        if exists {
+            return Err(Error::Conflict("destination partition is not empty".into()));
+        }
+    } else if disposition == "WRITE_TRUNCATE" {
+        db.execute(&format!("DELETE FROM {} WHERE rowid IN (SELECT b.rowid FROM {} b JOIN bq_partition_spans s ON b.rowid BETWEEN s.first_row AND s.last_row WHERE s.project=? AND s.dataset=? AND s.table_name=? AND s.day=CAST(? AS DATE))", tbl(p,d,t), tbl(p,d,t)), params![p,d,t,day])?;
+        db.execute(
+            &format!("DELETE FROM bq_partition_spans WHERE {predicate}"),
+            params![p, d, t, day],
+        )?;
+    }
     Ok(())
 }
 
@@ -124,7 +224,7 @@ pub(crate) fn append_finish(
     day: &str,
 ) -> Result<()> {
     if count == 0 {
-        db.execute("UPDATE bq_partition_state SET valid=true WHERE project=? AND dataset=? AND table_name=?", params![p,d,t])?;
+        db.execute("UPDATE bq_partition_state SET valid=true, generation=generation+1 WHERE project=? AND dataset=? AND table_name=?", params![p,d,t])?;
         return Ok(());
     }
     let name = tbl(p, d, t);

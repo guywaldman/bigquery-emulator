@@ -6,6 +6,70 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 #[tokio::test]
+async fn stored_procedure_rest_lifecycle_and_call() {
+    let root = tempfile::tempdir().unwrap();
+    let app = super::common::router(root.path());
+    let (status, body) = super::common::query_sql(&app, "CREATE SCHEMA d").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let base = "/bigquery/v2/projects/p/datasets/d/routines";
+    let resource = json!({"routineReference":{"routineId":"bump"},"routineType":"PROCEDURE","language":"SQL","arguments":[{"name":"n","mode":"INOUT","dataType":{"typeKind":"INT64"}}],"definitionBody":"BEGIN SET n=n+1; END"});
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(base)
+                .header("content-type", "application/json")
+                .body(Body::from(resource.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    for path in [base.to_owned(), format!("{base}/bump")] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap())
+                .unwrap();
+        assert!(body.to_string().contains("PROCEDURE"));
+    }
+    let (status, body) = super::common::query_sql(
+        &app,
+        "DECLARE n INT64 DEFAULT 41; CALL d.bump(n); SELECT n;",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"][0]["f"][0]["v"], "42");
+    assert_eq!(body["schema"]["fields"][0]["type"], "INTEGER");
+    assert_eq!(body["schema"]["fields"][0]["name"], "n");
+    let (status, body) = super::common::query_sql(
+        &app,
+        "CREATE PROCEDURE d.answer() BEGIN SELECT 42 AS answer; END",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = super::common::query_sql(&app, "CALL d.answer()").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"][0]["f"][0]["v"], "42");
+    assert_eq!(body["schema"]["fields"][0]["name"], "answer");
+    let response = app
+        .clone()
+        .oneshot(
+            Request::delete(format!("{base}/bump"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let (status, _) = super::common::query_sql(&app, "CALL d.bump(1)").await;
+    assert!(!status.is_success());
+}
+
+#[tokio::test]
 async fn supplied_procedural_scripts_execute_through_rest() {
     let root = tempfile::tempdir().unwrap();
     let app = super::common::router(root.path());

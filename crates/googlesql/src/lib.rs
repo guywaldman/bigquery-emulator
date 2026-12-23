@@ -793,7 +793,17 @@ fn table_name(
         }
         if view.eq_ignore_ascii_case("INDEXES") {
             return format!(
-                "(SELECT {p} AS table_catalog, {d} AS table_schema, table_name, split_part(index_name, ':', 1) AS index_name, 'SEARCH' AS index_type, 'ACTIVE' AS index_status FROM duckdb_indexes() WHERE schema_name={encoded} AND contains(index_name, ':'))"
+                "(SELECT {p} AS table_catalog, {d} AS table_schema, table_name, split_part(index_name, ':', 1) AS index_name, 'SEARCH' AS index_type, 'ACTIVE' AS index_status FROM duckdb_indexes() WHERE schema_name={encoded} AND contains(index_name, ':') UNION ALL SELECT project, dataset, table_name, index_name, 'SEARCH', 'TEMPORARILY DISABLED' FROM bq_search_index_options WHERE project={p} AND dataset={d})"
+            );
+        }
+        if view.eq_ignore_ascii_case("SEARCH_INDEXES") {
+            return format!(
+                "(SELECT {p} AS index_catalog, {d} AS index_schema, table_name, split_part(index_name, ':', 1) AS index_name, 'TEMPORARILY DISABLED' AS index_status FROM duckdb_indexes() WHERE schema_name={encoded} AND contains(index_name, ':') UNION ALL SELECT project, dataset, table_name, index_name, 'TEMPORARILY DISABLED' FROM bq_search_index_options WHERE project={p} AND dataset={d})"
+            );
+        }
+        if view.eq_ignore_ascii_case("SEARCH_INDEX_OPTIONS") {
+            return format!(
+                "(SELECT {p} AS index_catalog, {d} AS index_schema, table_name, split_part(index_name, ':', 1) AS index_name, 'analyzer' AS option_name, 'STRING' AS option_type, 'LOG_ANALYZER' AS option_value FROM duckdb_indexes() WHERE schema_name={encoded} AND contains(index_name, ':') UNION ALL SELECT {p}, {d}, table_name, split_part(index_name, ':', 1), 'data_types', 'ARRAY<STRING>', '[\"STRING\"]' FROM duckdb_indexes() WHERE schema_name={encoded} AND contains(index_name, ':') UNION ALL SELECT project,dataset,table_name,index_name,'analyzer','STRING',json_extract_string(resource,'$.analyzer') FROM bq_search_index_options WHERE project={p} AND dataset={d} UNION ALL SELECT project,dataset,table_name,index_name,'analyzer_options','STRING',json_extract_string(resource,'$.analyzerOptions') FROM bq_search_index_options WHERE project={p} AND dataset={d} AND json_extract_string(resource,'$.analyzerOptions') IS NOT NULL UNION ALL SELECT project,dataset,table_name,index_name,'data_types','ARRAY<STRING>','[\"STRING\"]' FROM bq_search_index_options WHERE project={p} AND dataset={d})"
             );
         }
         if view.eq_ignore_ascii_case("SCHEMATA") {
@@ -2483,6 +2493,8 @@ fn rewrite_functions_mode(
                         | "JSON_REMOVE"
                         | "JSON_KEYS"
                         | "CONTAINS_SUBSTR"
+                        | "TEXT_ANALYZE"
+                        | "SEARCH"
                         | "JSON_STRIP_NULLS"
                         | "JSON_VALUE_ARRAY"
                         | "JSON_EXTRACT_ARRAY"
@@ -5007,6 +5019,41 @@ fn rewrite_function_dispatch(
             format!(
                 "from_json(bq_json_keys(CAST({value} AS VARCHAR), coalesce(CAST(to_json({depth}) AS VARCHAR), 'null'), coalesce(CAST(to_json({mode}) AS VARCHAR), 'null')), '[\"VARCHAR\"]')"
             )
+        }
+        ("TEXT_ANALYZE", [value, rest @ ..]) | ("SEARCH", [value, rest @ ..]) => {
+            let is_search = upper == "SEARCH";
+            let (needle, options) = if is_search {
+                let (needle, options) = rest.split_first().ok_or("SEARCH requires a query")?;
+                (Some(needle.as_str()), options)
+            } else {
+                (None, rest)
+            };
+            let mut analyzer = "'LOG_ANALYZER'";
+            let mut settings = "'{}'";
+            let mut scope = "'JSON_VALUES'";
+            let mut seen = std::collections::HashSet::new();
+            for option in options {
+                let (key, val) = option.split_once("=>").ok_or("invalid analyzer option")?;
+                let key = key.trim().to_ascii_lowercase();
+                if !seen.insert(key.clone()) {
+                    return Err("duplicate analyzer option");
+                }
+                match key.as_str() {
+                    "analyzer" => analyzer = val.trim(),
+                    "analyzer_options" => settings = val.trim(),
+                    "json_scope" if is_search => scope = val.trim(),
+                    _ => return Err("invalid analyzer option"),
+                }
+            }
+            if let Some(needle) = needle {
+                format!(
+                    "list_extract(list_transform([{value}], lambda v: bq_search(coalesce(CAST(to_json(v) AS VARCHAR),'null'), coalesce(CAST({needle} AS VARCHAR),''), coalesce(CAST({analyzer} AS VARCHAR),''), coalesce(CAST({settings} AS VARCHAR),''), coalesce(CAST({scope} AS VARCHAR),''), typeof(v), CAST(({needle}) IS NULL AS VARCHAR), CAST(v IS NULL AS VARCHAR))), 1)"
+                )
+            } else {
+                format!(
+                    "from_json(bq_text_analyze(CAST({value} AS VARCHAR), CAST({analyzer} AS VARCHAR), CAST({settings} AS VARCHAR)), '[\"VARCHAR\"]')"
+                )
+            }
         }
         ("CONTAINS_SUBSTR", [value, needle, rest @ ..]) => {
             let scope = match rest {

@@ -65,6 +65,203 @@ fn script_persistent_ddl_and_dml_survive_later_failure() {
 }
 
 #[test]
+fn script_persistent_ddl_with_variables() {
+    let engine = Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    let result = engine.query("p", "DECLARE n INT64 DEFAULT 42; CREATE TABLE d.script_vars AS SELECT n AS value; SELECT value FROM d.script_vars;", &json!({})).unwrap();
+    assert_eq!(result.rows, vec![json!({"value":42})]);
+    let typed = engine.query("p", "DECLARE n INT64 DEFAULT 9; CREATE TABLE d.typed_vars (value INT64) AS SELECT n; SELECT value FROM d.typed_vars;", &json!({})).unwrap();
+    assert_eq!(typed.rows, vec![json!({"value":9})]);
+    assert_eq!(
+        engine
+            .query("p", "SELECT value FROM d.script_vars", &json!({}))
+            .unwrap()
+            .rows,
+        result.rows
+    );
+    assert!(
+        engine
+            .query(
+                "p",
+                "BEGIN TRANSACTION; CREATE TABLE d.forbidden (n INT64); COMMIT TRANSACTION;",
+                &json!({})
+            )
+            .is_err()
+    );
+    assert!(engine.get_table("p", "d", "forbidden").is_err());
+    let result = engine.query("p", "DECLARE n INT64 DEFAULT 7; CREATE TABLE d.lifecycle (id INT64); ALTER TABLE d.lifecycle ADD COLUMN amount INT64; INSERT INTO d.lifecycle (id, amount) VALUES (1,n); UPDATE d.lifecycle SET amount=amount+n WHERE id=1; SELECT amount FROM d.lifecycle; DROP TABLE d.lifecycle;", &json!({})).unwrap();
+    assert_eq!(result.rows, vec![json!({"amount":14})]);
+    assert!(engine.get_table("p", "d", "lifecycle").is_err());
+    assert!(engine.query("p", "BEGIN TRANSACTION; ALTER TABLE d.typed_vars ADD COLUMN x INT64; COMMIT TRANSACTION;", &json!({})).is_err());
+    assert!(
+        engine
+            .query(
+                "p",
+                "BEGIN TRANSACTION; DROP TABLE d.typed_vars; COMMIT TRANSACTION;",
+                &json!({})
+            )
+            .is_err()
+    );
+    assert!(engine.get_table("p", "d", "typed_vars").is_ok());
+    engine
+        .query("p", "CREATE TABLE d.shadow (n INT64);", &json!({}))
+        .unwrap();
+    let config = json!({"defaultDataset":{"datasetId":"d"}});
+    engine
+        .query(
+            "p",
+            "CREATE TEMP TABLE shadow AS SELECT 1 AS n; DROP TABLE shadow; SELECT 1;",
+            &config,
+        )
+        .unwrap();
+    assert!(engine.get_table("p", "d", "shadow").is_ok());
+    engine
+        .query("p", "DROP TABLE IF EXISTS d.missing; SELECT 1;", &config)
+        .unwrap();
+}
+
+#[test]
+fn stored_procedure_parameters_and_lifecycle() {
+    let engine = Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    let query = |sql| engine.query("p", sql, &json!({}));
+    query("CREATE PROCEDURE d.bump(IN x INT64, INOUT n INT64, OUT doubled INT64) BEGIN SET n=n+x; SET doubled=n*2; END").unwrap();
+    let result = query("DECLARE n INT64 DEFAULT 2; DECLARE doubled INT64; CALL d.bump(5,n,doubled); SELECT n AS n,doubled AS doubled;").unwrap();
+    assert_eq!(result.rows, vec![json!({"n":7,"doubled":14})]);
+    assert_eq!(
+        engine.get_routine("p", "d", "bump").unwrap()["routineType"],
+        "PROCEDURE"
+    );
+    assert!(query("CALL d.bump(1, 2, 3)").is_err());
+    assert!(query("CALL d.bump(1)").is_err());
+    assert!(query("DECLARE n INT64; CALL d.bump(1,n,n);").is_err());
+    assert!(query("DECLARE n INT64; DECLARE z INT64; CALL d.bump(1,'n',z);").is_err());
+    assert!(query("DECLARE n STRING; DECLARE z INT64; CALL d.bump(1,n,z);").is_err());
+    assert!(query("DECLARE n INT64; DECLARE z INT64; CALL d.bump('1',n,z);").is_err());
+    assert!(query("DECLARE n INT64; DECLARE z INT64; CALL d.bump(1.5,n,z);").is_err());
+    query("CREATE OR REPLACE PROCEDURE d.bump(IN x INT64, INOUT n INT64, OUT doubled INT64) BEGIN SET n=x; SET doubled=0; END").unwrap();
+    let result = query("DECLARE n INT64; DECLARE doubled INT64; CALL d.bump(9,n,doubled); SELECT n AS n,doubled AS doubled;").unwrap();
+    assert_eq!(result.rows, vec![json!({"n":9,"doubled":0})]);
+    query("CREATE PROCEDURE d.array_arg(IN a ARRAY<INT64>, OUT n INT64) BEGIN SET n=ARRAY_LENGTH(a); END").unwrap();
+    let result = query("DECLARE n INT64; CALL d.array_arg([1,2,3],n); SELECT n;").unwrap();
+    assert_eq!(result.rows, vec![json!({"n":3})]);
+    query("DROP PROCEDURE d.bump").unwrap();
+    assert!(query("DROP PROCEDURE d.bump").is_err());
+    query("DROP PROCEDURE IF EXISTS d.bump").unwrap();
+    assert!(query("CALL d.bump(1, 2, 3)").is_err());
+}
+
+#[test]
+fn stored_procedures_persist_and_bound_recursion() {
+    let path = std::env::temp_dir().join(format!(
+        "bq-procedure-{}-{}.duckdb",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    {
+        let engine = Engine::open(Some(&path)).unwrap();
+        engine
+            .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+            .unwrap();
+        engine.query("p", "CREATE PROCEDURE d.down(INOUT n INT64) BEGIN IF n > 0 THEN SET n=n-1; CALL d.down(n); END IF; END", &json!({})).unwrap();
+        engine
+            .query(
+                "p",
+                "CREATE PROCEDURE d.stop(OUT n INT64) BEGIN SET n=5; RETURN; SET n=9; END",
+                &json!({}),
+            )
+            .unwrap();
+    }
+    let engine = Engine::open(Some(&path)).unwrap();
+    let result = engine
+        .query(
+            "p",
+            "DECLARE n INT64 DEFAULT 3; CALL d.down(n); SELECT n AS n;",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(result.rows, vec![json!({"n":0})]);
+    let result = engine
+        .query(
+            "p",
+            "DECLARE n INT64; CALL d.stop(n); SELECT n AS n;",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(result.rows, vec![json!({"n":5})]);
+    assert!(
+        engine
+            .query(
+                "p",
+                "DECLARE n INT64 DEFAULT 51; CALL d.down(n);",
+                &json!({})
+            )
+            .is_err()
+    );
+    drop(engine);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn procedure_scope_temp_tables_and_failed_output() {
+    let engine = Engine::open(None).unwrap();
+    engine
+        .create_dataset("p", json!({"datasetReference":{"datasetId":"d"}}))
+        .unwrap();
+    engine.create_session("p", "s1").unwrap();
+    engine.create_session("p", "s2").unwrap();
+    let c = json!({"__sessionId":"s1"});
+    engine
+        .query(
+            "p",
+            "CREATE PROCEDURE d.fail(INOUT n INT64) BEGIN SET n=99; SELECT ERROR('failure'); END",
+            &c,
+        )
+        .unwrap();
+    let result = engine.query("p", "DECLARE n INT64 DEFAULT 3; BEGIN CALL d.fail(n); EXCEPTION WHEN ERROR THEN SELECT n; END;", &c).unwrap();
+    assert_eq!(result.rows, vec![json!({"n":3})]);
+    engine
+        .query(
+            "p",
+            "CREATE PROCEDURE d.make() BEGIN CREATE TEMP TABLE t AS SELECT 42 AS n; END",
+            &c,
+        )
+        .unwrap();
+    assert_eq!(
+        engine
+            .query("p", "CALL d.make(); SELECT n FROM t;", &c)
+            .unwrap()
+            .rows,
+        vec![json!({"n":42})]
+    );
+    assert!(
+        engine
+            .query("p", "SELECT n FROM t", &json!({"__sessionId":"s2"}))
+            .is_err()
+    );
+    engine
+        .query("p", "DROP TABLE _SESSION.t; SELECT 1;", &c)
+        .unwrap();
+    assert!(engine.query("p", "SELECT n FROM t", &c).is_err());
+    engine.query("p", "CREATE PROCEDURE d.persist(IN n INT64) BEGIN CREATE TABLE d.proc_table (v INT64) AS SELECT n; ALTER TABLE d.proc_table ADD COLUMN x STRING; END", &c).unwrap();
+    engine.query("p", "CALL d.persist(42)", &c).unwrap();
+    assert_eq!(
+        engine
+            .query("p", "SELECT v, x FROM d.proc_table", &c)
+            .unwrap()
+            .rows,
+        vec![json!({"v":42,"x":null})]
+    );
+}
+
+#[test]
 fn temp_udf_templated_struct() {
     let engine = Engine::open(None).unwrap();
     let r = engine
