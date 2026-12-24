@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/guywaldman/bigquery-emulator/compare/v0.2.0...v0.2.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* accept unprefixed REST paths and empty array parameters ([#11](https://github.com/guywaldman/bigquery-emulator/issues/11)) ([1b04ebb](https://github.com/guywaldman/bigquery-emulator/commit/1b04ebb2f183d34945836d5607a22250cfe188692d687d419243d46254f2b948))
+
 ## [0.2.0](https://github.com/guywaldman/bigquery-emulator/compare/v0.1.0...v0.2.0) (2026-12-23)
 
 
