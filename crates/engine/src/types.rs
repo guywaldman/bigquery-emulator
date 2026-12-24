@@ -314,6 +314,9 @@ fn parameter_inner(typ: &Value, value: &Value, depth: usize) -> Result<duckdb::t
         return Ok(V::Struct(result.into()));
     }
     if name == "ARRAY" {
+        if value.as_object().is_some_and(|object| object.is_empty()) {
+            return Ok(V::List(Vec::new()));
+        }
         let items = value["arrayValues"]
             .as_array()
             .ok_or_else(|| Error::Invalid("missing array parameter values".into()))?;
@@ -652,6 +655,9 @@ pub(crate) fn parameter_sql_type(
         ));
     }
     if name == "ARRAY" {
+        if typ["arrayType"]["type"].as_str().is_none() {
+            return Err("missing array parameter element type");
+        }
         return Ok(format!(
             "{}[]",
             parameter_sql_type(&typ["arrayType"], depth + 1)?

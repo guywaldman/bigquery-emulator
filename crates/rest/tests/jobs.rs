@@ -6,6 +6,52 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 #[tokio::test]
+async fn unprefixed_rest_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let app = super::common::router(root.path());
+    for (prefix, other) in [("", "/bigquery/v2"), ("/bigquery/v2", "")] {
+        let (status, response) = call(
+            &app,
+            "POST",
+            &format!("{prefix}/projects/test-project/queries?prettyPrint=false"),
+            json!({"query":"SELECT 42 AS n UNION ALL SELECT 43 ORDER BY n"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{prefix}: {response}");
+        assert_eq!(response["jobReference"]["projectId"], "test-project");
+        assert_eq!(response["rows"][0]["f"][0]["v"], "42");
+        let job_id = response["jobReference"]["jobId"].as_str().unwrap();
+        let (status, page) = call(
+            &app,
+            "GET",
+            &format!("{other}/projects/test-project/queries/{job_id}?maxResults=1"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+        assert!(page["pageToken"].is_string());
+    }
+    for path in [
+        "/$discovery/rest",
+        "/bigquery/v2/$discovery/rest",
+        "/discovery/v1/apis/bigquery/v2/rest",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header("host", "example.test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+}
+
+#[tokio::test]
 async fn standalone_temporary_function_is_scoped_to_session() {
     let root = tempfile::tempdir().unwrap();
     let app = super::common::router(root.path());
