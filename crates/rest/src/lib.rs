@@ -221,10 +221,8 @@ fn router_with_results(
         jobs: Default::default(),
         uploads: Default::default(),
     };
-    Router::new()
+    let api = Router::new()
         .route("/$discovery/rest", get(discovery))
-        .route("/bigquery/v2/$discovery/rest", get(discovery))
-        .route("/discovery/v1/apis/bigquery/v2/rest", get(discovery))
         .route(
             &route_path("bigquery.datasets.list"),
             get(catalog::datasets).post(catalog::create_dataset),
@@ -299,7 +297,11 @@ fn router_with_results(
         .route(
             &route_path("bigquery.jobs.delete"),
             axum::routing::delete(jobs::delete_job),
-        )
+        );
+    Router::new()
+        .merge(api.clone())
+        .nest("/bigquery/v2", api)
+        .route("/discovery/v1/apis/bigquery/v2/rest", get(discovery))
         .route(
             "/upload/bigquery/v2/projects/{projectId}/jobs",
             post(jobs::upload_start),
@@ -493,7 +495,7 @@ fn route_path(id: &str) -> String {
         .find(|r| r.id == id)
         .expect("missing discovery route")
         .path;
-    format!("/bigquery/v2/{}", path.replace("{+", "{"))
+    format!("/{}", path.replace("{+", "{"))
 }
 
 impl From<bq_engine::Error> for ApiError {

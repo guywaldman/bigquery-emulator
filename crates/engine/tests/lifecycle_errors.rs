@@ -306,7 +306,8 @@ fn invalid_query_parameter_values_are_rejected() {
         assert!(e.query("p", "SELECT @x", &config).is_err(), "{kind}");
     }
     for parameter in [
-        json!({"name":"x","parameterType":{"type":"ARRAY","arrayType":{"type":"INT64"}},"parameterValue":{}}),
+        json!({"name":"x","parameterType":{"type":"ARRAY","arrayType":{"type":"INT64"}},"parameterValue":{"arrayValues":"wrong"}}),
+        json!({"name":"x","parameterType":{"type":"ARRAY"},"parameterValue":{}}),
         json!({"name":"x","parameterType":{"type":"STRUCT","structTypes":[{"name":"a","type":{"type":"INT64"}}]},"parameterValue":{"structValues":{}}}),
         json!({"name":"x","parameterType":{"type":"UNKNOWN"},"parameterValue":{"value":"x"}}),
     ] {

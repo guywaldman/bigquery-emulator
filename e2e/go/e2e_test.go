@@ -27,6 +27,31 @@ func env(k, fallback string) string {
 	}
 	return fallback
 }
+
+func TestBareEndpointEmptyArrayParameter(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	client, err := bigquery.NewClient(ctx, "e2e", option.WithoutAuthentication(), option.WithEndpoint(env("BIGQUERY_ENDPOINT", "http://127.0.0.1:9050")+"/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	query := client.Query("SELECT ARRAY_LENGTH(@ids) AS n, 1 IN UNNEST(@ids) AS found")
+	query.Parameters = []bigquery.QueryParameter{{Name: "ids", Value: []int64{}}}
+	rows, err := query.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var row []bigquery.Value
+	if err := rows.Next(&row); err != nil {
+		t.Fatal(err)
+	}
+	if len(row) != 2 || row[0] != int64(0) || row[1] != false {
+		t.Fatalf("unexpected query row: %v", row)
+	}
+}
+
 func TestSDK(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

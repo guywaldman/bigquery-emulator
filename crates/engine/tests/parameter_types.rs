@@ -2,6 +2,55 @@ use proptest::prelude::*;
 use serde_json::json;
 
 #[test]
+fn empty_array_query_parameters() {
+    let engine = bq_engine::Engine::open(None).unwrap();
+    for value in [json!({"arrayValues": []}), json!({})] {
+        let config = json!({"queryParameters": [{
+            "name": "ids", "parameterType": {"type": "ARRAY", "arrayType": {"type": "INT64"}},
+            "parameterValue": value
+        }]});
+        let result = engine
+            .query(
+                "p",
+                "SELECT @ids AS ids, ARRAY_LENGTH(@ids) AS n, 1 IN UNNEST(@ids) AS found",
+                &config,
+            )
+            .unwrap();
+        assert_eq!(result.rows[0]["ids"], json!([]));
+        assert_eq!(result.schema["fields"][0]["type"], "INTEGER");
+        assert_eq!(result.schema["fields"][0]["mode"], "REPEATED");
+        assert_eq!(result.rows[0]["n"], 0);
+        assert_eq!(result.rows[0]["found"], false);
+    }
+    let config = json!({"parameterMode": "POSITIONAL", "queryParameters": [{
+        "parameterType": {"type": "ARRAY", "arrayType": {"type": "STRUCT", "structTypes": [
+            {"name": "id", "type": {"type": "INT64"}},
+            {"name": "label", "type": {"type": "STRING"}}
+        ]}}, "parameterValue": {}
+    }]});
+    let result = engine.query("p", "SELECT ? AS records", &config).unwrap();
+    assert_eq!(result.rows[0]["records"], json!([]));
+    assert_eq!(result.schema["fields"][0]["type"], "RECORD");
+    assert_eq!(result.schema["fields"][0]["mode"], "REPEATED");
+    assert_eq!(result.schema["fields"][0]["fields"][0]["type"], "INTEGER");
+    assert_eq!(result.schema["fields"][0]["fields"][1]["type"], "STRING");
+
+    let config = json!({"queryParameters": [{
+        "name": "ids", "parameterType": {"type": "ARRAY", "arrayType": {"type": "INT64"}},
+        "parameterValue": {"value": null}
+    }]});
+    let result = engine
+        .query(
+            "p",
+            "SELECT @ids IS NULL AS is_null, ARRAY_LENGTH(@ids) AS n",
+            &config,
+        )
+        .unwrap();
+    assert_eq!(result.rows[0]["is_null"], true);
+    assert_eq!(result.rows[0]["n"], json!(null));
+}
+
+#[test]
 fn range_and_interval() {
     let engine = bq_engine::Engine::open(None).unwrap();
     let config = json!({"queryParameters":[
